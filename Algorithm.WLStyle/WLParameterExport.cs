@@ -124,11 +124,17 @@ namespace QuantConnect.Algorithm.WLStyle
                 var min = range.Enabled ? range.Min : range.Default;
                 var max = range.Enabled ? range.Max : range.Default;
                 var remainingBudget = options.MaximumGridRuns / combinations;
-                var count = GetGridCount(min, max, range.Step, remainingBudget);
-                if (count <= 0 || count > remainingBudget)
+                if (!TryGetGridCount(min, max, range.Step, remainingBudget, out var count) || count <= 0)
                 {
                     throw new InvalidOperationException(
                         $"Optimizer grid exceeds the configured limit of {options.MaximumGridRuns} runs.");
+                }
+                // Lean numbers parameter sets and enumerator indices with int. A larger grid
+                // wraps _i and Index, so a configured long budget cannot make it safe to export.
+                if (combinations > int.MaxValue / count)
+                {
+                    throw new InvalidOperationException(
+                        "Optimizer grid exceeds Lean's 32-bit parameter-set id limit.");
                 }
                 combinations *= count;
                 parameters.Add(new JObject
@@ -173,7 +179,7 @@ namespace QuantConnect.Algorithm.WLStyle
             return type == typeof(int) ? new JValue(decimal.ToInt64(value)) : new JValue(value);
         }
 
-        private static long GetGridCount(decimal min, decimal max, decimal step, long budget)
+        private static bool TryGetGridCount(decimal min, decimal max, decimal step, long budget, out long count)
         {
             bool IsInGrid(long index)
             {
@@ -188,36 +194,33 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
             }
 
+            count = 0;
             if (!IsInGrid(0))
             {
-                return 0;
+                return true;
             }
 
-            // A step finer than the bound's precision never leaves the first point.
-            try
+            // A count above long.MaxValue cannot fit a budget expressed as a long. Probe the
+            // last index explicitly instead of using long.MaxValue as a valid-count sentinel.
+            if (IsInGrid(long.MaxValue))
             {
-                if (min + step == min)
-                {
-                    return BudgetCap(budget);
-                }
-            }
-            catch (OverflowException)
-            {
-                return BudgetCap(budget);
+                count = long.MaxValue;
+                return false;
             }
 
-            var cap = BudgetCap(budget);
+            var searchCap = budget == long.MaxValue ? long.MaxValue : budget + 1;
             var lastInGrid = 0L;
             var firstOutOfGrid = 1L;
             while (IsInGrid(firstOutOfGrid))
             {
-                if (firstOutOfGrid >= cap)
+                if (firstOutOfGrid >= searchCap)
                 {
-                    return cap;
+                    count = searchCap;
+                    return false;
                 }
 
                 lastInGrid = firstOutOfGrid;
-                firstOutOfGrid = firstOutOfGrid > cap / 2 ? cap : firstOutOfGrid * 2;
+                firstOutOfGrid = firstOutOfGrid > searchCap / 2 ? searchCap : firstOutOfGrid * 2;
             }
 
             while (firstOutOfGrid - lastInGrid > 1)
@@ -233,13 +236,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
             }
 
-            var count = lastInGrid + 1;
-            return count >= cap ? cap : count;
-        }
-
-        private static long BudgetCap(long budget)
-        {
-            return budget == long.MaxValue ? long.MaxValue : budget + 1;
+            count = lastInGrid + 1;
+            return count <= budget;
         }
 
         private static void ValidateRange(WLParameterSpec range, HashSet<string> seenNames)
@@ -275,6 +273,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     || decimal.Truncate(range.Step) != range.Step))
             {
                 throw new ArgumentException($"Integer parameter '{range.Name}' must have integral values.", nameof(range));
+            }
+            if (range.Type == typeof(int)
+                && (range.Default < int.MinValue || range.Default > int.MaxValue
+                    || range.Min < int.MinValue || range.Min > int.MaxValue
+                    || range.Max < int.MinValue || range.Max > int.MaxValue
+                    || range.Step > int.MaxValue))
+            {
+                throw new ArgumentException($"Integer parameter '{range.Name}' must fit in a 32-bit int.", nameof(range));
             }
         }
     }
