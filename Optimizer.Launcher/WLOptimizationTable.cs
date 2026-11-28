@@ -37,7 +37,8 @@ namespace QuantConnect.Optimizer.Launcher
             var tieOrder = SplitConfigList(Config.Get("wl-optimization-table-parameter-tie-order", string.Empty));
 
             var defaultCriterion = $"{{\"target\":\"{DefaultObjectiveColumn}\", \"extremum\":\"max\"}}";
-            var objective = Config.Get("optimization-criterion", defaultCriterion);
+            var configuredCriterion = Config.Get("optimization-criterion", defaultCriterion);
+            var objective = string.IsNullOrWhiteSpace(configuredCriterion) ? defaultCriterion : configuredCriterion;
             var objectiveJson = JObject.Parse(objective);
             var objectiveColumn = objectiveJson["target"]?.Value<string>() ?? DefaultObjectiveColumn;
             var target = Newtonsoft.Json.JsonConvert.DeserializeObject<Target>(objective);
@@ -65,8 +66,8 @@ namespace QuantConnect.Optimizer.Launcher
     /// <summary>
     /// Configuration for writing WL optimization run tables. Numeric objective and metric values
     /// use invariant decimal formatting; a percent sign is removed without scaling, so 12% is
-    /// represented as 12 percentage points. Currency symbols are removed by numeric parsing while
-    /// the amount remains in the statistic's native currency unit. Non-numeric values are preserved.
+    /// represented as 12 percentage points. A leading currency symbol is stripped before numeric
+    /// parsing while the amount remains in the statistic's native currency unit. Non-numeric values are preserved.
     /// </summary>
     public sealed class WLTableOptions
     {
@@ -223,13 +224,35 @@ namespace QuantConnect.Optimizer.Launcher
                 return null;
             }
 
-            text = text.Replace("%", string.Empty, StringComparison.Ordinal).Trim();
+            text = StripCurrencySymbol(text.Replace("%", string.Empty, StringComparison.Ordinal).Trim());
             if (!decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var value))
             {
                 return null;
             }
 
             return value;
+        }
+
+        private static readonly string[] CurrencySymbols = { "$", "€", "£", "¥", "₹", "¤" };
+
+        private static string StripCurrencySymbol(string text)
+        {
+            foreach (var symbol in CurrencySymbols)
+            {
+                if (text.StartsWith(symbol, StringComparison.Ordinal))
+                {
+                    return text[symbol.Length..].TrimStart();
+                }
+
+                if (text.Length > symbol.Length
+                    && (text[0] == '-' || text[0] == '+')
+                    && text[1..].StartsWith(symbol, StringComparison.Ordinal))
+                {
+                    return text[0] + text[(1 + symbol.Length)..].TrimStart();
+                }
+            }
+
+            return text;
         }
 
         private static string TryReadStatistic(JObject parsed, string statisticName)

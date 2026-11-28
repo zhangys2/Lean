@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -76,6 +77,44 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(new DateTime(2024, 1, 1), windows[0].InSampleStart);
             Assert.AreEqual(new DateTime(2024, 1, 1), windows[1].InSampleStart);
             Assert.Less(windows[0].InSampleEndExclusive, windows[1].InSampleEndExclusive);
+        }
+
+        [Test]
+        public void WalkForwardFirstOosPercentLookaheadKeepsLaterSlidingWindows()
+        {
+            var windows = WLWalkForward.Plan(new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 10,
+                FirstOutOfSamplePercent = 100
+            });
+
+            Assert.AreEqual(2, windows.Count);
+            Assert.AreEqual(15, (windows[0].OutOfSampleEndExclusive - windows[0].OutOfSampleStart).Days);
+            Assert.AreEqual(new DateTime(2024, 1, 11), windows[1].InSampleStart);
+            Assert.AreEqual(5, (windows[1].OutOfSampleEndExclusive - windows[1].OutOfSampleStart).Days);
+        }
+
+        [Test]
+        public void WalkForwardFirstOosPercentLookaheadKeepsLaterExpandingWindows()
+        {
+            var windows = WLWalkForward.Plan(new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 10,
+                Mode = WLWalkForwardIsMode.Expanding,
+                FirstOutOfSamplePercent = 100
+            });
+
+            Assert.AreEqual(2, windows.Count);
+            Assert.AreEqual(new DateTime(2024, 1, 1), windows[1].InSampleStart);
+            Assert.AreEqual(new DateTime(2024, 1, 21), windows[1].InSampleEndExclusive);
         }
 
         [Test]
@@ -191,6 +230,30 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void OptimizationTableParsesCurrencyFormattedObjectiveAndMetrics()
+        {
+            var options = new WLTableOptions
+            {
+                ObjectiveColumn = "Statistics.Total Fees",
+                MetricColumns = new[] { "Statistics.Total Fees", "Statistics.Estimated Strategy Capacity" }
+            };
+            var json = "{\"Statistics\":{\"Total Fees\":\"$1.00\",\"Estimated Strategy Capacity\":\"$-1.00\",\"OrderListHash\":\"h\"}}";
+
+            var row = WLRunRow.FromBacktestResult("r", new ParameterSet(1, new Dictionary<string, string>()), json, options);
+
+            Assert.AreEqual(1m, row.ObjectiveValue);
+            Assert.AreEqual("1.00", row.Metrics["Statistics.Total Fees"]);
+            Assert.AreEqual("-1.00", row.Metrics["Statistics.Estimated Strategy Capacity"]);
+
+            var negative = WLRunRow.FromBacktestResult(
+                "r2",
+                new ParameterSet(2, new Dictionary<string, string>()),
+                "{\"Statistics\":{\"Total Fees\":\"$-2.50\"}}",
+                options);
+            Assert.AreEqual(-2.5m, negative.ObjectiveValue);
+        }
+
+        [Test]
         public void WalkForwardRejectsUnknownMode()
         {
             var previousMode = Config.Get("wl-walk-forward-mode", "sliding");
@@ -202,6 +265,62 @@ namespace QuantConnect.Tests.Algorithm
             finally
             {
                 Config.Set("wl-walk-forward-mode", previousMode);
+            }
+        }
+
+        [Test]
+        public void WalkForwardDefaultsProducePlannableWindows()
+        {
+            var defaults = WLWalkForward.CreateDefaultOptions();
+
+            Assert.AreEqual(new DateTime(2013, 10, 7), defaults.Start);
+            Assert.AreEqual(new DateTime(2013, 10, 11), defaults.EndExclusive);
+            Assert.GreaterOrEqual(WLWalkForward.Plan(defaults).Count, 2);
+        }
+
+        [Test]
+        public void WalkForwardRejectsEmptyConfiguredPlan()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2013, 10, 7),
+                EndExclusive = new DateTime(2013, 10, 11),
+                InSampleDays = 31,
+                OutOfSampleDays = 14,
+                StrideDays = 14
+            };
+
+            Assert.IsEmpty(WLWalkForward.Plan(options));
+            Assert.Throws<InvalidOperationException>(() => Program.PlanWalkForward(options));
+        }
+
+        [Test]
+        public void DefaultObjectiveCriterionStaysLegacyWithoutWlFlags()
+        {
+            Assert.AreEqual(
+                "{\"target\":\"Statistics.TotalProfit\", \"extremum\":\"max\"}",
+                Program.ResolveDefaultCriterion(wlOptimizationEnabled: false));
+            Assert.AreEqual(
+                "{\"target\":\"Statistics.Sharpe Ratio\", \"extremum\":\"max\"}",
+                Program.ResolveDefaultCriterion(wlOptimizationEnabled: true));
+
+            var previousToken = Config.GetToken("optimization-criterion");
+            var previousValue = previousToken?.ToString();
+            var previousParameters = Config.Get("parameters", "[]");
+            var previousConstraints = Config.Get("constraints", "[]");
+            try
+            {
+                previousToken?.Parent?.Remove();
+                Config.Set("parameters", "[]");
+                Config.Set("constraints", "[]");
+                var packet = Program.BuildOptimizationPacket();
+                StringAssert.Contains("TotalProfit", packet.Criterion.Target);
+            }
+            finally
+            {
+                Config.Set("optimization-criterion", previousValue ?? string.Empty);
+                Config.Set("parameters", previousParameters);
+                Config.Set("constraints", previousConstraints);
             }
         }
 
@@ -233,9 +352,115 @@ namespace QuantConnect.Tests.Algorithm
             Assume.That(File.Exists(algorithmLocation), $"C# algorithm assembly not found: {algorithmLocation}");
             var arguments = $"--algorithm-type-name {nameof(WLPhase4OptimizerRegressionAlgorithm)} --algorithm-location \"{algorithmLocation}\"";
 
-            var result = WLWalkForward.TryFeasibilityGate(leanLocation, arguments);
+            var result = WLWalkForward.TryFeasibilityGate(leanLocation, arguments, WLWalkForward.CreateDefaultOptions());
 
             Assert.IsTrue(result.Passed, result.Reason);
+        }
+
+        [Test]
+        public void FeasibilityGateUsesConfiguredWindowsAndValidatesChildDates()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 7
+            };
+            var plan = WLWalkForward.Plan(options);
+            Assert.GreaterOrEqual(plan.Count, 2);
+
+            var requested = new List<(DateTime Start, DateTime End)>();
+            WLWalkForwardGateChildResult Gate(DateTime start, DateTime endExclusive)
+            {
+                requested.Add((start, endExclusive));
+                return new WLWalkForwardGateChildResult
+                {
+                    Metric = start.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                    FirstTradeDate = start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                    WarmupObserved = true,
+                    StartDate = start,
+                    EndDate = endExclusive.AddDays(-1)
+                };
+            }
+
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+            var passed = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options, Gate);
+            Assert.IsTrue(passed.Passed, passed.Reason);
+            Assert.AreEqual(plan[0].InSampleStart, requested[0].Start);
+            Assert.AreEqual(plan[0].InSampleEndExclusive, requested[0].End);
+            Assert.AreEqual(plan[1].InSampleStart, requested[1].Start);
+            Assert.AreEqual(plan[0].OutOfSampleStart, requested[2].Start);
+            Assert.AreEqual(plan[0].OutOfSampleEndExclusive, requested[2].End);
+
+            var wrongDates = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => new WLWalkForwardGateChildResult
+                {
+                    Metric = start.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                    FirstTradeDate = start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                    WarmupObserved = true,
+                    StartDate = start.AddDays(1),
+                    EndDate = endExclusive.AddDays(-1)
+                });
+            Assert.IsFalse(wrongDates.Passed);
+            StringAssert.Contains("did not prove isolated dates", wrongDates.Reason);
+        }
+
+        [Test]
+        public void BacktestTimeoutKillsChildProcess()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Unix)
+            {
+                Assert.Ignore("This cleanup check uses /bin/sh.");
+            }
+
+            using var process = Process.Start(new ProcessStartInfo("/bin/sh", "-c \"sleep 30\"")
+            {
+                UseShellExecute = false
+            });
+
+            Assert.IsFalse(Program.WaitForBacktestExit(process, TimeSpan.FromMilliseconds(100)));
+            Assert.IsTrue(process.HasExited);
+        }
+
+        [Test]
+        public void WalkForwardTablesKeepEveryWindowAndOosRow()
+        {
+            var previous = Config.Get("wl-optimization-table", "false");
+            var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-wf-tables-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                var isRows = new[]
+                {
+                    WLRunRow.FromBacktestResult(
+                        "is-0",
+                        new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } }),
+                        "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"is0\"}}",
+                        new WLTableOptions())
+                };
+                var selected = new Dictionary<string, string> { { "Period", "2" } };
+                var oosJson = "{\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"oos0\"}}";
+
+                Program.WriteWalkForwardWindowTable(directory, 0, isRows, selected, oosJson);
+                Program.WriteWalkForwardWindowTable(directory, 1, isRows, selected, oosJson);
+
+                var first = File.ReadAllText(Path.Combine(directory, "wl-window-00", WLOptimizationTable.CsvFileName));
+                var second = File.ReadAllText(Path.Combine(directory, "wl-window-01", WLOptimizationTable.CsvFileName));
+                StringAssert.Contains("oos-00", first);
+                StringAssert.Contains("is-0", first);
+                StringAssert.Contains("oos-01", second);
+                StringAssert.DoesNotContain("oos-01", first);
+            }
+            finally
+            {
+                Config.Set("wl-optimization-table", previous);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
         }
 
         [Test]
@@ -289,7 +514,7 @@ namespace QuantConnect.Tests.Algorithm
                 Config.Set("optimization-strategy", "QuantConnect.Optimizer.Strategies.GridSearchOptimizationStrategy");
                 Config.Set("optimization-strategy-settings",
                     "{\"$type\":\"QuantConnect.Optimizer.Strategies.StepBaseOptimizationStrategySettings, QuantConnect.Optimizer\",\"default-segment-amount\":10}");
-                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\",\"target-value\":0}");
                 Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":1,\"step\":1}]");
                 Config.Set("maximum-concurrent-backtests", "1");
                 Config.Set("algorithm-type-name", nameof(WLPhase4OptimizerRegressionAlgorithm));
@@ -379,12 +604,24 @@ namespace QuantConnect.Tests.Algorithm
         {
             Config.Reset();
             Config.Set("forward-console-messages", "false");
-            var instance = new WLPhase4OptimizerRegressionAlgorithm();
-            AlgorithmRunner.RunLocalBacktest(
-                instance.GetType().Name,
-                instance.ExpectedStatistics,
-                Language.CSharp,
-                instance.AlgorithmStatus);
+            var originalOut = Console.Out;
+            var originalError = Console.Error;
+            var originalLogHandler = Log.LogHandler;
+            try
+            {
+                var instance = new WLPhase4OptimizerRegressionAlgorithm();
+                AlgorithmRunner.RunLocalBacktest(
+                    instance.GetType().Name,
+                    instance.ExpectedStatistics,
+                    Language.CSharp,
+                    instance.AlgorithmStatus);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Console.SetError(originalError);
+                Log.LogHandler = originalLogHandler;
+            }
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase

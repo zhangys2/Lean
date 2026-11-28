@@ -23,6 +23,7 @@ using QuantConnect.Optimizer.Strategies;
 using QuantConnect.Util;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -107,7 +108,7 @@ namespace QuantConnect.Optimizer.Launcher
                 wlOptimizationEnabled);
             var channel = Config.Get("data-channel");
             var optimizationId = Config.Get("optimization-id", Guid.NewGuid().ToString());
-            var defaultCriterion = $"{{\"target\":\"{WLTableConfig.DefaultObjectiveColumn}\", \"extremum\":\"max\"}}";
+            var defaultCriterion = ResolveDefaultCriterion(wlOptimizationEnabled);
             var packet = new OptimizationNodePacket
             {
                 OptimizationId = optimizationId,
@@ -132,6 +133,13 @@ namespace QuantConnect.Optimizer.Launcher
             return packet;
         }
 
+        internal static string ResolveDefaultCriterion(bool wlOptimizationEnabled)
+        {
+            return wlOptimizationEnabled
+                ? $"{{\"target\":\"{WLTableConfig.DefaultObjectiveColumn}\", \"extremum\":\"max\"}}"
+                : "{\"target\":\"Statistics.TotalProfit\", \"extremum\":\"max\"}";
+        }
+
         internal static string ResolveOptimizationStrategy(string configuredName, bool wlOptimizationEnabled)
         {
             if (!string.IsNullOrWhiteSpace(configuredName))
@@ -150,10 +158,10 @@ namespace QuantConnect.Optimizer.Launcher
             try
             {
                 var options = WLWalkForward.ParseFromConfig();
-                var windows = WLWalkForward.Plan(options);
+                var windows = PlanWalkForward(options);
                 var leanLocation = Config.Get("lean-binaries-location",
                     Path.Combine(Directory.GetCurrentDirectory(), "../../../Launcher/bin/Debug/QuantConnect.Lean.Launcher.dll"));
-                var feasibility = WLWalkForward.TryFeasibilityGate(leanLocation, BuildLeanAlgorithmArguments());
+                var feasibility = WLWalkForward.TryFeasibilityGate(leanLocation, BuildLeanAlgorithmArguments(), options);
                 if (!feasibility.Passed)
                 {
                     throw new InvalidOperationException($"WL walk-forward blocked: {feasibility.Reason}");
@@ -170,15 +178,28 @@ namespace QuantConnect.Optimizer.Launcher
                         Config.Set("wl-active-wf-start", window.InSampleStart.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                         Config.Set("wl-active-wf-end", window.InSampleEndExclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
 
-                        windowOptimizer = CreateOptimizer(packet);
-                        var windowResult = WaitForOptimization(windowOptimizer);
-                        var selected = windowResult?.ParameterSet?.Value?.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)
-                            ?? new Dictionary<string, string>(StringComparer.Ordinal);
+                        windowOptimizer = CreateOptimizer(CreateWindowPacket(packet));
+                        var windowResult = WaitForOptimization(windowOptimizer, writeOutputs: false);
+                        var parameterSet = windowResult?.ParameterSet?.Value;
+                        if (parameterSet == null)
+                        {
+                            throw new InvalidOperationException($"WL walk-forward window {window.Index} produced no winning parameter set.");
+                        }
+
+                        var selected = parameterSet.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
 
                         Config.Set("wl-active-wf-start", window.OutOfSampleStart.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                         Config.Set("wl-active-wf-end", window.OutOfSampleEndExclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
 
                         var oosJson = RunSingleBacktest(leanLocation, selected);
+                        if (string.IsNullOrWhiteSpace(oosJson))
+                        {
+                            throw new InvalidOperationException($"WL walk-forward window {window.Index} out-of-sample backtest failed.");
+                        }
+
+                        var inSampleRows = (windowOptimizer as ConsoleLeanOptimizer)?.CapturedRunRows?.ToList()
+                            ?? new List<WLRunRow>();
+                        WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson);
                         var oosApr = TryReadStatistic(oosJson, "Compounding Annual Return");
                         var isApr = TryReadStatistic(windowResult?.JsonBacktestResult, "Compounding Annual Return");
                         completed.Add(new WLWalkForwardWindow
@@ -209,6 +230,40 @@ namespace QuantConnect.Optimizer.Launcher
             }
         }
 
+        internal static IReadOnlyList<WLWalkForwardWindow> PlanWalkForward(WLWalkForwardOptions options)
+        {
+            var windows = WLWalkForward.Plan(options);
+            if (windows.Count == 0)
+            {
+                throw new InvalidOperationException("WL walk-forward produced no windows for the configured range.");
+            }
+
+            return windows;
+        }
+
+        internal static void WriteWalkForwardWindowTable(
+            string resultRoot,
+            int windowIndex,
+            IReadOnlyList<WLRunRow> inSampleRows,
+            IReadOnlyDictionary<string, string> selectedParameters,
+            string oosJson)
+        {
+            if (!Config.GetBool("wl-optimization-table", false))
+            {
+                return;
+            }
+
+            var options = WLTableConfig.ParseFromConfig();
+            var rows = inSampleRows.ToList();
+            rows.Add(WLRunRow.FromBacktestResult(
+                $"oos-{windowIndex:00}",
+                new ParameterSet(0, selectedParameters.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)),
+                oosJson,
+                options));
+
+            WLOptimizationTable.Write(Path.Combine(resultRoot, $"wl-window-{windowIndex:00}"), options, rows);
+        }
+
         private static void RunStandardOptimization(LeanOptimizer optimizer, ManualResetEvent endedEvent)
         {
             optimizer.Start();
@@ -220,26 +275,77 @@ namespace QuantConnect.Optimizer.Launcher
             };
         }
 
+        private static OptimizationNodePacket CreateWindowPacket(OptimizationNodePacket template)
+        {
+            var wlOptimizationEnabled = Config.GetBool("wl-optimization-table", false)
+                || Config.GetBool("wl-walk-forward", false);
+            var criterionText = Config.Get("optimization-criterion", ResolveDefaultCriterion(wlOptimizationEnabled));
+            return new OptimizationNodePacket
+            {
+                OptimizationId = template.OptimizationId,
+                OptimizationStrategy = template.OptimizationStrategy,
+                OptimizationStrategySettings = template.OptimizationStrategySettings,
+                // The Target carries mutable Current state; each window must get a fresh one.
+                Criterion = JsonConvert.DeserializeObject<Target>(criterionText),
+                Constraints = template.Constraints,
+                OptimizationParameters = template.OptimizationParameters,
+                MaximumConcurrentBacktests = template.MaximumConcurrentBacktests,
+                Channel = template.Channel,
+                OutOfSampleMaxEndDate = template.OutOfSampleMaxEndDate,
+                OutOfSampleDays = template.OutOfSampleDays
+            };
+        }
+
         private static LeanOptimizer CreateOptimizer(OptimizationNodePacket packet)
         {
             var optimizerType = Config.Get("optimization-launcher", typeof(ConsoleLeanOptimizer).Name);
             return (LeanOptimizer)Activator.CreateInstance(Composer.Instance.GetExportedTypes<LeanOptimizer>().Single(x => x.Name == optimizerType), packet);
         }
 
-        private static OptimizationResult WaitForOptimization(LeanOptimizer optimizer)
+        private static OptimizationResult WaitForOptimization(LeanOptimizer optimizer, bool writeOutputs = true)
         {
             OptimizationResult result = null;
             using var finished = new ManualResetEvent(false);
-            optimizer.Ended += (s, e) =>
+            var signaled = 0;
+            EventHandler<OptimizationResult> handler = (s, e) =>
             {
                 result = e;
-                WriteOutputs(optimizer);
-                finished.Set();
+                if (Interlocked.Exchange(ref signaled, 1) != 0)
+                {
+                    return;
+                }
+
+                if (writeOutputs)
+                {
+                    WriteOutputs(optimizer);
+                }
+
+                try
+                {
+                    finished.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // the wait has already completed and the event was disposed
+                }
             };
-            optimizer.Start();
-            if (!finished.WaitOne(TimeSpan.FromHours(6)))
+            optimizer.Ended += handler;
+            try
             {
-                throw new TimeoutException("The walk-forward in-sample optimizer timed out.");
+                optimizer.Start();
+                if (!finished.WaitOne(TimeSpan.FromHours(6)))
+                {
+                    throw new TimeoutException("The walk-forward in-sample optimizer timed out.");
+                }
+            }
+            finally
+            {
+                optimizer.Ended -= handler;
+            }
+
+            if (result == null)
+            {
+                throw new InvalidOperationException("The walk-forward in-sample optimizer returned no result.");
             }
 
             return result;
@@ -254,29 +360,56 @@ namespace QuantConnect.Optimizer.Launcher
 
             var root = Path.Combine(Path.GetTempPath(), $"wl-oos-{Guid.NewGuid():N}");
             Directory.CreateDirectory(root);
+            Process process = null;
             try
             {
-                var parameterText = string.Join(',', parameters.OrderBy(pair => pair.Key).Select(pair => $"{pair.Key}:{pair.Value}"));
+                var parameterParts = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => $"{pair.Key}:{pair.Value}")
+                    .ToList();
                 var activeStart = Config.Get("wl-active-wf-start");
                 var activeEnd = Config.Get("wl-active-wf-end");
                 if (!string.IsNullOrEmpty(activeStart) && !string.IsNullOrEmpty(activeEnd))
                 {
-                    parameterText += string.Create(CultureInfo.InvariantCulture,
-                        $",{WLWalkForward.StartParameter}:{DateTime.Parse(activeStart, CultureInfo.InvariantCulture):yyyyMMdd},{WLWalkForward.EndParameter}:{DateTime.Parse(activeEnd, CultureInfo.InvariantCulture):yyyyMMdd}");
+                    parameterParts.Add(string.Create(CultureInfo.InvariantCulture,
+                        $"{WLWalkForward.StartParameter}:{DateTime.Parse(activeStart, CultureInfo.InvariantCulture):yyyyMMdd}"));
+                    parameterParts.Add(string.Create(CultureInfo.InvariantCulture,
+                        $"{WLWalkForward.EndParameter}:{DateTime.Parse(activeEnd, CultureInfo.InvariantCulture):yyyyMMdd}"));
                 }
 
-                var arguments = $"--results-destination-folder \"{root}\" --algorithm-id \"oos\" {BuildLeanAlgorithmArguments()} --parameters {parameterText}";
-                var process = System.Diagnostics.Process.Start(ConsoleLeanOptimizer.CreateLeanStartInfo(leanLocation, arguments));
-                if (process == null || !process.WaitForExit((int)TimeSpan.FromMinutes(30).TotalMilliseconds))
+                var arguments = $"--results-destination-folder \"{root}\" --algorithm-id \"oos\" {BuildLeanAlgorithmArguments()} --parameters {string.Join(',', parameterParts)}";
+                process = Process.Start(ConsoleLeanOptimizer.CreateLeanStartInfo(leanLocation, arguments));
+                if (process == null)
+                {
+                    return null;
+                }
+
+                if (!WaitForBacktestExit(process, TimeSpan.FromMinutes(30)))
+                {
+                    return null;
+                }
+
+                if (process.ExitCode != 0)
                 {
                     return null;
                 }
 
                 var jsonPath = Path.Combine(root, "oos.json");
-                return File.Exists(jsonPath) ? File.ReadAllText(jsonPath) : null;
+                if (!File.Exists(jsonPath))
+                {
+                    return null;
+                }
+
+                var json = File.ReadAllText(jsonPath);
+                return string.IsNullOrWhiteSpace(json) ? null : json;
+            }
+            catch
+            {
+                KillProcessTree(process);
+                return null;
             }
             finally
             {
+                process?.Dispose();
                 try
                 {
                     Directory.Delete(root, recursive: true);
@@ -284,6 +417,33 @@ namespace QuantConnect.Optimizer.Launcher
                 catch
                 {
                 }
+            }
+        }
+
+        internal static bool WaitForBacktestExit(Process process, TimeSpan timeout)
+        {
+            if (process.WaitForExit((int)timeout.TotalMilliseconds))
+            {
+                return true;
+            }
+
+            KillProcessTree(process);
+            return false;
+        }
+
+        private static void KillProcessTree(Process process)
+        {
+            try
+            {
+                if (process != null && !process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit((int)TimeSpan.FromSeconds(30).TotalMilliseconds);
+                }
+            }
+            catch
+            {
+                // best-effort cleanup of a child that could not be stopped
             }
         }
 
