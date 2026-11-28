@@ -23,6 +23,7 @@ using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
+using QuantConnect.Statistics;
 
 namespace QuantConnect.Tests.Algorithm
 {
@@ -317,6 +318,26 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void ScoreCardClearsASummaryValueWhenItsRatioBecomesUndefined()
+        {
+            var algorithm = new ScoreCardSamplingProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var statistics = new CapturingStatisticsService();
+            algorithm.SetStatisticsService(statistics);
+
+            algorithm.Feed(Utc(2024, 1, 20), 110m);
+            algorithm.Feed(Utc(2024, 2, 20), 121m);
+            algorithm.Feed(Utc(2024, 3, 20), 121m);
+            Assert.IsNotEmpty(statistics.Summary["WL_SharpeRatio"]);
+
+            algorithm.Feed(Utc(2024, 3, 21), 133.1m);
+
+            Assert.IsTrue(statistics.Summary.ContainsKey("WL_SharpeRatio"));
+            Assert.AreEqual(string.Empty, statistics.Summary["WL_SharpeRatio"]);
+        }
+
+        [Test]
         public void CalculateRejectsDuplicateEquityTimestampsAndInvalidTradeIntervals()
         {
             var date = Utc(2024, 1, 1);
@@ -336,6 +357,19 @@ namespace QuantConnect.Tests.Algorithm
         {
             public WLBacktestReport Report => WLBacktestReport;
 
+            public void Feed(DateTime utcTime, decimal cash)
+            {
+                SetCash(cash);
+                var localTime = Instant.FromDateTimeUtc(utcTime).InZone(TimeZone).LocalDateTime.ToDateTimeUnspecified();
+                var symbol = QuantConnect.Symbol.Create("SPY", SecurityType.Equity, QuantConnect.Market.USA);
+                var bar = new TradeBar(localTime, symbol, cash, cash, cash, cash, 100m, TimeSpan.FromMinutes(1));
+                var slice = new Slice(localTime, new BaseData[] { bar }, utcTime);
+                SetDateTime(utcTime);
+                SetCurrentSlice(slice);
+                OnData(slice);
+                ((IBacktestSliceHooks)this).AfterClosingScan(slice);
+            }
+
             public override void Initialize()
             {
                 SetCash(100m);
@@ -349,6 +383,18 @@ namespace QuantConnect.Tests.Algorithm
 
             protected override void Execute(BarHistory bars, int idx)
             {
+            }
+        }
+
+        private sealed class CapturingStatisticsService : IStatisticsService
+        {
+            public Dictionary<string, string> Summary { get; } = new(StringComparer.Ordinal);
+
+            public StatisticsResults StatisticsResults() => new();
+
+            public void SetSummaryStatistic(string name, string value)
+            {
+                Summary[name] = value;
             }
         }
 

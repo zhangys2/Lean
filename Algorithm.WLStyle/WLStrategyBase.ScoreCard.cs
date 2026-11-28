@@ -47,6 +47,7 @@ namespace QuantConnect.Algorithm.WLStyle
     {
         private readonly List<WLScoreCardEquityPoint> _wlScoreCardEquityPoints = new();
         private readonly Dictionary<Symbol, List<WLScoreCardBar>> _wlScoreCardBars = new();
+        private readonly HashSet<string> _wlPublishedSummaryMetrics = new(StringComparer.Ordinal);
         private WLScoreCardOptions _wlScoreCardOptions;
         private Func<WLScoreCardNsfSnapshot> _wlScoreCardNsf;
         private decimal _wlScoreCardStartingEquity;
@@ -235,6 +236,12 @@ namespace QuantConnect.Algorithm.WLStyle
             if (value.HasValue)
             {
                 SetWLMetric(key, value.Value.ToString(CultureInfo.InvariantCulture));
+                _wlPublishedSummaryMetrics.Add(key);
+            }
+            else if (_wlPublishedSummaryMetrics.Remove(key))
+            {
+                // The statistics service has no remove API; an empty value clears the stale number.
+                base.SetSummaryStatistic(key, string.Empty);
             }
         }
 
