@@ -31,6 +31,16 @@ using System.Threading;
 
 namespace QuantConnect.Optimizer.Launcher
 {
+    /// <summary>
+    /// Outcome of one out-of-sample child process: either the result JSON or a specific failure reason.
+    /// </summary>
+    internal sealed class WLSingleBacktestResult
+    {
+        public string Json { get; init; }
+
+        public string FailureReason { get; init; }
+    }
+
     public class Program
     {
         public static int Main(string[] args)
@@ -191,12 +201,14 @@ namespace QuantConnect.Optimizer.Launcher
                         Config.Set("wl-active-wf-start", window.OutOfSampleStart.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                         Config.Set("wl-active-wf-end", window.OutOfSampleEndExclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
 
-                        var oosJson = RunSingleBacktest(leanLocation, selected);
-                        if (string.IsNullOrWhiteSpace(oosJson))
+                        var oosResult = RunSingleBacktest(leanLocation, selected);
+                        if (!string.IsNullOrEmpty(oosResult.FailureReason))
                         {
-                            throw new InvalidOperationException($"WL walk-forward window {window.Index} out-of-sample backtest failed.");
+                            throw new InvalidOperationException(
+                                $"WL walk-forward window {window.Index} out-of-sample backtest failed: {oosResult.FailureReason}");
                         }
 
+                        var oosJson = oosResult.Json;
                         var inSampleRows = (windowOptimizer as ConsoleLeanOptimizer)?.CapturedRunRows?.ToList()
                             ?? new List<WLRunRow>();
                         WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson);
@@ -261,14 +273,25 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             var options = WLTableConfig.ParseFromConfig();
-            var rows = inSampleRows.ToList();
-            rows.Add(WLRunRow.FromBacktestResult(
+            // Only in-sample candidates are ranked: the holdout is a sample, not a selection input.
+            var rows = WLOptimizationTable.RankRows(options, inSampleRows).ToList();
+            var parsedHoldout = WLRunRow.FromBacktestResult(
                 $"oos-{windowIndex:00}",
                 new ParameterSet(0, selectedParameters.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)),
                 oosJson,
-                options));
+                options);
+            rows.Add(new WLRunRow
+            {
+                Rank = 0,
+                RunId = parsedHoldout.RunId,
+                Parameters = parsedHoldout.Parameters,
+                ProcessStatus = "out-of-sample",
+                OrderListHash = parsedHoldout.OrderListHash,
+                Metrics = parsedHoldout.Metrics,
+                ObjectiveValue = parsedHoldout.ObjectiveValue
+            });
 
-            WLOptimizationTable.Write(Path.Combine(resultRoot, $"wl-window-{windowIndex:00}"), options, rows);
+            WLOptimizationTable.WritePreRanked(Path.Combine(resultRoot, $"wl-window-{windowIndex:00}"), options, rows);
         }
 
         private static void RunStandardOptimization(LeanOptimizer optimizer, ManualResetEvent endedEvent)
@@ -358,11 +381,22 @@ namespace QuantConnect.Optimizer.Launcher
             return result;
         }
 
-        internal static string RunSingleBacktest(string leanLocation, IReadOnlyDictionary<string, string> parameters)
+        internal static WLSingleBacktestResult RunSingleBacktest(
+            string leanLocation,
+            IReadOnlyDictionary<string, string> parameters)
+        {
+            return RunSingleBacktest(leanLocation, parameters, TimeSpan.FromMinutes(30), null);
+        }
+
+        internal static WLSingleBacktestResult RunSingleBacktest(
+            string leanLocation,
+            IReadOnlyDictionary<string, string> parameters,
+            TimeSpan timeout,
+            Func<ProcessStartInfo, Process> processStarter)
         {
             if (string.IsNullOrWhiteSpace(leanLocation) || !File.Exists(leanLocation))
             {
-                return null;
+                return FailedSingleBacktest("Lean launcher binaries are not available for the out-of-sample backtest.");
             }
 
             var root = Path.Combine(Path.GetTempPath(), $"wl-oos-{Guid.NewGuid():N}");
@@ -384,35 +418,38 @@ namespace QuantConnect.Optimizer.Launcher
                 }
 
                 var arguments = $"--results-destination-folder \"{root}\" --algorithm-id \"oos\" {BuildLeanAlgorithmArguments()} --parameters {string.Join(',', parameterParts)}";
-                process = Process.Start(ConsoleLeanOptimizer.CreateLeanStartInfo(leanLocation, arguments));
+                process = (processStarter ?? (startInfo => Process.Start(startInfo)))
+                    (ConsoleLeanOptimizer.CreateLeanStartInfo(leanLocation, arguments));
                 if (process == null)
                 {
-                    return null;
+                    return FailedSingleBacktest("out-of-sample Lean process could not be started.");
                 }
 
-                if (!WaitForBacktestExit(process, TimeSpan.FromMinutes(30)))
+                if (!WaitForBacktestExit(process, timeout))
                 {
-                    return null;
+                    return FailedSingleBacktest($"out-of-sample backtest timed out after {timeout}.");
                 }
 
                 if (process.ExitCode != 0)
                 {
-                    return null;
+                    return FailedSingleBacktest($"out-of-sample backtest exited with code {process.ExitCode}.");
                 }
 
                 var jsonPath = Path.Combine(root, "oos.json");
                 if (!File.Exists(jsonPath))
                 {
-                    return null;
+                    return FailedSingleBacktest("out-of-sample backtest did not write oos.json.");
                 }
 
                 var json = File.ReadAllText(jsonPath);
-                return string.IsNullOrWhiteSpace(json) ? null : json;
+                return string.IsNullOrWhiteSpace(json)
+                    ? FailedSingleBacktest("out-of-sample result JSON was empty.")
+                    : new WLSingleBacktestResult { Json = json };
             }
-            catch
+            catch (Exception exception)
             {
                 KillProcessTree(process);
-                return null;
+                return FailedSingleBacktest($"out-of-sample backtest failed: {exception.Message}");
             }
             finally
             {
@@ -425,6 +462,11 @@ namespace QuantConnect.Optimizer.Launcher
                 {
                 }
             }
+        }
+
+        private static WLSingleBacktestResult FailedSingleBacktest(string reason)
+        {
+            return new WLSingleBacktestResult { FailureReason = reason };
         }
 
         internal static bool WaitForBacktestExit(Process process, TimeSpan timeout)

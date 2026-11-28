@@ -321,15 +321,29 @@ namespace QuantConnect.Optimizer.Launcher
 
         public static void Write(string directory, WLTableOptions options, IEnumerable<WLRunRow> rows)
         {
+            ArgumentNullException.ThrowIfNull(rows);
+            WriteRows(directory, options, RankRows(options, rows));
+        }
+
+        /// <summary>
+        /// Writes rows with their existing ranks. Walk-forward holdout rows are labelled samples and
+        /// must not compete with the in-sample candidates that selected the parameters.
+        /// </summary>
+        internal static void WritePreRanked(string directory, WLTableOptions options, IEnumerable<WLRunRow> rows)
+        {
+            ArgumentNullException.ThrowIfNull(rows);
+            WriteRows(directory, options, rows.ToList());
+        }
+
+        private static void WriteRows(string directory, WLTableOptions options, IReadOnlyList<WLRunRow> rows)
+        {
             ArgumentException.ThrowIfNullOrEmpty(directory);
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(rows);
 
             Directory.CreateDirectory(directory);
-            var ranked = RankRows(options, rows).ToList();
-
-            WriteJson(Path.Combine(directory, JsonFileName), options, ranked);
-            WriteCsv(Path.Combine(directory, CsvFileName), options, ranked);
+            WriteJson(Path.Combine(directory, JsonFileName), options, rows);
+            WriteCsv(Path.Combine(directory, CsvFileName), options, rows);
         }
 
         internal static IReadOnlyList<WLRunRow> RankRows(WLTableOptions options, IEnumerable<WLRunRow> rows)

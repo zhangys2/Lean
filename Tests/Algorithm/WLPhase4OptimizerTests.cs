@@ -454,6 +454,61 @@ namespace QuantConnect.Tests.Algorithm
             StringAssert.Contains("did not prove isolated dates", wrongDates.Reason);
         }
 
+        [Test]
+        public void FeasibilityGateAcceptsExpandingWindowsWithSharedStartAndFirstTrade()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 5,
+                Mode = WLWalkForwardIsMode.Expanding
+            };
+            var plan = WLWalkForward.Plan(options);
+            Assert.GreaterOrEqual(plan.Count, 2);
+            Assert.AreEqual(plan[0].InSampleStart, plan[1].InSampleStart, "expanding windows share the IS start");
+
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+            var passed = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => ProvenGateChild(start, endExclusive, start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture)));
+            Assert.IsTrue(passed.Passed, passed.Reason);
+
+            var wrongEnd = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => new WLWalkForwardGateChildResult
+                {
+                    Metric = start.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                    FirstTradeDate = "20240102",
+                    WarmupObserved = true,
+                    StartDate = start,
+                    EndDate = endExclusive
+                });
+            Assert.IsFalse(wrongEnd.Passed);
+            StringAssert.Contains("did not prove isolated dates", wrongEnd.Reason);
+        }
+
+        [Test]
+        public void FeasibilityGateAcceptsSlidingWhenStrideEqualsInSampleLength()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 10
+            };
+            var plan = WLWalkForward.Plan(options);
+            Assert.GreaterOrEqual(plan.Count, 2);
+            Assert.AreEqual(plan[0].OutOfSampleStart, plan[1].InSampleStart, "the IS/OOS boundary is shared");
+
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+            var passed = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => ProvenGateChild(start, endExclusive, start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture)));
+            Assert.IsTrue(passed.Passed, passed.Reason);
+        }
+
         [TestCase("en-GB")]
         [TestCase("de-DE")]
         public void WalkForwardDatesReadFromJsonWithoutCultureRoundTrip(string cultureName)
@@ -564,6 +619,7 @@ namespace QuantConnect.Tests.Algorithm
                 StringAssert.Contains("is-0", first);
                 StringAssert.Contains("oos-01", second);
                 StringAssert.DoesNotContain("oos-01", first);
+                StringAssert.Contains("out-of-sample", first);
             }
             finally
             {
@@ -573,6 +629,83 @@ namespace QuantConnect.Tests.Algorithm
                     Directory.Delete(directory, recursive: true);
                 }
             }
+        }
+
+        [Test]
+        public void WalkForwardHoldoutDoesNotCompeteWithInSampleRanking()
+        {
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousMetrics = Config.Get("wl-optimization-table-metrics", string.Empty);
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-holdout-rank-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("wl-optimization-table-metrics", string.Empty);
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+
+                var options = new WLTableOptions { ObjectiveColumn = "Statistics.Sharpe Ratio", MaximizeObjective = true };
+                var inSampleRows = new[]
+                {
+                    WLRunRow.FromBacktestResult("is-low", new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
+                        "{\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"low\"}}", options),
+                    WLRunRow.FromBacktestResult("is-high", new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
+                        "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"high\"}}", options)
+                };
+                var selected = new Dictionary<string, string> { { "Period", "2" } };
+                var oosJson = "{\"Statistics\":{\"Sharpe Ratio\":\"5\",\"OrderListHash\":\"oos\"}}";
+
+                Program.WriteWalkForwardWindowTable(directory, 0, inSampleRows, selected, oosJson);
+
+                var csv = File.ReadAllText(Path.Combine(directory, "wl-window-00", WLOptimizationTable.CsvFileName));
+                var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                StringAssert.StartsWith("1,is-high,completed", lines[1], "the in-sample winner keeps rank 1");
+                var holdoutLine = lines.Single(line => line.Contains("oos-00"));
+                StringAssert.StartsWith("0,oos-00,out-of-sample,", holdoutLine);
+                StringAssert.Contains(",5", holdoutLine);
+
+                var json = JObject.Parse(File.ReadAllText(Path.Combine(directory, "wl-window-00", WLOptimizationTable.JsonFileName)));
+                Assert.AreEqual("is-high", json["rows"][0]["runId"].ToString());
+                var holdoutRow = json["rows"].Single(row => row["runId"].ToString() == "oos-00");
+                Assert.AreEqual(0, (int)holdoutRow["rank"]);
+            }
+            finally
+            {
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("wl-optimization-table-metrics", previousMetrics);
+                Config.Set("optimization-criterion", previousCriterion);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void OutOfSampleTimeoutAndNonZeroExitHaveDistinctDiagnostics()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Unix)
+            {
+                Assert.Ignore("This diagnostic check uses /bin/sh.");
+            }
+
+            var leanLocation = typeof(Program).Assembly.Location;
+            var parameters = new Dictionary<string, string>();
+            var timedOut = Program.RunSingleBacktest(
+                leanLocation,
+                parameters,
+                TimeSpan.FromMilliseconds(100),
+                _ => Process.Start(new ProcessStartInfo("/bin/sh", "-c \"sleep 30\"") { UseShellExecute = false }));
+            StringAssert.Contains("timed out", timedOut.FailureReason);
+            Assert.IsNull(timedOut.Json);
+
+            var failedExit = Program.RunSingleBacktest(
+                leanLocation,
+                parameters,
+                TimeSpan.FromSeconds(5),
+                _ => Process.Start(new ProcessStartInfo("/bin/sh", "-c \"exit 7\"") { UseShellExecute = false }));
+            StringAssert.Contains("exited with code 7", failedExit.FailureReason);
+            Assert.IsNull(failedExit.Json);
         }
 
         [Test]
@@ -734,6 +867,18 @@ namespace QuantConnect.Tests.Algorithm
                 Console.SetError(originalError);
                 Log.LogHandler = originalLogHandler;
             }
+        }
+
+        private static WLWalkForwardGateChildResult ProvenGateChild(DateTime start, DateTime endExclusive, string firstTradeDate)
+        {
+            return new WLWalkForwardGateChildResult
+            {
+                Metric = start.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
+                FirstTradeDate = firstTradeDate,
+                WarmupObserved = true,
+                StartDate = start,
+                EndDate = endExclusive.AddDays(-1)
+            };
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase

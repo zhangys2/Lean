@@ -239,8 +239,7 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             var runner = runChild ?? ((start, endExclusive) => RunIsolatedChild(leanLocation, algorithmArguments, start, endExclusive));
-            var firstTradeDates = new List<string>();
-            var metrics = new List<string>();
+            var observedRanges = new List<(DateTime Start, DateTime End)>();
             foreach (var window in plan.Take(2))
             {
                 var result = runner(window.InSampleStart, window.InSampleEndExclusive);
@@ -258,8 +257,7 @@ namespace QuantConnect.Optimizer.Launcher
                     };
                 }
 
-                firstTradeDates.Add(result.FirstTradeDate);
-                metrics.Add(result.Metric);
+                observedRanges.Add((result.StartDate.Value.Date, result.EndDate.Value.Date));
             }
 
             var firstWindow = plan[0];
@@ -278,14 +276,16 @@ namespace QuantConnect.Optimizer.Launcher
                 };
             }
 
-            metrics.Add(oosResult.Metric);
-            if (metrics.Distinct(StringComparer.Ordinal).Count() < 3
-                    || firstTradeDates.Distinct(StringComparer.Ordinal).Count() < 2)
+            observedRanges.Add((oosResult.StartDate.Value.Date, oosResult.EndDate.Value.Date));
+            // Each child already proved its own requested range, in-window first trade and warmup.
+            // Distinctness is about the windows, not the metric or fill dates: expanding windows share
+            // an IS start, and sliding with stride == in-sample length shares the IS/OOS boundary.
+            if (observedRanges.Distinct().Count() < observedRanges.Count)
             {
                 return new WLWalkForwardFeasibilityResult
                 {
                     Passed = false,
-                    Reason = "Walk-forward in-sample and out-of-sample children did not demonstrate distinct date windows."
+                    Reason = "Walk-forward in-sample and out-of-sample children did not demonstrate distinct observed date windows."
                 };
             }
 
