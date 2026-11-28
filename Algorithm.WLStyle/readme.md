@@ -207,3 +207,71 @@ Rule details and limits of this example:
   statistics are not a performance estimate. Over this sample the example
   submits 78 stop-limits: 37 fill, 33 are canceled untouched after one real
   bar, and 8 trigger without filling inside the limit. All 37 exits fill.
+
+## Phase 4: WealthLab parity
+
+Phase 4 adds opt-in pieces that aim for functional parity with WealthLab 8's
+**published** position-sizing, portfolio/NSF, and optimizer-parameter docs. It is
+still a clean-room adapter: no WealthLab binaries, source, assets, or logins.
+Defaults keep Phase 1–3 behavior and their pinned `OrderListHash` values.
+
+### Position sizers (T2)
+
+`WLPositionSizing` implements amount-based modes documented by WealthLab's public
+[PositionSize](https://www.wealth-lab.com/Support/ApiReference/PositionSize) /
+[PositionSizer](https://www.wealth-lab.com/Support/ExtensionApi/PositionSizer)
+material: `Quantity`, `FixedValue`, `PercentEquity`, and `MaxRiskPercent`.
+
+**WL-documented:** percent-of-equity and max-risk formulas that divide a dollar
+budget by basis (or by `abs(basis − stop)` for risk).
+
+**Our convention:** sizers are pure math; call `Calculate` then `Constrain`, then
+pass the unsigned quantity to `PlaceTrade` (explicit quantity remains mandatory).
+There is no implicit strategy-level sizing until a future transaction layer opts
+in. Margin factor never multiplies equity size. Risk sizing requires an explicit
+stop on the correct side of the basis; it does not place that stop for you.
+
+```csharp
+var qty = WLPositionSizing.Calculate(
+    new WLSizeRule(WLSizeMode.MaxRiskPercent, riskPct),
+    new WLSizeContext(WLTradeSide.Long, equity, cash: null, basis, riskStop: stop));
+qty = WLPositionSizing.Constrain(qty, lotSize: 1m, roundLotSize: null, null, null);
+PlaceTrade(bars, TransactionType.Buy, OrderType.Market, qty);
+```
+
+### Portfolio rules and NSF (T3)
+
+`WLPortfolioRules` / `WLPortfolioAdmission` cover starting capital, a margin
+overlay factor, max open positions, and per-bar signal/entry caps. NSF is counted
+only for buying-power and max-open rejections (see public WL NSF discussions).
+
+**WL-documented:** starting capital, leverage-style capacity, and “not sufficient
+funds” when an entry cannot be taken.
+
+**Our convention:** admission is opt-in and fed by the strategy (Lean holdings +
+pending reservations via `RestorePending`). Exits never become NSF. Retention of
+NSF rows never changes Lean holdings. Settled-cash and other native buying-power
+failures stay broker vetoes, not NSF. Call `Apply(algorithm)` after securities
+exist so capital/leverage are applied once.
+
+### Optimizer parameter export (T6)
+
+`AddParameter` still validates locally through `GetParameter`. After a completed
+discovery backtest, `ExportWLParameters` writes a standalone Lean
+`GridSearchOptimizationStrategy` config fragment from the registered ranges.
+
+**WL-documented:** named parameters with min/max/step used by an exhaustive grid.
+
+**Our convention:** export is opt-in from `BacktestComplete`; it never edits the
+caller's base config; disabled dimensions fix at the declared default;
+`minStep = step`; CLI-incompatible names are rejected. Euler/shrinking schedules
+are not claimed as WealthLab matches.
+
+### Runnable demo
+
+`Algorithm.CSharp.WLStyle.WLParityDemo` runs SPY/QQQ/IWM daily from 2010-01-01
+through 2020-12-31. Each month-end it ranks by `lookback` return, sizes the first
+admitted name with `MaxRiskPercent` (`riskPct` / `stopPct`), enforces
+`MaxOpenPositions = 1` so a second candidate is NSF, and exports `riskPct`,
+`stopPct`, and `lookback` for the grid. See that type for the pinned
+`OrderListHash` and the two trade hand checks.
