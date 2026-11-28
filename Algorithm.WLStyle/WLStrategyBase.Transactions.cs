@@ -126,7 +126,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<long, WLQueuedIntent> _wlIntents = new();
         private readonly Dictionary<int, long> _wlOrderToIntent = new();
         private readonly Dictionary<Symbol, decimal> _wlExitReserved = new();
-        private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime)>> _wlExpiring = new();
+        private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime, int BarsSeen, int ExpiryBars)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
         private readonly HashSet<Symbol> _wlFillWrapped = new();
         private readonly List<int> _wlDeferredCancels = new();
@@ -311,6 +311,36 @@ namespace QuantConnect.Algorithm.WLStyle
             return false;
         }
 
+        private void PromoteDeferredFillForwardSignals(Slice slice)
+        {
+            foreach (var intent in _wlIntents.Values.ToList())
+            {
+                if (intent.SliceId != 0 || intent.Status != WLIntentStatus.Queued)
+                {
+                    continue;
+                }
+
+                if (!slice.Bars.TryGetValue(intent.Symbol, out var bar) || bar.IsFillForward)
+                {
+                    continue;
+                }
+
+                var promoted = intent with
+                {
+                    SliceId = slice.Time.Ticks,
+                    SignalUtc = slice.Time.ConvertToUtc(Securities[intent.Symbol].Exchange.TimeZone),
+                    SignalBarEnd = bar.Time,
+                    DeferredUntilSliceId = 0,
+                    SizeAtDispatch = true
+                };
+                _wlIntents[intent.Id] = promoted;
+                if (!_wlFrozen.Any(item => item.Id == intent.Id))
+                {
+                    _wlFrozen.Add(promoted);
+                }
+            }
+        }
+
         partial void DispatchWLTransactions(Slice slice, ref bool needsOpeningScan)
         {
             FlushDeferredCancels();
@@ -320,6 +350,7 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             _wlParentFilledThisScan.Clear();
+            PromoteDeferredFillForwardSignals(slice);
             var due = new List<WLQueuedIntent>();
             foreach (var intent in _wlIntents.Values)
             {
@@ -429,9 +460,19 @@ namespace QuantConnect.Algorithm.WLStyle
             if (orderEvent.Status == OrderStatus.Filled || orderEvent.Status == OrderStatus.PartiallyFilled)
             {
                 // Bracket children share the parent intent, whose reservation was already released.
-                if (!protective && orderEvent.FillQuantity != 0m && intent.Status != WLIntentStatus.Filled)
+                if (!protective && orderEvent.FillQuantity != 0m
+                    && intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitted or WLIntentStatus.Partial)
                 {
-                    _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
+                    // A released or terminal reservation has no remainder to consume; the base
+                    // lifecycle can still deliver fills after a veto or bracket close.
+                    try
+                    {
+                        _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // No live reservation for this intent.
+                    }
                 }
 
                 if (protective)
@@ -465,6 +506,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     };
                 }
 
+                return;
+            }
+
+            if (intent.Status == WLIntentStatus.Partial
+                && intent.AdmissionReason is WLAdmissionReason.BuyingPower or WLAdmissionReason.MaxOpen or WLAdmissionReason.BrokerVeto
+                && orderEvent.Status is OrderStatus.Canceled or OrderStatus.Invalid)
+            {
+                // The brokerage publishes a zero-fill cancel after a rejected remainder.
                 return;
             }
 
@@ -523,9 +572,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 var idx = history.Count - 1;
                 if (history.FillForward[idx])
                 {
-                    var deferred = item with { DeferredUntilSliceId = slice.Time.Ticks + 1 };
-                    _wlFrozen.Add(deferred);
-                    _wlIntents[item.Id] = deferred with { Status = WLIntentStatus.Queued };
+                    // A fill-forward close is stale. Keep the signal unsized and promote it
+                    // when the next real bar is dispatched.
+                    _wlIntents[item.Id] = item with { Status = WLIntentStatus.Queued, SliceId = 0 };
                     continue;
                 }
 
@@ -714,8 +763,12 @@ namespace QuantConnect.Algorithm.WLStyle
                 ReserveExitQuantity(item.Symbol, quantity);
             }
 
-            var exposure = quantity * basis * Securities[item.Symbol].QuoteCurrency.ConversionRate
-                * Securities[item.Symbol].SymbolProperties.ContractMultiplier;
+            var sizedSecurity = Securities[item.Symbol];
+            var exposure = sizedSecurity.Type == SecurityType.Future
+                ? Math.Abs(sizedSecurity.BuyingPowerModel.GetInitialMarginRequirement(
+                    sizedSecurity, SignedQuantity(item.Planned.TransactionType, quantity)))
+                : quantity * basis * sizedSecurity.QuoteCurrency.ConversionRate
+                    * sizedSecurity.SymbolProperties.ContractMultiplier;
             sized = item with
             {
                 SizedQuantity = quantity,
@@ -769,12 +822,15 @@ namespace QuantConnect.Algorithm.WLStyle
 
             var security = Securities[intent.Symbol];
             var signedQuantity = SignedQuantity(intent.Planned.TransactionType, intent.SizedQuantity);
+            var nextOpenFill = intent.Planned.OrderType == OrderType.Market
+                && intent.Planned.BasisPrice == WLBasisPrice.NextRealOpen;
             var properties = new WLOrderProperties(
                 intent.Id,
                 intent.SignalUtc == default ? UtcTime : intent.SignalUtc,
-                security.LocalTime,
-                nextOpenFill: intent.Planned.OrderType == OrderType.Market
-                    && intent.Planned.BasisPrice == WLBasisPrice.NextRealOpen);
+                // The next-open wrapper must reject the dispatch bar it was submitted on.
+                // SignalBarEnd is the instant PlaceTrade records; LocalTime is that bar's end.
+                nextOpenFill ? intent.SignalBarEnd : security.LocalTime,
+                nextOpenFill: nextOpenFill);
 
             var gate = intent.Planned.Side == WLIntentSide.Exit ? WLAdmissionGate.Exit : WLAdmissionGate.Entry;
             var decision = _wlAdmission.Evaluate(BuildAdmissionContext(
@@ -1205,7 +1261,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                tracked.Ticket.Cancel("WL conditional not filled on the next bar.");
+                var seen = tracked.BarsSeen + 1;
+                if (seen < tracked.ExpiryBars)
+                {
+                    orders[index] = (tracked.Ticket, tracked.SubmittedLocalTime, seen, tracked.ExpiryBars);
+                    continue;
+                }
+
+                tracked.Ticket.Cancel($"WL conditional not filled within {tracked.ExpiryBars} real bar(s).");
                 orders.RemoveAt(index);
                 if (_wlOrderToIntent.TryGetValue(tracked.Ticket.OrderId, out var intentId)
                     && _wlIntents.TryGetValue(intentId, out var intent))
@@ -1229,18 +1292,21 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            if (intent.Planned.Side == WLIntentSide.Entry && _wlOptions.EntryExpiryBars != 1)
+            var expiryBars = intent.Planned.Side == WLIntentSide.Entry
+                ? _wlOptions.EntryExpiryBars
+                : 1;
+            if (expiryBars == 0)
             {
                 return;
             }
 
             if (!_wlExpiring.TryGetValue(intent.Symbol, out var list))
             {
-                list = new List<(OrderTicket, DateTime)>();
+                list = new List<(OrderTicket, DateTime, int, int)>();
                 _wlExpiring.Add(intent.Symbol, list);
             }
 
-            list.Add((ticket, submittedLocal));
+            list.Add((ticket, submittedLocal, 0, expiryBars));
         }
 
         private WLAdmissionContext BuildAdmissionContext(
@@ -1305,14 +1371,20 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             _wlAdmission.Release(intent.Id);
             ReleaseExitReservation(intent);
-            var status = reason switch
-            {
-                WLAdmissionReason.BuyingPower or WLAdmissionReason.MaxOpen => WLIntentStatus.Nsf,
-                WLAdmissionReason.BrokerVeto => WLIntentStatus.BrokerVeto,
-                WLAdmissionReason.Canceled => WLIntentStatus.Canceled,
-                WLAdmissionReason.Expired => WLIntentStatus.Expired,
-                _ => WLIntentStatus.Invalid
-            };
+            // A rejected remainder after booked fills is still a partial execution, not a
+            // fresh NSF that a retry could treat as a flat position.
+            var hadPartialFill = Transactions.GetOrderTicket(order.Id)?.QuantityFilled > 0m
+                || intent.Status == WLIntentStatus.Partial;
+            var status = hadPartialFill
+                ? WLIntentStatus.Partial
+                : reason switch
+                {
+                    WLAdmissionReason.BuyingPower or WLAdmissionReason.MaxOpen => WLIntentStatus.Nsf,
+                    WLAdmissionReason.BrokerVeto => WLIntentStatus.BrokerVeto,
+                    WLAdmissionReason.Canceled => WLIntentStatus.Canceled,
+                    WLAdmissionReason.Expired => WLIntentStatus.Expired,
+                    _ => WLIntentStatus.Invalid
+                };
             _wlIntents[intent.Id] = intent with
             {
                 Status = status,

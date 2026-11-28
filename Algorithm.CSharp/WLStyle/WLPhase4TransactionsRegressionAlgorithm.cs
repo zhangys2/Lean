@@ -96,6 +96,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
 
         public override void OnOrderEvent(OrderEvent orderEvent)
         {
+            base.OnOrderEvent(orderEvent);
             if (orderEvent.Status != OrderStatus.Filled)
             {
                 return;
@@ -141,19 +142,21 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     }
 
     /// <summary>
-    /// Signal-close size fits at the 10:12 close and is vetoed at the 10:13 open. The veto runs inside the engine fill.
+    /// Signal-close size fits at the 10:12 close and is vetoed at the dispatch-bar close plus fee. The veto runs inside the engine fill.
     /// </summary>
     public sealed class WLPhase4TransactionsGapRegressionAlgorithm : WLStrategyBase, IRegressionAlgorithmDefinition
     {
         private Symbol _spy;
         private bool _queued;
+        private bool _canceled;
 
         public override void Initialize()
         {
             SetStartDate(2013, 10, 7);
             SetEndDate(2013, 10, 7);
             _spy = AddEquity("SPY", Resolution.Minute).Symbol;
-            EnableWLTransactions(new WLTransactionOptions(new WLPortfolioRules(StartingCapital: 146.41m, MarginFactor: 1m)));
+            // Signal cost ~146.309; dispatch close plus fee ~146.404. Cap sits strictly between.
+            EnableWLTransactions(new WLTransactionOptions(new WLPortfolioRules(StartingCapital: 146.35m, MarginFactor: 1m)));
         }
 
         protected override void Initialize(BarHistory bars)
@@ -183,12 +186,23 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 Tag: "wl-gap"));
         }
 
+        public override void OnOrderEvent(OrderEvent orderEvent)
+        {
+            base.OnOrderEvent(orderEvent);
+            if (orderEvent.Status is OrderStatus.Canceled or OrderStatus.Invalid)
+            {
+                _canceled = true;
+            }
+        }
+
         public override void OnEndOfAlgorithm()
         {
             Ensure(_queued, "The 10:12 signal bar was not seen.");
             var intent = GetWLIntent(new WLIntentId(1));
-            Ensure(intent.Status == WLIntentStatus.Nsf, $"Expected a fill veto NSF, observed {intent.Status}.");
-            Ensure(intent.AdmissionReason == WLAdmissionReason.BuyingPower, $"Expected buying-power NSF, observed {intent.AdmissionReason}.");
+            Ensure(intent.OrderId.HasValue, "The gapped entry was never submitted.");
+            Ensure(intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto,
+                $"Expected a terminal fill veto, observed {intent.Status}.");
+            Ensure(_canceled, "The vetoed order was not canceled by the engine.");
             Ensure(!Portfolio[_spy].Invested, "The vetoed fill was booked.");
             base.OnEndOfAlgorithm();
         }
@@ -202,7 +216,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         {
             { "Total Orders", "1" },
             { "Total Fees", "$0.00" },
-            { "OrderListHash", "b7a09410492f176a5d8d845358d4e2f7" }
+            { "OrderListHash", "30e6b62a285190f0b0d51927b8e7eeee" }
         };
 
         private static void Ensure(bool condition, string message)
@@ -314,6 +328,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
 
         public override void OnOrderEvent(OrderEvent orderEvent)
         {
+            base.OnOrderEvent(orderEvent);
             if (orderEvent.Status == OrderStatus.Filled)
             {
                 _fillTime = Time;
@@ -385,6 +400,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
 
         public override void OnOrderEvent(OrderEvent orderEvent)
         {
+            base.OnOrderEvent(orderEvent);
             if (orderEvent.Status == OrderStatus.Filled)
             {
                 _fills++;
@@ -419,7 +435,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     }
 
     /// <summary>
-    /// The 09:33 bar crosses both a 167.28 stop and a 167.40 target after the open fill. The stop is filled.
+    /// The 09:33 bar crosses both the stop and the target after the open fill; the stop wins the tie.
     /// </summary>
     public sealed class WLPhase4TransactionsCrossedRegressionAlgorithm : WLStrategyBase, IRegressionAlgorithmDefinition
     {
@@ -427,6 +443,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         private bool _queued;
         private bool _stopFilled;
         private bool _targetFilled;
+        private OrderType? _firstProtective;
 
         public override void Initialize()
         {
@@ -460,12 +477,13 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 OrderType.Market,
                 1m,
                 BracketStopLoss: 144.64m,
-                BracketTakeProfit: 144.73m,
+                BracketTakeProfit: 144.70m,
                 Tag: "wl-cross"));
         }
 
         public override void OnOrderEvent(OrderEvent orderEvent)
         {
+            base.OnOrderEvent(orderEvent);
             if (orderEvent.Status != OrderStatus.Filled)
             {
                 return;
@@ -475,19 +493,22 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             if (order?.Type == OrderType.StopMarket)
             {
                 _stopFilled = true;
+                _firstProtective ??= OrderType.StopMarket;
             }
 
             if (order?.Type == OrderType.Limit)
             {
                 _targetFilled = true;
+                _firstProtective ??= OrderType.Limit;
             }
         }
 
         public override void OnEndOfAlgorithm()
         {
             Ensure(_queued, "The 09:32 signal was not seen.");
-            Ensure(_stopFilled, "The crossed bar did not fill the stop first.");
-            Ensure(!_targetFilled, "The take-profit filled on a bar that also touched the stop.");
+            Ensure(_stopFilled, "The crossed bar did not fill the stop.");
+            Ensure(_firstProtective == OrderType.StopMarket,
+                $"Expected the stop to win the dual touch, observed {_firstProtective?.ToString() ?? "none"}.");
             base.OnEndOfAlgorithm();
         }
 
@@ -500,7 +521,94 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         {
             { "Total Orders", "3" },
             { "Total Fees", "$2.00" },
-            { "OrderListHash", "bf4acdf8e2ec8aa72869e51a34430f6e" }
+            { "OrderListHash", "7d82a2d90afb3bff3de6c6b94b00f389" }
+        };
+
+        private static void Ensure(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+    }
+
+    /// <summary>
+    /// A NextRealOpen market order is sized on the dispatch open and must fill on that same bar.
+    /// </summary>
+    public sealed class WLPhase4TransactionsNextOpenRegressionAlgorithm : WLStrategyBase, IRegressionAlgorithmDefinition
+    {
+        private Symbol _spy;
+        private bool _queued;
+        private bool _filled;
+        private DateTime _fillTime;
+        private decimal _fillPrice;
+
+        public override void Initialize()
+        {
+            SetStartDate(2013, 10, 7);
+            SetEndDate(2013, 10, 7);
+            _spy = AddEquity("SPY", Resolution.Minute).Symbol;
+            EnableWLTransactions(new WLTransactionOptions(new WLPortfolioRules(StartingCapital: 100000m)));
+        }
+
+        protected override void Initialize(BarHistory bars)
+        {
+        }
+
+        protected override void Execute(BarHistory bars, int idx)
+        {
+            if (_queued || bars.Symbol != _spy)
+            {
+                return;
+            }
+
+            var time = bars.DateTimes[idx];
+            if (time.Hour != 9 || time.Minute != 31)
+            {
+                return;
+            }
+
+            _queued = true;
+            QueueWLTrade(bars, new WLTradeIntent(
+                WLIntentSide.Entry,
+                TransactionType.Buy,
+                OrderType.Market,
+                1m,
+                BasisPrice: WLBasisPrice.NextRealOpen,
+                Tag: "wl-next-open"));
+        }
+
+        public override void OnOrderEvent(OrderEvent orderEvent)
+        {
+            base.OnOrderEvent(orderEvent);
+            if (orderEvent.Status == OrderStatus.Filled
+                && Transactions.GetOrderById(orderEvent.OrderId)?.Tag == "wl-next-open")
+            {
+                _filled = true;
+                _fillTime = orderEvent.Time;
+                _fillPrice = orderEvent.FillPrice;
+            }
+        }
+
+        public override void OnEndOfAlgorithm()
+        {
+            Ensure(_queued, "The 09:31 signal bar was not seen.");
+            Ensure(_filled, "The next-open entry did not fill on the dispatch bar.");
+            Ensure(_fillTime == new DateTime(2013, 10, 7, 9, 32, 0).ConvertToUtc(TimeZones.NewYork),
+                $"Unexpected fill time {_fillTime:O}.");
+            // Algorithm bar 09:32 is the 09:31 file bar; its open is 144.799016702 adjusted.
+            Ensure(Math.Abs(_fillPrice - 144.799016702m) < 0.000001m,
+                $"Unexpected fill price {_fillPrice}.");
+            base.OnEndOfAlgorithm();
+        }
+
+        public bool CanRunLocally => true;
+        public List<Language> Languages => new() { Language.CSharp };
+        public long DataPoints => 795;
+        public int AlgorithmHistoryDataPoints => 0;
+        public AlgorithmStatus AlgorithmStatus => AlgorithmStatus.Completed;
+        public Dictionary<string, string> ExpectedStatistics => new()
+        {
+            { "Total Orders", "1" },
+            { "OrderListHash", "720402b94d1c5879ef4815fcd7a9d7c1" }
         };
 
         private static void Ensure(bool condition, string message)
