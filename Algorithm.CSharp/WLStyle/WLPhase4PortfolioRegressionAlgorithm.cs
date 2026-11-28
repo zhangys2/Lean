@@ -31,6 +31,8 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     {
         private const long SpyIntent = 1;
         private const long IbmIntent = 2;
+        // Admission reserve input only; it does not change the submitted order or its Lean fee.
+        private const decimal EstimatedFeePerShare = 1m;
         private readonly WLPortfolioAdmission _admission = new(new WLPortfolioRules(
             StartingCapital: 100000m,
             MaxOpenPositions: 1));
@@ -104,7 +106,9 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
 
         protected override void PostExecute(DateTime time, List<BarHistory> bars)
         {
-            FeedLeanOrders();
+            // One portfolio pass, one slice id. A symbol with a missing minute keeps an older
+            // last bar; using that bar's time would reset the book mid-pass.
+            FeedLeanOrders(time.Ticks);
             var spy = bars.FirstOrDefault(history => history.Symbol == _spy);
             var ibm = bars.FirstOrDefault(history => history.Symbol == _ibm);
             if (spy == null || ibm == null)
@@ -114,17 +118,17 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
 
             if (!_spySubmitted)
             {
-                var decision = _admission.Evaluate(Context(spy, SpyIntent, WLAdmissionGate.Entry));
+                var decision = _admission.Evaluate(Context(spy, SpyIntent, WLAdmissionGate.Entry, time.Ticks));
                 Ensure(decision.Admitted, "SPY was not admitted.");
                 var ticket = PlaceTrade(spy, TransactionType.Buy, OrderType.Market, 1m, signalName: "WL portfolio entry");
                 _entryIntents.Add(ticket.OrderId, SpyIntent);
                 _spySubmitted = true;
-                FeedLeanOrders();
+                FeedLeanOrders(time.Ticks);
             }
 
             if (!_ibmConsidered)
             {
-                var decision = _admission.Evaluate(Context(ibm, IbmIntent, WLAdmissionGate.Entry));
+                var decision = _admission.Evaluate(Context(ibm, IbmIntent, WLAdmissionGate.Entry, time.Ticks));
                 _ibmReason = decision.Reason;
                 _rejectedWhileSpyPending = !decision.Admitted
                     && Portfolio[_spy].Quantity == 0
@@ -136,7 +140,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             var holding = bars.First(history => history.Symbol == _spy);
             if (!_exitSubmitted && HasOpenPosition(holding, PositionType.Long))
             {
-                var exit = _admission.Evaluate(Context(holding, 3, WLAdmissionGate.Exit));
+                var exit = _admission.Evaluate(Context(holding, 3, WLAdmissionGate.Exit, time.Ticks));
                 Ensure(exit.Admitted && !exit.IsNsf, "The exit was not admitted.");
                 ClosePosition(holding, "WL portfolio exit");
                 _exitSubmitted = true;
@@ -156,8 +160,11 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             base.OnEndOfAlgorithm();
         }
 
-        private WLAdmissionContext Context(BarHistory bars, long intentId, WLAdmissionGate gate)
+        private WLAdmissionContext Context(BarHistory bars, long intentId, WLAdmissionGate gate, long sliceId)
         {
+            // The next open is not observable in PostExecute; the fill model uses it later.
+            // Price the admission from the observable close rather than looking ahead, and
+            // reserve the per-share fee estimate with it.
             var close = (decimal)bars.Close[bars.Count - 1];
             var mark = WLPortfolioMarks.Select(close, eligibleOpen: null, nextOpen: false);
             var holdings = new List<Symbol>();
@@ -180,15 +187,15 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 PositionType.Long,
                 Quantity: 1m,
                 AccountCurrencyExposure: mark,
-                EstimatedFee: 0m,
+                EstimatedFee: gate == WLAdmissionGate.Entry ? EstimatedFeePerShare : 0m,
                 Equity: Portfolio.TotalPortfolioValue,
                 GrossFilledExposure: filled,
                 HoldingSymbols: holdings,
-                SliceId: bars.DateTimes[bars.Count - 1].Ticks,
+                SliceId: sliceId,
                 Phase: WLAdmissionPhase.Execution);
         }
 
-        private void FeedLeanOrders()
+        private void FeedLeanOrders(long sliceId)
         {
             var pending = new List<WLPendingOrder>();
             foreach (var ticket in Transactions.GetOpenOrderTickets())
@@ -205,15 +212,17 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 }
 
                 var mark = Securities[ticket.Symbol].Price;
+                var fee = remaining * _admission.PendingFee(intentId);
                 pending.Add(new WLPendingOrder(
                     intentId,
                     ticket.Symbol,
                     ticket.Quantity > 0 ? PositionType.Long : PositionType.Short,
                     remaining,
-                    remaining * mark));
+                    remaining * mark + fee,
+                    fee));
             }
 
-            _admission.RestorePending(pending);
+            _admission.RestorePending(pending, sliceId);
         }
 
         private bool HasRetainedNsfLeak()

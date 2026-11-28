@@ -61,9 +61,19 @@ namespace QuantConnect.Algorithm.WLStyle
                 throw new ArgumentOutOfRangeException(nameof(MarginFactor), "Margin factor must be at least 1.");
             }
 
-            if (MaxOpenPositions < 0 || MaxSignalsPerBar < 0 || MaxEntriesPerBar < 0)
+            if (MaxOpenPositions < 0)
             {
-                throw new ArgumentOutOfRangeException(nameof(MaxOpenPositions), "Position and entry caps cannot be negative. Zero means unlimited.");
+                throw new ArgumentOutOfRangeException(nameof(MaxOpenPositions), "The open-position cap cannot be negative. Zero means unlimited.");
+            }
+
+            if (MaxSignalsPerBar < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(MaxSignalsPerBar), "The signal cap cannot be negative. Zero means unlimited.");
+            }
+
+            if (MaxEntriesPerBar < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(MaxEntriesPerBar), "The entry cap cannot be negative. Zero means unlimited.");
             }
         }
     }
@@ -161,13 +171,18 @@ namespace QuantConnect.Algorithm.WLStyle
         decimal AccountCurrencyExposure,
         WLAdmissionReason Reason);
 
-    /// <summary>An open entry order the caller read from Lean, already mapped to its intent.</summary>
+    /// <summary>
+    /// An open entry order the caller read from Lean, already mapped to its intent.
+    /// <paramref name="ReservedExposure"/> is the full reserve (exposure plus its fee estimate).
+    /// <paramref name="EstimatedFee"/> identifies the fee part so later fills and restores keep it separate.
+    /// </summary>
     public readonly record struct WLPendingOrder(
         long IntentId,
         Symbol Symbol,
         PositionType Side,
         decimal RemainingQuantity,
-        decimal ReservedExposure);
+        decimal ReservedExposure,
+        decimal EstimatedFee = 0m);
 
     /// <summary>
     /// Admission, reservations, and the NSF ledger.
@@ -179,6 +194,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<long, WLNsfPosition> _openNsf = new();
         private readonly HashSet<long> _countedNsf = new();
         private readonly HashSet<long> _emittedSignals;
+        private readonly HashSet<long> _countedEntries = new();
         private long _sliceId = long.MinValue;
         private int _entries;
         private bool _cashApplied;
@@ -262,16 +278,25 @@ namespace QuantConnect.Algorithm.WLStyle
 
         /// <summary>
         /// Replaces pending reservations with the caller's current Lean entry orders.
-        /// They still count toward <see cref="WLPortfolioRules.MaxEntriesPerBar"/> when re-evaluated on the execution slice.
+        /// Pass <paramref name="sliceId"/> when the caller knows the portfolio slice so a sync cannot
+        /// carry an earlier slice's entry count into a new one.
         /// </summary>
-        public void RestorePending(IReadOnlyList<WLPendingOrder> orders)
+        public void RestorePending(IReadOnlyList<WLPendingOrder> orders, long? sliceId = null)
         {
             ArgumentNullException.ThrowIfNull(orders);
+            if (sliceId.HasValue)
+            {
+                ResetSlice(sliceId.Value);
+            }
+
+            // Re-syncing inside one slice must not forget an entry it already admitted.
+            var counted = new HashSet<long>(_countedEntries);
             _reservations.Clear();
             for (var index = 0; index < orders.Count; index++)
             {
                 var order = orders[index];
-                if (order.RemainingQuantity <= 0m || order.ReservedExposure < 0m)
+                if (order.RemainingQuantity <= 0m || order.ReservedExposure < 0m || order.EstimatedFee < 0m
+                    || order.EstimatedFee > order.ReservedExposure)
                 {
                     throw new ArgumentOutOfRangeException(nameof(orders), "A pending order needs a positive remaining quantity and a non-negative reserve.");
                 }
@@ -282,8 +307,18 @@ namespace QuantConnect.Algorithm.WLStyle
                     order.Side,
                     order.RemainingQuantity,
                     order.ReservedExposure,
-                    CountedEntry: false);
+                    order.RemainingQuantity,
+                    order.ReservedExposure,
+                    order.EstimatedFee,
+                    order.EstimatedFee,
+                    CountedEntry: counted.Contains(order.IntentId));
             }
+        }
+
+        /// <summary>The fee portion still reserved for a pending intent, zero once it is gone.</summary>
+        public decimal PendingFee(long intentId)
+        {
+            return _reservations.TryGetValue(intentId, out var reservation) ? reservation.ReservedFee : 0m;
         }
 
         /// <summary>Shrinks a reservation by a partial fill. The filled part is no longer reserved.</summary>
@@ -311,11 +346,35 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            var reserved = reservation.ReservedExposure * remaining / reservation.RemainingQuantity;
+            // A repriced slice keeps its own cost (and its own fee). Filling it removes that
+            // slice at cost; only units beyond it consume the pro-rata tail reserve.
+            var sliceFill = Math.Min(filledQuantity, reservation.SliceQuantity);
+            var sliceRemoved = reservation.SliceQuantity > 0m
+                ? reservation.SliceCost * sliceFill / reservation.SliceQuantity
+                : 0m;
+            var tailUnits = reservation.RemainingQuantity - reservation.SliceQuantity;
+            var tailPerUnit = tailUnits > 0m
+                ? (reservation.ReservedExposure - reservation.SliceCost) / tailUnits
+                : 0m;
+            var tailRemoved = tailPerUnit * (filledQuantity - sliceFill);
+            var sliceFeeRemoved = reservation.SliceQuantity > 0m
+                ? reservation.SliceFee * sliceFill / reservation.SliceQuantity
+                : 0m;
+            var tailFeePerUnit = tailUnits > 0m
+                ? (reservation.ReservedFee - reservation.SliceFee) / tailUnits
+                : 0m;
+            var tailFeeRemoved = tailFeePerUnit * (filledQuantity - sliceFill);
+            var sliceQuantityLeft = reservation.SliceQuantity - sliceFill;
             _reservations[intentId] = reservation with
             {
                 RemainingQuantity = remaining,
-                ReservedExposure = reserved
+                ReservedExposure = reservation.ReservedExposure - sliceRemoved - tailRemoved,
+                SliceQuantity = sliceQuantityLeft,
+                SliceCost = reservation.SliceCost - sliceRemoved,
+                SliceFee = reservation.SliceQuantity > 0m
+                    ? reservation.SliceFee * sliceQuantityLeft / reservation.SliceQuantity
+                    : 0m,
+                ReservedFee = reservation.ReservedFee - sliceFeeRemoved - tailFeeRemoved
             };
         }
 
@@ -381,7 +440,10 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             ResetSlice(candidate.SliceId);
-            var signalThrottled = _emittedSignals != null
+            var reserved = _reservations.TryGetValue(candidate.IntentId, out var existing);
+            // A re-check is not a new emitted signal. Its reservation is looked up before the
+            // cap so a slot taken later in the same slice cannot hide a live order's reprice.
+            var signalThrottled = _emittedSignals != null && !reserved
                 && candidate is { Phase: WLAdmissionPhase.Signal, Gate: WLAdmissionGate.Entry, Quantity: > 0m }
                 && !TryCountSignal(candidate.IntentId);
             if (candidate.NativeVeto || candidate.Gate == WLAdmissionGate.BrokerVeto)
@@ -406,14 +468,14 @@ namespace QuantConnect.Algorithm.WLStyle
                 return Reject(WLAdmissionReason.Invalid);
             }
 
+            if (reserved)
+            {
+                return EvaluateReserved(candidate, existing);
+            }
+
             if (signalThrottled)
             {
                 return Reject(WLAdmissionReason.MaxSignals);
-            }
-
-            if (_reservations.TryGetValue(candidate.IntentId, out var existing))
-            {
-                return EvaluateReserved(candidate, existing);
             }
 
             if (candidate.Phase == WLAdmissionPhase.Execution && OverCap(Rules.MaxEntriesPerBar, _entries))
@@ -439,53 +501,90 @@ namespace QuantConnect.Algorithm.WLStyle
                 candidate.Side,
                 candidate.Quantity,
                 cost,
+                candidate.Quantity,
+                cost,
+                candidate.EstimatedFee,
+                candidate.EstimatedFee,
                 CountedEntry: candidate.Phase == WLAdmissionPhase.Execution));
             if (candidate.Phase == WLAdmissionPhase.Execution)
             {
                 _entries++;
+                _countedEntries.Add(candidate.IntentId);
             }
+
+            // A successful retry is no longer a hypothetical NSF position.
+            _openNsf.Remove(candidate.IntentId);
             return Accept();
         }
 
         private WLAdmissionDecision EvaluateReserved(in WLAdmissionContext candidate, Reservation existing)
         {
-            if (candidate.Phase != WLAdmissionPhase.Execution)
+            // A failed re-check never unbooks a working order. Capacity stays held until
+            // Release, a terminal gate, or a later RestorePending that no longer sees the order.
+            if (!existing.CountedEntry && candidate.Phase == WLAdmissionPhase.Execution
+                && OverCap(Rules.MaxEntriesPerBar, _entries))
             {
-                return Accept();
-            }
-
-            if (!existing.CountedEntry && OverCap(Rules.MaxEntriesPerBar, _entries))
-            {
-                Release(candidate.IntentId);
                 return Reject(WLAdmissionReason.MaxEntries);
             }
 
             var cost = candidate.AccountCurrencyExposure + candidate.EstimatedFee;
             var unfilled = existing.RemainingQuantity - candidate.Quantity;
-            var tailCost = unfilled > 0m ? existing.ReservedExposure * unfilled / existing.RemainingQuantity : 0m;
             var otherReservations = ReservedExposure - existing.ReservedExposure;
+            // The new slice takes units from the front of the reservation. What it does not
+            // take stays in the tail at its own cost and fee, not at a blended per-unit price.
+            var consumedSliceUnits = Math.Min(candidate.Quantity, existing.SliceQuantity);
+            var oldTailUnits = existing.RemainingQuantity - existing.SliceQuantity;
+            var takenTailUnits = Math.Max(0m, candidate.Quantity - existing.SliceQuantity);
+            var oldTailCost = existing.ReservedExposure - existing.SliceCost;
+            var oldTailFee = existing.ReservedFee - existing.SliceFee;
+            var tailCost = unfilled <= 0m ? 0m
+                : (existing.SliceQuantity > 0m
+                    ? existing.SliceCost * (existing.SliceQuantity - consumedSliceUnits) / existing.SliceQuantity
+                    : 0m)
+                  + oldTailCost
+                  - (oldTailUnits > 0m ? oldTailCost * takenTailUnits / oldTailUnits : 0m);
             if (cost + tailCost > CapacityAfterReservations(candidate.Equity, candidate.GrossFilledExposure, otherReservations))
             {
-                Release(candidate.IntentId);
-                return RecordNsf(candidate, WLAdmissionReason.BuyingPower);
+                // The retained hypothetical covers the whole live remainder, not just this slice.
+                return RecordNsf(candidate, WLAdmissionReason.BuyingPower, existing.RemainingQuantity, existing.ReservedExposure);
             }
 
-            if (!existing.CountedEntry)
+            var counted = existing.CountedEntry || candidate.Phase == WLAdmissionPhase.Execution;
+            if (counted && !existing.CountedEntry)
             {
                 _entries++;
+                _countedEntries.Add(candidate.IntentId);
             }
 
-            // A partial candidate does not reprice the rest of the order; NotePartialFill consumes its share.
-            var reserved = unfilled > 0m ? existing.ReservedExposure : cost;
-            if (!existing.CountedEntry || existing.ReservedExposure != reserved)
+            var tailFee = unfilled <= 0m ? 0m
+                : (existing.SliceQuantity > 0m
+                    ? existing.SliceFee * (existing.SliceQuantity - consumedSliceUnits) / existing.SliceQuantity
+                    : 0m)
+                  + oldTailFee
+                  - (oldTailUnits > 0m ? oldTailFee * takenTailUnits / oldTailUnits : 0m);
+
+            // A smaller candidate reprices only its slice; the tail keeps its old share,
+            // including the old fee. An oversize candidate replaces the reservation wholesale.
+            _reservations[candidate.IntentId] = existing with
             {
-                _reservations[candidate.IntentId] = existing with { CountedEntry = true, ReservedExposure = reserved };
-            }
+                RemainingQuantity = unfilled > 0m ? existing.RemainingQuantity : candidate.Quantity,
+                ReservedExposure = cost + tailCost,
+                SliceQuantity = candidate.Quantity,
+                SliceCost = cost,
+                SliceFee = candidate.EstimatedFee,
+                ReservedFee = candidate.EstimatedFee + tailFee,
+                CountedEntry = counted
+            };
 
+            _openNsf.Remove(candidate.IntentId);
             return Accept();
         }
 
-        private WLAdmissionDecision RecordNsf(in WLAdmissionContext candidate, WLAdmissionReason reason)
+        private WLAdmissionDecision RecordNsf(
+            in WLAdmissionContext candidate,
+            WLAdmissionReason reason,
+            decimal? remainingQuantity = null,
+            decimal? reservedExposure = null)
         {
             if (_countedNsf.Add(candidate.IntentId))
             {
@@ -498,8 +597,8 @@ namespace QuantConnect.Algorithm.WLStyle
                     candidate.IntentId,
                     candidate.Symbol,
                     candidate.Side,
-                    candidate.Quantity,
-                    candidate.AccountCurrencyExposure,
+                    remainingQuantity ?? candidate.Quantity,
+                    reservedExposure ?? candidate.AccountCurrencyExposure,
                     reason));
             }
 
@@ -576,6 +675,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
             _sliceId = sliceId;
             _emittedSignals?.Clear();
+            _countedEntries.Clear();
             _entries = 0;
         }
 
@@ -612,6 +712,10 @@ namespace QuantConnect.Algorithm.WLStyle
             PositionType Side,
             decimal RemainingQuantity,
             decimal ReservedExposure,
+            decimal SliceQuantity,
+            decimal SliceCost,
+            decimal SliceFee,
+            decimal ReservedFee,
             bool CountedEntry);
     }
 
