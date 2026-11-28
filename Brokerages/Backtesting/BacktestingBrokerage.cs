@@ -278,8 +278,10 @@ namespace QuantConnect.Brokerages.Backtesting
                         continue;
                     }
 
-                    // all order fills are processed on the next bar (except for market orders)
-                    if (order.Time == Algorithm.UtcTime && order.Type != OrderType.Market && order.Type != OrderType.ComboMarket && order.Type != OrderType.OptionExercise)
+                    // all order fills are processed on the next bar (except for market orders).
+                    // Opted-in protective children may fill on the bar their parent opens, after IsWorking checks the parent fill.
+                    if (order.Time == Algorithm.UtcTime && order.Type != OrderType.Market && order.Type != OrderType.ComboMarket && order.Type != OrderType.OptionExercise
+                        && order.Properties is not IWLTransactionOrderMarker { ProtectiveChild: true, ParentOrderId: > 0 })
                     {
                         stillNeedsScan = true;
                         continue;

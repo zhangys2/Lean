@@ -104,8 +104,8 @@ namespace QuantConnect.Algorithm.WLStyle
         public DateTime SignalUtcTime { get; }
         public DateTime SubmittedLocalTime { get; }
         public bool NextOpenFill { get; }
-        public bool ProtectiveChild { get; }
-        public int ParentOrderId { get; }
+        public bool ProtectiveChild { get; set; }
+        public int ParentOrderId { get; set; }
 
         public override IOrderProperties Clone()
         {
@@ -129,6 +129,8 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
         private readonly HashSet<Symbol> _wlFillWrapped = new();
+        private readonly List<int> _wlDeferredCancels = new();
+        private readonly List<(WLQueuedIntent Parent, decimal FillQuantity, int OrderId)> _wlDeferredBrackets = new();
 
         /// <summary>Enables the WL transaction queue for this strategy instance.</summary>
         protected void EnableWLTransactions(WLTransactionOptions options)
@@ -269,7 +271,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 return true;
             }
 
-            if (candidate.FillQuantity == 0m)
+            if (candidate.FillQuantity == 0m || marker.ProtectiveChild)
             {
                 return true;
             }
@@ -289,6 +291,12 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var fee = candidate.OrderFee.Value.Amount;
+            // Drop the signal-time reservation so T3 prices this fill, instead of treating the old reserve as already approved.
+            if (gate == WLAdmissionGate.Entry)
+            {
+                _wlAdmission.Release(intent.Id);
+            }
+
             var context = BuildAdmissionContext(
                 intent,
                 security,
@@ -309,6 +317,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         partial void DispatchWLTransactions(Slice slice, ref bool needsOpeningScan)
         {
+            FlushDeferredCancels();
             if (!_wlTransactionsEnabled)
             {
                 return;
@@ -355,10 +364,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     needsOpeningScan |= submittedScan;
                 }
             }
+
+            // Parent fills inside submission must not submit children until this callback returns.
+            FlushDeferredCancels();
         }
 
         partial void ExpireWLOrdersBeforeUserCode(Slice slice)
         {
+            FlushDeferredCancels();
             _wlWithinSignalSlice = _wlTransactionsEnabled;
             if (!_wlTransactionsEnabled)
             {
@@ -378,6 +391,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         partial void CloseWLSignals(Slice slice)
         {
+            FlushDeferredCancels();
             if (!_wlTransactionsEnabled)
             {
                 _wlWithinSignalSlice = false;
@@ -399,17 +413,34 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            if (!_wlOrderToIntent.TryGetValue(orderEvent.OrderId, out var intentId)
-                || !_wlIntents.TryGetValue(intentId, out var intent))
+            if (!_wlOrderToIntent.TryGetValue(orderEvent.OrderId, out var intentId))
+            {
+                if (Transactions.GetOrderById(orderEvent.OrderId)?.Properties is not WLOrderProperties marker)
+                {
+                    return;
+                }
+
+                intentId = marker.IntentId;
+                _wlOrderToIntent[orderEvent.OrderId] = intentId;
+            }
+
+            if (!_wlIntents.TryGetValue(intentId, out var intent))
             {
                 return;
             }
 
+            var protective = Transactions.GetOrderById(orderEvent.OrderId)?.Properties is WLOrderProperties { ProtectiveChild: true };
             if (orderEvent.Status == OrderStatus.Filled || orderEvent.Status == OrderStatus.PartiallyFilled)
             {
-                if (orderEvent.FillQuantity != 0m)
+                // Bracket children share the parent intent, whose reservation was already released.
+                if (!protective && orderEvent.FillQuantity != 0m && intent.Status != WLIntentStatus.Filled)
                 {
                     _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
+                }
+
+                if (protective)
+                {
+                    return;
                 }
 
                 if (orderEvent.Status == OrderStatus.Filled)
@@ -422,7 +453,12 @@ namespace QuantConnect.Algorithm.WLStyle
                         OrderId = orderEvent.OrderId
                     };
                     _wlParentFilledThisScan.Add(orderEvent.OrderId);
-                    SubmitBracketChildrenIfNeeded(intent, orderEvent);
+                    var parentOrder = Transactions.GetOrderById(orderEvent.OrderId);
+                    if (parentOrder?.Contingency == null)
+                    {
+                        _wlDeferredBrackets.Add((intent with { Status = WLIntentStatus.Filled, OrderId = orderEvent.OrderId },
+                            orderEvent.FillQuantity, orderEvent.OrderId));
+                    }
                 }
                 else
                 {
@@ -438,6 +474,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
             if (orderEvent.Status == OrderStatus.Canceled)
             {
+                if (intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto or WLIntentStatus.Invalid or WLIntentStatus.Expired)
+                {
+                    return;
+                }
+
                 _wlAdmission.Evaluate(BuildAdmissionContext(intent, Securities[intent.Symbol], intent.SizedQuantity,
                     0m, 0m, WLAdmissionPhase.Execution, WLAdmissionGate.Canceled));
                 ReleaseExitReservation(intent);
@@ -472,6 +513,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 .ThenBy(item => item.Symbol.ID.ToString(), StringComparer.Ordinal)
                 .ThenBy(item => item.EmissionIndex)
                 .ToList();
+            var maxSignals = _wlOptions.PortfolioRules.MaxSignalsPerBar;
+            var emittedEntries = 0;
 
             foreach (var item in ordered)
             {
@@ -490,8 +533,33 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                if (!TrySizeIntent(history, item, slice, out var sized))
+                if (!TrySizeIntent(history, item, out var sized))
                 {
+                    continue;
+                }
+
+                if (sized.Planned.Side == WLIntentSide.Entry && maxSignals > 0 && emittedEntries >= maxSignals)
+                {
+                    MarkIntent(sized with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
+                    continue;
+                }
+
+                if (sized.SizeAtDispatch)
+                {
+                    var deferredSize = sized with
+                    {
+                        Status = WLIntentStatus.Queued,
+                        SignalUtc = UtcTime,
+                        SliceId = _wlSliceId,
+                        FrozenEquity = sized.FrozenEquity ?? Portfolio.TotalPortfolioValue
+                    };
+                    _wlFrozen.Add(deferredSize);
+                    _wlIntents[sized.Id] = deferredSize;
+                    if (sized.Planned.Side == WLIntentSide.Entry)
+                    {
+                        emittedEntries++;
+                    }
+
                     continue;
                 }
 
@@ -520,34 +588,84 @@ namespace QuantConnect.Algorithm.WLStyle
 
                 _wlFrozen.Add(sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId });
                 _wlIntents[sized.Id] = sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId };
+                if (sized.Planned.Side == WLIntentSide.Entry)
+                {
+                    emittedEntries++;
+                }
             }
         }
 
-        private bool TrySizeIntent(BarHistory history, WLQueuedIntent item, Slice slice, out WLQueuedIntent sized)
+        private bool TrySizeIntent(BarHistory history, WLQueuedIntent item, out WLQueuedIntent sized)
         {
             sized = item;
             var idx = history.Count - 1;
             var close = (decimal)history.Close[idx];
+            var wantsNextOpen = item.Planned.BasisPrice == WLBasisPrice.NextRealOpen;
             decimal? nextOpen = null;
-            if (idx + 1 < history.Count)
+            if (wantsNextOpen && idx + 1 < history.Count && !history.FillForward[idx + 1])
             {
                 nextOpen = (decimal)history.Open[idx + 1];
             }
-            else if (slice.Bars.TryGetValue(item.Symbol, out var current) && !current.IsFillForward)
+
+            // The signal bar's own open is not the next real bar. Size those intents when that bar is dispatched.
+            if (wantsNextOpen && nextOpen is null)
             {
-                nextOpen = current.Open;
+                sized = item with
+                {
+                    SizeAtDispatch = true,
+                    FrozenEquity = item.FrozenEquity ?? Portfolio.TotalPortfolioValue
+                };
+                return true;
             }
 
             decimal basis;
             try
             {
-                basis = WLPortfolioMarks.Select(close, nextOpen, item.Planned.BasisPrice == WLBasisPrice.NextRealOpen);
+                basis = WLPortfolioMarks.Select(close, nextOpen, wantsNextOpen);
             }
             catch (Exception)
             {
                 MarkIntent(item with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.Invalid);
                 return false;
             }
+
+            decimal? entryVolume = null;
+            if (item.Planned.Side == WLIntentSide.Entry && _wlOptions.EntryVolumePercent.HasValue)
+            {
+                var volumeIndex = nextOpen.HasValue ? idx + 1 : idx;
+                entryVolume = (decimal)history.Volume[volumeIndex];
+            }
+
+            return TrySizeWithBasis(item, basis, entryVolume, out sized);
+        }
+
+        private bool TryResizeAtDispatch(WLQueuedIntent item, Slice slice, out WLQueuedIntent sized)
+        {
+            sized = item;
+            if (!slice.Bars.TryGetValue(item.Symbol, out var bar) || bar.IsFillForward)
+            {
+                return false;
+            }
+
+            if (bar.Open <= 0m)
+            {
+                MarkIntent(item with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.Invalid);
+                return false;
+            }
+
+            var entryVolume = _wlOptions.EntryVolumePercent.HasValue ? bar.Volume : (decimal?)null;
+            if (!TrySizeWithBasis(item, bar.Open, entryVolume, out sized))
+            {
+                return false;
+            }
+
+            sized = sized with { SizeAtDispatch = false, SignalUtc = item.SignalUtc, SliceId = item.SliceId };
+            return true;
+        }
+
+        private bool TrySizeWithBasis(WLQueuedIntent item, decimal basis, decimal? entryVolume, out WLQueuedIntent sized)
+        {
+            sized = item;
 
             var side = item.Planned.TransactionType is TransactionType.Buy or TransactionType.Cover
                 ? WLTradeSide.Long
@@ -576,23 +694,17 @@ namespace QuantConnect.Algorithm.WLStyle
                 quantity = WLPositionSizing.Calculate(rule, in context);
             }
 
-            decimal? volumeCap = null;
-            if (item.Planned.Side == WLIntentSide.Entry && _wlOptions.EntryVolumePercent is decimal volumePercent)
+            if (entryVolume is < 0m)
             {
-                if (history.FillForward[idx])
-                {
-                    throw new InvalidOperationException("Entry-bar volume is not a valid signal input.");
-                }
-
-                volumeCap = (decimal)history.Volume[idx];
+                throw new InvalidOperationException("Entry-bar volume is not a valid signal input.");
             }
 
             quantity = WLPositionSizing.Constrain(
                 quantity,
                 Securities[item.Symbol].SymbolProperties.LotSize,
                 null,
-                volumeCap,
-                volumeCap.HasValue ? _wlOptions.EntryVolumePercent : null);
+                entryVolume,
+                entryVolume.HasValue ? _wlOptions.EntryVolumePercent : null);
 
             if (item.Planned.Side == WLIntentSide.Exit)
             {
@@ -640,6 +752,25 @@ namespace QuantConnect.Algorithm.WLStyle
         private bool TrySubmitIntent(WLQueuedIntent intent, Slice slice, out bool needsScan)
         {
             needsScan = false;
+            if (intent.SizeAtDispatch)
+            {
+                if (!TryResizeAtDispatch(intent, slice, out var resized))
+                {
+                    return false;
+                }
+
+                intent = resized;
+                _wlIntents[intent.Id] = intent;
+                for (var index = 0; index < _wlFrozen.Count; index++)
+                {
+                    if (_wlFrozen[index].Id == intent.Id)
+                    {
+                        _wlFrozen[index] = intent;
+                        break;
+                    }
+                }
+            }
+
             var security = Securities[intent.Symbol];
             var signedQuantity = SignedQuantity(intent.Planned.TransactionType, intent.SizedQuantity);
             var properties = new WLOrderProperties(
@@ -667,7 +798,15 @@ namespace QuantConnect.Algorithm.WLStyle
 
             var request = BuildSubmitRequest(intent, signedQuantity, properties, intent.SignalUtc == default ? UtcTime : intent.SignalUtc);
             EnsureWlFillModel(intent.Symbol);
-            var ticket = SubmitOrderRequest(request);
+            var attached = intent.Planned.Side == WLIntentSide.Entry
+                && (intent.Planned.BracketTakeProfit != null || intent.Planned.BracketStopLoss != null);
+            if (attached)
+            {
+                request = AttachBracket(request, intent, properties);
+            }
+
+            var tickets = attached ? Order(request) : new List<OrderTicket> { SubmitOrderRequest(request) };
+            var ticket = tickets[0];
             if (ticket.Status == OrderStatus.Invalid)
             {
                 var vetoGate = intent.HadExecutablePrice ? WLAdmissionGate.Invalid : WLAdmissionGate.BrokerVeto;
@@ -682,14 +821,53 @@ namespace QuantConnect.Algorithm.WLStyle
                 return false;
             }
 
-            _wlOrderToIntent[ticket.OrderId] = intent.Id;
-            TrackConditionalExpiry(intent, ticket, security.LocalTime);
-            _wlIntents[intent.Id] = intent with
+            if (ticket.OrderId > 0)
             {
-                Status = WLIntentStatus.Submitted,
-                OrderId = ticket.OrderId,
-                HadExecutablePrice = HasExecutablePrice(intent.Planned.OrderType)
-            };
+                _wlOrderToIntent[ticket.OrderId] = intent.Id;
+            }
+
+            if (attached && ticket.OrderId > 0)
+            {
+                StampProtectiveChildren(tickets, intent.Id, ticket.OrderId);
+            }
+
+            TrackConditionalExpiry(intent, ticket, security.LocalTime);
+            if (ticket.Status == OrderStatus.Filled)
+            {
+                var filled = ticket.QuantityFilled != 0m ? ticket.QuantityFilled : signedQuantity;
+                if (_wlIntents.TryGetValue(intent.Id, out var open) && open.Status != WLIntentStatus.Filled)
+                {
+                    if (filled != 0m)
+                    {
+                        try
+                        {
+                            _wlAdmission.NotePartialFill(intent.Id, Math.Abs(filled));
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // The fill event already consumed the reservation.
+                        }
+                    }
+
+                    _wlAdmission.Release(intent.Id);
+                }
+
+                var filledIntent = intent with { Status = WLIntentStatus.Filled, OrderId = ticket.OrderId };
+                _wlIntents[intent.Id] = filledIntent;
+                if (!attached)
+                {
+                    _wlDeferredBrackets.Add((filledIntent, filled, ticket.OrderId));
+                }
+            }
+            else if (_wlIntents.TryGetValue(intent.Id, out var live) && live.Status is WLIntentStatus.Queued)
+            {
+                _wlIntents[intent.Id] = intent with
+                {
+                    Status = WLIntentStatus.Submitted,
+                    OrderId = ticket.OrderId,
+                    HadExecutablePrice = HasExecutablePrice(intent.Planned.OrderType)
+                };
+            }
             needsScan = intent.Planned.OrderType == OrderType.Market;
             return true;
         }
@@ -791,7 +969,91 @@ namespace QuantConnect.Algorithm.WLStyle
             };
         }
 
-        private void SubmitBracketChildrenIfNeeded(WLQueuedIntent parent, OrderEvent fill)
+        /// <summary>
+        /// Holds a take-profit and a stop on the entry until it fills. Lean brackets them as one-cancels-the-other.
+        /// </summary>
+        private SubmitOrderRequest AttachBracket(SubmitOrderRequest request, WLQueuedIntent intent, WLOrderProperties properties)
+        {
+            if (intent.Planned.BracketTakeProfit is decimal takeProfit && intent.Planned.BracketStopLoss is decimal stopLoss)
+            {
+                return request.Bracket(takeProfit, stopLoss, intent.Planned.BracketStopLimit);
+            }
+
+            var security = Securities[intent.Symbol];
+            var exitQuantity = -request.Quantity;
+            var signalUtc = properties.SignalUtcTime;
+            var childProps = new WLOrderProperties(intent.Id, signalUtc, properties.SubmittedLocalTime, false, true);
+            if (intent.Planned.BracketTakeProfit is decimal takeOnly)
+            {
+                return request.Triggers(new SubmitOrderRequest(
+                    OrderType.Limit,
+                    security.Type,
+                    intent.Symbol,
+                    exitQuantity,
+                    0,
+                    takeOnly,
+                    0,
+                    0,
+                    false,
+                    signalUtc,
+                    intent.Planned.Tag,
+                    childProps));
+            }
+
+            var stopOnly = intent.Planned.BracketStopLoss!.Value;
+            var stop = intent.Planned.BracketStopLimit is decimal stopLimit
+                ? new SubmitOrderRequest(
+                    OrderType.StopLimit,
+                    security.Type,
+                    intent.Symbol,
+                    exitQuantity,
+                    stopOnly,
+                    stopLimit,
+                    0,
+                    0,
+                    false,
+                    signalUtc,
+                    intent.Planned.Tag,
+                    childProps)
+                : new SubmitOrderRequest(
+                    OrderType.StopMarket,
+                    security.Type,
+                    intent.Symbol,
+                    exitQuantity,
+                    stopOnly,
+                    0,
+                    0,
+                    0,
+                    false,
+                    signalUtc,
+                    intent.Planned.Tag,
+                    childProps);
+            return request.Triggers(stop);
+        }
+
+        /// <summary>
+        /// The child orders share the request properties instance, so this updates the live order before the fill scan.
+        /// </summary>
+        private void StampProtectiveChildren(IReadOnlyList<OrderTicket> tickets, long intentId, int parentOrderId)
+        {
+            for (var index = 1; index < tickets.Count; index++)
+            {
+                var child = tickets[index];
+                if (child.OrderId <= 0)
+                {
+                    continue;
+                }
+
+                _wlOrderToIntent[child.OrderId] = intentId;
+                if (child.SubmitRequest?.OrderProperties is WLOrderProperties props)
+                {
+                    props.ProtectiveChild = true;
+                    props.ParentOrderId = parentOrderId;
+                }
+            }
+        }
+
+        private void SubmitBracketChildrenIfNeeded(WLQueuedIntent parent, decimal fillQuantity, int parentOrderId)
         {
             if (parent.Planned.BracketStopLoss is null && parent.Planned.BracketTakeProfit is null)
             {
@@ -799,14 +1061,13 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var security = Securities[parent.Symbol];
-            var exitQuantity = -Math.Sign(fill.FillQuantity) * Math.Abs(fill.FillQuantity);
+            var exitQuantity = -Math.Sign(fillQuantity) * Math.Abs(fillQuantity);
             var signalUtc = parent.SignalUtc == default ? UtcTime : parent.SignalUtc;
-            var parentId = fill.OrderId;
+            var parentId = parentOrderId;
             var childProps = new WLOrderProperties(parent.Id, signalUtc, security.LocalTime, false, true, parentId);
-            SubmitOrderRequest entry;
             if (parent.Planned.BracketTakeProfit is decimal takeProfit && parent.Planned.BracketStopLoss is decimal stopLoss)
             {
-                entry = new SubmitOrderRequest(
+                var takeProfitOrder = new SubmitOrderRequest(
                     OrderType.Limit,
                     security.Type,
                     parent.Symbol,
@@ -819,9 +1080,47 @@ namespace QuantConnect.Algorithm.WLStyle
                     signalUtc,
                     parent.Planned.Tag,
                     childProps);
-                entry = entry.Bracket(takeProfit, stopLoss, parent.Planned.BracketStopLimit);
+                var stopProps = new WLOrderProperties(parent.Id, signalUtc, security.LocalTime, false, true, parentId);
+                var stopOrder = parent.Planned.BracketStopLimit is decimal stopLimit
+                    ? new SubmitOrderRequest(
+                        OrderType.StopLimit,
+                        security.Type,
+                        parent.Symbol,
+                        exitQuantity,
+                        stopLoss,
+                        stopLimit,
+                        0,
+                        0,
+                        false,
+                        signalUtc,
+                        parent.Planned.Tag,
+                        stopProps)
+                    : new SubmitOrderRequest(
+                        OrderType.StopMarket,
+                        security.Type,
+                        parent.Symbol,
+                        exitQuantity,
+                        stopLoss,
+                        0,
+                        0,
+                        0,
+                        false,
+                        signalUtc,
+                        parent.Planned.Tag,
+                        stopProps);
+                foreach (var ticket in OneCancelsOtherOrder(new[] { takeProfitOrder, stopOrder }))
+                {
+                    if (ticket.OrderId > 0)
+                    {
+                        _wlOrderToIntent[ticket.OrderId] = parent.Id;
+                    }
+                }
+
+                return;
             }
-            else if (parent.Planned.BracketTakeProfit is decimal takeOnly)
+
+            SubmitOrderRequest entry;
+            if (parent.Planned.BracketTakeProfit is decimal takeOnly)
             {
                 entry = new SubmitOrderRequest(
                     OrderType.Limit,
@@ -872,7 +1171,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            foreach (var ticket in Order(entry))
+            var tickets = Order(entry);
+            foreach (var ticket in tickets)
             {
                 if (ticket.OrderId > 0)
                 {
@@ -1007,16 +1307,55 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             _wlAdmission.Release(intent.Id);
             ReleaseExitReservation(intent);
+            var status = reason switch
+            {
+                WLAdmissionReason.BuyingPower or WLAdmissionReason.MaxOpen => WLIntentStatus.Nsf,
+                WLAdmissionReason.BrokerVeto => WLIntentStatus.BrokerVeto,
+                WLAdmissionReason.Canceled => WLIntentStatus.Canceled,
+                WLAdmissionReason.Expired => WLIntentStatus.Expired,
+                _ => WLIntentStatus.Invalid
+            };
             _wlIntents[intent.Id] = intent with
             {
-                Status = WLIntentStatus.Nsf,
+                Status = status,
                 OrderId = order.Id,
                 AdmissionReason = reason
             };
 
             if (order.Status is not OrderStatus.Canceled and not OrderStatus.Invalid)
             {
-                Transactions.CancelOrder(order.Id, "WL fill admission rejected.");
+                _wlDeferredCancels.Add(order.Id);
+            }
+        }
+
+        private void FlushDeferredCancels()
+        {
+            if (_wlDeferredBrackets.Count != 0)
+            {
+                var brackets = _wlDeferredBrackets.ToArray();
+                _wlDeferredBrackets.Clear();
+                foreach (var bracket in brackets)
+                {
+                    SubmitBracketChildrenIfNeeded(bracket.Parent, bracket.FillQuantity, bracket.OrderId);
+                }
+            }
+
+            if (_wlDeferredCancels.Count == 0)
+            {
+                return;
+            }
+
+            var ids = _wlDeferredCancels.ToArray();
+            _wlDeferredCancels.Clear();
+            foreach (var id in ids)
+            {
+                var order = Transactions.GetOrderById(id);
+                if (order == null || order.Status.IsClosed())
+                {
+                    continue;
+                }
+
+                Transactions.CancelOrder(id, "WL fill admission rejected.");
             }
         }
 
@@ -1175,6 +1514,7 @@ namespace QuantConnect.Algorithm.WLStyle
             long DeferredUntilSliceId = 0,
             int? OrderId = null,
             WLAdmissionReason? AdmissionReason = null,
-            bool HadExecutablePrice = false);
+            bool HadExecutablePrice = false,
+            bool SizeAtDispatch = false);
     }
 }
