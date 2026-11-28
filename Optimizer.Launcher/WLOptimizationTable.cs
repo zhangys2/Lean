@@ -21,6 +21,7 @@ using System.Linq;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using QuantConnect;
 using QuantConnect.Configuration;
 using QuantConnect.Optimizer.Objectives;
 using QuantConnect.Optimizer.Parameters;
@@ -233,7 +234,13 @@ namespace QuantConnect.Optimizer.Launcher
             return value;
         }
 
-        private static readonly string[] CurrencySymbols = { "$", "€", "£", "¥", "₹", "¤" };
+        // Longest first so composite prefixes such as NT$ and R$ win over a trailing $.
+        private static readonly string[] CurrencySymbols = Currencies.CurrencySymbols.Values
+            .Where(symbol => !string.IsNullOrEmpty(symbol))
+            .Distinct(StringComparer.Ordinal)
+            .OrderByDescending(symbol => symbol.Length)
+            .ThenBy(symbol => symbol, StringComparer.Ordinal)
+            .ToArray();
 
         private static string StripCurrencySymbol(string text)
         {

@@ -238,6 +238,13 @@ namespace QuantConnect.Optimizer.Launcher
                 throw new InvalidOperationException("WL walk-forward produced no windows for the configured range.");
             }
 
+            if (windows.Count < 2)
+            {
+                throw new InvalidOperationException(
+                    $"WL walk-forward requires at least two windows for the configured range {options.Start:yyyy-MM-dd} (inclusive) to {options.EndExclusive:yyyy-MM-dd} (exclusive); " +
+                    $"got {windows.Count}. Two windows are required for the distinct-window feasibility proof.");
+            }
+
             return windows;
         }
 

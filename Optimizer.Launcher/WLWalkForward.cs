@@ -19,6 +19,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using QuantConnect.Configuration;
 using QuantConnect.Logging;
@@ -111,6 +112,9 @@ namespace QuantConnect.Optimizer.Launcher
         public DateTime? StartDate { get; init; }
 
         public DateTime? EndDate { get; init; }
+
+        /// <summary>Process/IO failure, kept separate from a strategy that failed the date proof.</summary>
+        public string FailureReason { get; init; }
     }
 
     /// <summary>
@@ -230,7 +234,7 @@ namespace QuantConnect.Optimizer.Launcher
                 return new WLWalkForwardFeasibilityResult
                 {
                     Passed = false,
-                    Reason = "The configured walk-forward plan has fewer than two windows; a two-window fixture is required."
+                    Reason = $"The configured range {options.Start:yyyy-MM-dd} (inclusive) to {options.EndExclusive:yyyy-MM-dd} (exclusive) produced {plan.Count} window(s); two windows are required for the distinct-window feasibility proof."
                 };
             }
 
@@ -240,6 +244,11 @@ namespace QuantConnect.Optimizer.Launcher
             foreach (var window in plan.Take(2))
             {
                 var result = runner(window.InSampleStart, window.InSampleEndExclusive);
+                if (result == null || !string.IsNullOrEmpty(result.FailureReason))
+                {
+                    return Failed(result?.FailureReason ?? $"Walk-forward child {window.Index} produced no result.");
+                }
+
                 if (!ProvesIsolation(result, window.InSampleStart, window.InSampleEndExclusive))
                 {
                     return new WLWalkForwardFeasibilityResult
@@ -255,6 +264,11 @@ namespace QuantConnect.Optimizer.Launcher
 
             var firstWindow = plan[0];
             var oosResult = runner(firstWindow.OutOfSampleStart, firstWindow.OutOfSampleEndExclusive);
+            if (oosResult == null || !string.IsNullOrEmpty(oosResult.FailureReason))
+            {
+                return Failed(oosResult?.FailureReason ?? "The out-of-sample gate child produced no result.");
+            }
+
             if (!ProvesIsolation(oosResult, firstWindow.OutOfSampleStart, firstWindow.OutOfSampleEndExclusive))
             {
                 return new WLWalkForwardFeasibilityResult
@@ -276,6 +290,11 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             return new WLWalkForwardFeasibilityResult { Passed = true };
+        }
+
+        private static WLWalkForwardFeasibilityResult Failed(string reason)
+        {
+            return new WLWalkForwardFeasibilityResult { Passed = false, Reason = reason };
         }
 
         private static bool ProvesIsolation(WLWalkForwardGateChildResult result, DateTime start, DateTime endExclusive)
@@ -309,12 +328,20 @@ namespace QuantConnect.Optimizer.Launcher
             return Math.Max(1, scaled);
         }
 
+        internal static readonly TimeSpan GateChildTimeout = TimeSpan.FromMinutes(5);
+
+        private static WLWalkForwardGateChildResult FailedChild(string reason)
+        {
+            return new WLWalkForwardGateChildResult { FailureReason = reason };
+        }
+
         private static WLWalkForwardGateChildResult RunIsolatedChild(
             string leanLocation,
             string algorithmArguments,
             DateTime start,
             DateTime endExclusive)
         {
+            var windowText = $"{start:yyyy-MM-dd} (inclusive) to {endExclusive:yyyy-MM-dd} (exclusive)";
             var root = Path.Combine(Path.GetTempPath(), $"wl-wfo-gate-{Guid.NewGuid():N}");
             Directory.CreateDirectory(root);
             try
@@ -332,38 +359,36 @@ namespace QuantConnect.Optimizer.Launcher
                 using var process = Process.Start(startInfo);
                 if (process == null)
                 {
-                    return null;
+                    return FailedChild($"WL walk-forward gate child could not be started for window {windowText}.");
                 }
 
-                if (!process.WaitForExit((int)TimeSpan.FromMinutes(5).TotalMilliseconds))
+                if (!WaitForGateChild(process, GateChildTimeout))
                 {
-                    process.Kill(entireProcessTree: true);
-                    return null;
+                    return FailedChild($"WL walk-forward gate child timed out after {GateChildTimeout.TotalMinutes:0} minutes for window {windowText}.");
                 }
 
                 if (process.ExitCode != 0)
                 {
-                    return null;
+                    return FailedChild($"WL walk-forward gate child exited with code {process.ExitCode} for window {windowText}.");
                 }
 
                 var jsonPath = Path.Combine(root, "gate.json");
                 if (!File.Exists(jsonPath))
                 {
-                    return null;
+                    return FailedChild($"WL walk-forward gate child did not write a result for window {windowText}.");
                 }
 
-                var json = File.ReadAllText(jsonPath);
-                var parsed = JObject.Parse(json);
+                var parsed = JObject.Parse(File.ReadAllText(jsonPath));
                 parsed.TryGetValue("Statistics", StringComparison.OrdinalIgnoreCase, out var statisticsToken);
                 if (statisticsToken is not JObject)
                 {
-                    return null;
+                    return FailedChild($"WL walk-forward gate child result for window {windowText} has no statistics.");
                 }
 
                 if (!parsed.TryGetValue("RuntimeStatistics", StringComparison.OrdinalIgnoreCase, out var runtimeToken)
                         || runtimeToken is not JObject runtimeStatistics)
                 {
-                    return null;
+                    return FailedChild($"WL walk-forward gate child result for window {windowText} has no runtime statistics.");
                 }
 
                 runtimeStatistics.TryGetValue("WL_GateMetric", StringComparison.OrdinalIgnoreCase, out var metricToken);
@@ -382,7 +407,7 @@ namespace QuantConnect.Optimizer.Launcher
             catch (Exception exception)
             {
                 Log.Error(exception, "WLWalkForward.TryFeasibilityGate(): child process failed");
-                return null;
+                return FailedChild($"WL walk-forward gate child failed for window {windowText}: {exception.Message}");
             }
             finally
             {
@@ -397,16 +422,61 @@ namespace QuantConnect.Optimizer.Launcher
             }
         }
 
-        private static DateTime? TryReadConfiguredDate(JObject configuration, string name)
+        internal static bool WaitForGateChild(Process process, TimeSpan timeout)
+        {
+            if (process.WaitForExit((int)timeout.TotalMilliseconds))
+            {
+                return true;
+            }
+
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit((int)TimeSpan.FromSeconds(30).TotalMilliseconds);
+                }
+            }
+            catch
+            {
+                // best-effort cleanup of a child that could not be stopped
+            }
+
+            return false;
+        }
+
+        private static readonly string[] ConfigurationDateFormats =
+        {
+            // Quote the Z literal: an unquoted Z makes DateTime.TryParseExact convert to local time.
+            "yyyy-MM-ddTHH:mm:ss'Z'",
+            "yyyy-MM-dd"
+        };
+
+        internal static DateTime? TryReadConfiguredDate(JObject configuration, string name)
         {
             if (configuration == null
                     || !configuration.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var token)
-                    || !DateTime.TryParse(token?.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                    || token == null
+                    || token.Type == JTokenType.Null)
             {
                 return null;
             }
 
-            return date;
+            // JObject.Parse produces a Date token for Lean's ISO timestamps. Reading its value
+            // avoids a culture-sensitive ToString() round-trip; .Date drops the inclusive end's time.
+            if (token.Type == JTokenType.Date)
+            {
+                var value = token.Value<DateTime>();
+                // Lean writes ISO timestamps with a trailing 'Z'. Depending on reader settings the
+                // token can be UTC or converted to local time; recover the UTC calendar date either way.
+                return (value.Kind == DateTimeKind.Local ? value.ToUniversalTime() : value).Date;
+            }
+
+            var text = token.Type == JTokenType.String ? token.Value<string>() : token.ToString(Formatting.None);
+            return DateTime.TryParseExact(text, ConfigurationDateFormats, CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var date)
+                ? date.Date
+                : null;
         }
 
         public static void WriteSummary(string directory, IReadOnlyList<WLWalkForwardWindow> windows)

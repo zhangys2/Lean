@@ -251,6 +251,27 @@ namespace QuantConnect.Tests.Algorithm
                 "{\"Statistics\":{\"Total Fees\":\"$-2.50\"}}",
                 options);
             Assert.AreEqual(-2.5m, negative.ObjectiveValue);
+
+            // Symbols Lean itself writes: GBP is U+20A4 (not U+00A3); composite prefixes must win
+            // over a trailing '$' and the sign can follow the symbol.
+            var leanSymbols = new[]
+            {
+                ("\u20a41.00", 1m),
+                ("\u20a4-1.00", -1m),
+                ("R$1.00", 1m),
+                ("NT$1.00", 1m),
+                ("Fr1.00", 1m),
+                ("-R$2.50", -2.5m)
+            };
+            foreach (var (text, expected) in leanSymbols)
+            {
+                var parsed = WLRunRow.FromBacktestResult(
+                    text,
+                    new ParameterSet(3, new Dictionary<string, string>()),
+                    $"{{\"Statistics\":{{\"Total Fees\":\"{text}\"}}}}",
+                    options);
+                Assert.AreEqual(expected, parsed.ObjectiveValue, text);
+            }
         }
 
         [Test]
@@ -292,6 +313,32 @@ namespace QuantConnect.Tests.Algorithm
 
             Assert.IsEmpty(WLWalkForward.Plan(options));
             Assert.Throws<InvalidOperationException>(() => Program.PlanWalkForward(options));
+        }
+
+        [Test]
+        public void WalkForwardReportsOneWindowRangeAsInsufficientForFeasibilityProof()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2013, 10, 7),
+                EndExclusive = new DateTime(2013, 10, 10),
+                InSampleDays = 2,
+                OutOfSampleDays = 1,
+                StrideDays = 1
+            };
+
+            Assert.AreEqual(1, WLWalkForward.Plan(options).Count);
+            var thrown = Assert.Throws<InvalidOperationException>(() => Program.PlanWalkForward(options));
+            StringAssert.Contains("2013-10-07", thrown.Message);
+            StringAssert.Contains("2013-10-10", thrown.Message);
+            StringAssert.Contains("two windows", thrown.Message);
+
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+            var gate = WLWalkForward.TryFeasibilityGate(leanLocation, string.Empty, options);
+            Assert.IsFalse(gate.Passed);
+            StringAssert.Contains("2013-10-07", gate.Reason);
+            StringAssert.Contains("2013-10-10", gate.Reason);
+            StringAssert.Contains("two windows", gate.Reason);
         }
 
         [Test]
@@ -405,6 +452,71 @@ namespace QuantConnect.Tests.Algorithm
                 });
             Assert.IsFalse(wrongDates.Passed);
             StringAssert.Contains("did not prove isolated dates", wrongDates.Reason);
+        }
+
+        [TestCase("en-GB")]
+        [TestCase("de-DE")]
+        public void WalkForwardDatesReadFromJsonWithoutCultureRoundTrip(string cultureName)
+        {
+            var previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                const string json = "{\"algorithmConfiguration\":{\"startDate\":\"2013-10-07T00:00:00Z\",\"endDate\":\"2013-10-08T23:59:59Z\"}}";
+                var configuration = (JObject)JObject.Parse(json)["algorithmConfiguration"];
+                Assert.AreEqual(JTokenType.Date, configuration["startDate"].Type, "Lean result dates parse as JSON date tokens.");
+
+                Assert.AreEqual(new DateTime(2013, 10, 7), WLWalkForward.TryReadConfiguredDate(configuration, "StartDate"));
+                Assert.AreEqual(new DateTime(2013, 10, 8), WLWalkForward.TryReadConfiguredDate(configuration, "EndDate"));
+
+                var stringConfiguration = new JObject { ["startDate"] = new JValue("2013-10-07T00:00:00Z") };
+                Assert.AreEqual(new DateTime(2013, 10, 7), WLWalkForward.TryReadConfiguredDate(stringConfiguration, "StartDate"));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [Test]
+        public void FeasibilityGateReportsChildTimeoutSeparatelyFromStrategyProof()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 1, 31),
+                InSampleDays = 10,
+                OutOfSampleDays = 5,
+                StrideDays = 7
+            };
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+
+            var timedOut = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => new WLWalkForwardGateChildResult
+                {
+                    FailureReason = $"WL walk-forward gate child timed out after 5 minutes for window {start:yyyy-MM-dd}."
+                });
+
+            Assert.IsFalse(timedOut.Passed);
+            StringAssert.Contains("timed out", timedOut.Reason);
+            StringAssert.DoesNotContain("UseWLWalkForwardDates", timedOut.Reason);
+        }
+
+        [Test]
+        public void GateChildTimeoutKillsAndReapsProcess()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Unix)
+            {
+                Assert.Ignore("This cleanup check uses /bin/sh.");
+            }
+
+            using var process = Process.Start(new ProcessStartInfo("/bin/sh", "-c \"sleep 30\"")
+            {
+                UseShellExecute = false
+            });
+
+            Assert.IsFalse(WLWalkForward.WaitForGateChild(process, TimeSpan.FromMilliseconds(100)));
+            Assert.IsTrue(process.HasExited);
         }
 
         [Test]
