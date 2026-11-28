@@ -119,10 +119,6 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var points = input.EquityPoints.OrderBy(point => point.TimeUtc).ToArray();
-            if (points.Any(point => point.Equity < 0m))
-            {
-                throw new ArgumentException("Equity points cannot be negative.", nameof(input));
-            }
             for (var index = 1; index < points.Length; index++)
             {
                 if (points[index].TimeUtc == points[index - 1].TimeUtc)
@@ -151,10 +147,12 @@ namespace QuantConnect.Algorithm.WLStyle
                 : SafeDecimal(100d * (Math.Pow((double)(endingEquity / input.StartingEquity), 365d / elapsedDays) - 1d));
 
             var curves = BuildCurve(points, input.StartingEquity);
-            var worstDrawdown = curves.Count == 0 ? 0m : curves.Min(point => point.Drawdown);
+            decimal? worstDrawdown = curves.Count == 0 ? null : curves.Min(point => point.Drawdown);
             var worstDrawdownPercent = curves.Select(point => point.DrawdownPercent).Min();
-            var maxDrawdownMagnitude = Math.Abs(worstDrawdown);
-            decimal? recovery = maxDrawdownMagnitude == 0m ? null : netProfit / maxDrawdownMagnitude;
+            decimal? maxDrawdownMagnitude = worstDrawdown.HasValue ? Math.Abs(worstDrawdown.Value) : null;
+            decimal? recovery = !maxDrawdownMagnitude.HasValue || maxDrawdownMagnitude == 0m
+                ? null
+                : netProfit / maxDrawdownMagnitude.Value;
 
             var winners = trades.Where(trade => trade.NetProfit > 0m).ToArray();
             var losers = trades.Where(trade => trade.NetProfit < 0m).ToArray();
@@ -239,14 +237,14 @@ namespace QuantConnect.Algorithm.WLStyle
             return result.AsReadOnly();
         }
 
-        private static IReadOnlyList<(DateTime Month, decimal Return)> BuildMonthlyReturns(
+        private static IReadOnlyList<(DateTime Month, decimal? Return)> BuildMonthlyReturns(
             WLScoreCardEquityPoint[] points,
             decimal startingEquity,
             DateTimeZone algorithmTimeZone)
         {
             if (points.Length == 0)
             {
-                return Array.Empty<(DateTime, decimal)>();
+                return Array.Empty<(DateTime, decimal?)>();
             }
             var monthEnds = points
                 .GroupBy(point =>
@@ -257,11 +255,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 })
                 .Select(group => (Month: group.Key, Equity: group.Last().Equity))
                 .ToArray();
-            var result = new List<(DateTime, decimal)>(monthEnds.Length);
+            var result = new List<(DateTime Month, decimal? Return)>(monthEnds.Length);
             var previous = startingEquity;
             foreach (var month in monthEnds)
             {
-                var monthlyReturn = previous == 0m ? 0m : month.Equity / previous - 1m;
+                decimal? monthlyReturn = previous == 0m ? null : month.Equity / previous - 1m;
                 result.Add((month.Month, monthlyReturn));
                 previous = month.Equity;
             }
@@ -269,35 +267,42 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         private static decimal? CalculateSharpe(
-            IReadOnlyList<(DateTime Month, decimal Return)> returns,
+            IReadOnlyList<(DateTime Month, decimal? Return)> returns,
             IReadOnlyDictionary<DateTime, decimal> riskFreeReturns)
         {
-            if (returns.Count < 2)
+            if (returns.Count < 2 || returns.Any(item => !item.Return.HasValue))
             {
                 return null;
             }
-            var excessReturns = returns.Select(item => item.Return -
+
+            var monthlyReturns = returns.Select(item => item.Return.Value).ToArray();
+            var excessReturns = returns.Select(item => item.Return.Value -
                 (riskFreeReturns != null && riskFreeReturns.TryGetValue(item.Month, out var riskFree)
                     ? riskFree
                     : 0m)).ToArray();
-            var average = excessReturns.Average();
-            var variance = excessReturns.Sum(value => (value - average) * (value - average)) / (excessReturns.Length - 1);
-            if (variance <= 0m)
+            var averageExcessReturn = excessReturns.Average();
+            var returnAverage = monthlyReturns.Average();
+            var returnVariance = monthlyReturns.Sum(value => (value - returnAverage) * (value - returnAverage))
+                / (monthlyReturns.Length - 1);
+            if (returnVariance <= 0m)
             {
                 return null;
             }
-            return SafeDecimal((double)(12m * average / (decimal)Math.Sqrt((double)variance * 12d)));
+
+            return SafeDecimal((double)(12m * averageExcessReturn
+                / (decimal)Math.Sqrt((double)returnVariance * 12d)));
         }
 
         private static decimal? CalculateSortino(
-            IReadOnlyList<(DateTime Month, decimal Return)> returns,
+            IReadOnlyList<(DateTime Month, decimal? Return)> returns,
             decimal minimumAcceptableReturn)
         {
-            if (returns.Count == 0)
+            if (returns.Count == 0 || returns.Any(item => !item.Return.HasValue))
             {
                 return null;
             }
-            var shortfalls = returns.Select(item => item.Return - minimumAcceptableReturn)
+            var values = returns.Select(item => item.Return.Value).ToArray();
+            var shortfalls = values.Select(value => value - minimumAcceptableReturn)
                 .Where(value => value < 0m)
                 .ToArray();
             if (shortfalls.Length == 0)
@@ -309,7 +314,7 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 return null;
             }
-            var excessAverage = returns.Average(item => item.Return - minimumAcceptableReturn);
+            var excessAverage = values.Average(value => value - minimumAcceptableReturn);
             return SafeDecimal(Math.Sqrt(12d) * (double)excessAverage / downsideDeviation);
         }
 

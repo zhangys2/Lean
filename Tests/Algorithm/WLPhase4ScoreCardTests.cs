@@ -15,14 +15,19 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using NUnit.Framework;
 using NodaTime;
 using QuantConnect.Algorithm.WLStyle;
+using QuantConnect.Data;
+using QuantConnect.Data.Market;
+using QuantConnect.Interfaces;
 
 namespace QuantConnect.Tests.Algorithm
 {
     [TestFixture]
+    [SuppressMessage("Design", "CA1515", Justification = "NUnit test fixture discovery requires a public fixture.")]
     public class WLPhase4ScoreCardTests
     {
         [Test]
@@ -134,6 +139,160 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalculateUsesNullDrawdownForAnEmptyWindow()
+        {
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(
+                100m,
+                Array.Empty<WLScoreCardEquityPoint>(),
+                Array.Empty<WLScoreCardTrade>()));
+
+            Assert.IsNull(report.MaximumDrawdown);
+            Assert.IsNull(report.MaximumDrawdownPercent);
+            Assert.IsNull(report.MaximumDrawdownMagnitude);
+            Assert.IsNull(report.RecoveryFactor);
+        }
+
+        [Test]
+        public void CalculateSharpeUsesRawReturnsForRiskDenominator()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(Utc(2024, 1, 20), 110m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 2, 20), 110m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 3, 20), 99m, false)
+            };
+            var riskFree = new Dictionary<DateTime, decimal>
+            {
+                [Month(2024, 1)] = 0.08m,
+                [Month(2024, 2)] = -0.02m,
+                [Month(2024, 3)] = -0.12m
+            };
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(100m, points,
+                Array.Empty<WLScoreCardTrade>(), MonthlyRiskFreeReturns: riskFree));
+
+            Assert.AreEqual(0.692820323027551d, (double)report.SharpeRatio.Value, 1e-12);
+        }
+
+        [Test]
+        public void CalculateReturnsNullRatiosWhenAFlatWindowHasVariableRiskFreeRates()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(Utc(2024, 1, 20), 100m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 2, 20), 100m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 3, 20), 100m, false)
+            };
+            var riskFree = new Dictionary<DateTime, decimal>
+            {
+                [Month(2024, 1)] = 0.01m,
+                [Month(2024, 2)] = 0.02m,
+                [Month(2024, 3)] = 0.03m
+            };
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(100m, points,
+                Array.Empty<WLScoreCardTrade>(), MonthlyRiskFreeReturns: riskFree));
+
+            Assert.IsNull(report.SharpeRatio);
+        }
+
+        [Test]
+        public void CalculateLeavesMonthlyGapsWhenPreviousMonthEquityIsZero()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(Utc(2024, 1, 20), 100m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 2, 20), 0m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 3, 20), 20m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 4, 20), 15m, false)
+            };
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(100m, points,
+                Array.Empty<WLScoreCardTrade>()));
+
+            Assert.IsNull(report.SharpeRatio);
+            Assert.IsNull(report.SortinoRatio);
+        }
+
+        [Test]
+        public void CalculateLeavesRatiosUndefinedAfterZeroStartAndRecapitalization()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(Utc(2024, 1, 20), 0m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 2, 20), 100m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 3, 20), 90m, false)
+            };
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(0m, points,
+                Array.Empty<WLScoreCardTrade>()));
+
+            Assert.AreEqual(0m, report.NetProfitPercent);
+            Assert.IsNull(report.AprPercent);
+            Assert.IsNull(report.SharpeRatio);
+            Assert.IsNull(report.SortinoRatio);
+        }
+
+        [Test]
+        public void CalculateAcceptsNegativeEquityMarksAndKeepsDefinedDollarDrawdown()
+        {
+            var entry = Utc(2024, 1, 16);
+            var exit = Utc(2024, 2, 17);
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(Utc(2024, 1, 20), 100m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 2, 20), 75m, false),
+                new WLScoreCardEquityPoint(Utc(2024, 3, 20), -20m, false)
+            };
+            var trade = new WLScoreCardTrade("SPY", entry, exit, 1m, 100m, 80m, 0m, 100m, -20m, 1);
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(100m, points, new[] { trade }));
+
+            Assert.AreEqual(-120m, report.NetProfit);
+            Assert.AreEqual(-120m, report.MaximumDrawdown);
+            Assert.AreEqual(-120m, report.MaximumDrawdownPercent);
+            Assert.AreEqual(120m, report.MaximumDrawdownMagnitude);
+            Assert.AreEqual(-1m, report.RecoveryFactor);
+            Assert.IsNull(report.AprPercent);
+        }
+
+        [Test]
+        public void CalculateUsesSparseUnsortedMarksAndLocalMonthCloses()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(new DateTime(2024, 4, 1, 16, 0, 0, DateTimeKind.Utc), 108m, false),
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 29, 16, 0, 0, DateTimeKind.Utc), 99m, false),
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 1, 16, 0, 0, DateTimeKind.Utc), 90m, true),
+                new WLScoreCardEquityPoint(new DateTime(2024, 4, 1, 0, 0, 0, DateTimeKind.Utc), 121m, true),
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 1, 0, 0, 0, DateTimeKind.Utc), 110m, false)
+            };
+            var riskFree = new Dictionary<DateTime, decimal> { [Month(2024, 1)] = 0.005m };
+            var input = new WLScoreCardInput(100m, points, Array.Empty<WLScoreCardTrade>(),
+                MonthlyMinimumAcceptableReturn: 0.02m,
+                MonthlyRiskFreeReturns: riskFree,
+                AlgorithmTimeZone: DateTimeZoneProviders.Tzdb["America/Los_Angeles"]);
+
+            var report = WLScoreCard.Calculate(input);
+
+            Assert.AreEqual(0.591032446086276d, (double)report.SharpeRatio.Value, 1e-12);
+        }
+
+        [Test]
+        public void ScoreCardSamplingRecordsTheSliceUtcTimeAcrossLocalMonthBoundary()
+        {
+            var algorithm = new ScoreCardSamplingProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var localTime = new DateTime(2024, 1, 31, 16, 30, 0);
+            var utcTime = new DateTime(2024, 2, 1, 0, 30, 0, DateTimeKind.Utc);
+            var bar = new TradeBar(localTime, symbol, 10m, 11m, 9m, 10m, 100m, TimeSpan.FromMinutes(1));
+            var slice = new Slice(localTime, new BaseData[] { bar }, utcTime);
+            algorithm.SetDateTime(utcTime);
+            algorithm.SetCurrentSlice(slice);
+            algorithm.OnData(slice);
+            ((IBacktestSliceHooks)algorithm).AfterClosingScan(slice);
+
+            Assert.AreEqual(utcTime, algorithm.Report.EquityAndDrawdownCurve[0].TimeUtc);
+        }
+
+        [Test]
         public void CalculateRejectsDuplicateEquityTimestampsAndInvalidTradeIntervals()
         {
             var date = Utc(2024, 1, 1);
@@ -149,10 +308,35 @@ namespace QuantConnect.Tests.Algorithm
                     new[] { Trade(date, 1m) with { EntryTimeUtc = date.AddDays(3) } })));
         }
 
+        private sealed class ScoreCardSamplingProbe : WLStrategyBase
+        {
+            public WLBacktestReport Report => WLBacktestReport;
+
+            public override void Initialize()
+            {
+                SetCash(100m);
+                SetTimeZone("America/Los_Angeles");
+                EnableWLScoreCard(new WLScoreCardOptions());
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+            }
+        }
+
         private static WLScoreCardTrade Trade(DateTime entry, decimal profit)
         {
             return new WLScoreCardTrade("SPY", entry, entry.AddDays(2), 1m, 10m, 10m + profit,
                 0m, 100m, profit, 2);
+        }
+
+        private static DateTime Month(int year, int month)
+        {
+            return new DateTime(year, month, 1);
         }
 
         private static DateTime Utc(int year, int month, int day)

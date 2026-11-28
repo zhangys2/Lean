@@ -90,7 +90,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            var timeUtc = DateTime.SpecifyKind(slice.Time, DateTimeKind.Utc);
+            var timeUtc = DateTime.SpecifyKind(slice.UtcTime, DateTimeKind.Utc);
             if (_wlScoreCardEquityPoints.Count > 0 && timeUtc <= _wlScoreCardEquityPoints[^1].TimeUtc)
             {
                 return;
@@ -223,12 +223,12 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private void SetWLMetric(string key, string value)
         {
-            SetSummaryStatistic(key, value);
+            base.SetSummaryStatistic(key, value);
         }
 
         private void SetWLMetric(string key, int value)
         {
-            SetSummaryStatistic(key, value.ToString(CultureInfo.InvariantCulture));
+            base.SetSummaryStatistic(key, value.ToString(CultureInfo.InvariantCulture));
         }
 
         private void SaveArtifacts(WLBacktestReport report)
