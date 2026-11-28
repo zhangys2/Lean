@@ -46,6 +46,7 @@ namespace QuantConnect.Algorithm.WLStyle
     public abstract partial class WLStrategyBase
     {
         private readonly List<WLScoreCardEquityPoint> _wlScoreCardEquityPoints = new();
+        private readonly Dictionary<Symbol, List<WLScoreCardBar>> _wlScoreCardBars = new();
         private WLScoreCardOptions _wlScoreCardOptions;
         private Func<WLScoreCardNsfSnapshot> _wlScoreCardNsf;
         private decimal _wlScoreCardStartingEquity;
@@ -96,6 +97,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
+            RecordScoreCardBars(slice);
             var exposure = Securities.Values.Any(security => security.Holdings.Quantity != 0m);
             _wlScoreCardEquityPoints.Add(
                 new WLScoreCardEquityPoint(timeUtc, Portfolio.TotalPortfolioValue, exposure));
@@ -135,7 +137,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     entryBasis = Math.Abs(trade.EntryPrice * trade.Quantity * multiplier
                         * security.QuoteCurrency.ConversionRate);
                 }
-                barsHeld = GetBarsHeld(representativeSymbol, trade.EntryTime, trade.ExitTime);
+                barsHeld = GetBarsHeld(
+                    representativeSymbol,
+                    trade.EntryTime,
+                    trade.ExitTime,
+                    IsExitAtOpen(trade));
             }
 
             var fees = Math.Abs(trade.TotalFees);
@@ -152,9 +158,27 @@ namespace QuantConnect.Algorithm.WLStyle
                 barsHeld);
         }
 
-        private int GetBarsHeld(Symbol symbol, DateTime entryUtc, DateTime exitUtc)
+        private void RecordScoreCardBars(Slice slice)
         {
-            if (!_histories.TryGetValue(symbol, out var history))
+            foreach (var entry in slice.Bars)
+            {
+                if (!_wlScoreCardBars.TryGetValue(entry.Key, out var bars))
+                {
+                    bars = new List<WLScoreCardBar>();
+                    _wlScoreCardBars.Add(entry.Key, bars);
+                }
+
+                var bar = entry.Value;
+                if (bars.Count == 0 || bar.EndTime > bars[^1].EndTimeLocal)
+                {
+                    bars.Add(new WLScoreCardBar(bar.Time, bar.EndTime, bar.IsFillForward));
+                }
+            }
+        }
+
+        private int GetBarsHeld(Symbol symbol, DateTime entryUtc, DateTime exitUtc, bool exitAtOpen)
+        {
+            if (!_wlScoreCardBars.TryGetValue(symbol, out var bars))
             {
                 return 0;
             }
@@ -164,28 +188,21 @@ namespace QuantConnect.Algorithm.WLStyle
                 .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
             var exitLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(exitUtc, DateTimeKind.Utc))
                 .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
-            var bars = 0;
-            var exitBarFound = false;
-            for (var index = 0; index < history.Count; index++)
-            {
-                if (history.FillForward[index])
-                {
-                    continue;
-                }
-                var barTime = history.DateTimes[index];
-                if (barTime < entryLocal || barTime > exitLocal)
-                {
-                    continue;
-                }
-                bars++;
-                exitBarFound |= barTime == exitLocal;
-            }
+            return WLScoreCard.CalculateBarsHeld(
+                bars, entryLocal, exitLocal, exitAtOpen, _wlScoreCardOptions.CountMarketExitAsFullBar);
+        }
 
-            if (!_wlScoreCardOptions.CountMarketExitAsFullBar && exitBarFound)
-            {
-                bars--;
-            }
-            return Math.Max(0, bars);
+        private bool IsExitAtOpen(Trade trade)
+        {
+            var closingDirection = trade.Direction == TradeDirection.Long
+                ? OrderDirection.Sell
+                : OrderDirection.Buy;
+            var closingOrder = trade.OrderIds
+                .Select(Transactions.GetOrderById)
+                .Where(order => order != null && order.Direction == closingDirection)
+                .OrderBy(order => order.Time)
+                .LastOrDefault();
+            return closingOrder?.Type is OrderType.Market or OrderType.MarketOnOpen;
         }
 
         private void AddSummaryMetrics(WLBacktestReport report)

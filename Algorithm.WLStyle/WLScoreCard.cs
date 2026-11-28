@@ -62,6 +62,9 @@ namespace QuantConnect.Algorithm.WLStyle
         IReadOnlyDictionary<DateTime, decimal> MonthlyRiskFreeReturns = null,
         DateTimeZone AlgorithmTimeZone = null);
 
+    /// <summary>A delivered bar interval used to count real bars held.</summary>
+    public sealed record WLScoreCardBar(DateTime StartTimeLocal, DateTime EndTimeLocal, bool FillForward);
+
     /// <summary>One equity-curve point and its peak-relative drawdown.</summary>
     public sealed record WLScoreCardCurvePoint(
         DateTime TimeUtc,
@@ -208,6 +211,37 @@ namespace QuantConnect.Algorithm.WLStyle
                 ClosedTrades = Array.AsReadOnly(trades),
                 NsfPositions = Array.AsReadOnly(nsfRows)
             };
+        }
+
+        /// <summary>Counts real bars overlapping a trade's holding interval.</summary>
+        public static int CalculateBarsHeld(
+            IReadOnlyList<WLScoreCardBar> bars,
+            DateTime entryTimeLocal,
+            DateTime exitTimeLocal,
+            bool exitAtOpen,
+            bool countMarketExitAsFullBar = false)
+        {
+            ArgumentNullException.ThrowIfNull(bars);
+            if (exitTimeLocal < entryTimeLocal)
+            {
+                throw new ArgumentOutOfRangeException(nameof(exitTimeLocal), "Exit time cannot precede entry time.");
+            }
+            if (exitTimeLocal == entryTimeLocal || bars.Any(bar =>
+                    !bar.FillForward && bar.StartTimeLocal <= entryTimeLocal
+                    && bar.EndTimeLocal >= exitTimeLocal))
+            {
+                return 0;
+            }
+
+            var heldBars = bars.Count(bar => !bar.FillForward
+                && bar.StartTimeLocal < exitTimeLocal
+                && bar.EndTimeLocal > entryTimeLocal);
+            if (exitAtOpen && countMarketExitAsFullBar
+                && bars.Any(bar => !bar.FillForward && bar.StartTimeLocal == exitTimeLocal))
+            {
+                heldBars++;
+            }
+            return heldBars;
         }
 
         /// <summary>Converts an annual effective yield into an effective monthly yield.</summary>

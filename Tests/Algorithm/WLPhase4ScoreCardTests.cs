@@ -139,6 +139,30 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalculateBarsHeldDistinguishesOpenExitCloseExitAndSameBarTrades()
+        {
+            var bars = new[]
+            {
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 9, 0, 0), new DateTime(2024, 1, 1, 10, 0, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 10, 0, 0), new DateTime(2024, 1, 1, 11, 0, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 11, 0, 0), new DateTime(2024, 1, 1, 12, 0, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 12, 0, 0), new DateTime(2024, 1, 1, 13, 0, 0), true)
+            };
+            var entry = new DateTime(2024, 1, 1, 9, 30, 0);
+            var openExit = new DateTime(2024, 1, 1, 11, 0, 0);
+
+            Assert.AreEqual(2, WLScoreCard.CalculateBarsHeld(bars, entry, openExit, exitAtOpen: true));
+            Assert.AreEqual(3, WLScoreCard.CalculateBarsHeld(
+                bars, entry, openExit, exitAtOpen: true, countMarketExitAsFullBar: true));
+            Assert.AreEqual(2, WLScoreCard.CalculateBarsHeld(bars, entry, openExit, exitAtOpen: false));
+            Assert.AreEqual(0, WLScoreCard.CalculateBarsHeld(
+                bars,
+                new DateTime(2024, 1, 1, 9, 5, 0),
+                new DateTime(2024, 1, 1, 9, 55, 0),
+                exitAtOpen: false));
+        }
+
+        [Test]
         public void CalculateUsesNullDrawdownForAnEmptyWindow()
         {
             var report = WLScoreCard.Calculate(new WLScoreCardInput(
