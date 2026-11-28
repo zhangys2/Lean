@@ -346,6 +346,14 @@ namespace QuantConnect.Tests.Algorithm
             {
                 new WLParameterSpec("period", typeof(int), 2147483648, 1, 2147483648, 1)
             }, new WLOptimizationExportOptions()));
+            Assert.Throws<ArgumentException>(() => WLParameterExport.Write(path, new[]
+            {
+                new WLParameterSpec("negative", typeof(int), -2147483649, -2147483649, 0, 1)
+            }, new WLOptimizationExportOptions()));
+            Assert.Throws<ArgumentException>(() => WLParameterExport.Write(path, new[]
+            {
+                new WLParameterSpec("step", typeof(int), 0, 0, 1, 2147483648)
+            }, new WLOptimizationExportOptions()));
             Assert.IsFalse(File.Exists(path));
         }
 
@@ -378,6 +386,50 @@ namespace QuantConnect.Tests.Algorithm
                 {
                     new WLParameterSpec("grid", typeof(decimal), min, min, max, step)
                 }, new WLOptimizationExportOptions { MaximumGridRuns = budget }));
+            }
+            finally
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+        }
+
+        [Test]
+        public void RefusesSingleDimensionAboveLean32BitIndexLimit()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            Assert.Throws<InvalidOperationException>(() => WLParameterExport.Write(path, new[]
+            {
+                new WLParameterSpec("wide", typeof(decimal), 0m, 0m, int.MaxValue, 1m)
+            }, new WLOptimizationExportOptions { MaximumGridRuns = long.MaxValue }));
+            Assert.IsFalse(File.Exists(path));
+        }
+
+        [Test]
+        public void RefusesCartesianProductAboveLean32BitIdLimit()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            Assert.Throws<InvalidOperationException>(() => WLParameterExport.Write(path, new[]
+            {
+                new WLParameterSpec("a", typeof(decimal), 0m, 0m, 59999m, 1m),
+                new WLParameterSpec("b", typeof(decimal), 0m, 0m, 49999m, 1m)
+            }, new WLOptimizationExportOptions { MaximumGridRuns = 3000000000 }));
+            Assert.IsFalse(File.Exists(path));
+        }
+
+        [Test]
+        public void AcceptsExactlyInt32MaxValueGridPoints()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Assert.DoesNotThrow(() => WLParameterExport.Write(path, new[]
+                {
+                    new WLParameterSpec("exact", typeof(decimal), 0m, 0m, (decimal)int.MaxValue - 1m, 1m)
+                }, new WLOptimizationExportOptions { MaximumGridRuns = int.MaxValue }));
+                Assert.IsTrue(File.Exists(path));
             }
             finally
             {

@@ -129,6 +129,13 @@ namespace QuantConnect.Algorithm.WLStyle
                     throw new InvalidOperationException(
                         $"Optimizer grid exceeds the configured limit of {options.MaximumGridRuns} runs.");
                 }
+                // Lean numbers parameter sets and enumerator indices with int. A larger grid
+                // wraps _i and Index, so a configured long budget cannot make it safe to export.
+                if (combinations > int.MaxValue / count)
+                {
+                    throw new InvalidOperationException(
+                        "Optimizer grid exceeds Lean's 32-bit parameter-set id limit.");
+                }
                 combinations *= count;
                 parameters.Add(new JObject
                 {
