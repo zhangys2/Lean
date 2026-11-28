@@ -67,14 +67,12 @@ namespace QuantConnect.Algorithm.WLStyle
             "Statistics.Sharpe Ratio",
             "Statistics.Sortino Ratio",
             "Statistics.Total Orders",
-            "Statistics.Total Fees",
             "Statistics.End Equity",
-            "Statistics.Drawdown",
-            "Statistics.WL_APR",
-            "Statistics.WL_NetProfit",
-            "Statistics.WL_ProfitFactor",
-            "Statistics.WL_Sharpe"
+            "Statistics.Drawdown"
         };
+        // Total Fees is exported as a "$0.00" string; Objective parsing treats '$' as a digit
+        // and reverses fee order. WL_* keys are not written until the scorecard emits them,
+        // and a missing target token makes every child lose.
 
         /// <summary>
         /// Writes a standalone optimizer config fragment to <paramref name="path"/>.
@@ -125,20 +123,27 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
                 var min = range.Enabled ? range.Min : range.Default;
                 var max = range.Enabled ? range.Max : range.Default;
-                var count = GetGridCount(min, max, range.Step);
-                if (count <= 0 || combinations > options.MaximumGridRuns / count)
+                var remainingBudget = options.MaximumGridRuns / combinations;
+                if (!TryGetGridCount(min, max, range.Step, remainingBudget, out var count) || count <= 0)
                 {
                     throw new InvalidOperationException(
                         $"Optimizer grid exceeds the configured limit of {options.MaximumGridRuns} runs.");
+                }
+                // Lean numbers parameter sets and enumerator indices with int. A larger grid
+                // wraps _i and Index, so a configured long budget cannot make it safe to export.
+                if (combinations > int.MaxValue / count)
+                {
+                    throw new InvalidOperationException(
+                        "Optimizer grid exceeds Lean's 32-bit parameter-set id limit.");
                 }
                 combinations *= count;
                 parameters.Add(new JObject
                 {
                     ["name"] = range.Name,
-                    ["min"] = min,
-                    ["max"] = max,
-                    ["step"] = range.Step,
-                    ["minStep"] = range.Step
+                    ["min"] = GridValue(min, range.Type),
+                    ["max"] = GridValue(max, range.Type),
+                    ["step"] = GridValue(range.Step, range.Type),
+                    ["minStep"] = GridValue(range.Step, range.Type)
                 });
             }
             if (requestedNames != null && requestedNames.Except(seenNames, StringComparer.Ordinal).Any())
@@ -167,16 +172,72 @@ namespace QuantConnect.Algorithm.WLStyle
             writer.Write(config.ToString(Formatting.Indented));
         }
 
-        private static long GetGridCount(decimal min, decimal max, decimal step)
+        private static JValue GridValue(decimal value, Type type)
         {
-            try
+            // Lean's enumerator prints decimals with ToStringInvariant. A scale-1 decimal
+            // would reach AddParameter<int> as "1.0", which Convert.ChangeType cannot parse.
+            return type == typeof(int) ? new JValue(decimal.ToInt64(value)) : new JValue(value);
+        }
+
+        private static bool TryGetGridCount(decimal min, decimal max, decimal step, long budget, out long count)
+        {
+            bool IsInGrid(long index)
             {
-                return decimal.ToInt64(decimal.Floor((max - min) / step) + 1);
+                try
+                {
+                    return min + index * step <= max;
+                }
+                catch (OverflowException)
+                {
+                    // The step is positive, so an overflowing value is above any max value.
+                    return false;
+                }
             }
-            catch (OverflowException exception)
+
+            count = 0;
+            if (!IsInGrid(0))
             {
-                throw new InvalidOperationException("Optimizer grid size exceeds the supported count.", exception);
+                return true;
             }
+
+            // A count above long.MaxValue cannot fit a budget expressed as a long. Probe the
+            // last index explicitly instead of using long.MaxValue as a valid-count sentinel.
+            if (IsInGrid(long.MaxValue))
+            {
+                count = long.MaxValue;
+                return false;
+            }
+
+            var searchCap = budget == long.MaxValue ? long.MaxValue : budget + 1;
+            var lastInGrid = 0L;
+            var firstOutOfGrid = 1L;
+            while (IsInGrid(firstOutOfGrid))
+            {
+                if (firstOutOfGrid >= searchCap)
+                {
+                    count = searchCap;
+                    return false;
+                }
+
+                lastInGrid = firstOutOfGrid;
+                firstOutOfGrid = firstOutOfGrid > searchCap / 2 ? searchCap : firstOutOfGrid * 2;
+            }
+
+            while (firstOutOfGrid - lastInGrid > 1)
+            {
+                var middle = lastInGrid + (firstOutOfGrid - lastInGrid) / 2;
+                if (IsInGrid(middle))
+                {
+                    lastInGrid = middle;
+                }
+                else
+                {
+                    firstOutOfGrid = middle;
+                }
+            }
+
+            count = lastInGrid + 1;
+            return count <= budget;
         }
 
         private static void ValidateRange(WLParameterSpec range, HashSet<string> seenNames)
@@ -186,6 +247,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 throw new ArgumentException("Parameter ranges cannot contain null entries.", nameof(range));
             }
             if (string.IsNullOrWhiteSpace(range.Name)
+                || range.Name[0] == '-'
                 || range.Name.Any(character => char.IsWhiteSpace(character) || character is ':' or ',' or '"' or '\''))
             {
                 throw new ArgumentException(
@@ -211,6 +273,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     || decimal.Truncate(range.Step) != range.Step))
             {
                 throw new ArgumentException($"Integer parameter '{range.Name}' must have integral values.", nameof(range));
+            }
+            if (range.Type == typeof(int)
+                && (range.Default < int.MinValue || range.Default > int.MaxValue
+                    || range.Min < int.MinValue || range.Min > int.MaxValue
+                    || range.Max < int.MinValue || range.Max > int.MaxValue
+                    || range.Step > int.MaxValue))
+            {
+                throw new ArgumentException($"Integer parameter '{range.Name}' must fit in a 32-bit int.", nameof(range));
             }
         }
     }
