@@ -1,0 +1,312 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace QuantConnect.Algorithm.WLStyle
+{
+    /// <summary>One closing-equity observation made on an eligible real-data slice.</summary>
+    public sealed record WLScoreCardEquityPoint(DateTime TimeUtc, decimal Equity, bool HasExposure);
+
+    /// <summary>One fills-derived completed position supplied to the WL-style report.</summary>
+    public sealed record WLScoreCardTrade(
+        string Symbol,
+        DateTime EntryTimeUtc,
+        DateTime ExitTimeUtc,
+        decimal Quantity,
+        decimal EntryPrice,
+        decimal ExitPrice,
+        decimal Fees,
+        decimal EntryBasis,
+        decimal NetProfit,
+        int BarsHeld);
+
+    /// <summary>A caller-owned snapshot of NSF position data.</summary>
+    public sealed record WLScoreCardNsfPosition(
+        string Symbol,
+        DateTime SignalTimeUtc,
+        string Reason,
+        decimal Quantity);
+
+    /// <summary>Optional caller-owned NSF count and export rows.</summary>
+    public sealed record WLScoreCardNsfSnapshot(
+        int TotalCount,
+        IReadOnlyList<WLScoreCardNsfPosition> Positions);
+
+    /// <summary>Immutable input for <see cref="WLScoreCard.Calculate"/>.</summary>
+    public sealed record WLScoreCardInput(
+        decimal StartingEquity,
+        IReadOnlyList<WLScoreCardEquityPoint> EquityPoints,
+        IReadOnlyList<WLScoreCardTrade> ClosedTrades,
+        WLScoreCardNsfSnapshot NsfSnapshot = null,
+        decimal MonthlyMinimumAcceptableReturn = 0m,
+        IReadOnlyDictionary<DateTime, decimal> MonthlyRiskFreeReturns = null,
+        TimeZoneInfo AlgorithmTimeZone = null);
+
+    /// <summary>One equity-curve point and its peak-relative drawdown.</summary>
+    public sealed record WLScoreCardCurvePoint(
+        DateTime TimeUtc,
+        decimal Equity,
+        decimal Drawdown,
+        decimal DrawdownPercent);
+
+    /// <summary>Stable scalar and table outputs for a WL-style backtest report.</summary>
+    public sealed record WLBacktestReport
+    {
+        public decimal StartingEquity { get; init; }
+        public decimal EndingEquity { get; init; }
+        public decimal NetProfit { get; init; }
+        public decimal? NetProfitPercent { get; init; }
+        public decimal? AprPercent { get; init; }
+        public decimal? MaximumDrawdown { get; init; }
+        public decimal? MaximumDrawdownPercent { get; init; }
+        public decimal? MaximumDrawdownMagnitude { get; init; }
+        public decimal? RecoveryFactor { get; init; }
+        public decimal? ProfitFactor { get; init; }
+        public decimal? SharpeRatio { get; init; }
+        public decimal? SortinoRatio { get; init; }
+        public decimal? WinRatePercent { get; init; }
+        public decimal? AverageProfitPercent { get; init; }
+        public decimal? AverageBarsHeld { get; init; }
+        public decimal? ExposurePercent { get; init; }
+        public int TradeCount { get; init; }
+        public int WinningTradeCount { get; init; }
+        public int LosingTradeCount { get; init; }
+        public int BreakEvenTradeCount { get; init; }
+        public int NsfCount { get; init; }
+        public IReadOnlyList<WLScoreCardCurvePoint> EquityAndDrawdownCurve { get; init; }
+        public IReadOnlyList<WLScoreCardTrade> ClosedTrades { get; init; }
+        public IReadOnlyList<WLScoreCardNsfPosition> NsfPositions { get; init; }
+    }
+
+    /// <summary>Calculates WL-style backtest statistics from explicit Lean-derived snapshots.</summary>
+    public static class WLScoreCard
+    {
+        /// <summary>Calculates unrounded report scalars, curves, and fills-derived trade rows.</summary>
+        public static WLBacktestReport Calculate(WLScoreCardInput input)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(input.EquityPoints);
+            ArgumentNullException.ThrowIfNull(input.ClosedTrades);
+            if (input.StartingEquity < 0m)
+            {
+                throw new ArgumentOutOfRangeException(nameof(input), "Starting equity cannot be negative.");
+            }
+            if (input.NsfSnapshot?.TotalCount < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(input), "NSF count cannot be negative.");
+            }
+
+            var points = input.EquityPoints.OrderBy(point => point.TimeUtc).ToArray();
+            if (points.Any(point => point.Equity < 0m))
+            {
+                throw new ArgumentException("Equity points cannot be negative.", nameof(input));
+            }
+            for (var index = 1; index < points.Length; index++)
+            {
+                if (points[index].TimeUtc == points[index - 1].TimeUtc)
+                {
+                    throw new ArgumentException("Equity point timestamps must be unique.", nameof(input));
+                }
+            }
+
+            var trades = input.ClosedTrades.ToArray();
+            if (trades.Any(trade => trade == null || trade.BarsHeld < 0))
+            {
+                throw new ArgumentException("Trades must be non-null and bars held cannot be negative.", nameof(input));
+            }
+            if (trades.Any(trade => trade.ExitTimeUtc < trade.EntryTimeUtc))
+            {
+                throw new ArgumentException("A trade cannot exit before its entry.", nameof(input));
+            }
+            var endingEquity = points.Length == 0 ? input.StartingEquity : points[^1].Equity;
+            var netProfit = endingEquity - input.StartingEquity;
+            var netProfitPercent = input.StartingEquity == 0m
+                ? 0m
+                : 100m * netProfit / input.StartingEquity;
+            var elapsedDays = points.Length == 0 ? 0d : (points[^1].TimeUtc - points[0].TimeUtc).TotalDays;
+            var apr = input.StartingEquity <= 0m || elapsedDays <= 0d
+                ? null
+                : SafeDecimal(100d * (Math.Pow((double)(endingEquity / input.StartingEquity), 365d / elapsedDays) - 1d));
+
+            var curves = BuildCurve(points, input.StartingEquity);
+            var worstDrawdown = curves.Count == 0 ? 0m : curves.Min(point => point.Drawdown);
+            var worstDrawdownPercent = curves.Count == 0 ? 0m : curves.Min(point => point.DrawdownPercent);
+            var maxDrawdownMagnitude = Math.Abs(worstDrawdown);
+            decimal? recovery = maxDrawdownMagnitude == 0m ? null : netProfit / maxDrawdownMagnitude;
+
+            var winners = trades.Where(trade => trade.NetProfit > 0m).ToArray();
+            var losers = trades.Where(trade => trade.NetProfit < 0m).ToArray();
+            var grossProfit = winners.Sum(trade => trade.NetProfit);
+            var grossLossMagnitude = Math.Abs(losers.Sum(trade => trade.NetProfit));
+            decimal? profitFactor = grossLossMagnitude == 0m ? null : grossProfit / grossLossMagnitude;
+            decimal? winRate = trades.Length == 0 ? null : 100m * winners.Length / trades.Length;
+            decimal? averageProfitPercent = trades.Length == 0 || trades.Any(trade => trade.EntryBasis <= 0m)
+                ? null
+                : trades.Average(trade => 100m * trade.NetProfit / trade.EntryBasis);
+            decimal? averageBarsHeld = trades.Length == 0 ? null : trades.Average(trade => (decimal)trade.BarsHeld);
+            decimal? exposure = points.Length == 0 ? null : 100m * points.Count(point => point.HasExposure) / points.Length;
+
+            var monthlyReturns = BuildMonthlyReturns(
+                points, input.StartingEquity, input.AlgorithmTimeZone ?? TimeZoneInfo.Utc);
+            var sharpe = CalculateSharpe(monthlyReturns, input.MonthlyRiskFreeReturns);
+            var sortino = CalculateSortino(monthlyReturns, input.MonthlyMinimumAcceptableReturn);
+            var nsfRows = input.NsfSnapshot?.Positions?.ToArray() ?? Array.Empty<WLScoreCardNsfPosition>();
+            var nsfCount = input.NsfSnapshot?.TotalCount ?? 0;
+            if (input.NsfSnapshot != null && nsfRows.Length > nsfCount)
+            {
+                throw new ArgumentException("NSF rows cannot exceed the supplied NSF total count.", nameof(input));
+            }
+
+            return new WLBacktestReport
+            {
+                StartingEquity = input.StartingEquity,
+                EndingEquity = endingEquity,
+                NetProfit = netProfit,
+                NetProfitPercent = netProfitPercent,
+                AprPercent = apr,
+                MaximumDrawdown = worstDrawdown,
+                MaximumDrawdownPercent = worstDrawdownPercent,
+                MaximumDrawdownMagnitude = Math.Abs(worstDrawdownPercent),
+                RecoveryFactor = recovery,
+                ProfitFactor = profitFactor,
+                SharpeRatio = sharpe,
+                SortinoRatio = sortino,
+                WinRatePercent = winRate,
+                AverageProfitPercent = averageProfitPercent,
+                AverageBarsHeld = averageBarsHeld,
+                ExposurePercent = exposure,
+                TradeCount = trades.Length,
+                WinningTradeCount = winners.Length,
+                LosingTradeCount = losers.Length,
+                BreakEvenTradeCount = trades.Length - winners.Length - losers.Length,
+                NsfCount = nsfCount,
+                EquityAndDrawdownCurve = curves,
+                ClosedTrades = Array.AsReadOnly(trades),
+                NsfPositions = Array.AsReadOnly(nsfRows)
+            };
+        }
+
+        /// <summary>Converts an annual effective yield into an effective monthly yield.</summary>
+        public static decimal AnnualYieldToMonthlyReturn(decimal annualYield)
+        {
+            if (annualYield <= -1m)
+            {
+                throw new ArgumentOutOfRangeException(nameof(annualYield), "Annual yield must exceed -100%.");
+            }
+            return SafeDecimal(Math.Pow((double)(1m + annualYield), 1d / 12d) - 1d)
+                ?? throw new OverflowException("Monthly risk-free return is outside the decimal range.");
+        }
+
+        private static System.Collections.ObjectModel.ReadOnlyCollection<WLScoreCardCurvePoint> BuildCurve(
+            WLScoreCardEquityPoint[] points,
+            decimal startingEquity)
+        {
+            var result = new List<WLScoreCardCurvePoint>(points.Length);
+            var peak = startingEquity;
+            foreach (var point in points)
+            {
+                peak = Math.Max(peak, point.Equity);
+                var drawdown = point.Equity - peak;
+                var drawdownPercent = peak == 0m ? 0m : 100m * drawdown / peak;
+                result.Add(new WLScoreCardCurvePoint(point.TimeUtc, point.Equity, drawdown, drawdownPercent));
+            }
+            return result.AsReadOnly();
+        }
+
+        private static IReadOnlyList<(DateTime Month, decimal Return)> BuildMonthlyReturns(
+            WLScoreCardEquityPoint[] points,
+            decimal startingEquity,
+            TimeZoneInfo algorithmTimeZone)
+        {
+            if (points.Length == 0)
+            {
+                return Array.Empty<(DateTime, decimal)>();
+            }
+            var monthEnds = points
+                .GroupBy(point =>
+                {
+                    var utc = DateTime.SpecifyKind(point.TimeUtc, DateTimeKind.Utc);
+                    var local = TimeZoneInfo.ConvertTimeFromUtc(utc, algorithmTimeZone);
+                    return new DateTime(local.Year, local.Month, 1);
+                })
+                .Select(group => (Month: group.Key, Equity: group.Last().Equity))
+                .ToArray();
+            var result = new List<(DateTime, decimal)>(monthEnds.Length);
+            var previous = startingEquity;
+            foreach (var month in monthEnds)
+            {
+                var monthlyReturn = previous == 0m ? 0m : month.Equity / previous - 1m;
+                result.Add((month.Month, monthlyReturn));
+                previous = month.Equity;
+            }
+            return result.AsReadOnly();
+        }
+
+        private static decimal? CalculateSharpe(
+            IReadOnlyList<(DateTime Month, decimal Return)> returns,
+            IReadOnlyDictionary<DateTime, decimal> riskFreeReturns)
+        {
+            if (returns.Count < 2)
+            {
+                return null;
+            }
+            var excessReturns = returns.Select(item => item.Return -
+                (riskFreeReturns != null && riskFreeReturns.TryGetValue(item.Month, out var riskFree)
+                    ? riskFree
+                    : 0m)).ToArray();
+            var average = excessReturns.Average();
+            var variance = excessReturns.Sum(value => (value - average) * (value - average)) / (excessReturns.Length - 1);
+            if (variance <= 0m)
+            {
+                return null;
+            }
+            return SafeDecimal((double)(12m * average / (decimal)Math.Sqrt((double)variance * 12d)));
+        }
+
+        private static decimal? CalculateSortino(
+            IReadOnlyList<(DateTime Month, decimal Return)> returns,
+            decimal minimumAcceptableReturn)
+        {
+            if (returns.Count == 0)
+            {
+                return null;
+            }
+            var shortfalls = returns.Select(item => item.Return - minimumAcceptableReturn)
+                .Where(value => value < 0m)
+                .ToArray();
+            if (shortfalls.Length == 0)
+            {
+                return null;
+            }
+            var downsideDeviation = Math.Sqrt((double)shortfalls.Average(value => value * value));
+            if (downsideDeviation == 0d)
+            {
+                return null;
+            }
+            var excessAverage = returns.Average(item => item.Return - minimumAcceptableReturn);
+            return SafeDecimal(Math.Sqrt(12d) * (double)excessAverage / downsideDeviation);
+        }
+
+        private static decimal? SafeDecimal(double value)
+        {
+            return double.IsFinite(value) && value <= (double)decimal.MaxValue && value >= (double)decimal.MinValue
+                ? (decimal)value
+                : null;
+        }
+    }
+}
