@@ -173,11 +173,39 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void ValidateRejectsNegativeCapitalLowFactorAndNegativeCaps()
+        {
+            Assert.DoesNotThrow(() => new WLPortfolioRules(StartingCapital: 0m, MarginFactor: 1m).Validate());
+            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(StartingCapital: -1m).Validate());
+            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MarginFactor: 0.5m).Validate());
+            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxOpenPositions: -1).Validate());
+            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxSignalsPerBar: -1).Validate());
+            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxEntriesPerBar: -1).Validate());
+        }
+
+        [Test]
         public void NextOpenMarkUsesAnEligibleOpenAndRejectsTheBarClose()
         {
             Assert.AreEqual(60m, WLPortfolioMarks.Select(50m, 60m, nextOpen: true));
             Assert.AreEqual(50m, WLPortfolioMarks.Select(50m, null, nextOpen: false));
             Assert.Throws<ArgumentException>(() => WLPortfolioMarks.Select(50m, null, nextOpen: true));
+        }
+
+        [Test]
+        public void RestoredEntriesCountTowardMaxEntriesOnTheExecutionSlice()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxEntriesPerBar: 1));
+            admission.RestorePending(new[]
+            {
+                new WLPendingOrder(1, Spy, PositionType.Long, 1m, 100m),
+                new WLPendingOrder(2, Aapl, PositionType.Long, 1m, 100m)
+            });
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 10000m)).Admitted);
+            var blocked = admission.Evaluate(Entry(2, Aapl, 100m, equity: 10000m));
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, blocked.Reason);
+            Assert.IsFalse(blocked.IsNsf);
+            Assert.AreEqual(100m, admission.ReservedExposure);
         }
 
         [Test]
@@ -216,8 +244,10 @@ namespace QuantConnect.Tests.Algorithm
 
             var cash = new AlgorithmStub();
             cash.SetBrokerageModel(BrokerageName.Default, AccountType.Cash);
-            var cashRules = new WLPortfolioAdmission(new WLPortfolioRules(MarginFactor: 1.2m));
+            var unchanged = cash.Portfolio.Cash;
+            var cashRules = new WLPortfolioAdmission(new WLPortfolioRules(StartingCapital: 1000m, MarginFactor: 1.2m));
             Assert.Throws<InvalidOperationException>(() => cashRules.Apply(cash));
+            Assert.AreEqual(unchanged, cash.Portfolio.Cash);
         }
 
         private static WLAdmissionContext Entry(
