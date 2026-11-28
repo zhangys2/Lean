@@ -212,7 +212,8 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 }
 
                 var mark = Securities[ticket.Symbol].Price;
-                var fee = remaining * _admission.PendingFee(intentId);
+                // PendingFee is already the total fee for the remaining order, not a per-share rate.
+                var fee = _admission.PendingFee(intentId);
                 pending.Add(new WLPendingOrder(
                     intentId,
                     ticket.Symbol,

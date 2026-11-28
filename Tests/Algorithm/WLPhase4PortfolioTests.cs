@@ -486,6 +486,78 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual("2", run.Results.FinalStatistics["Total Orders"]);
         }
 
+        [Test]
+        public void MultiShareRepeatedSyncKeepsTheTotalFee()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 2000m, quantity: 10m, fee: 10m)).Admitted);
+            Assert.AreEqual(10m, admission.PendingFee(1));
+
+            // FeedLeanOrders passes PendingFee straight through; it is dollars, not a per-share rate.
+            for (var sync = 0; sync < 2; sync++)
+            {
+                var fee = admission.PendingFee(1);
+                Assert.AreNotEqual(10m * fee, fee);
+                admission.RestorePending(new[]
+                {
+                    new WLPendingOrder(1, Spy, PositionType.Long, 10m, 1000m + fee, fee)
+                }, sliceId: 1);
+                Assert.AreEqual(10m, admission.PendingFee(1));
+                Assert.AreEqual(1010m, admission.ReservedExposure);
+            }
+        }
+
+        [Test]
+        public void RetainedNsfTracksAResizedRetryWithoutIncludingFees()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(RetainNsf: true));
+            Assert.IsTrue(admission.Evaluate(Entry(4, Spy, 50m, equity: 10m, quantity: 5m)).IsNsf);
+            Assert.AreEqual(5m, admission.OpenNsf(Spy).Single().Quantity);
+            Assert.AreEqual(50m, admission.OpenNsf(Spy).Single().AccountCurrencyExposure);
+
+            var retry = admission.Evaluate(Entry(4, Spy, 20m, equity: 10m, quantity: 2m));
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, retry.Reason);
+            Assert.AreEqual(1, admission.NsfCount);
+            Assert.AreEqual(1, admission.OpenNsf(Spy).Count);
+            Assert.AreEqual(2m, admission.OpenNsf(Spy).Single().Quantity);
+            Assert.AreEqual(20m, admission.OpenNsf(Spy).Single().AccountCurrencyExposure);
+
+            var reserved = new WLPortfolioAdmission(new WLPortfolioRules(RetainNsf: true));
+            Assert.IsTrue(reserved.Evaluate(Entry(5, Spy, 100m, equity: 1000m, quantity: 5m, fee: 5m)).Admitted);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower,
+                reserved.Evaluate(Entry(5, Spy, 40m, equity: 50m, quantity: 2m, fee: 2m)).Reason);
+            Assert.AreEqual(5m, reserved.OpenNsf(Spy).Single().Quantity);
+            Assert.AreEqual(100m, reserved.OpenNsf(Spy).Single().AccountCurrencyExposure);
+        }
+
+        [Test]
+        public void ZeroQuantityRecheckKeepsALiveReservationUntilTerminalRelease()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m)).Admitted);
+
+            var zero = admission.Evaluate(Entry(1, Spy, 0m, equity: 1000m, quantity: 0m));
+            Assert.AreEqual(WLAdmissionReason.Invalid, zero.Reason);
+            Assert.AreEqual(100m, admission.ReservedExposure);
+
+            admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m, gate: WLAdmissionGate.Canceled));
+            Assert.AreEqual(0m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void SignalNativeVetoDoesNotConsumeTheSignalCap()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxSignalsPerBar: 1));
+            var veto = admission.Evaluate(Entry(1, Spy, 10m, equity: 1000m,
+                phase: WLAdmissionPhase.Signal, nativeVeto: true));
+            Assert.AreEqual(WLAdmissionReason.BrokerVeto, veto.Reason);
+            Assert.IsFalse(veto.IsNsf);
+
+            var next = admission.Evaluate(Entry(2, Aapl, 10m, equity: 1000m, phase: WLAdmissionPhase.Signal));
+            Assert.IsTrue(next.Admitted);
+            Assert.AreEqual(WLAdmissionReason.Admitted, next.Reason);
+        }
+
         private static WLAdmissionContext Entry(
             long intentId,
             Symbol symbol,
