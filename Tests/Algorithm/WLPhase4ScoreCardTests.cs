@@ -299,6 +299,24 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void FuturesEntryMarginRemainsCapturedAcrossLaterMarginModelChanges()
+        {
+            decimal Margin(decimal quantity) => quantity * 500m;
+
+            var entryMargin = ScoreCardSamplingProbe.UpdateMargin(0m, 0m, 2m, Margin);
+            var unchanged = ScoreCardSamplingProbe.UpdateMargin(2m, entryMargin, 2m, _ => 1800m);
+            var scaledIn = ScoreCardSamplingProbe.UpdateMargin(2m, unchanged, 3m, Margin);
+            var scaledOut = ScoreCardSamplingProbe.UpdateMargin(3m, scaledIn, 1.5m, Margin);
+            var reversed = ScoreCardSamplingProbe.UpdateMargin(1.5m, scaledOut, -1m, Margin);
+
+            Assert.AreEqual(1000m, entryMargin);
+            Assert.AreEqual(1000m, unchanged);
+            Assert.AreEqual(1500m, scaledIn);
+            Assert.AreEqual(750m, scaledOut);
+            Assert.AreEqual(500m, reversed);
+        }
+
+        [Test]
         public void ScoreCardSamplingRecordsTheSliceUtcTimeAcrossLocalMonthBoundary()
         {
             var algorithm = new ScoreCardSamplingProbe();
@@ -356,6 +374,15 @@ namespace QuantConnect.Tests.Algorithm
         private sealed class ScoreCardSamplingProbe : WLStrategyBase
         {
             public WLBacktestReport Report => WLBacktestReport;
+
+            public static decimal UpdateMargin(
+                decimal previousQuantity,
+                decimal previousMargin,
+                decimal quantity,
+                Func<decimal, decimal> marginForQuantity)
+            {
+                return UpdateFutureEntryMargin(previousQuantity, previousMargin, quantity, marginForQuantity);
+            }
 
             public void Feed(DateTime utcTime, decimal cash)
             {
