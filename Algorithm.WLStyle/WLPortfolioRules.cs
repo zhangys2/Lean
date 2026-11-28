@@ -320,8 +320,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 return 0m;
             }
 
+            return TotalFee(reservation.Lots);
+        }
+
+        private static decimal TotalFee(IReadOnlyList<Lot> lots)
+        {
             var fee = 0m;
-            foreach (var lot in reservation.Lots)
+            foreach (var lot in lots)
             {
                 fee += lot.Fee;
             }
@@ -434,11 +439,6 @@ namespace QuantConnect.Algorithm.WLStyle
 
             ResetSlice(candidate.SliceId);
             var reserved = _reservations.TryGetValue(candidate.IntentId, out var existing);
-            // A re-check is not a new emitted signal. Its reservation is looked up before the
-            // cap so a slot taken later in the same slice cannot hide a live order's reprice.
-            var signalThrottled = _emittedSignals != null && !reserved
-                && candidate is { Phase: WLAdmissionPhase.Signal, Gate: WLAdmissionGate.Entry, Quantity: > 0m }
-                && !TryCountSignal(candidate.IntentId);
             if (candidate.NativeVeto || candidate.Gate == WLAdmissionGate.BrokerVeto)
             {
                 Release(candidate.IntentId);
@@ -466,6 +466,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 return EvaluateReserved(candidate, existing);
             }
 
+            // Only emitted entry signals consume the slice cap. Vetoed, canceled, invalid,
+            // expired and zero-size intents return above without taking a slot.
+            var signalThrottled = _emittedSignals != null
+                && candidate is { Phase: WLAdmissionPhase.Signal, Gate: WLAdmissionGate.Entry, Quantity: > 0m }
+                && !TryCountSignal(candidate.IntentId);
             if (signalThrottled)
             {
                 return Reject(WLAdmissionReason.MaxSignals);
@@ -534,8 +539,10 @@ namespace QuantConnect.Algorithm.WLStyle
             var tailCost = TotalCost(leftoverLots);
             if (cost + tailCost > CapacityAfterReservations(candidate.Equity, candidate.GrossFilledExposure, otherReservations))
             {
-                // The retained hypothetical covers the whole live remainder, not just this slice.
-                return RecordNsf(candidate, WLAdmissionReason.BuyingPower, existing.RemainingQuantity, existing.ReservedExposure);
+                // The retained hypothetical covers the whole live remainder, net of the fee
+                // that stays in the reservation, not just this slice's exposure.
+                return RecordNsf(candidate, WLAdmissionReason.BuyingPower,
+                    existing.RemainingQuantity, existing.ReservedExposure - TotalFee(existing.Lots));
             }
 
             var counted = existing.CountedEntry || candidate.Phase == WLAdmissionPhase.Execution;
@@ -573,15 +580,16 @@ namespace QuantConnect.Algorithm.WLStyle
                 NsfCount++;
             }
 
-            if (Rules.RetainNsf && !_openNsf.ContainsKey(candidate.IntentId))
+            if (Rules.RetainNsf)
             {
-                _openNsf.Add(candidate.IntentId, new WLNsfPosition(
+                // A retry can change the rejected size or reason; the hypothetical must follow it.
+                _openNsf[candidate.IntentId] = new WLNsfPosition(
                     candidate.IntentId,
                     candidate.Symbol,
                     candidate.Side,
                     remainingQuantity ?? candidate.Quantity,
                     reservedExposure ?? candidate.AccountCurrencyExposure,
-                    reason));
+                    reason);
             }
 
             return new WLAdmissionDecision(false, reason, true);
