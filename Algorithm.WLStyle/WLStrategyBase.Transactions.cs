@@ -291,12 +291,8 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var fee = candidate.OrderFee.Value.Amount;
-            // Drop the signal-time reservation so T3 prices this fill, instead of treating the old reserve as already approved.
-            if (gate == WLAdmissionGate.Entry)
-            {
-                _wlAdmission.Release(intent.Id);
-            }
-
+            // Re-check this fill against the live reservation. A partial keeps the unfilled lots;
+            // a veto stays reserved until PublishTerminalNonFill, because the order is still working until then.
             var context = BuildAdmissionContext(
                 intent,
                 security,
@@ -793,6 +789,8 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 MarkIntent(intent with { Status = decision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid }, decision.Reason);
                 ReleaseExitReservation(intent);
+                // The order was never submitted, so the signal reservation is no longer a working order.
+                _wlAdmission.Release(intent.Id);
                 return false;
             }
 
