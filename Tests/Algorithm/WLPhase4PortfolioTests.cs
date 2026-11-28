@@ -19,6 +19,7 @@ using System.Linq;
 using NUnit.Framework;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Brokerages;
+using QuantConnect.Interfaces;
 using QuantConnect.Tests.Engine.DataFeeds;
 
 namespace QuantConnect.Tests.Algorithm
@@ -55,6 +56,54 @@ namespace QuantConnect.Tests.Algorithm
             var rejected = admission.Evaluate(Entry(1, Spy, 500m, equity: 1000m, filled: 600m, fee: 101m));
             Assert.AreEqual(WLAdmissionReason.BuyingPower, rejected.Reason);
             Assert.AreEqual(0m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void ExecutablePriceRejectionKeepsTheLiveReservationAndRecordsTheFullRemainder()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(RetainNsf: true));
+            var signal = Entry(1, Spy, 300m, equity: 1000m, quantity: 5m, phase: WLAdmissionPhase.Signal);
+            Assert.IsTrue(admission.Evaluate(signal).Admitted);
+
+            var execution = Entry(1, Spy, 360m, equity: 300m, quantity: 5m) with { SliceId = 2 };
+            var result = admission.Evaluate(execution);
+
+            Assert.AreEqual(new WLAdmissionDecision(false, WLAdmissionReason.BuyingPower, true), result);
+            Assert.AreEqual(300m, admission.ReservedExposure);
+            Assert.AreEqual(1, admission.NsfCount);
+            Assert.AreEqual(1L, admission.OpenNsf(Spy).Single().IntentId);
+            Assert.AreEqual(5m, admission.OpenNsf(Spy).Single().Quantity);
+            Assert.AreEqual(300m, admission.OpenNsf(Spy).Single().AccountCurrencyExposure);
+        }
+
+        [TestCase(30, WLAdmissionReason.Admitted, 450)]
+        [TestCase(31, WLAdmissionReason.BuyingPower, 500)]
+        public void RepricingCreditsOnlyTheCandidatesOwnReservation(
+            int fee, WLAdmissionReason expected, int totalReserved)
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 300m, equity: 1000m)).Admitted);
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 200m, equity: 1000m)).Admitted);
+
+            var result = admission.Evaluate(Entry(1, Spy, 220m, equity: 450m, fee: fee));
+
+            Assert.AreEqual(expected, result.Reason);
+            Assert.AreEqual(totalReserved, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void ExecutablePartialFillMustLeaveCapacityForItsUnfilledRemainder()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 1000m, quantity: 10m)).Admitted);
+            var partial = Entry(1, Spy, 120m, equity: 1020m, quantity: 1m);
+            Assert.IsTrue(admission.Evaluate(partial).Admitted);
+            admission.NotePartialFill(1, 1m);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            var tooExpensive = Entry(1, Spy, 101m, equity: 1020m, filled: 120m, quantity: 1m);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(tooExpensive).Reason);
+            Assert.AreEqual(900m, admission.ReservedExposure);
         }
 
         [Test]
@@ -141,6 +190,21 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void AnEmittedSignalRejectedForBuyingPowerStillConsumesTheSliceCap()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxSignalsPerBar: 1));
+            var first = Entry(1, Spy, 1200m, equity: 1000m, quantity: 5m, phase: WLAdmissionPhase.Signal);
+            var second = Entry(2, Aapl, 100m, equity: 1000m, quantity: 5m, phase: WLAdmissionPhase.Signal);
+
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(first).Reason);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(first).Reason);
+            Assert.AreEqual(new WLAdmissionDecision(false, WLAdmissionReason.MaxSignals, false), admission.Evaluate(second));
+            Assert.AreEqual(0m, admission.ReservedExposure);
+            Assert.AreEqual(1, admission.NsfCount);
+            Assert.IsTrue(admission.Evaluate(second with { SliceId = 2 }).Admitted);
+        }
+
+        [Test]
         public void NsfIsCountedOnceAndRetentionDoesNotChangeTheOpenListUnlessEnabled()
         {
             var forgotten = new WLPortfolioAdmission(new WLPortfolioRules(RetainNsf: false));
@@ -178,9 +242,12 @@ namespace QuantConnect.Tests.Algorithm
             Assert.DoesNotThrow(() => new WLPortfolioRules(StartingCapital: 0m, MarginFactor: 1m).Validate());
             Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(StartingCapital: -1m).Validate());
             Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MarginFactor: 0.5m).Validate());
-            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxOpenPositions: -1).Validate());
-            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxSignalsPerBar: -1).Validate());
-            Assert.Throws<ArgumentOutOfRangeException>(() => new WLPortfolioRules(MaxEntriesPerBar: -1).Validate());
+            Assert.AreEqual("MaxOpenPositions", Assert.Throws<ArgumentOutOfRangeException>(
+                () => new WLPortfolioRules(MaxOpenPositions: -1).Validate()).ParamName);
+            Assert.AreEqual("MaxSignalsPerBar", Assert.Throws<ArgumentOutOfRangeException>(
+                () => new WLPortfolioRules(MaxSignalsPerBar: -1).Validate()).ParamName);
+            Assert.AreEqual("MaxEntriesPerBar", Assert.Throws<ArgumentOutOfRangeException>(
+                () => new WLPortfolioRules(MaxEntriesPerBar: -1).Validate()).ParamName);
         }
 
         [Test]
@@ -205,7 +272,8 @@ namespace QuantConnect.Tests.Algorithm
             var blocked = admission.Evaluate(Entry(2, Aapl, 100m, equity: 10000m));
             Assert.AreEqual(WLAdmissionReason.MaxEntries, blocked.Reason);
             Assert.IsFalse(blocked.IsNsf);
-            Assert.AreEqual(100m, admission.ReservedExposure);
+            // Both restored orders stay reserved: a throttle rejection cannot unbook a live order.
+            Assert.AreEqual(200m, admission.ReservedExposure);
         }
 
         [Test]
@@ -248,6 +316,174 @@ namespace QuantConnect.Tests.Algorithm
             var cashRules = new WLPortfolioAdmission(new WLPortfolioRules(StartingCapital: 1000m, MarginFactor: 1.2m));
             Assert.Throws<InvalidOperationException>(() => cashRules.Apply(cash));
             Assert.AreEqual(unchanged, cash.Portfolio.Cash);
+        }
+
+        [Test]
+        public void FailedRepriceKeepsBothLiveReservationsAndBlocksTheNextIntent()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 600m, equity: 1000m)).Admitted);
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 300m, equity: 1000m)).Admitted);
+
+            // Repricing intent 1 needs 800 with only 700 left after intent 2's live reserve.
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(Entry(1, Spy, 800m, equity: 1000m)).Reason);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            // The sibling is still judged against both reservations, not a freed book.
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 300m, equity: 1000m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(Entry(3, Spy, 500m, equity: 1000m)).Reason);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void MaxEntriesRejectionKeepsReservationAndRestorePendingPreservesTheCount()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxEntriesPerBar: 1));
+            var pending = new[]
+            {
+                new WLPendingOrder(1, Spy, PositionType.Long, 1m, 102m, 2m),
+                new WLPendingOrder(2, Aapl, PositionType.Long, 1m, 100m)
+            };
+            admission.RestorePending(pending, sliceId: 10);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 10000m, fee: 2m) with { SliceId = 10 }).Admitted);
+            Assert.AreEqual(WLAdmissionReason.MaxEntries,
+                admission.Evaluate(Entry(2, Aapl, 10m, equity: 10000m) with { SliceId = 10 }).Reason);
+            Assert.AreEqual(202m, admission.ReservedExposure);
+
+            // A second sync in the same slice must not forget that intent 1 was admitted.
+            admission.RestorePending(pending, sliceId: 10);
+            Assert.AreEqual(2m, admission.PendingFee(1));
+            Assert.AreEqual(WLAdmissionReason.MaxEntries,
+                admission.Evaluate(Entry(2, Aapl, 10m, equity: 10000m) with { SliceId = 10 }).Reason);
+            Assert.AreEqual(202m, admission.ReservedExposure);
+
+            // A terminal cancel drops the live order; a new slice resets the entry count.
+            admission.Release(2);
+            Assert.AreEqual(102m, admission.ReservedExposure);
+            admission.RestorePending(pending, sliceId: 11);
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 10m, equity: 10000m) with { SliceId = 11 }).Admitted);
+        }
+
+        [Test]
+        public void RepricedSliceReserveIsVisibleToTheNextSymbol()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 2000m, quantity: 10m)).Admitted);
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 500m, equity: 2000m)).Admitted);
+
+            // Slice costs 250, tail keeps 900; the stored reserve must be 1150, not the old 1000.
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 250m, equity: 2000m, quantity: 1m)).Admitted);
+            Assert.AreEqual(1650m, admission.ReservedExposure);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(Entry(3, Aapl, 500m, equity: 2000m)).Reason);
+            Assert.AreEqual(1650m, admission.ReservedExposure);
+
+            // Filling the repriced slice removes it at cost, leaving the tail untouched.
+            admission.NotePartialFill(1, 1m);
+            Assert.AreEqual(1400m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void RepricedFeeStaysWithTheUnfilledTail()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 2000m, quantity: 10m, fee: 10m)).Admitted);
+            Assert.AreEqual(10m, admission.PendingFee(1));
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 250m, equity: 2000m, quantity: 1m, fee: 2m)).Admitted);
+            Assert.AreEqual(1161m, admission.ReservedExposure);
+            Assert.AreEqual(11m, admission.PendingFee(1));
+
+            admission.NotePartialFill(1, 1m);
+            Assert.AreEqual(909m, admission.ReservedExposure);
+            Assert.AreEqual(9m, admission.PendingFee(1));
+        }
+
+        [Test]
+        public void RepeatedRepriceKeepsEachPriceLevelInTheReserve()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 1000m, quantity: 10m)).Admitted);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m, quantity: 2m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 50m, equity: 1000m, quantity: 1m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m, quantity: 2m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(Entry(2, Aapl, 130m, equity: 1000m)).Reason);
+        }
+
+        [Test]
+        public void OversizeCandidateReplacesTheReservationInsteadOfKeepingAStaleRemaining()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 500m, equity: 2000m, quantity: 2m, fee: 2m)).Admitted);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 2000m, quantity: 5m, fee: 5m)).Admitted);
+            Assert.AreEqual(1005m, admission.ReservedExposure);
+            admission.NotePartialFill(1, 2m);
+            Assert.AreEqual(603m, admission.ReservedExposure);
+            Assert.DoesNotThrow(() => admission.NotePartialFill(1, 3m));
+            Assert.AreEqual(0m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void SignalPhaseRepriceReadsTheNewExposureAndDoesNotConsumeAnotherSlot()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxSignalsPerBar: 2));
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 10000m, phase: WLAdmissionPhase.Signal)).Admitted);
+            Assert.IsTrue(admission.Evaluate(Entry(2, Aapl, 100m, equity: 10000m, phase: WLAdmissionPhase.Signal)).Admitted);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 200m, equity: 10000m, phase: WLAdmissionPhase.Signal)).Admitted);
+            Assert.AreEqual(300m, admission.ReservedExposure);
+            Assert.AreEqual(WLAdmissionReason.MaxSignals,
+                admission.Evaluate(Entry(3, Spy, 10m, equity: 10000m, phase: WLAdmissionPhase.Signal)).Reason);
+        }
+
+        [Test]
+        public void ReservedSignalSurvivesASlotTakenByAnotherSignalOnTheNextSlice()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(MaxSignalsPerBar: 1));
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 10000m, phase: WLAdmissionPhase.Signal)).Admitted);
+            Assert.IsTrue(admission.Evaluate(Entry(3, Aapl, 100m, equity: 10000m, phase: WLAdmissionPhase.Signal)
+                with { SliceId = 2 }).Admitted);
+
+            var reprice = admission.Evaluate(Entry(1, Spy, 150m, equity: 10000m, phase: WLAdmissionPhase.Signal)
+                with { SliceId = 2 });
+            Assert.IsTrue(reprice.Admitted);
+            Assert.AreEqual(WLAdmissionReason.Admitted, reprice.Reason);
+            Assert.AreEqual(250m, admission.ReservedExposure);
+        }
+
+        [Test]
+        public void RetainedNsfIsClearedWhenTheIntentIsFinallyAdmitted()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules(RetainNsf: true));
+            Assert.IsTrue(admission.Evaluate(Entry(4, Spy, 50m, equity: 10m)).IsNsf);
+            Assert.IsTrue(admission.HasRetainedNsf(Spy));
+
+            Assert.IsTrue(admission.Evaluate(Entry(4, Spy, 50m, equity: 100m)).Admitted);
+            Assert.IsFalse(admission.HasRetainedNsf(Spy));
+            Assert.IsEmpty(admission.OpenNsf(Spy));
+            Assert.IsFalse(admission.CloseNsf(4));
+            Assert.AreEqual(1, admission.NsfCount);
+        }
+
+        [Test]
+        public void PortfolioRegressionAlgorithmKeepsThePinnedOrderHash()
+        {
+            var run = AlgorithmRunner.RunLocalBacktest(
+                nameof(QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4PortfolioRegressionAlgorithm),
+                new Dictionary<string, string>(),
+                Language.CSharp,
+                AlgorithmStatus.Completed);
+
+            Assert.AreEqual("44a8da83f019eb7b9e502bd23d547c6e", run.Results.FinalStatistics["OrderListHash"]);
+            Assert.AreEqual("2", run.Results.FinalStatistics["Total Orders"]);
         }
 
         private static WLAdmissionContext Entry(
