@@ -15,7 +15,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using NUnit.Framework;
+using NodaTime;
 using QuantConnect.Algorithm.WLStyle;
 
 namespace QuantConnect.Tests.Algorithm
@@ -79,6 +81,32 @@ namespace QuantConnect.Tests.Algorithm
                 new[] { new WLScoreCardEquityPoint(Utc(2024, 1, 20), 100m, false) },
                 Array.Empty<WLScoreCardTrade>())).SharpeRatio);
             Assert.AreEqual(0.01d, (double)WLScoreCard.AnnualYieldToMonthlyReturn(0.12682503013196977m), 1e-12d);
+        }
+
+        [Test]
+        public void CalculateGroupsMonthlyReturnsByAlgorithmLocalCalendarMonth()
+        {
+            var points = new[]
+            {
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 1, 0, 30, 0, DateTimeKind.Utc), 110m, false),
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 1, 2, 0, 0, DateTimeKind.Utc), 110m, false),
+                new WLScoreCardEquityPoint(new DateTime(2024, 2, 1, 18, 0, 0, DateTimeKind.Utc), 120m, false)
+            };
+            var input = new WLScoreCardInput(
+                100m,
+                points,
+                Array.Empty<WLScoreCardTrade>(),
+                AlgorithmTimeZone: DateTimeZoneProviders.Tzdb["America/Los_Angeles"]);
+
+            var report = WLScoreCard.Calculate(input);
+
+            // In Los Angeles the first two UTC timestamps are January; February ends at 120.
+            Assert.IsNotNull(report.SharpeRatio);
+            var monthlyReturns = new[] { 0.1d, (120d / 110d) - 1d };
+            var mean = monthlyReturns.Average();
+            var sampleDeviation = Math.Sqrt(monthlyReturns.Sum(value => Math.Pow(value - mean, 2)));
+            var expectedSharpe = 12d * mean / (Math.Sqrt(12d) * sampleDeviation);
+            Assert.AreEqual(expectedSharpe, (double)report.SharpeRatio.Value, 1e-12);
         }
 
         [Test]

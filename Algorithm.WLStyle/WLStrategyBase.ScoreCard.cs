@@ -1,0 +1,255 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using NodaTime;
+using QuantConnect.Data;
+using QuantConnect.Orders;
+using QuantConnect.Securities;
+using QuantConnect.Statistics;
+
+namespace QuantConnect.Algorithm.WLStyle
+{
+    /// <summary>Options controlling opt-in WL-style ScoreCard sampling and artifacts.</summary>
+    public sealed record WLScoreCardOptions
+    {
+        /// <summary>Whether to count a market-exit bar as a full held bar.</summary>
+        public bool CountMarketExitAsFullBar { get; init; }
+
+        /// <summary>Object-store key prefix for the equity, trade, and NSF artifacts.</summary>
+        public string ArtifactKeyPrefix { get; init; } = "wl-scorecard";
+
+        /// <summary>Monthly minimum acceptable return used for Sortino.</summary>
+        public decimal MonthlyMinimumAcceptableReturn { get; init; }
+
+        /// <summary>Optional effective monthly risk-free returns keyed by algorithm-local month start.</summary>
+        public IReadOnlyDictionary<DateTime, decimal> MonthlyRiskFreeReturns { get; init; }
+    }
+
+    public abstract partial class WLStrategyBase
+    {
+        private readonly List<WLScoreCardEquityPoint> _wlScoreCardEquityPoints = new();
+        private WLScoreCardOptions _wlScoreCardOptions;
+        private Func<WLScoreCardNsfSnapshot> _wlScoreCardNsf;
+        private decimal _wlScoreCardStartingEquity;
+        private WLBacktestReport _wlBacktestReport;
+
+        /// <summary>Gets the latest calculated report, or null when ScoreCard is disabled/not sampled.</summary>
+        protected WLBacktestReport WLBacktestReport => _wlBacktestReport;
+
+        /// <summary>Enables opt-in sampling after each eligible closing scan.</summary>
+        protected void EnableWLScoreCard(
+            WLScoreCardOptions options,
+            Func<WLScoreCardNsfSnapshot> nsf = null)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            if (_wlScoreCardOptions != null)
+            {
+                throw new InvalidOperationException("WL ScoreCard has already been enabled.");
+            }
+            if (string.IsNullOrWhiteSpace(options.ArtifactKeyPrefix)
+                || options.ArtifactKeyPrefix.Contains('\\', StringComparison.Ordinal)
+                || options.ArtifactKeyPrefix.Contains("..", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("ScoreCard artifact prefix must be a safe non-empty object-store path.", nameof(options));
+            }
+
+            _wlScoreCardOptions = options with
+            {
+                MonthlyRiskFreeReturns = options.MonthlyRiskFreeReturns == null
+                    ? null
+                    : new Dictionary<DateTime, decimal>(options.MonthlyRiskFreeReturns)
+            };
+            _wlScoreCardNsf = nsf;
+            _wlScoreCardStartingEquity = Portfolio.TotalPortfolioValue;
+        }
+
+        /// <summary>Samples account state after the final transaction scan for an eligible real-data slice.</summary>
+        partial void SampleWLScoreCard(Slice slice)
+        {
+            if (_wlScoreCardOptions == null || IsWarmingUp || slice?.Bars == null ||
+                !slice.Bars.Any(bar => !bar.Value.IsFillForward))
+            {
+                return;
+            }
+
+            var timeUtc = DateTime.SpecifyKind(slice.Time, DateTimeKind.Utc);
+            if (_wlScoreCardEquityPoints.Count > 0 && timeUtc <= _wlScoreCardEquityPoints[^1].TimeUtc)
+            {
+                return;
+            }
+
+            var exposure = Securities.Values.Any(security => security.Holdings.Quantity != 0m);
+            _wlScoreCardEquityPoints.Add(
+                new WLScoreCardEquityPoint(timeUtc, Portfolio.TotalPortfolioValue, exposure));
+
+            var trades = TradeBuilder.ClosedTrades.Select(ConvertTrade).ToArray();
+            var nsf = _wlScoreCardNsf?.Invoke();
+            var input = new WLScoreCardInput(
+                _wlScoreCardStartingEquity,
+                _wlScoreCardEquityPoints.ToArray(),
+                trades,
+                nsf,
+                _wlScoreCardOptions.MonthlyMinimumAcceptableReturn,
+                _wlScoreCardOptions.MonthlyRiskFreeReturns,
+                TimeZone);
+            _wlBacktestReport = WLScoreCard.Calculate(input);
+            AddSummaryMetrics(_wlBacktestReport);
+            SaveArtifacts(_wlBacktestReport);
+        }
+
+        private WLScoreCardTrade ConvertTrade(Trade trade)
+        {
+            var symbols = trade.Symbols ?? new List<Symbol>();
+            var symbolNames = symbols.Select(symbol => symbol.ID.ToString()).OrderBy(name => name, StringComparer.Ordinal);
+            var representativeSymbol = symbols.FirstOrDefault();
+            var entryBasis = 0m;
+            var barsHeld = 0;
+            if (representativeSymbol != null && Securities.TryGetValue(representativeSymbol, out var security))
+            {
+                var multiplier = security.SymbolProperties.ContractMultiplier;
+                if (security.Type == SecurityType.Future)
+                {
+                    entryBasis = Math.Abs(security.BuyingPowerModel.GetInitialMarginRequirement(
+                        new InitialMarginParameters(security, trade.Quantity)).Value);
+                }
+                else
+                {
+                    entryBasis = Math.Abs(trade.EntryPrice * trade.Quantity * multiplier
+                        * security.QuoteCurrency.ConversionRate);
+                }
+                barsHeld = GetBarsHeld(representativeSymbol, trade.EntryTime, trade.ExitTime);
+            }
+
+            var fees = Math.Abs(trade.TotalFees);
+            return new WLScoreCardTrade(
+                string.Join(";", symbolNames),
+                DateTime.SpecifyKind(trade.EntryTime, DateTimeKind.Utc),
+                DateTime.SpecifyKind(trade.ExitTime, DateTimeKind.Utc),
+                trade.Quantity,
+                trade.EntryPrice,
+                trade.ExitPrice,
+                fees,
+                entryBasis,
+                trade.ProfitLoss - fees,
+                barsHeld);
+        }
+
+        private int GetBarsHeld(Symbol symbol, DateTime entryUtc, DateTime exitUtc)
+        {
+            if (!_histories.TryGetValue(symbol, out var history))
+            {
+                return 0;
+            }
+
+            var timeZone = Securities[symbol].Exchange.TimeZone;
+            var entryLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(entryUtc, DateTimeKind.Utc))
+                .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
+            var exitLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(exitUtc, DateTimeKind.Utc))
+                .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
+            var bars = 0;
+            var exitBarFound = false;
+            for (var index = 0; index < history.Count; index++)
+            {
+                if (history.FillForward[index])
+                {
+                    continue;
+                }
+                var barTime = history.DateTimes[index];
+                if (barTime < entryLocal || barTime > exitLocal)
+                {
+                    continue;
+                }
+                bars++;
+                exitBarFound |= barTime == exitLocal;
+            }
+
+            if (!_wlScoreCardOptions.CountMarketExitAsFullBar && exitBarFound)
+            {
+                bars--;
+            }
+            return Math.Max(0, bars);
+        }
+
+        private void AddSummaryMetrics(WLBacktestReport report)
+        {
+            SetSummaryStatistic("WL_NetProfit", report.NetProfit);
+            SetSummaryStatistic("WL_NetProfitPct", report.NetProfitPercent);
+            SetSummaryStatistic("WL_APR", report.AprPercent);
+            SetSummaryStatistic("WL_MaxDrawdown", report.MaximumDrawdown);
+            SetSummaryStatistic("WL_MaxDrawdownPct", report.MaximumDrawdownPercent);
+            SetSummaryStatistic("WL_MaxDrawdownMagnitudePct", report.MaximumDrawdownMagnitude);
+            SetSummaryStatistic("WL_RecoveryFactor", report.RecoveryFactor);
+            SetSummaryStatistic("WL_ProfitFactor", report.ProfitFactor);
+            SetSummaryStatistic("WL_GrossProfit", report.GrossProfit);
+            SetSummaryStatistic("WL_GrossLoss", report.GrossLoss);
+            SetSummaryStatistic("WL_SharpeRatio", report.SharpeRatio);
+            SetSummaryStatistic("WL_SortinoRatio", report.SortinoRatio);
+            SetSummaryStatistic("WL_WinRatePct", report.WinRatePercent);
+            SetSummaryStatistic("WL_AvgProfitPct", report.AverageProfitPercent);
+            SetSummaryStatistic("WL_AvgBarsHeld", report.AverageBarsHeld);
+            SetSummaryStatistic("WL_ExposurePct", report.ExposurePercent);
+            SetWLMetric("WL_TradeCount", report.TradeCount);
+            SetWLMetric("WL_WinningTradeCount", report.WinningTradeCount);
+            SetWLMetric("WL_LosingTradeCount", report.LosingTradeCount);
+            SetWLMetric("WL_BreakEvenTradeCount", report.BreakEvenTradeCount);
+            SetWLMetric("WL_NsfCount", report.NsfCount);
+        }
+
+        private void SetSummaryStatistic(string key, decimal? value)
+        {
+            if (value.HasValue)
+            {
+                SetWLMetric(key, value.Value.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        private void SetWLMetric(string key, string value)
+        {
+            SetSummaryStatistic(key, value);
+        }
+
+        private void SetWLMetric(string key, int value)
+        {
+            SetSummaryStatistic(key, value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private void SaveArtifacts(WLBacktestReport report)
+        {
+            if (ObjectStore == null)
+            {
+                return;
+            }
+            var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
+            SaveArtifact($"{prefix}/equity-drawdown.json", report.EquityAndDrawdownCurve);
+            SaveArtifact($"{prefix}/closed-trades.json", report.ClosedTrades);
+            SaveArtifact($"{prefix}/nsf-positions.json", report.NsfPositions);
+        }
+
+        private void SaveArtifact<T>(string key, T value)
+        {
+            var json = JsonSerializer.Serialize(value);
+            if (!ObjectStore.SaveString(key, json))
+            {
+                throw new IOException($"Unable to save WL ScoreCard artifact '{key}'.");
+            }
+        }
+    }
+}

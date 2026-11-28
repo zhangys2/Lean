@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using NodaTime;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
@@ -33,7 +34,11 @@ namespace QuantConnect.Algorithm.WLStyle
         decimal Fees,
         decimal EntryBasis,
         decimal NetProfit,
-        int BarsHeld);
+        int BarsHeld)
+    {
+        /// <summary>Net return as a percentage of positive entry basis, or null when undefined.</summary>
+        public decimal? ReturnPercent => EntryBasis > 0m ? 100m * NetProfit / EntryBasis : null;
+    }
 
     /// <summary>A caller-owned snapshot of NSF position data.</summary>
     public sealed record WLScoreCardNsfPosition(
@@ -55,14 +60,14 @@ namespace QuantConnect.Algorithm.WLStyle
         WLScoreCardNsfSnapshot NsfSnapshot = null,
         decimal MonthlyMinimumAcceptableReturn = 0m,
         IReadOnlyDictionary<DateTime, decimal> MonthlyRiskFreeReturns = null,
-        TimeZoneInfo AlgorithmTimeZone = null);
+        DateTimeZone AlgorithmTimeZone = null);
 
     /// <summary>One equity-curve point and its peak-relative drawdown.</summary>
     public sealed record WLScoreCardCurvePoint(
         DateTime TimeUtc,
         decimal Equity,
         decimal Drawdown,
-        decimal DrawdownPercent);
+        decimal? DrawdownPercent);
 
     /// <summary>Stable scalar and table outputs for a WL-style backtest report.</summary>
     public sealed record WLBacktestReport
@@ -77,6 +82,8 @@ namespace QuantConnect.Algorithm.WLStyle
         public decimal? MaximumDrawdownMagnitude { get; init; }
         public decimal? RecoveryFactor { get; init; }
         public decimal? ProfitFactor { get; init; }
+        public decimal GrossProfit { get; init; }
+        public decimal GrossLoss { get; init; }
         public decimal? SharpeRatio { get; init; }
         public decimal? SortinoRatio { get; init; }
         public decimal? WinRatePercent { get; init; }
@@ -145,7 +152,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
             var curves = BuildCurve(points, input.StartingEquity);
             var worstDrawdown = curves.Count == 0 ? 0m : curves.Min(point => point.Drawdown);
-            var worstDrawdownPercent = curves.Count == 0 ? 0m : curves.Min(point => point.DrawdownPercent);
+            var worstDrawdownPercent = curves.Select(point => point.DrawdownPercent).Min();
             var maxDrawdownMagnitude = Math.Abs(worstDrawdown);
             decimal? recovery = maxDrawdownMagnitude == 0m ? null : netProfit / maxDrawdownMagnitude;
 
@@ -162,7 +169,7 @@ namespace QuantConnect.Algorithm.WLStyle
             decimal? exposure = points.Length == 0 ? null : 100m * points.Count(point => point.HasExposure) / points.Length;
 
             var monthlyReturns = BuildMonthlyReturns(
-                points, input.StartingEquity, input.AlgorithmTimeZone ?? TimeZoneInfo.Utc);
+                points, input.StartingEquity, input.AlgorithmTimeZone ?? DateTimeZone.Utc);
             var sharpe = CalculateSharpe(monthlyReturns, input.MonthlyRiskFreeReturns);
             var sortino = CalculateSortino(monthlyReturns, input.MonthlyMinimumAcceptableReturn);
             var nsfRows = input.NsfSnapshot?.Positions?.ToArray() ?? Array.Empty<WLScoreCardNsfPosition>();
@@ -181,9 +188,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 AprPercent = apr,
                 MaximumDrawdown = worstDrawdown,
                 MaximumDrawdownPercent = worstDrawdownPercent,
-                MaximumDrawdownMagnitude = Math.Abs(worstDrawdownPercent),
+                MaximumDrawdownMagnitude = worstDrawdownPercent.HasValue
+                    ? Math.Abs(worstDrawdownPercent.Value)
+                    : null,
                 RecoveryFactor = recovery,
                 ProfitFactor = profitFactor,
+                GrossProfit = grossProfit,
+                GrossLoss = -grossLossMagnitude,
                 SharpeRatio = sharpe,
                 SortinoRatio = sortino,
                 WinRatePercent = winRate,
@@ -222,7 +233,7 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 peak = Math.Max(peak, point.Equity);
                 var drawdown = point.Equity - peak;
-                var drawdownPercent = peak == 0m ? 0m : 100m * drawdown / peak;
+                decimal? drawdownPercent = peak == 0m ? null : 100m * drawdown / peak;
                 result.Add(new WLScoreCardCurvePoint(point.TimeUtc, point.Equity, drawdown, drawdownPercent));
             }
             return result.AsReadOnly();
@@ -231,7 +242,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private static IReadOnlyList<(DateTime Month, decimal Return)> BuildMonthlyReturns(
             WLScoreCardEquityPoint[] points,
             decimal startingEquity,
-            TimeZoneInfo algorithmTimeZone)
+            DateTimeZone algorithmTimeZone)
         {
             if (points.Length == 0)
             {
@@ -241,7 +252,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 .GroupBy(point =>
                 {
                     var utc = DateTime.SpecifyKind(point.TimeUtc, DateTimeKind.Utc);
-                    var local = TimeZoneInfo.ConvertTimeFromUtc(utc, algorithmTimeZone);
+                    var local = Instant.FromDateTimeUtc(utc).InZone(algorithmTimeZone).LocalDateTime;
                     return new DateTime(local.Year, local.Month, 1);
                 })
                 .Select(group => (Month: group.Key, Equity: group.Last().Equity))
