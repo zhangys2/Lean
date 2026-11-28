@@ -307,18 +307,26 @@ namespace QuantConnect.Algorithm.WLStyle
                     order.Side,
                     order.RemainingQuantity,
                     order.ReservedExposure,
-                    order.RemainingQuantity,
-                    order.ReservedExposure,
-                    order.EstimatedFee,
-                    order.EstimatedFee,
-                    CountedEntry: counted.Contains(order.IntentId));
+                    CountedEntry: counted.Contains(order.IntentId),
+                    Lots: new[] { new Lot(order.RemainingQuantity, order.ReservedExposure, order.EstimatedFee) });
             }
         }
 
         /// <summary>The fee portion still reserved for a pending intent, zero once it is gone.</summary>
         public decimal PendingFee(long intentId)
         {
-            return _reservations.TryGetValue(intentId, out var reservation) ? reservation.ReservedFee : 0m;
+            if (!_reservations.TryGetValue(intentId, out var reservation))
+            {
+                return 0m;
+            }
+
+            var fee = 0m;
+            foreach (var lot in reservation.Lots)
+            {
+                fee += lot.Fee;
+            }
+
+            return fee;
         }
 
         /// <summary>Shrinks a reservation by a partial fill. The filled part is no longer reserved.</summary>
@@ -346,35 +354,20 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            // A repriced slice keeps its own cost (and its own fee). Filling it removes that
-            // slice at cost; only units beyond it consume the pro-rata tail reserve.
-            var sliceFill = Math.Min(filledQuantity, reservation.SliceQuantity);
-            var sliceRemoved = reservation.SliceQuantity > 0m
-                ? reservation.SliceCost * sliceFill / reservation.SliceQuantity
-                : 0m;
-            var tailUnits = reservation.RemainingQuantity - reservation.SliceQuantity;
-            var tailPerUnit = tailUnits > 0m
-                ? (reservation.ReservedExposure - reservation.SliceCost) / tailUnits
-                : 0m;
-            var tailRemoved = tailPerUnit * (filledQuantity - sliceFill);
-            var sliceFeeRemoved = reservation.SliceQuantity > 0m
-                ? reservation.SliceFee * sliceFill / reservation.SliceQuantity
-                : 0m;
-            var tailFeePerUnit = tailUnits > 0m
-                ? (reservation.ReservedFee - reservation.SliceFee) / tailUnits
-                : 0m;
-            var tailFeeRemoved = tailFeePerUnit * (filledQuantity - sliceFill);
-            var sliceQuantityLeft = reservation.SliceQuantity - sliceFill;
+            // Fills consume the front lots at their own cost, so a repriced slice never
+            // smears its price into units that were reserved at a different price.
+            var (lotsLeft, consumedCost, _) = ConsumeLots(reservation.Lots, filledQuantity);
+            if (lotsLeft.Count == 0)
+            {
+                _reservations.Remove(intentId);
+                return;
+            }
+
             _reservations[intentId] = reservation with
             {
                 RemainingQuantity = remaining,
-                ReservedExposure = reservation.ReservedExposure - sliceRemoved - tailRemoved,
-                SliceQuantity = sliceQuantityLeft,
-                SliceCost = reservation.SliceCost - sliceRemoved,
-                SliceFee = reservation.SliceQuantity > 0m
-                    ? reservation.SliceFee * sliceQuantityLeft / reservation.SliceQuantity
-                    : 0m,
-                ReservedFee = reservation.ReservedFee - sliceFeeRemoved - tailFeeRemoved
+                ReservedExposure = reservation.ReservedExposure - consumedCost,
+                Lots = lotsLeft
             };
         }
 
@@ -501,11 +494,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 candidate.Side,
                 candidate.Quantity,
                 cost,
-                candidate.Quantity,
-                cost,
-                candidate.EstimatedFee,
-                candidate.EstimatedFee,
-                CountedEntry: candidate.Phase == WLAdmissionPhase.Execution));
+                CountedEntry: candidate.Phase == WLAdmissionPhase.Execution,
+                Lots: new[] { new Lot(candidate.Quantity, cost, candidate.EstimatedFee) }));
             if (candidate.Phase == WLAdmissionPhase.Execution)
             {
                 _entries++;
@@ -528,21 +518,20 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var cost = candidate.AccountCurrencyExposure + candidate.EstimatedFee;
-            var unfilled = existing.RemainingQuantity - candidate.Quantity;
             var otherReservations = ReservedExposure - existing.ReservedExposure;
-            // The new slice takes units from the front of the reservation. What it does not
-            // take stays in the tail at its own cost and fee, not at a blended per-unit price.
-            var consumedSliceUnits = Math.Min(candidate.Quantity, existing.SliceQuantity);
-            var oldTailUnits = existing.RemainingQuantity - existing.SliceQuantity;
-            var takenTailUnits = Math.Max(0m, candidate.Quantity - existing.SliceQuantity);
-            var oldTailCost = existing.ReservedExposure - existing.SliceCost;
-            var oldTailFee = existing.ReservedFee - existing.SliceFee;
-            var tailCost = unfilled <= 0m ? 0m
-                : (existing.SliceQuantity > 0m
-                    ? existing.SliceCost * (existing.SliceQuantity - consumedSliceUnits) / existing.SliceQuantity
-                    : 0m)
-                  + oldTailCost
-                  - (oldTailUnits > 0m ? oldTailCost * takenTailUnits / oldTailUnits : 0m);
+            // A re-check replaces the front units at their new price. Every untouched unit
+            // keeps the cost and fee of its own lot, however many re-checks preceded this one.
+            IReadOnlyList<Lot> leftoverLots;
+            if (candidate.Quantity >= existing.RemainingQuantity)
+            {
+                leftoverLots = Array.Empty<Lot>();
+            }
+            else
+            {
+                (leftoverLots, _, _) = ConsumeLots(existing.Lots, candidate.Quantity);
+            }
+
+            var tailCost = TotalCost(leftoverLots);
             if (cost + tailCost > CapacityAfterReservations(candidate.Equity, candidate.GrossFilledExposure, otherReservations))
             {
                 // The retained hypothetical covers the whole live remainder, not just this slice.
@@ -556,24 +545,17 @@ namespace QuantConnect.Algorithm.WLStyle
                 _countedEntries.Add(candidate.IntentId);
             }
 
-            var tailFee = unfilled <= 0m ? 0m
-                : (existing.SliceQuantity > 0m
-                    ? existing.SliceFee * (existing.SliceQuantity - consumedSliceUnits) / existing.SliceQuantity
-                    : 0m)
-                  + oldTailFee
-                  - (oldTailUnits > 0m ? oldTailFee * takenTailUnits / oldTailUnits : 0m);
-
-            // A smaller candidate reprices only its slice; the tail keeps its old share,
-            // including the old fee. An oversize candidate replaces the reservation wholesale.
+            var lots = new List<Lot>(leftoverLots.Count + 1)
+            {
+                new(candidate.Quantity, cost, candidate.EstimatedFee)
+            };
+            lots.AddRange(leftoverLots);
             _reservations[candidate.IntentId] = existing with
             {
-                RemainingQuantity = unfilled > 0m ? existing.RemainingQuantity : candidate.Quantity,
+                RemainingQuantity = leftoverLots.Count == 0 ? candidate.Quantity : existing.RemainingQuantity,
                 ReservedExposure = cost + tailCost,
-                SliceQuantity = candidate.Quantity,
-                SliceCost = cost,
-                SliceFee = candidate.EstimatedFee,
-                ReservedFee = candidate.EstimatedFee + tailFee,
-                CountedEntry = counted
+                CountedEntry = counted,
+                Lots = lots
             };
 
             _openNsf.Remove(candidate.IntentId);
@@ -706,17 +688,69 @@ namespace QuantConnect.Algorithm.WLStyle
             return cap > 0 && used >= cap;
         }
 
+        private static decimal TotalCost(IReadOnlyList<Lot> lots)
+        {
+            var cost = 0m;
+            foreach (var lot in lots)
+            {
+                cost += lot.Cost;
+            }
+
+            return cost;
+        }
+
+        private static (IReadOnlyList<Lot> Remaining, decimal Cost, decimal Fee) ConsumeLots(
+            IReadOnlyList<Lot> lots,
+            decimal quantity)
+        {
+            var remaining = new List<Lot>(lots.Count);
+            var cost = 0m;
+            var fee = 0m;
+            var toConsume = quantity;
+            foreach (var lot in lots)
+            {
+                if (toConsume <= 0m)
+                {
+                    remaining.Add(lot);
+                    continue;
+                }
+
+                var taken = Math.Min(toConsume, lot.Quantity);
+                var removedCost = lot.Cost * taken / lot.Quantity;
+                var removedFee = lot.Fee * taken / lot.Quantity;
+                cost += removedCost;
+                fee += removedFee;
+                toConsume -= taken;
+                var left = lot.Quantity - taken;
+                if (left > 0m)
+                {
+                    remaining.Add(lot with
+                    {
+                        Quantity = left,
+                        Cost = lot.Cost - removedCost,
+                        Fee = lot.Fee - removedFee
+                    });
+                }
+            }
+
+            if (toConsume > 0m)
+            {
+                throw new InvalidOperationException("A re-check cannot consume more units than are reserved.");
+            }
+
+            return (remaining, cost, fee);
+        }
+
+        private readonly record struct Lot(decimal Quantity, decimal Cost, decimal Fee);
+
         private readonly record struct Reservation(
             long IntentId,
             Symbol Symbol,
             PositionType Side,
             decimal RemainingQuantity,
             decimal ReservedExposure,
-            decimal SliceQuantity,
-            decimal SliceCost,
-            decimal SliceFee,
-            decimal ReservedFee,
-            bool CountedEntry);
+            bool CountedEntry,
+            IReadOnlyList<Lot> Lots);
     }
 
     /// <summary>Mark selection and Lean exposure reads shared by callers of the admission policy.</summary>

@@ -401,6 +401,23 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void RepeatedRepriceKeepsEachPriceLevelInTheReserve()
+        {
+            var admission = new WLPortfolioAdmission(new WLPortfolioRules());
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 1000m, equity: 1000m, quantity: 10m)).Admitted);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m, quantity: 2m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 50m, equity: 1000m, quantity: 1m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+
+            Assert.IsTrue(admission.Evaluate(Entry(1, Spy, 100m, equity: 1000m, quantity: 2m)).Admitted);
+            Assert.AreEqual(900m, admission.ReservedExposure);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, admission.Evaluate(Entry(2, Aapl, 130m, equity: 1000m)).Reason);
+        }
+
+        [Test]
         public void OversizeCandidateReplacesTheReservationInsteadOfKeepingAStaleRemaining()
         {
             var admission = new WLPortfolioAdmission(new WLPortfolioRules());
