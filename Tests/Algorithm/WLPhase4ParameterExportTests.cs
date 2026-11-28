@@ -22,6 +22,8 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using QuantConnect.Algorithm.WLStyle;
+using QuantConnect.Data;
+using QuantConnect.Interfaces;
 using QuantConnect.Optimizer;
 using QuantConnect.Optimizer.Objectives;
 using QuantConnect.Optimizer.Parameters;
@@ -159,6 +161,199 @@ namespace QuantConnect.Tests.Algorithm
             finally
             {
                 File.Delete(path);
+            }
+        }
+
+        [Test]
+        public void IntegerGridEnumeratesStringsAcceptedByAddParameterInt()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                WLParameterExport.Write(path, new[]
+                {
+                    new WLParameterSpec("period", typeof(int), 2, 1, 3, 1),
+                    new WLParameterSpec("threshold", typeof(decimal), 0.2m, 0.1m, 0.3m, 0.2m)
+                }, new WLOptimizationExportOptions { MaximumGridRuns = 6 });
+
+                var config = JObject.Parse(File.ReadAllText(path));
+                foreach (var field in new[] { "min", "max", "step", "minStep" })
+                {
+                    Assert.AreEqual(JTokenType.Integer, config["parameters"][0][field].Type, field);
+                }
+
+                var parsed = JsonConvert.DeserializeObject<HashSet<OptimizationParameter>>(config["parameters"].ToString());
+                var grid = new GridSearchOptimizationStrategy();
+                grid.Initialize(
+                    new Target("Statistics.Net Profit", new Maximization(), null),
+                    new List<Constraint>(),
+                    parsed,
+                    new StepBaseOptimizationStrategySettings());
+                var candidates = new List<ParameterSet>();
+                grid.NewParameterSet += (_, candidate) => candidates.Add(candidate);
+                grid.PushNewResults(OptimizationResult.Initial);
+
+                var periods = candidates.Select(candidate => candidate.Value["period"]).Distinct().OrderBy(value => value).ToArray();
+                CollectionAssert.AreEqual(new[] { "1", "2", "3" }, periods);
+                foreach (var period in periods)
+                {
+                    var expected = int.Parse(period, CultureInfo.InvariantCulture);
+                    Assert.AreEqual(expected, Convert.ChangeType(period, typeof(int), CultureInfo.InvariantCulture));
+                    var probe = new IntParameterProbe();
+                    probe.SetParameters(new Dictionary<string, string> { ["period"] = period });
+                    Assert.AreEqual(expected, probe.RegisterPeriod());
+                }
+            }
+            finally
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+        }
+
+        [Test]
+        public void GridCountMatchesLeanEnumeratorAtDecimalBoundaries()
+        {
+            var onePointPath = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Assert.DoesNotThrow(() => WLParameterExport.Write(onePointPath, new[]
+                {
+                    new WLParameterSpec("wide", typeof(decimal), 0m, 0m,
+                        59999999999999999999999999999m, 60000000000000000000000000000m)
+                }, new WLOptimizationExportOptions { MaximumGridRuns = 10 }));
+                Assert.IsTrue(File.Exists(onePointPath));
+            }
+            finally
+            {
+                if (File.Exists(onePointPath))
+                {
+                    File.Delete(onePointPath);
+                }
+            }
+
+            var hugePath = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            Assert.Throws<InvalidOperationException>(() => WLParameterExport.Write(hugePath, new[]
+            {
+                new WLParameterSpec("tiny", typeof(decimal), 1000000000m, 1000000000m, 1000000000m,
+                    0.0000000000000000000000000001m)
+            }, new WLOptimizationExportOptions()));
+            Assert.IsFalse(File.Exists(hugePath));
+        }
+
+        [Test]
+        public void ObjectiveAllowlistRefusesMissingAndMisParsedMetrics()
+        {
+            var range = new[] { new WLParameterSpec("period", typeof(int), 2, 1, 3, 1) };
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            foreach (var objective in new[]
+            {
+                "Statistics.WL_APR", "Statistics.WL_NetProfit", "Statistics.WL_ProfitFactor",
+                "Statistics.WL_Sharpe", "Statistics.Total Fees"
+            })
+            {
+                Assert.Throws<ArgumentException>(() => WLParameterExport.Write(
+                    path, range, new WLOptimizationExportOptions { Objective = objective }), objective);
+                Assert.IsFalse(File.Exists(path));
+            }
+
+            // StatisticsBuilder formats fees as "$0.00"; ToDecimal treats '$' as a digit and
+            // inverts the order, so the optimizer cannot rank this metric.
+            string FeeResult(string fee) => new JObject
+            {
+                ["Statistics"] = new JObject { ["Total Fees"] = fee }
+            }.ToString();
+            var maximize = new Target("Statistics.Total Fees", new Maximization(), null);
+            Assert.IsTrue(maximize.MoveAhead(FeeResult("$12.34")));
+            // Inverted: the cheaper fee now beats the more expensive one under max.
+            Assert.IsTrue(maximize.MoveAhead(FeeResult("$3.44")));
+
+            var acceptedPath = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Assert.DoesNotThrow(() => WLParameterExport.Write(
+                    acceptedPath, range, new WLOptimizationExportOptions { Objective = "Statistics.Net Profit" }));
+            }
+            finally
+            {
+                if (File.Exists(acceptedPath))
+                {
+                    File.Delete(acceptedPath);
+                }
+            }
+        }
+
+        [Test]
+        public void RejectsLeadingHyphenParameterName()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            Assert.Throws<ArgumentException>(() => WLParameterExport.Write(path, new[]
+            {
+                new WLParameterSpec("-period", typeof(int), 2, 1, 3, 1)
+            }, new WLOptimizationExportOptions()));
+            Assert.IsFalse(File.Exists(path));
+        }
+
+        [Test]
+        public void StrategyExportHookWritesTheRegisteredIntegerRange()
+        {
+            var path = Path.Combine(ScratchDirectory, Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var probe = new IntParameterProbe();
+                probe.SetParameters(new Dictionary<string, string>());
+                probe.WriteExport(path, new WLOptimizationExportOptions());
+
+                var config = JObject.Parse(File.ReadAllText(path));
+                Assert.AreEqual(1, config["parameters"].Count());
+                Assert.AreEqual("period", (string)config["parameters"][0]["name"]);
+                Assert.AreEqual(JTokenType.Integer, config["parameters"][0]["min"].Type);
+                Assert.AreEqual(1, (long)config["parameters"][0]["min"]);
+                Assert.AreEqual(3, (long)config["parameters"][0]["max"]);
+            }
+            finally
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+        }
+
+        [Test]
+        public void ParameterExportRegressionAlgorithmKeepsThePinnedOrderHash()
+        {
+            var run = AlgorithmRunner.RunLocalBacktest(
+                nameof(QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ParameterExportRegressionAlgorithm),
+                new Dictionary<string, string>(),
+                Language.CSharp,
+                AlgorithmStatus.Completed);
+
+            Assert.AreEqual("243faeb49aa36e88e492e9f648f69fa0", run.Results.FinalStatistics["OrderListHash"]);
+        }
+
+        private sealed class IntParameterProbe : WLStrategyBase
+        {
+            public override void Initialize()
+            {
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int index)
+            {
+            }
+
+            public int RegisterPeriod() => AddParameter("period", 2, 1, 3, 1);
+
+            public void WriteExport(string path, WLOptimizationExportOptions options)
+            {
+                RegisterPeriod();
+                ExportWLParameters(path, options);
             }
         }
     }

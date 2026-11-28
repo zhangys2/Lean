@@ -23,8 +23,11 @@ Lean optimizer config fragment using the registered ranges and native
 `GridSearchOptimizationStrategy`. The export rejects empty or inconsistent
 discovery, invalid optimizer objectives, CLI-incompatible parameter names, and
 Cartesian grids above `MaximumGridRuns`; it never edits the caller's base
-config. Disabled dimensions are exported as a fixed default value, even when
-that value is off the enabled step grid. Declarations must remain identical
+config. The strategy helper exports every registered range as an enabled step
+dimension because `WLParameterRange` and `AddParameter` have no enabled flag;
+callers of `WLParameterExport.Write` can set `Enabled = false` to fix a
+dimension at its declared default (`min = max = default`), even when that
+default lies off the enabled step grid. Declarations must remain identical
 across symbols and data windows; declare unconditional parameters in regular
 `Initialize()` when possible. Run optimization with the generated fragment
 merged into a separate Lean config. `minStep` equals `step`; Euler search is
