@@ -2,9 +2,12 @@
 // Mount from the shell with:
 //   import { mountOptimizer } from '/optimizer/optimizer.js';
 //   const controller = await mountOptimizer(document.getElementById('optimizer-root'));
-// No optimization is ever launched from this module.
+// No optimization is ever launched from this module, and the table is rendered one page at a time.
 
 const DEFAULT_API = '/api/optimizations';
+const PAGE_SIZE = 100;
+const MAX_HEAT_VALUES = 24;
+const MAX_HEAT_CELLS = 400;
 
 function text(value, fallback = '—') {
   return value === null || value === undefined || value === '' ? fallback : String(value);
@@ -16,19 +19,30 @@ function num(value, digits = 4) {
   return Number.isFinite(parsed) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(parsed) : '—';
 }
 
+async function failure(response) {
+  let detail = '';
+  try {
+    const body = await response.json();
+    detail = body.section ? ` (${body.section})` : '';
+  } catch {
+    // A non-JSON error still deserves a plain message.
+  }
+  return new Error(`Request failed (${response.status})${detail}`);
+}
+
 async function getJson(url) {
   const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const body = await response.json();
-      detail = body.section ? ` (${body.section})` : '';
-    } catch {
-      // A non-JSON error still deserves a plain message.
-    }
-    throw new Error(`Request failed (${response.status})${detail}`);
-  }
+  if (!response.ok) throw await failure(response);
   return response.json();
+}
+
+async function getPage(url) {
+  const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  if (!response.ok) throw await failure(response);
+  const rows = await response.json();
+  const header = response.headers.get('X-Total-Count') ?? response.headers.get('x-total-count');
+  const total = header !== null && Number.isFinite(Number(header)) ? Number(header) : rows.length;
+  return { rows, total };
 }
 
 function element(tag, className, content) {
@@ -48,8 +62,16 @@ function unavailable(title, reason) {
 function isFlagged(row) { return row.isFlagged ?? row.IsFlagged ?? false; }
 function isOutOfSample(row) { return row.isOutOfSample ?? row.IsOutOfSample ?? false; }
 
-function parameterText(params) {
-  const entries = Object.entries(params || {}).sort(([a], [b]) => a.localeCompare(b));
+function paramsOf(row) { return row.parameters ?? row.Parameters ?? {}; }
+function metricsOf(row) { return row.metrics ?? row.Metrics ?? {}; }
+
+function parameterText(row) {
+  const entries = Object.entries(paramsOf(row)).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length ? entries.map(([key, value]) => `${key}=${value}`).join(', ') : '—';
+}
+
+function metricsText(row) {
+  const entries = Object.entries(metricsOf(row)).sort(([a], [b]) => a.localeCompare(b));
   return entries.length ? entries.map(([key, value]) => `${key}=${value}`).join(', ') : '—';
 }
 
@@ -58,8 +80,8 @@ export function createOptimizerApi(baseUrl = DEFAULT_API) {
   return {
     list: () => getJson(root),
     get: (id) => getJson(`${root}/${encodeURIComponent(id)}`),
-    table: (id, offset = 0, limit = 1000) =>
-      getJson(`${root}/${encodeURIComponent(id)}/table?offset=${offset}&limit=${limit}`),
+    table: (id, offset = 0, limit = PAGE_SIZE) =>
+      getPage(`${root}/${encodeURIComponent(id)}/table?offset=${offset}&limit=${limit}`),
   };
 }
 
@@ -77,6 +99,10 @@ export async function mountOptimizer(host, options = {}) {
   host.append(toolbar, body);
 
   let documentData = null;
+  let pageRows = [];
+  let totalRows = 0;
+  let offset = 0;
+  let activeId = '';
   let sortKey = 'displayOrder';
   let ascending = true;
 
@@ -84,23 +110,31 @@ export async function mountOptimizer(host, options = {}) {
     status.textContent = message || '';
   }
 
+  function usableRows() {
+    return pageRows.filter((row) => !isFlagged(row));
+  }
+
   function orderedRows() {
-    const rows = [...(documentData?.attempts || [])];
-    // Flagged rows always stay below usable candidates, regardless of the chosen column.
-    const usable = rows.filter((row) => !isFlagged(row));
-    const flagged = rows.filter((row) => isFlagged(row));
+    const usable = usableRows();
+    const flagged = pageRows.filter((row) => isFlagged(row));
     const compare = (a, b) => {
-      let left = a[sortKey];
-      let right = b[sortKey];
+      let left;
+      let right;
       if (sortKey === 'objectiveValue') {
-        left = left === null || left === undefined ? Number.POSITIVE_INFINITY : Number(left);
-        right = right === null || right === undefined ? Number.POSITIVE_INFINITY : Number(right);
+        const leftMissing = a.objectiveValue === null || a.objectiveValue === undefined;
+        const rightMissing = b.objectiveValue === null || b.objectiveValue === undefined;
+        // Missing objectives stay last in both directions; they are non-ranking rows.
+        if (leftMissing && rightMissing) return Number(a.displayOrder) - Number(b.displayOrder);
+        if (leftMissing) return 1;
+        if (rightMissing) return -1;
+        left = Number(a.objectiveValue);
+        right = Number(b.objectiveValue);
       } else if (sortKey === 'rank' || sortKey === 'displayOrder') {
-        left = Number(left);
-        right = Number(right);
+        left = Number(a[sortKey]);
+        right = Number(b[sortKey]);
       } else {
-        left = text(left).toLowerCase();
-        right = text(right).toLowerCase();
+        left = text(a[sortKey]).toLowerCase();
+        right = text(b[sortKey]).toLowerCase();
       }
       if (left < right) return ascending ? -1 : 1;
       if (left > right) return ascending ? 1 : -1;
@@ -111,26 +145,26 @@ export async function mountOptimizer(host, options = {}) {
 
   function renderTable() {
     const card = element('section', 'card');
-    card.append(element('h2', '', `All attempts (${documentData.attempts.length})`));
+    card.append(element('h2', '', `Attempts ${totalRows ? `${offset + 1}–${Math.min(offset + pageRows.length, totalRows)} of ${totalRows}` : '(none)'}`));
     const columns = [
       ['rank', 'Producer rank'],
       ['status', 'Status'],
       ['parametersText', 'Parameters'],
-      ['objectiveValue', `Objective${documentData.objectiveUnit ? ` (${documentData.objectiveUnit})` : ''}`],
+      ['objectiveValue', `Objective${documentData?.objectiveUnit ? ` (${documentData.objectiveUnit})` : ''}`],
       ['metricsText', 'Metrics'],
     ];
     const wrap = element('div', 'table-scroll');
     const table = element('table');
     const headRow = element('tr');
     for (const [key, label] of columns) {
-      const head = element('th', key === 'rank' || key === 'objectiveValue' ? '' : 'sortable', label);
+      const head = element('th', 'sortable', label);
       head.addEventListener('click', () => {
         if (sortKey === key) ascending = !ascending;
         else {
           sortKey = key;
           ascending = true;
         }
-        renderTable();
+        render();
       });
       headRow.append(head);
     }
@@ -140,17 +174,42 @@ export async function mountOptimizer(host, options = {}) {
       const tr = element('tr', isOutOfSample(row) ? 'opt-oos' : isFlagged(row) ? 'opt-flagged' : '');
       tr.append(element('td', '', text(row.rank)));
       const statusCell = element('td', '', text(row.status));
-      if (isFlagged(row)) statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : 'FLAGGED'));
+      if (isFlagged(row)) {
+        statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
+      }
       tr.append(statusCell);
-      tr.append(element('td', 'opt-mono', row.parametersText));
+      tr.append(element('td', 'opt-mono', parameterText(row)));
       tr.append(element('td', 'opt-mono', num(row.objectiveValue)));
-      tr.append(element('td', 'opt-mono', row.metricsText || '—'));
+      tr.append(element('td', 'opt-mono', metricsText(row)));
       tbody.append(tr);
     }
     table.append(tbody);
     wrap.append(table);
     card.append(wrap);
-    body.replaceChildren(card, buildOtherCards());
+
+    const pager = element('div', 'pager');
+    const previous = element('button', '', 'Previous');
+    previous.type = 'button';
+    previous.disabled = offset === 0;
+    previous.addEventListener('click', () => loadPage(offset - PAGE_SIZE));
+    const next = element('button', '', 'Next');
+    next.type = 'button';
+    next.disabled = offset + pageRows.length >= totalRows;
+    next.addEventListener('click', () => loadPage(offset + PAGE_SIZE));
+    pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
+    card.append(pager);
+    return card;
+  }
+
+  function sortedAxisValues(values, axisName) {
+    const numeric = (documentData?.numericAxes || []).includes(axisName);
+    return [...values].sort((a, b) => {
+      if (numeric) {
+        const parsed = parseFloat(a) - parseFloat(b);
+        if (Number.isFinite(parsed) && parsed !== 0) return parsed;
+      }
+      return String(a).localeCompare(String(b));
+    });
   }
 
   function renderHeatMap(axes) {
@@ -184,9 +243,23 @@ export async function mountOptimizer(host, options = {}) {
         output.append(element('p', 'opt-muted', 'Choose two different numeric axes.'));
         return;
       }
-      const usable = (documentData.attempts || []).filter((row) => !isFlagged(row));
-      const xs = [...new Set(usable.map((row) => row.parameters[x]).filter(Boolean))].sort();
-      const ys = [...new Set(usable.map((row) => row.parameters[y]).filter(Boolean))].sort();
+      // One indexed pass over the current page; no row x cell re-scanning.
+      const cellMap = new Map();
+      for (const row of usableRows()) {
+        const columnValue = paramsOf(row)[x];
+        const rowValue = paramsOf(row)[y];
+        if (columnValue === undefined || rowValue === undefined) continue;
+        const key = `${columnValue}\u0000${rowValue}`;
+        if (!cellMap.has(key)) cellMap.set(key, []);
+        cellMap.get(key).push(row);
+      }
+      const xs = sortedAxisValues([...new Set(usableRows().map((row) => paramsOf(row)[x]).filter((value) => value !== undefined))], x);
+      const ys = sortedAxisValues([...new Set(usableRows().map((row) => paramsOf(row)[y]).filter((value) => value !== undefined))], y);
+      if (xs.length > MAX_HEAT_VALUES || ys.length > MAX_HEAT_VALUES || xs.length * ys.length > MAX_HEAT_CELLS) {
+        output.append(element('p', 'opt-warning',
+          `Heat map too large: ${xs.length} by ${ys.length} cells exceeds the ${MAX_HEAT_CELLS} cell cap. Narrow the grid or page the table.`));
+        return;
+      }
       const table = element('table', 'opt-heat');
       const head = element('tr');
       head.append(element('th', '', `${y} / ${x}`));
@@ -196,10 +269,9 @@ export async function mountOptimizer(host, options = {}) {
         const tr = element('tr');
         tr.append(element('th', '', rowValue));
         for (const columnValue of xs) {
-          const matches = usable.filter((candidate) =>
-            candidate.parameters[x] === columnValue && candidate.parameters[y] === rowValue);
           const cell = element('td', 'opt-mono');
-          if (!matches.length) {
+          const matches = cellMap.get(`${columnValue}\u0000${rowValue}`);
+          if (!matches || !matches.length) {
             cell.textContent = 'missing';
             cell.title = 'No successful attempt for this grid cell; not zero.';
           } else {
@@ -210,6 +282,7 @@ export async function mountOptimizer(host, options = {}) {
         table.append(tr);
       }
       output.append(table);
+      output.append(element('p', 'opt-muted', 'Grid built from the currently loaded table page.'));
     };
     first.addEventListener('change', draw);
     second.addEventListener('change', draw);
@@ -217,22 +290,20 @@ export async function mountOptimizer(host, options = {}) {
     return card;
   }
 
-  function buildOtherCards() {
+  function otherCards() {
     const objective = element('section', 'card');
     objective.append(element('h2', '', 'Objective'));
-    objective.append(element('p', '', text(documentData.objectiveName, 'not recorded')));
-    objective.append(element('p', 'opt-muted', `Unit: ${text(documentData.objectiveUnit, 'not recorded')}`));
-    objective.append(element('p', 'opt-muted', `Contract: ${text(documentData.contractStatus, 'not recorded')}`));
-    if (documentData.nativeSelectionWarning) {
-      const warning = element('p', 'opt-warning', documentData.nativeSelectionWarning);
-      objective.append(warning);
+    objective.append(element('p', '', text(documentData?.objectiveName, 'not recorded')));
+    objective.append(element('p', 'opt-muted', `Unit: ${text(documentData?.objectiveUnit, 'not recorded')}`));
+    objective.append(element('p', 'opt-muted', `Contract: ${text(documentData?.contractStatus, 'not recorded')}`));
+    if (documentData?.nativeSelectionWarning) {
+      objective.append(element('p', 'opt-warning', documentData.nativeSelectionWarning));
     }
-
-    const heat = renderHeatMap(documentData.numericAxes || []);
 
     const windows = element('section', 'card');
     windows.append(element('h2', '', 'Walk-forward windows (in-sample / out-of-sample)'));
-    if (!(documentData.walkForwardWindows || []).length) {
+    const rows = documentData?.walkForwardWindows || [];
+    if (!rows.length) {
       windows.append(unavailable('Walk-forward windows', 'No walk-forward summary artifact for this output.'));
     } else {
       const wrap = element('div', 'table-scroll');
@@ -243,11 +314,11 @@ export async function mountOptimizer(host, options = {}) {
         head.append(element('th', '', label));
       }
       table.append(head);
-      for (const window of documentData.walkForwardWindows) {
+      for (const window of rows) {
         const row = element('tr', 'opt-oos-row');
         for (const value of [window.index, window.inSampleStart, window.inSampleEndExclusive,
           window.inSampleLeanEnd, window.outOfSampleStart, window.outOfSampleEndExclusive,
-          window.outOfSampleLeanEnd, parameterText(window.selectedParameters),
+          window.outOfSampleLeanEnd, parameterText({ parameters: window.selectedParameters }),
           num(window.inSampleAnnualReturn), num(window.outOfSampleAnnualReturn)]) {
           row.append(element('td', 'opt-mono', text(value)));
         }
@@ -256,16 +327,29 @@ export async function mountOptimizer(host, options = {}) {
       wrap.append(table);
       windows.append(wrap);
     }
-    return [objective, heat, windows];
+    return [renderHeatMap(documentData?.numericAxes || []), windows, objective];
+  }
+
+  function render() {
+    body.replaceChildren(renderTable(), ...otherCards());
+  }
+
+  async function loadPage(nextOffset) {
+    const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
+    pageRows = page.rows;
+    totalRows = page.total;
+    offset = Math.max(0, nextOffset);
+    render();
+    say(`Showing ${pageRows.length} of ${totalRows} attempts`);
   }
 
   async function choose(id) {
     say('Loading…');
     try {
+      activeId = id;
       documentData = await api.get(id);
-      body.replaceChildren();
-      renderTable();
-      say(`Loaded ${id}`);
+      offset = 0;
+      await loadPage(0);
     } catch (error) {
       body.replaceChildren(unavailable('Optimizer table', error.message));
       say('Load failed');
@@ -291,6 +375,7 @@ export async function mountOptimizer(host, options = {}) {
     choose,
     api,
     get document() { return documentData; },
+    get page() { return { rows: pageRows, total: totalRows, offset }; },
     destroy: () => host.replaceChildren(),
   };
 }

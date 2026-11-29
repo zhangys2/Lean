@@ -33,6 +33,8 @@ public sealed class OptimizerImporter
     public const string FailedStatus = "failed";
     public const string InfeasibleStatus = "infeasible";
     public const string OutOfSampleStatus = "out-of-sample";
+    /// <summary>Matches ResultsEndpoints.MaxReflectedIdLength; longer ids are rejected before IO.</summary>
+    public const int MaxIdLength = 128;
 
     private const long FailedOrderBase = 1_000_000L;
     private const long OutOfSampleOrderBase = 2_000_000L;
@@ -119,7 +121,12 @@ public sealed class OptimizerImporter
                                           or IOException)
         {
             document = null;
-            reason = exception is OptimizerUnavailableException unavailable ? unavailable.Reason : "import failed";
+            reason = exception switch
+            {
+                OptimizerUnavailableException unavailable => unavailable.Reason,
+                ResultLimitException limit => limit.Message,
+                _ => "import failed"
+            };
             return false;
         }
     }
@@ -130,7 +137,12 @@ public sealed class OptimizerImporter
         {
             throw new ArgumentException("An optimizer id is required.", nameof(id));
         }
-        if (id.Contains('/') || id.Contains('\\') || id.Contains("..", StringComparison.Ordinal))
+        if (id.Length > MaxIdLength || id.Any(character => char.IsControl(character))
+            || !id.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-'))
+        {
+            throw new UnauthorizedAccessException("An optimizer id must be a short safe folder name beneath the results root.");
+        }
+        if (id.Contains("..", StringComparison.Ordinal))
         {
             throw new UnauthorizedAccessException("An optimizer id must be a single folder name beneath the results root.");
         }
@@ -152,7 +164,8 @@ public sealed class OptimizerImporter
             throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
         }
         var configuredTable = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, table));
-        var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json");
+        var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json")
+                   ?? FindOptional(id, runDirectory, configuredRun, "parameter-export.json");
         var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
 
         string objectiveName = null;
@@ -223,8 +236,9 @@ public sealed class OptimizerImporter
         {
             return named;
         }
-        foreach (var directory in ResultFileAccess.EnumerateDirectories(runDirectory)
-                     .Where(path => Path.GetFileName(path).StartsWith("wl-window-", StringComparison.Ordinal)))
+        // Real P4 output names window folders "window-00"; accept any immediate child directory
+        // rather than only the provisional "wl-window-" spelling.
+        foreach (var directory in ResultFileAccess.EnumerateDirectories(runDirectory))
         {
             var configuredDirectory = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, directory));
             if (ResultFileAccess.IsLink(directory) || ResultFileAccess.IsLink(configuredDirectory))
@@ -286,43 +300,61 @@ public sealed class OptimizerImporter
         }
     }
 
-    private static IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
+    private IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
         {
             throw new OptimizerUnavailableException("optimizerTable", "optimizer table has no rows array");
         }
+        if (rows.GetArrayLength() > _options.MaxRows)
+        {
+            throw new ResultLimitException(
+                $"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+        }
+
         var attempts = new List<OptimizerAttempt>();
         var ordinal = 0;
         foreach (var row in rows.EnumerateArray())
         {
-            if (row.ValueKind != JsonValueKind.Object)
+            if (row.ValueKind != JsonValueKind.Object
+                || !TryInt(Property(row, "rank", "Rank"), out var rank)
+                || rank < 0)
             {
-                continue;
+                throw new OptimizerUnavailableException("optimizerTable", "optimizer table has a malformed row");
             }
-            var rank = IntOf(Property(row, "rank", "Rank"));
             var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
-                         ?? StringOf(Property(row, "status", "Status"))
-                         ?? string.Empty;
+                         ?? StringOf(Property(row, "status", "Status"));
+            if (string.IsNullOrWhiteSpace(status))
+            {
+                throw new OptimizerUnavailableException("optimizerTable", "optimizer row has no status");
+            }
+
             var lowered = status.ToLowerInvariant();
-            var failed = lowered.Contains(FailedStatus, StringComparison.Ordinal)
+            var failedFlag = BoolOf(Property(row, "failed", "Failed"));
+            var feasibleFlag = BoolOf(Property(row, "feasible", "Feasible"));
+            var failed = failedFlag == true || lowered.Contains(FailedStatus, StringComparison.Ordinal)
                          || lowered.Contains("error", StringComparison.Ordinal);
-            var infeasible = lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
+            var infeasible = feasibleFlag == false || lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
             var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
                               || lowered.Contains("holdout", StringComparison.Ordinal);
+            var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
+            var nonRanking = objective == null;
+            var reason = nonRanking ? "objective not recorded by source" : null;
             var order = outOfSample ? OutOfSampleOrderBase + rank
-                : failed || infeasible ? FailedOrderBase + rank
+                : failed || infeasible || nonRanking ? FailedOrderBase + rank
                 : rank;
             attempts.Add(new OptimizerAttempt(
                 rank,
                 status,
                 ParametersText(ReadStringMap(Property(row, "parameters", "Parameters"))),
                 ReadStringMap(Property(row, "parameters", "Parameters")),
-                DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective")),
+                objective,
                 ReadStringMap(Property(row, "metrics", "Metrics")),
                 failed,
                 infeasible,
                 outOfSample,
+                nonRanking,
+                reason,
                 order + ordinal++));
         }
         return attempts.OrderBy(attempt => attempt.DisplayOrder).ToArray();
@@ -338,20 +370,32 @@ public sealed class OptimizerImporter
         var windows = new List<WalkForwardWindow>();
         foreach (var item in document.RootElement.EnumerateArray())
         {
-            if (item.ValueKind != JsonValueKind.Object)
+            if (item.ValueKind != JsonValueKind.Object
+                || !TryInt(Property(item, "Index", "index"), out var index))
             {
-                continue;
+                throw new OptimizerUnavailableException("walkForward", "walk-forward window has no valid index");
             }
             var inSample = Property(item, "inSample", "InSample");
             var outOfSample = Property(item, "outOfSample", "OutOfSample");
+            var inSampleStart = DateOf(Property(inSample, "start", "Start"));
+            var inSampleEnd = DateOf(Property(inSample, "endExclusive", "EndExclusive"));
+            var inSampleLeanEnd = DateOf(Property(inSample, "leanEnd", "LeanEnd"));
+            var outOfSampleStart = DateOf(Property(outOfSample, "start", "Start"));
+            var outOfSampleEnd = DateOf(Property(outOfSample, "endExclusive", "EndExclusive"));
+            var outOfSampleLeanEnd = DateOf(Property(outOfSample, "leanEnd", "LeanEnd"));
+            if (inSampleStart == null || inSampleEnd == null || inSampleLeanEnd == null
+                || outOfSampleStart == null || outOfSampleEnd == null || outOfSampleLeanEnd == null)
+            {
+                throw new OptimizerUnavailableException("walkForward", "walk-forward window has an invalid date");
+            }
             windows.Add(new WalkForwardWindow(
-                IntOf(Property(item, "Index", "index")),
-                DateOf(Property(inSample, "start", "Start")),
-                DateOf(Property(inSample, "endExclusive", "EndExclusive")),
-                DateOf(Property(inSample, "leanEnd", "LeanEnd")),
-                DateOf(Property(outOfSample, "start", "Start")),
-                DateOf(Property(outOfSample, "endExclusive", "EndExclusive")),
-                DateOf(Property(outOfSample, "leanEnd", "LeanEnd")),
+                index,
+                inSampleStart.Value,
+                inSampleEnd.Value,
+                inSampleLeanEnd.Value,
+                outOfSampleStart.Value,
+                outOfSampleEnd.Value,
+                outOfSampleLeanEnd.Value,
                 ReadStringMap(Property(item, "selectedParameters", "SelectedParameters")),
                 DecimalOf(Property(item, "inSampleAnnualReturn", "InSampleAnnualReturn")),
                 DecimalOf(Property(item, "outOfSampleAnnualReturn", "OutOfSampleAnnualReturn")),
@@ -383,20 +427,28 @@ public sealed class OptimizerImporter
         _ => null
     };
 
-    private static int IntOf(JsonElement element)
+    private static bool TryInt(JsonElement element, out int value)
     {
-        return element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out var value) ? value : 0;
+        value = 0;
+        return element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out value);
     }
+
+    private static bool? BoolOf(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        _ => null
+    };
 
     private static decimal? DecimalOf(JsonElement element)
     {
         return element.ValueKind == JsonValueKind.Number && element.TryGetDecimal(out var value) ? value : null;
     }
 
-    private static DateOnly DateOf(JsonElement element)
+    private static DateOnly? DateOf(JsonElement element)
     {
         var text = StringOf(element);
-        return DateOnly.TryParse(text, CultureInfo.InvariantCulture, out var value) ? value : default;
+        return DateOnly.TryParse(text, CultureInfo.InvariantCulture, out var value) ? value : null;
     }
 
     private static IReadOnlyDictionary<string, string> ReadStringMap(JsonElement element)

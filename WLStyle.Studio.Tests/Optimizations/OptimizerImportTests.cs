@@ -24,40 +24,47 @@ public class OptimizerImportTests
         return Importer().Import(id);
     }
 
+    private OptimizerDocument StageRealGrid(string id = "real-grid")
+    {
+        OptimizerFixture.StageRealGrid(_scratch, id);
+        return Importer().Import(id);
+    }
+
+    private OptimizerDocument StageRealWalkForward(string id = "real-wfo")
+    {
+        OptimizerFixture.StageRealWalkForward(_scratch, id);
+        return Importer().Import(id);
+    }
+
     [Test]
     public void InclusiveGridAndRawParameterStringsArePreserved()
     {
-        var document = Stage(OptimizerFixture.Synthetic);
+        var document = StageRealGrid();
         Assert.AreEqual("Statistics.Net Profit", document.ObjectiveName);
-        Assert.AreEqual("USD", document.ObjectiveUnit);
-        CollectionAssert.Contains(document.ParameterNames, "Period");
-        CollectionAssert.Contains(document.ParameterNames, "FastPeriod");
-        CollectionAssert.Contains(document.NumericAxes, "Period");
-        CollectionAssert.Contains(document.NumericAxes, "FastPeriod");
-        var first = document.Attempts[0];
-        Assert.AreEqual("1", first.Parameters["Period"]);
-        Assert.AreEqual("2", first.Parameters["FastPeriod"]);
-        Assert.AreEqual("1.2", first.Metrics["SharpeRatio"]);
-        Assert.AreEqual(100m, first.ObjectiveValue);
+        CollectionAssert.Contains(document.ParameterNames, "lookback");
+        CollectionAssert.Contains(document.ParameterNames, "riskPct");
+        CollectionAssert.Contains(document.ParameterNames, "stopPct");
+        CollectionAssert.Contains(document.NumericAxes, "riskPct");
+        CollectionAssert.Contains(document.NumericAxes, "stopPct");
+        Assert.AreEqual(6, document.Attempts.Count);
+        var completed = document.Attempts.Single(attempt => attempt.Rank == 1);
+        Assert.AreEqual("20", completed.Parameters["lookback"]);
+        Assert.AreEqual("0.586", completed.Metrics["Statistics.Sharpe Ratio"]);
+        Assert.AreEqual(110.376m, completed.ObjectiveValue);
         Assert.AreEqual("provisional-pr-9", document.ContractStatus);
-        StringAssert.Contains("in-sample", document.NativeSelectionWarning);
     }
 
     [Test]
     public void FailedAndInfeasibleRowsAreFlaggedAndNeverRankedFirst()
     {
-        var attempts = Stage(OptimizerFixture.Synthetic).Attempts;
+        var attempts = StageRealGrid().Attempts;
         Assert.IsFalse(attempts[0].IsFlagged, "the first displayed row must be a successful candidate");
         var flagged = attempts.Where(row => row.IsFlagged).ToArray();
         var successful = attempts.Where(row => !row.IsFlagged).ToArray();
-        Assert.AreEqual(3, flagged.Length, "failed, infeasible and out-of-sample rows are all flagged");
+        Assert.AreEqual(5, flagged.Length, "the real grid has five failed children");
         Assert.IsTrue(flagged.All(row => row.DisplayOrder > successful.Max(row => row.DisplayOrder)));
-        var failed = flagged.Single(row => row.IsFailed);
-        var infeasible = flagged.Single(row => row.IsInfeasible);
-        Assert.AreEqual(3, failed.Rank);
-        Assert.AreEqual(4, infeasible.Rank);
-        Assert.IsNull(failed.ObjectiveValue);
-        Assert.IsNull(infeasible.ObjectiveValue);
+        Assert.IsTrue(flagged.All(row => row.IsFailed || row.IsInfeasible));
+        Assert.IsTrue(flagged.All(row => row.ObjectiveValue == null));
     }
 
     [Test]
@@ -74,26 +81,26 @@ public class OptimizerImportTests
     [Test]
     public void OutOfSampleRowsNeverCompeteForRank()
     {
-        var attempts = Stage(OptimizerFixture.Synthetic).Attempts;
+        var attempts = StageRealWalkForward().Attempts;
         var oos = attempts.Single(row => row.IsOutOfSample);
         Assert.AreEqual(0, oos.Rank, "producer rank is retained verbatim");
-        Assert.AreEqual(60m, oos.ObjectiveValue);
+        Assert.AreEqual(0m, oos.ObjectiveValue);
         Assert.IsTrue(oos.DisplayOrder > attempts.Where(row => !row.IsOutOfSample).Max(row => row.DisplayOrder));
     }
 
     [Test]
     public void WalkForwardKeepsBothEndsAndSeparatesOutOfSample()
     {
-        var windows = Stage(OptimizerFixture.Synthetic).WalkForwardWindows;
+        var windows = StageRealWalkForward().WalkForwardWindows;
         Assert.AreEqual(2, windows.Count);
         CollectionAssert.AreEqual(new[] { 0, 1 }, windows.Select(window => window.Index));
         var first = windows[0];
-        Assert.AreEqual(new DateOnly(2024, 1, 31), first.InSampleLeanEnd);
-        Assert.AreEqual(new DateOnly(2024, 2, 1), first.InSampleEndExclusive);
-        Assert.AreEqual(new DateOnly(2024, 2, 14), first.OutOfSampleLeanEnd);
-        Assert.AreEqual(new DateOnly(2024, 2, 15), first.OutOfSampleEndExclusive);
+        Assert.AreEqual(new DateOnly(2013, 10, 8), first.InSampleLeanEnd);
+        Assert.AreEqual(new DateOnly(2013, 10, 9), first.InSampleEndExclusive);
+        Assert.AreEqual(new DateOnly(2013, 10, 9), first.OutOfSampleLeanEnd);
+        Assert.AreEqual(new DateOnly(2013, 10, 10), first.OutOfSampleEndExclusive);
         Assert.AreEqual("1", first.SelectedParameters["Period"]);
-        Assert.AreEqual(0.04m, first.OutOfSampleAnnualReturn);
+        Assert.AreEqual(0m, first.OutOfSampleAnnualReturn);
     }
 
     [Test]

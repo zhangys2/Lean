@@ -15,13 +15,13 @@ public class OptimizerApiTests
     public async Task ListEndpointReportsAvailableAndUnavailableOptimizerRuns()
     {
         await using var host = await HostFixture.StartAsync(
-            (OptimizerFixture.Synthetic, "synthetic-run"), (null, "empty-run"));
+            ("real-grid", "real-grid-run"), (null, "empty-run"));
         var response = await host.Client.GetAsync("/api/optimizations");
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.AreEqual(JsonValueKind.Array, json.RootElement.ValueKind);
         var available = json.RootElement.EnumerateArray()
-            .Single(row => row.GetProperty("id").GetString() == "synthetic-run");
+            .Single(row => row.GetProperty("id").GetString() == "real-grid-run");
         Assert.AreEqual("available", available.GetProperty("availability").GetString());
         Assert.AreEqual("Statistics.Net Profit", available.GetProperty("objectiveName").GetString());
         Assert.AreEqual(6, available.GetProperty("candidateCount").GetInt32());
@@ -31,26 +31,28 @@ public class OptimizerApiTests
     }
 
     [Test]
-    public async Task GetEndpointKeepsObjectiveUnitWarningAndSeparateWalkForward()
+    public async Task GetEndpointKeepsObjectiveAndRealGridRows()
     {
-        await using var host = await HostFixture.StartAsync((OptimizerFixture.Synthetic, "synthetic-run"));
-        var response = await host.Client.GetAsync("/api/optimizations/synthetic-run");
+        await using var host = await HostFixture.StartAsync(("real-grid", "real-grid-run"));
+        var response = await host.Client.GetAsync("/api/optimizations/real-grid-run");
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var root = json.RootElement;
-        Assert.AreEqual("USD", root.GetProperty("objectiveUnit").GetString());
+        Assert.AreEqual("Statistics.Net Profit", root.GetProperty("objectiveName").GetString());
+        Assert.AreEqual(JsonValueKind.Null, root.GetProperty("objectiveUnit").ValueKind);
         Assert.AreEqual("provisional-pr-9", root.GetProperty("contractStatus").GetString());
-        StringAssert.Contains("in-sample", root.GetProperty("nativeSelectionWarning").GetString());
-        Assert.AreEqual(2, root.GetProperty("walkForwardWindows").GetArrayLength());
+        Assert.AreEqual(0, root.GetProperty("walkForwardWindows").GetArrayLength());
         Assert.AreEqual(6, root.GetProperty("attempts").GetArrayLength());
-        Assert.AreEqual(2, root.GetProperty("numericAxes").GetArrayLength());
+        Assert.AreEqual(3, root.GetProperty("numericAxes").GetArrayLength());
+        var metrics = root.GetProperty("attempts")[0].GetProperty("metrics");
+        Assert.AreEqual("0.586", metrics.GetProperty("Statistics.Sharpe Ratio").GetString());
     }
 
     [Test]
     public async Task TableEndpointPaginatesWithTotalCountAndNeverRanksFlaggedFirst()
     {
-        await using var host = await HostFixture.StartAsync((OptimizerFixture.Synthetic, "synthetic-run"));
-        var response = await host.Client.GetAsync("/api/optimizations/synthetic-run/table?offset=0&limit=2");
+        await using var host = await HostFixture.StartAsync(("real-grid", "real-grid-run"));
+        var response = await host.Client.GetAsync("/api/optimizations/real-grid-run/table?offset=0&limit=2");
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         Assert.AreEqual("6", response.Headers.GetValues("X-Total-Count").Single());
         Assert.AreEqual("2", response.Headers.GetValues("X-Limit").Single());
@@ -58,14 +60,14 @@ public class OptimizerApiTests
         Assert.AreEqual(2, page.RootElement.GetArrayLength());
         Assert.IsFalse(page.RootElement[0].GetProperty("isFlagged").GetBoolean());
 
-        var all = await host.Client.GetAsync("/api/optimizations/synthetic-run/table?limit=1000");
+        var all = await host.Client.GetAsync("/api/optimizations/real-grid-run/table?limit=1000");
         Assert.AreEqual(ResultsEndpoints.MaxLimit.ToString(), all.Headers.GetValues("X-Limit").Single());
         using var full = JsonDocument.Parse(await all.Content.ReadAsStringAsync());
         var flagged = full.RootElement.EnumerateArray()
             .Select(row => row.GetProperty("isFlagged").GetBoolean()).ToArray();
         Assert.IsFalse(flagged[0]);
         Assert.IsTrue(flagged[^1]);
-        Assert.AreEqual(3, full.RootElement[3].GetProperty("rank").GetInt32(),
+        Assert.AreEqual(2, full.RootElement[1].GetProperty("rank").GetInt32(),
             "producer ranks are not renumbered when flagged rows move to the bottom");
     }
 
@@ -104,10 +106,13 @@ public class OptimizerApiTests
             Assert.IsTrue(response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound,
                 $"{id} returned {response.StatusCode}");
         }
+        // Create the long folder so the only possible rejection is the early id policy.
         var longId = new string('x', ResultsEndpoints.MaxReflectedIdLength + 1);
+        Directory.CreateDirectory(Path.Combine(host.Results, longId));
         var longResponse = await host.Client.GetAsync("/api/optimizations/" + longId);
-        Assert.AreEqual(HttpStatusCode.NotFound, longResponse.StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, longResponse.StatusCode);
         using var json = JsonDocument.Parse(await longResponse.Content.ReadAsStringAsync());
+        Assert.AreEqual("Path rejected.", json.RootElement.GetProperty("error").GetString());
         Assert.IsFalse(json.RootElement.TryGetProperty("id", out _));
     }
 
@@ -115,20 +120,30 @@ public class OptimizerApiTests
     {
         private readonly WebApplication _app;
 
-        private HostFixture(WebApplication app, HttpClient client)
+        private HostFixture(WebApplication app, HttpClient client, string results)
         {
             _app = app;
             Client = client;
+            Results = results;
         }
 
         public HttpClient Client { get; }
+        public string Results { get; }
 
         public static async Task<HostFixture> StartAsync(params (string fixture, string id)[] runs)
         {
             var scratch = ResultsTestSupport.NewScratch();
             foreach (var (fixture, id) in runs)
             {
-                if (fixture != null)
+                if (fixture == "real-grid")
+                {
+                    OptimizerFixture.StageRealGrid(scratch, id);
+                }
+                else if (fixture == "real-wfo")
+                {
+                    OptimizerFixture.StageRealWalkForward(scratch, id);
+                }
+                else if (fixture != null)
                 {
                     OptimizerFixture.Stage(scratch, fixture, id);
                 }
@@ -152,7 +167,7 @@ public class OptimizerApiTests
             var app = StudioHost.Build(builder);
             await app.StartAsync();
             var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
-            return new HostFixture(app, client);
+            return new HostFixture(app, client, scratch.Results);
         }
 
         public async ValueTask DisposeAsync()

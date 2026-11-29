@@ -39,9 +39,11 @@ public sealed record OptimizerAttempt(
     bool IsFailed,
     bool IsInfeasible,
     bool IsOutOfSample,
+    bool IsNonRanking,
+    string NonRankingReason,
     long DisplayOrder)
 {
-    public bool IsFlagged => IsFailed || IsInfeasible || IsOutOfSample;
+    public bool IsFlagged => IsFailed || IsInfeasible || IsOutOfSample || IsNonRanking;
 }
 
 /// <summary>A walk-forward window; both the exclusive end and the Lean end are retained.</summary>
