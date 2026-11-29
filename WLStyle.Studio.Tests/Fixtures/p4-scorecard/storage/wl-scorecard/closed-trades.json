@@ -1,0 +1,16 @@
+[
+  {
+    "BarsHeld": 1,
+    "Direction": "Long",
+    "EntryBasis": 144.799016702,
+    "EntryPrice": 144.799016702,
+    "EntryTimeUtc": "2013-10-07T13:32:00Z",
+    "ExitPrice": 144.712554042,
+    "ExitTimeUtc": "2013-10-07T13:33:00Z",
+    "Fees": 2,
+    "NetProfit": -2.08646266,
+    "Quantity": 1,
+    "ReturnPercent": -1.4409370363985222140476245069,
+    "Symbol": "SPY R735QTJ8XC9X"
+  }
+]
