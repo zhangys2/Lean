@@ -1,0 +1,52 @@
+{
+  "objective": "Statistics.Net Profit",
+  "maximize": true,
+  "metricColumns": [],
+  "numericUnitConvention": "Invariant decimal; percent signs removed without scaling; currency remains in the source statistic's native unit; non-numeric values preserved.",
+  "rows": [
+    {
+      "rank": 1,
+      "runId": "c83181c0-29c2-41ff-8219-b0c6e39b479c",
+      "processStatus": "completed",
+      "orderListHash": "56da1ff25fec42442c646798a6387a3a",
+      "parameters": {
+        "Period": "1"
+      },
+      "metrics": {},
+      "objective": 0.0
+    },
+    {
+      "rank": 2,
+      "runId": "e725ec3e-e292-43d1-a4ed-37c5172bb5ca",
+      "processStatus": "completed",
+      "orderListHash": "56da1ff25fec42442c646798a6387a3a",
+      "parameters": {
+        "Period": "2"
+      },
+      "metrics": {},
+      "objective": 0.0
+    },
+    {
+      "rank": 3,
+      "runId": "85087d57-1cf2-4f61-a6a3-a329ef6b1ffc",
+      "processStatus": "completed",
+      "orderListHash": "66a32e595f96685fac898f1576c0140b",
+      "parameters": {
+        "Period": "3"
+      },
+      "metrics": {},
+      "objective": 0.0
+    },
+    {
+      "rank": 0,
+      "runId": "oos-00",
+      "processStatus": "out-of-sample",
+      "orderListHash": "5b178314c4052cdc6cd97420658c264a",
+      "parameters": {
+        "Period": "1"
+      },
+      "metrics": {},
+      "objective": 0.0
+    }
+  ]
+}

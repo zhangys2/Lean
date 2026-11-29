@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>QuantConnect.WLStyle.Studio</RootNamespace>
+    <AssemblyName>QuantConnect.WLStyle.Studio</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AnalysisMode>Default</AnalysisMode>
+    <Description>Lean WLStyle Studio host (local research UI shell).</Description>
+  </PropertyGroup>
+  <!-- The Contracts project lives under this folder; exclude its sources from the web app's
+       default glob and reference the project instead (otherwise the same types compile twice). -->
+  <ItemGroup>
+    <Compile Remove="Contracts/**/*.cs" />
+    <ProjectReference Include="Contracts/WLStyle.Studio.Contracts.csproj" />
+  </ItemGroup>
+  <!-- Uses the ASP.NET Core shared framework: no new NuGet runtime packages. -->
+</Project>

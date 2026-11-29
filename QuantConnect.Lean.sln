@@ -58,6 +58,10 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.Optimizer.Laun
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.DownloaderDataProvider.Launcher", "DownloaderDataProvider\QuantConnect.DownloaderDataProvider.Launcher.csproj", "{D139191E-50D5-4284-AC9C-247ED60950F4}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.WLStyle.Studio", "WLStyle.Studio\QuantConnect.WLStyle.Studio.csproj", "{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.WLStyle.Studio.Tests", "WLStyle.Studio.Tests\QuantConnect.WLStyle.Studio.Tests.csproj", "{B25A67FC-30BA-4BFC-9083-506AB4EFE069}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -158,6 +162,14 @@ Global
 		{D139191E-50D5-4284-AC9C-247ED60950F4}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{D139191E-50D5-4284-AC9C-247ED60950F4}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{D139191E-50D5-4284-AC9C-247ED60950F4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
