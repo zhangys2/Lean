@@ -25,13 +25,14 @@ public static class StudioHost
         var endpoint = StudioBinding.Resolve(options);
         var bind = new StudioBindInfo(endpoint.Address, endpoint.Port);
         var roots = ResolveRoots(options.Roots);
-        var credentialPath = ResolveCredentialPath(options.CredentialPath, roots);
+        var resolver = new RootedPathResolver(roots);
+        var credentialPath = ResolveCredentialPath(options.CredentialPath, resolver.CanonicalRoots);
 
         builder.WebHost.ConfigureKestrel(kestrel => kestrel.Listen(bind.Address, bind.Port));
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(bind);
         builder.Services.AddSingleton(roots);
-        builder.Services.AddSingleton(new RootedPathResolver(roots));
+        builder.Services.AddSingleton(resolver);
         if (options.RemoteAccessEnabled)
         {
             builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
@@ -39,6 +40,8 @@ public static class StudioHost
 
         var app = builder.Build();
         app.UseStudioSecurity();
+        // Explicit routing keeps the raw-target guard and the gate ahead of endpoint selection.
+        app.UseRouting();
         app.UseDefaultFiles();
         app.UseStaticFiles();
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
@@ -82,7 +85,7 @@ public static class StudioHost
             Path.GetFullPath(options.Results));
     }
 
-    private static string ResolveCredentialPath(string configured, StudioRootPaths roots)
+    private static string ResolveCredentialPath(string configured, IEnumerable<string> canonicalRoots)
     {
         if (string.IsNullOrWhiteSpace(configured))
         {
@@ -95,8 +98,11 @@ public static class StudioHost
             configured = Path.Combine(configHome, "wlstyle-studio", "credential");
         }
 
-        var full = RootedPathResolver.Canonicalize(Path.GetFullPath(configured));
-        if (roots.All.Any(root => full == root || IsUnder(root, full)))
+        // Inspect the configured components before canonicalization can replace a link with its target.
+        var full = Path.GetFullPath(configured);
+        RemoteCredentialStore.ValidateConfiguredPathLinks(full);
+        var canonical = RootedPathResolver.Canonicalize(full);
+        if (canonicalRoots.Any(root => canonical == root || IsUnder(root, canonical)))
         {
             throw new InvalidOperationException("The Studio credential must be outside all configured roots.");
         }

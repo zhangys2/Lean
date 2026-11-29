@@ -18,8 +18,32 @@ public sealed class RemoteCredentialStore
 
     public RemoteCredentialStore(string credentialPath)
     {
+        ValidateConfiguredPathLinks(credentialPath);
         CredentialPath = Path.GetFullPath(credentialPath);
         _secret = LoadOrCreate();
+    }
+
+    /// <summary>
+    /// Checks the configured leaf and every parent for link identity before any canonicalization
+    /// follows a link. A link is rejected, never traversed to its target.
+    /// </summary>
+    internal static void ValidateConfiguredPathLinks(string configuredPath)
+    {
+        var full = Path.GetFullPath(configuredPath);
+        var root = Path.GetPathRoot(full) ?? string.Empty;
+        var current = root;
+        foreach (var segment in full[root.Length..].Split(
+                     Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(current, segment);
+            var link = new FileInfo(candidate).LinkTarget ?? new DirectoryInfo(candidate).LinkTarget;
+            if (link != null)
+            {
+                throw new UnauthorizedAccessException(
+                    "The Studio credential path and its parent directories must not be symlinks.");
+            }
+            current = candidate;
+        }
     }
 
     public string CredentialPath { get; }
@@ -130,6 +154,9 @@ public sealed class RemoteCredentialStore
             throw new UnauthorizedAccessException("The Studio credential path must not be a symlink.");
         }
 
+        // On reload too, the existing parent is validated before the credential is opened.
+        ValidateCredentialDirectory(Path.GetDirectoryName(CredentialPath)!, tightenMode: !info.Exists);
+
         if (info.Exists)
         {
             if (!OperatingSystem.IsWindows())
@@ -159,26 +186,6 @@ public sealed class RemoteCredentialStore
         }
 
         var directory = Path.GetDirectoryName(CredentialPath)!;
-        if (Directory.Exists(directory))
-        {
-            if (new DirectoryInfo(directory).LinkTarget != null)
-            {
-                throw new UnauthorizedAccessException("The Studio credential directory must not be a symlink.");
-            }
-            if (!OperatingSystem.IsWindows())
-            {
-                var existingMode = File.GetUnixFileMode(directory);
-                var writableByOthers = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
-                if ((existingMode & writableByOthers) != 0)
-                {
-                    throw new UnauthorizedAccessException(
-                        "The Studio credential directory must not be group- or world-writable.");
-                }
-                File.SetUnixFileMode(directory,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
-        }
-
         if (!OperatingSystem.IsWindows())
         {
             Directory.CreateDirectory(directory,
@@ -203,5 +210,34 @@ public sealed class RemoteCredentialStore
             stream.Write(bytes, 0, bytes.Length);
         }
         return generated;
+    }
+
+    private static void ValidateCredentialDirectory(string directory, bool tightenMode)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+        if (new DirectoryInfo(directory).LinkTarget != null)
+        {
+            throw new UnauthorizedAccessException("The Studio credential directory must not be a symlink.");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var existingMode = File.GetUnixFileMode(directory);
+        var writableByOthers = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+        if ((existingMode & writableByOthers) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                "The Studio credential directory must not be group- or world-writable.");
+        }
+        if (tightenMode)
+        {
+            File.SetUnixFileMode(directory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 }

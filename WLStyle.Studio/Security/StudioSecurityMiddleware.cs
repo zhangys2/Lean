@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
@@ -46,7 +47,7 @@ public sealed class StudioSecurityMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var rawTarget = context.Features.Get<IHttpRequestFeature>()?.RawTarget ?? string.Empty;
-        if (IsRejectedRawPath(rawTarget) || IsRejectedRawPath(context.Request.Path.Value))
+        if (IsRejectedRawTarget(rawTarget) || IsRejectedDecodedPath(context.Request.Path.Value))
         {
             await Results.Json(new { error = "invalid request path" }, statusCode: 400)
                 .ExecuteAsync(context);
@@ -182,13 +183,24 @@ public sealed class StudioSecurityMiddleware
         }
     }
 
-    private static bool IsRejectedRawPath(string target)
+    /// <summary>
+    /// The wire target still has its query delimiter; only unreserved escapes are decoded so an
+    /// encoded dot segment cannot be normalized away by Kestrel before this check runs.
+    /// </summary>
+    private static bool IsRejectedRawTarget(string target)
     {
-        if (string.IsNullOrEmpty(target))
-        {
-            return false;
-        }
-        var path = target.Split('?', 2)[0];
+        return !string.IsNullOrEmpty(target)
+            && IsRejectedPath(target.Split('?', 2)[0], decodeUnreserved: true);
+    }
+
+    /// <summary>A decoded question mark is path data here, not a query separator.</summary>
+    private static bool IsRejectedDecodedPath(string path)
+    {
+        return !string.IsNullOrEmpty(path) && IsRejectedPath(path, decodeUnreserved: false);
+    }
+
+    private static bool IsRejectedPath(string path, bool decodeUnreserved)
+    {
         if (path.Contains("//", StringComparison.Ordinal)
             || path.Contains('\\')
             || path.Contains("%2f", StringComparison.OrdinalIgnoreCase)
@@ -196,8 +208,56 @@ public sealed class StudioSecurityMiddleware
         {
             return true;
         }
-        return path.Split('/').Any(segment => segment is "." or "..");
+        var candidate = decodeUnreserved ? DecodeUnreserved(path) : path;
+        return candidate.Split('/').Any(segment => segment is "." or "..");
     }
+
+    private static string DecodeUnreserved(string path)
+    {
+        var decoded = new StringBuilder(path.Length);
+        for (var index = 0; index < path.Length; index++)
+        {
+            if (path[index] == '%' && index + 2 < path.Length
+                && TryHexDigit(path[index + 1], out var high)
+                && TryHexDigit(path[index + 2], out var low))
+            {
+                var value = (char)((high << 4) | low);
+                if (IsUnreserved(value))
+                {
+                    decoded.Append(value);
+                    index += 2;
+                    continue;
+                }
+            }
+            decoded.Append(path[index]);
+        }
+        return decoded.ToString();
+    }
+
+    private static bool TryHexDigit(char character, out int value)
+    {
+        if (character is >= '0' and <= '9')
+        {
+            value = character - '0';
+            return true;
+        }
+        if (character is >= 'a' and <= 'f')
+        {
+            value = character - 'a' + 10;
+            return true;
+        }
+        if (character is >= 'A' and <= 'F')
+        {
+            value = character - 'A' + 10;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool IsUnreserved(char character) =>
+        character is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9'
+            or '-' or '.' or '_' or '~';
 
     private void ResetFailures()
     {
