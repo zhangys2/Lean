@@ -58,9 +58,9 @@
     {
       "kind": "scorecard-closed-trades",
       "path": "wl-scorecard/closed-trades.json",
-      "pathKind": "lean-object-store-key",
+      "pathKind": "per-run-object-store-key",
       "availability": "unavailable",
-      "reason": "ObjectStore key is not exported as a file in the result folder.",
+      "reason": "object-store artifact not attributable to this run",
       "mediaType": null
     }
   ],
@@ -126,8 +126,8 @@
     "WL_OosSpike": "0"
   },
   "scoreCard": {
-    "availability": "unavailable",
-    "reason": "ScoreCard arrays and report values are not present in the result folder; their producer writes ObjectStore keys.",
+    "availability": "partial",
+    "reason": "ScoreCard artifacts are read only from a per-run ObjectStore root; no attributable root is available for this sample.",
     "startingEquity": null,
     "endingEquity": null,
     "netProfit": null,
@@ -150,20 +150,20 @@
     "winningTradeCount": null,
     "losingTradeCount": null,
     "breakEvenTradeCount": null,
-    "nsfCount": null,
+    "nsfCount": 0,
     "equityAndDrawdownCurve": {
       "availability": "unavailable",
-      "reason": "ScoreCard curve ObjectStore key is not exported.",
+      "reason": "object-store artifact not attributable to this run",
       "value": null
     },
     "closedTrades": {
       "availability": "unavailable",
-      "reason": "ScoreCard trade ObjectStore key is not exported.",
+      "reason": "object-store artifact not attributable to this run",
       "value": null
     },
     "nsfPositions": {
       "availability": "unavailable",
-      "reason": "ScoreCard NSF ObjectStore key is not exported.",
+      "reason": "object-store artifact not attributable to this run",
       "value": null
     }
   },

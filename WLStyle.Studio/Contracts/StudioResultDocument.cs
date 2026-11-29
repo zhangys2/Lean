@@ -112,7 +112,8 @@ public sealed record ClosedTrade(
     decimal EntryBasis,
     decimal NetProfit,
     int BarsHeld,
-    decimal? ReturnPercent);
+    decimal? ReturnPercent,
+    SourceValue<string> Direction);
 
 public sealed record NsfPosition(
     string Symbol,
