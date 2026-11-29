@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>WLStyle.Studio.Editor</RootNamespace>
+    <AssemblyName>WLStyle.Studio.Editor</AssemblyName>
+  </PropertyGroup>
+
+  <!--
+    P5-D1 is written as a standalone class library because the A1 host project
+    (feature/wl-p5-a-host) has not landed yet. The HTTP endpoint mapping lives in
+    ../Api/Editor*.cs and is linked into this library so the API can be tested
+    before the host exists. When A1 lands, the host must:
+      1. add a ProjectReference to this project,
+      2. exclude Editor/**/*.cs and Api/Editor*.cs from its own compile glob
+         (otherwise the same types are compiled twice), and
+      3. call app.MapEditorEndpoints() during startup.
+  -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../Api/Editor*.cs" Link="Api/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
