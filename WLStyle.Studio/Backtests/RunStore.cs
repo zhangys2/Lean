@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using QuantConnect.WLStyle.Studio.Configuration;
+using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
 using Contract = WLStyle.Studio.Contracts;
 
@@ -98,8 +99,16 @@ public sealed class RunStore
     };
 
     private readonly RootedPathResolver _resolver;
+    private readonly string _resultsRoot;
 
-    public RunStore(RootedPathResolver resolver) => _resolver = resolver;
+    public RunStore(StudioRootPaths roots, RootedPathResolver resolver)
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        // A1's hardened resolver rejects "." and excludes the root itself. Enumerate the
+        // canonical root directly (as A2 does) and resolve each child name through the resolver.
+        _resultsRoot = RootedPathResolver.Canonicalize(roots.Results);
+    }
 
     public string RunDirectory(string id)
     {
@@ -163,9 +172,8 @@ public sealed class RunStore
 
     public IReadOnlyList<RunManifest> List()
     {
-        var root = _resolver.Resolve(StudioRootPaths.NameOfResults, ".");
         var manifests = new List<RunManifest>();
-        foreach (var directory in Directory.EnumerateDirectories(root))
+        foreach (var directory in ResultFileAccess.EnumerateDirectories(_resultsRoot))
         {
             var id = Path.GetFileName(directory);
             if (string.IsNullOrEmpty(id) || id.StartsWith(".", StringComparison.Ordinal))
@@ -174,7 +182,8 @@ public sealed class RunStore
             }
             try
             {
-                if (IsLink(directory) || !Exists(id))
+                _resolver.Resolve(StudioRootPaths.NameOfResults, id);
+                if (!Exists(id))
                 {
                     continue;
                 }

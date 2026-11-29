@@ -70,7 +70,7 @@ public class RunLifecycleTests
         Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "config", "lean.json")));
         Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "stdout.log")));
 
-        var store = new RunStore(new RootedPathResolver(host.Roots.Paths));
+        var store = new RunStore(host.Roots.Paths, new RootedPathResolver(host.Roots.Paths));
         Assert.IsFalse(store.TryUpdate(id, updated => updated.Status = RunStatus.Failed),
             "terminal manifest must be immutable");
         Assert.AreEqual(RunStatus.Completed, store.Load(id).Status);
@@ -132,7 +132,7 @@ public class RunLifecycleTests
     {
         var roots = BacktestTestSupport.NewScratch("restart");
         var resolver = new RootedPathResolver(roots.Paths);
-        var store = new RunStore(resolver);
+        var store = new RunStore(roots.Paths, resolver);
         var now = DateTimeOffset.UtcNow;
         store.Create(new RunManifest
         {

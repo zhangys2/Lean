@@ -30,7 +30,7 @@ public sealed class RunCoordinator
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _importer = importer ?? throw new ArgumentNullException(nameof(importer));
-        _store = new RunStore(resolver);
+        _store = new RunStore(roots, resolver);
         _catalog = new StrategyCatalog(roots, resolver, options);
         _configWriter = new RunConfigWriter(roots, resolver, options);
         _store.Reconcile();
