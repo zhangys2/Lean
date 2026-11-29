@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Builder;
@@ -96,15 +97,20 @@ public class StudioHostTests
         var afterLogin = await host.Client.SendAsync(authenticated);
         Assert.AreEqual(HttpStatusCode.NotFound, afterLogin.StatusCode, "session gate passed; endpoint is unimplemented");
 
-        foreach (var line in host.Logs.Lines)
+        var page = await host.Client.GetAsync("/");
+        Assert.IsFalse((await page.Content.ReadAsStringAsync()).Contains(host.Credential, StringComparison.Ordinal),
+            "credential was sent to the browser");
+
+        // All requests are complete, so take an immutable snapshot before asserting.
+        var lines = host.Logs.Snapshot();
+        Assert.IsNotEmpty(lines, "the log capture must observe host logging");
+        Assert.IsTrue(lines.Any(line => line.Contains("Studio login accepted", StringComparison.Ordinal)),
+            "the login outcome must appear in the captured log");
+        foreach (var line in lines)
         {
             Assert.IsFalse(line.Contains(host.Credential, StringComparison.Ordinal),
                 "credential leaked into logs");
         }
-
-        var page = await host.Client.GetAsync("/");
-        Assert.IsFalse((await page.Content.ReadAsStringAsync()).Contains(host.Credential, StringComparison.Ordinal),
-            "credential was sent to the browser");
     }
 
     [Test]
@@ -250,7 +256,9 @@ public class StudioHostTests
 
     private sealed class CapturingLoggerProvider : ILoggerProvider
     {
-        public List<string> Lines { get; } = new();
+        private readonly ConcurrentQueue<string> _lines = new();
+
+        public string[] Snapshot() => _lines.ToArray();
 
         public ILogger CreateLogger(string categoryName) => new CapturingLogger(this);
 
@@ -271,7 +279,7 @@ public class StudioHostTests
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
                 Exception exception, Func<TState, Exception, string> formatter)
             {
-                _owner.Lines.Add(formatter(state, exception));
+                _owner._lines.Enqueue(formatter(state, exception));
             }
         }
 
