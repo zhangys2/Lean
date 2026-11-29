@@ -1,0 +1,32 @@
+.history-shell {
+  display: grid;
+  gap: 14px;
+  padding: 14px 18px 32px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: end;
+  margin-bottom: 10px;
+}
+.filters label { display: grid; gap: 3px; color: var(--muted); }
+.filters input { font: inherit; color: var(--text); background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 4px; padding: 4px 7px; }
+
+.hint { color: var(--muted); margin: 2px 0 10px; }
+.compare-actions { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+.comparison { display: grid; gap: 14px; }
+.comparison h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.warning { color: var(--bad); margin: 3px 0; overflow-wrap: anywhere; }
+.gap { color: var(--bad); font-family: var(--mono); }
+.ok { color: var(--good); }
+.muted { color: var(--muted); }
+.unavailable-note { color: var(--muted); font-style: italic; }
+
+a { color: var(--accent); }
+
+@media (max-width: 760px) {
+  .history-shell { padding: 10px; }
+}
