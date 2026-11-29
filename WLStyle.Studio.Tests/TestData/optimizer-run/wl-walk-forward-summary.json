@@ -1,0 +1,40 @@
+[
+  {
+    "Index": 0,
+    "inSample": {
+      "start": "2013-10-07",
+      "endExclusive": "2013-10-09",
+      "leanEnd": "2013-10-08"
+    },
+    "outOfSample": {
+      "start": "2013-10-09",
+      "endExclusive": "2013-10-10",
+      "leanEnd": "2013-10-09"
+    },
+    "selectedParameters": {
+      "Period": "1"
+    },
+    "inSampleAnnualReturn": 0.0,
+    "outOfSampleAnnualReturn": 0.0,
+    "efficiencyRatio": null
+  },
+  {
+    "Index": 1,
+    "inSample": {
+      "start": "2013-10-07",
+      "endExclusive": "2013-10-10",
+      "leanEnd": "2013-10-09"
+    },
+    "outOfSample": {
+      "start": "2013-10-10",
+      "endExclusive": "2013-10-11",
+      "leanEnd": "2013-10-10"
+    },
+    "selectedParameters": {
+      "Period": "1"
+    },
+    "inSampleAnnualReturn": -0.361,
+    "outOfSampleAnnualReturn": 0.0,
+    "efficiencyRatio": null
+  }
+]

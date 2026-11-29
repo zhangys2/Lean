@@ -1,0 +1,114 @@
+using System.Security.Cryptography;
+using QuantConnect.WLStyle.Studio.Configuration;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>Per-test scratch roots and fixture helpers. No state is shared between tests.</summary>
+internal static class ResultsTestSupport
+{
+    public const string Populated = "p4-scorecard";
+    public const string Partial = "missing-scorecard";
+    public const string Malformed = "truncated-result-run";
+    public const string Optimizer = "optimizer-run";
+
+    public static string TestsDirectory => Path.GetFullPath(Path.Combine(
+        AppContext.BaseDirectory, "..", "..", "..", "..", "WLStyle.Studio.Tests"));
+
+    public static string FixturesDirectory => Path.Combine(TestsDirectory, "Fixtures");
+
+    public static string SampleFixturePath => Path.GetFullPath(Path.Combine(
+        TestsDirectory, "..", "WLStyle.Studio", "wwwroot", "fixtures", "sample-result-v1.json"));
+
+    public static ScratchRoots NewScratch(params string[] fixtures)
+    {
+        var parent = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "tmp", "lean-p5", "tests", "a2-" + Guid.NewGuid().ToString("N"));
+        var roots = new ScratchRoots(
+            parent,
+            Path.Combine(parent, "lean"),
+            Path.Combine(parent, "strategies"),
+            Path.Combine(parent, "data"),
+            Path.Combine(parent, "results"),
+            parent);
+        foreach (var path in new[] { roots.Lean, roots.Strategy, roots.Data, roots.Results, roots.ContentRoot })
+        {
+            Directory.CreateDirectory(path);
+        }
+        foreach (var fixture in fixtures)
+        {
+            Stage(roots.Results, fixture);
+        }
+        return roots;
+    }
+
+    public static Dictionary<string, string> HashTree(string directory)
+    {
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in Directory.GetFiles(directory, "*", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
+        {
+            using var sha = SHA256.Create();
+            using var stream = File.OpenRead(path);
+            hashes[Path.GetRelativePath(directory, path).Replace('\\', '/')] =
+                Convert.ToHexString(sha.ComputeHash(stream));
+        }
+        return hashes;
+    }
+
+    private static void Stage(string resultsRoot, string fixture)
+    {
+        var target = Path.Combine(resultsRoot, fixture);
+        switch (fixture)
+        {
+            case Populated:
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                break;
+            case Partial:
+                CopyDirectory(Path.Combine(FixturesDirectory, "partial", "missing-scorecard"), target);
+                break;
+            case Malformed:
+                Directory.CreateDirectory(target);
+                File.Copy(Path.Combine(FixturesDirectory, "malformed", "truncated-result.json"),
+                    Path.Combine(target, "result.json"));
+                break;
+            case Optimizer:
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                CopyDirectory(Path.Combine(TestsDirectory, "TestData", "optimizer-run"), target);
+                break;
+            case "empty-trades":
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                File.WriteAllText(Path.Combine(target, "storage", "wl-scorecard", "closed-trades.json"), "[]");
+                break;
+            case "empty-curve":
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                File.WriteAllText(Path.Combine(target, "storage", "wl-scorecard", "equity-drawdown.json"), "[]");
+                break;
+            default:
+                throw new ArgumentException($"Unknown fixture '{fixture}'.", nameof(fixture));
+        }
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.TopDirectoryOnly))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: false);
+        }
+        foreach (var directory in Directory.GetDirectories(source, "*", SearchOption.TopDirectoryOnly))
+        {
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+    }
+}
+
+internal sealed record ScratchRoots(
+    string Parent,
+    string Lean,
+    string Strategy,
+    string Data,
+    string Results,
+    string ContentRoot)
+{
+    public StudioRootPaths Paths => new(Lean, Strategy, Data, Results);
+}

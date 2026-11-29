@@ -1,0 +1,16 @@
+{
+  "optimization-strategy": "QuantConnect.Optimizer.Strategies.GridSearchOptimizationStrategy",
+  "optimization-criterion": {
+    "target": "Statistics.Net Profit",
+    "extremum": "max"
+  },
+  "parameters": [
+    {
+      "name": "Period",
+      "min": 1,
+      "max": 3,
+      "step": 1,
+      "minStep": 1
+    }
+  ]
+}
