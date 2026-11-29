@@ -206,7 +206,7 @@ public sealed class ResultImporter
             ParseTimestamp(GetProperty(configuration, "EndDate")),
             new Contract.SourceValue<string>(GetString(GetProperty(statistics, "Start Equity")), null),
             GetString(GetProperty(configuration, "AccountCurrency")) ?? string.Empty,
-            new Contract.SourceValue<decimal>(default, NotRecorded));
+            new Contract.SourceValue<decimal?>(null, NotRecorded));
 
         var leanStatistics = ReadLeanStatistics(statistics);
         var wl = ReadWlStatistics(statistics, runtime, out var additionalStatistics);

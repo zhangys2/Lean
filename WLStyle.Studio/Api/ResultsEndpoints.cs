@@ -13,39 +13,9 @@ public static class ResultsEndpoints
     public const int MaxLimit = 200;
     public const int MaxReflectedIdLength = 128;
 
-    /// <summary>
-    /// v1 types an absent decimal as <c>SourceValue&lt;decimal&gt;</c>, whose value is 0 rather
-    /// than null. Until the contract is amended, never publish that fabricated zero.
-    /// </summary>
-    private sealed class DecimalSourceValueConverter : JsonConverter<Contract.SourceValue<decimal>>
-    {
-        public override Contract.SourceValue<decimal> Read(
-            ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-            throw new NotSupportedException("Result documents are read-only.");
-
-        public override void Write(
-            Utf8JsonWriter writer, Contract.SourceValue<decimal> value, JsonSerializerOptions options)
-        {
-            writer.WriteStartObject();
-            writer.WritePropertyName("value");
-            if (value == null || (value.Reason != null && value.Value == 0m))
-            {
-                writer.WriteNullValue();
-            }
-            else
-            {
-                JsonSerializer.Serialize(writer, value.Value, options);
-            }
-            writer.WritePropertyName("reason");
-            JsonSerializer.Serialize(writer, value?.Reason, options);
-            writer.WriteEndObject();
-        }
-    }
-
     public static IEndpointRouteBuilder MapResultsEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-        json.Converters.Add(new DecimalSourceValueConverter());
 
         endpoints.MapGet("/api/results", (ResultImporter importer) =>
         {
