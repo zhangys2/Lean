@@ -1,0 +1,422 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio;
+using QuantConnect.WLStyle.Studio.Api;
+using QuantConnect.WLStyle.Studio.ResultImport;
+using QuantConnect.WLStyle.Studio.Security;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+[TestFixture]
+public class ResultsApiTests
+{
+    [Test]
+    public async Task ListEndpointReturnsFixtureRunIds()
+    {
+        await using var host = await HostFixture.StartAsync(
+            ResultsTestSupport.Populated, ResultsTestSupport.Partial, ResultsTestSupport.Malformed);
+        var response = await host.Client.GetAsync("/api/results");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(JsonValueKind.Array, json.RootElement.ValueKind);
+        var ids = json.RootElement.EnumerateArray()
+            .Select(item => item.GetProperty("id").GetString()).ToArray();
+        CollectionAssert.AreEquivalent(
+            new[] { ResultsTestSupport.Populated, ResultsTestSupport.Partial, ResultsTestSupport.Malformed }, ids);
+        var malformed = json.RootElement.EnumerateArray()
+            .Single(item => item.GetProperty("id").GetString() == ResultsTestSupport.Malformed);
+        Assert.AreEqual("unavailable", malformed.GetProperty("status").GetString());
+    }
+
+    [Test]
+    public async Task GetEndpointReturnsNormalizedContractDocument()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var response = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var root = json.RootElement;
+        Assert.AreEqual(1, root.GetProperty("schemaVersion").GetInt32());
+        Assert.AreEqual(ResultsTestSupport.Populated, root.GetProperty("run").GetProperty("id").GetString());
+        Assert.AreEqual("Completed", root.GetProperty("run").GetProperty("status").GetString());
+        Assert.AreEqual("available", root.GetProperty("scoreCard").GetProperty("availability").GetString());
+        Assert.AreEqual(-2.086462660m, root.GetProperty("scoreCard").GetProperty("netProfit").GetDecimal());
+        Assert.AreEqual("unavailable", root.GetProperty("priceChart").GetProperty("availability").GetString());
+        Assert.AreEqual("unavailable", root.GetProperty("optimizer").GetProperty("availability").GetString());
+        Assert.AreEqual(JsonValueKind.Object, root.GetProperty("additionalStatistics").ValueKind);
+    }
+
+    [Test]
+    public async Task CurveAndTradesReturnArraysWithOffsetLimitAndTotalHeader()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var id = ResultsTestSupport.Populated;
+
+        var curve = await host.Client.GetAsync($"/api/results/{id}/curve?offset=0&limit=2");
+        Assert.AreEqual(HttpStatusCode.OK, curve.StatusCode);
+        Assert.AreEqual("4", curve.Headers.GetValues("X-Total-Count").Single());
+        Assert.AreEqual("2", curve.Headers.GetValues("X-Limit").Single());
+        using var curveJson = JsonDocument.Parse(await curve.Content.ReadAsStringAsync());
+        Assert.AreEqual(2, curveJson.RootElement.GetArrayLength());
+        Assert.AreEqual(100000m, curveJson.RootElement[0].GetProperty("equity").GetDecimal());
+
+        var trades = await host.Client.GetAsync($"/api/results/{id}/trades?offset=0&limit=1000");
+        Assert.AreEqual(HttpStatusCode.OK, trades.StatusCode);
+        Assert.AreEqual("1", trades.Headers.GetValues("X-Total-Count").Single());
+        Assert.AreEqual(ResultsEndpoints.MaxLimit.ToString(), trades.Headers.GetValues("X-Limit").Single());
+        using var tradesJson = JsonDocument.Parse(await trades.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, tradesJson.RootElement.GetArrayLength());
+    }
+
+    [Test]
+    public async Task InvalidOffsetOrLimitIsRejected()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var id = ResultsTestSupport.Populated;
+        foreach (var query in new[] { "offset=-1", "offset=abc", "limit=0", "limit=abc" })
+        {
+            var response = await host.Client.GetAsync($"/api/results/{id}/trades?{query}");
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, query);
+        }
+    }
+
+    [Test]
+    public async Task UnavailableCurveReturnsNamed404AndTradesStillWorks()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Partial);
+        var id = ResultsTestSupport.Partial;
+
+        var curve = await host.Client.GetAsync($"/api/results/{id}/curve");
+        Assert.AreEqual(HttpStatusCode.NotFound, curve.StatusCode);
+        using var error = JsonDocument.Parse(await curve.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", error.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("equityAndDrawdownCurve", error.RootElement.GetProperty("section").GetString());
+        Assert.AreEqual(ResultImporter.NotPersisted, error.RootElement.GetProperty("reason").GetString());
+
+        var trades = await host.Client.GetAsync($"/api/results/{id}/trades");
+        Assert.AreEqual(HttpStatusCode.OK, trades.StatusCode);
+        using var tradesJson = JsonDocument.Parse(await trades.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, tradesJson.RootElement.GetArrayLength());
+    }
+
+    [Test]
+    public async Task UnavailableTradesReturnsNamed404WithContractSectionName()
+    {
+        await using var host = await HostFixture.StartAsync("no-trades");
+        var response = await host.Client.GetAsync("/api/results/no-trades/trades");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", error.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("closedTrades", error.RootElement.GetProperty("section").GetString());
+        Assert.AreEqual(ResultImporter.NotPersisted, error.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Test]
+    public async Task RealEmptyArtifactReturns200EmptyArray()
+    {
+        await using var host = await HostFixture.StartAsync("empty-trades", "empty-curve");
+        foreach (var (id, section) in new[] { ("empty-trades", "trades"), ("empty-curve", "curve") })
+        {
+            var response = await host.Client.GetAsync($"/api/results/{id}/{section}");
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, section);
+            Assert.AreEqual("0", response.Headers.GetValues("X-Total-Count").Single());
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.AreEqual(0, json.RootElement.GetArrayLength());
+        }
+    }
+
+    [Test]
+    public async Task TraversalAbsoluteAndMalformedIdsAreRejected()
+    {
+        await using var host = await HostFixture.StartAsync(
+            ResultsTestSupport.Populated, ResultsTestSupport.Malformed);
+        foreach (var id in new[] { "%2e%2e%2foutside", "..%2foutside", "%2fetc%2fpasswd", "nested%2frun" })
+        {
+            var response = await host.Client.GetAsync($"/api/results/{id}");
+            Assert.IsTrue(response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+                          or HttpStatusCode.BadRequest,
+                $"traversal id '{id}' returned {response.StatusCode}");
+        }
+        var malformed = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Malformed);
+        Assert.AreEqual(HttpStatusCode.NotFound, malformed.StatusCode);
+        using var body = JsonDocument.Parse(await malformed.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", body.RootElement.GetProperty("error").GetString());
+    }
+
+    [Test]
+    public async Task RepeatedApiReadsNeverModifyFixtureSources()
+    {
+        var source = Path.Combine(ResultsTestSupport.FixturesDirectory, "p4-scorecard");
+        var before = ResultsTestSupport.HashTree(source);
+        await using (var host = await HostFixture.StartAsync(ResultsTestSupport.Populated))
+        {
+            for (var index = 0; index < 3; index++)
+            {
+                var response = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+                Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            }
+        }
+        Assert.AreEqual(before, ResultsTestSupport.HashTree(source));
+    }
+
+    [Test]
+    public async Task MissingIdReturns404AndEchoesOnlySafeIds()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var missing = await host.Client.GetAsync("/api/results/no-such-run");
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        using var json = JsonDocument.Parse(await missing.Content.ReadAsStringAsync());
+        Assert.AreEqual("not found", json.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("no-such-run", json.RootElement.GetProperty("id").GetString());
+
+        var unsafeId = new string('x', ResultsEndpoints.MaxReflectedIdLength + 1);
+        var longId = await host.Client.GetAsync("/api/results/" + unsafeId);
+        Assert.AreEqual(HttpStatusCode.NotFound, longId.StatusCode);
+        using var longJson = JsonDocument.Parse(await longId.Content.ReadAsStringAsync());
+        Assert.IsFalse(longJson.RootElement.TryGetProperty("id", out _));
+        Assert.AreEqual("not found", longJson.RootElement.GetProperty("error").GetString());
+    }
+
+    [Test]
+    public async Task EncodedAndIllegalIdsAre400WithResolverRejectionMarker()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var importer = new ResultImporter(host.Scratch.Paths, new RootedPathResolver(host.Scratch.Paths));
+        foreach (var id in new[] { "%2e%2e%2foutside", "..%2foutside", "%2fetc%2fpasswd", "nested%2frun" })
+        {
+            var decoded = Uri.UnescapeDataString(id);
+            Assert.Throws<UnauthorizedAccessException>(() => importer.Import(decoded),
+                $"decoded id '{decoded}' must reach the resolver");
+            var response = await host.Client.GetAsync("/api/results/" + id);
+            var text = await response.Content.ReadAsStringAsync();
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                // A routing miss has no app-shaped body; an application 404 is this exact payload.
+                using var notFound = JsonDocument.Parse(text);
+                Assert.AreEqual("not found", notFound.RootElement.GetProperty("error").GetString(), id);
+                continue;
+            }
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, id);
+            using var json = JsonDocument.Parse(text);
+            var marker = json.RootElement.GetProperty("error").GetString();
+            Assert.IsTrue(marker is "Path rejected." or "invalid request path",
+                $"unexpected body for '{id}': {text}");
+        }
+    }
+
+    [Test]
+    public async Task MarginFactorWithReasonNeverSerializesFabricatedZero()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var response = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var margin = json.RootElement.GetProperty("configuration").GetProperty("marginFactor");
+        Assert.AreEqual(ResultImporter.NotRecorded, margin.GetProperty("reason").GetString());
+        Assert.AreEqual(JsonValueKind.Null, margin.GetProperty("value").ValueKind,
+            "a missing margin must not be published as 0");
+    }
+
+    [Test]
+    public async Task OversizedResultIsUnavailableWithLimitReasonAndNever500()
+    {
+        await using var host = await HostFixture.StartWithConfigAsync(
+            new Dictionary<string, string> { ["Studio:Results:MaxResultJsonBytes"] = "128" });
+        var run = Path.Combine(host.Scratch.Results, "huge");
+        Directory.CreateDirectory(run);
+        using (var file = File.Create(Path.Combine(run, "result.json")))
+        {
+            file.SetLength(1024 * 1024);
+        }
+        var response = await host.Client.GetAsync("/api/results/huge");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.AreNotEqual(HttpStatusCode.InternalServerError, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", json.RootElement.GetProperty("error").GetString());
+        StringAssert.Contains("128 byte limit", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    // ---- A2 fix round 3 API regressions (each must fail on 11c9c58cc) ----
+
+    [Test]
+    public async Task DeepJsonIsNamedUnavailableInsteadOfBadRequest()
+    {
+        await using var host = await HostFixture.StartAsync();
+        var run = Path.Combine(host.Scratch.Results, "deep-api");
+        Directory.CreateDirectory(run);
+        File.WriteAllText(Path.Combine(run, "result.json"),
+            string.Concat(Enumerable.Repeat("{\"a\":", 70)) + "0" + new string('}', 70));
+
+        var response = await host.Client.GetAsync("/api/results/deep-api");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.AreNotEqual(HttpStatusCode.BadRequest, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", json.RootElement.GetProperty("error").GetString());
+        StringAssert.Contains("JSON depth limit of 64", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Test]
+    public async Task NotFoundBodiesHaveExactPropertiesOnDetailAndPagedRoutes()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var longId = new string('a', ResultsEndpoints.MaxReflectedIdLength + 1);
+        foreach (var (id, expectId) in new[]
+                 {
+                     ("no-such-run", true),
+                     ("no~such", false),
+                     (longId, false)
+                 })
+        {
+            foreach (var suffix in new[] { "", "/curve", "/trades" })
+            {
+                var response = await host.Client.GetAsync($"/api/results/{id}{suffix}");
+                Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, id + suffix);
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                var properties = json.RootElement.EnumerateObject()
+                    .Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+                var expected = expectId
+                    ? new[] { "error", "id" }
+                    : new[] { "error" };
+                CollectionAssert.AreEqual(expected, properties, id + suffix);
+                Assert.AreEqual("not found", json.RootElement.GetProperty("error").GetString());
+                Assert.IsFalse(json.RootElement.TryGetProperty("reason", out _),
+                    "a 404 must never carry a reason or an exception message");
+            }
+        }
+    }
+
+    [Test]
+    public async Task GenericIoFailureDoesNotEchoAbsolutePathsOrExceptionText()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var importer = host.Services.GetRequiredService<ResultImporter>();
+        var resultJson = Path.Combine(host.Scratch.Results, ResultsTestSupport.Populated, "result.json");
+        ResultsTestSupport.SetImporterSeam(importer, "FilesEnumeratedHook", (Action)(() => File.Delete(resultJson)));
+
+        var response = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.IsFalse(text.Contains(host.Scratch.Parent, StringComparison.Ordinal), text);
+        Assert.IsFalse(text.Contains("Could not find file", StringComparison.Ordinal), text);
+        using var json = JsonDocument.Parse(text);
+        Assert.AreEqual("import failed", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Test]
+    public async Task InRootRunAliasIsSkippedByApiListAndRejectedByApiDetail()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        Directory.CreateSymbolicLink(
+            Path.Combine(host.Scratch.Results, "alias"),
+            Path.Combine(host.Scratch.Results, ResultsTestSupport.Populated));
+
+        var list = await host.Client.GetAsync("/api/results");
+        using var listJson = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var ids = listJson.RootElement.EnumerateArray()
+            .Select(item => item.GetProperty("id").GetString()).ToArray();
+        CollectionAssert.AreEqual(new[] { ResultsTestSupport.Populated }, ids);
+
+        var detail = await host.Client.GetAsync("/api/results/alias");
+        Assert.AreEqual(HttpStatusCode.BadRequest, detail.StatusCode);
+        using var detailJson = JsonDocument.Parse(await detail.Content.ReadAsStringAsync());
+        Assert.AreEqual("Path rejected.", detailJson.RootElement.GetProperty("error").GetString());
+    }
+
+    [Test]
+    public async Task ResultsRootThroughDirectoryAliasWorksOverHttp()
+    {
+        await using var host = await HostFixture.StartWithResultsAliasAsync(ResultsTestSupport.Populated);
+        var list = await host.Client.GetAsync("/api/results");
+        using var listJson = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        CollectionAssert.AreEqual(new[] { ResultsTestSupport.Populated },
+            listJson.RootElement.EnumerateArray().Select(item => item.GetProperty("id").GetString()).ToArray());
+
+        var detail = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.OK, detail.StatusCode);
+
+        var outside = Path.Combine(host.Scratch.Parent, "outside.json");
+        var resultJson = Path.Combine(host.Scratch.Results, ResultsTestSupport.Populated, "result.json");
+        File.Copy(resultJson, outside);
+        File.Delete(resultJson);
+        File.CreateSymbolicLink(resultJson, outside);
+        var escaped = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.BadRequest, escaped.StatusCode);
+    }
+
+    private sealed class HostFixture : IAsyncDisposable
+    {
+        private readonly WebApplication _app;
+        private readonly ScratchRoots _scratch;
+
+        private HostFixture(WebApplication app, HttpClient client, ScratchRoots scratch)
+        {
+            _app = app;
+            _scratch = scratch;
+            Client = client;
+        }
+
+        public HttpClient Client { get; }
+
+        public ScratchRoots Scratch => _scratch;
+
+        public IServiceProvider Services => _app.Services;
+
+        public static Task<HostFixture> StartAsync(params string[] fixtures) => Start(fixtures, null, false);
+
+        public static Task<HostFixture> StartWithConfigAsync(
+            IReadOnlyDictionary<string, string> extraConfig, params string[] fixtures) =>
+            Start(fixtures, extraConfig, false);
+
+        public static Task<HostFixture> StartWithResultsAliasAsync(params string[] fixtures) =>
+            Start(fixtures, null, true);
+
+        private static async Task<HostFixture> Start(
+            string[] fixtures, IReadOnlyDictionary<string, string> extraConfig, bool resultsAlias)
+        {
+            var scratch = ResultsTestSupport.NewScratch(fixtures);
+            var results = scratch.Results;
+            if (resultsAlias)
+            {
+                var aliasParent = Path.Combine(scratch.Parent, "alias-parent");
+                Directory.CreateDirectory(aliasParent);
+                results = Path.Combine(aliasParent, "results-alias");
+                Directory.CreateSymbolicLink(results, scratch.Results);
+            }
+            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), scratch.ContentRoot);
+            var settings = new Dictionary<string, string>
+            {
+                ["Studio:Bind"] = "127.0.0.1",
+                ["Studio:Port"] = "0",
+                ["Studio:RemoteAccessEnabled"] = "false",
+                ["Studio:Roots:LeanCheckout"] = scratch.Lean,
+                ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
+                ["Studio:Roots:Data"] = scratch.Data,
+                ["Studio:Roots:Results"] = results
+            };
+            if (extraConfig != null)
+            {
+                foreach (var pair in extraConfig)
+                {
+                    settings[pair.Key] = pair.Value;
+                }
+            }
+            builder.Configuration.AddInMemoryCollection(settings);
+            var app = StudioHost.Build(builder);
+            await app.StartAsync();
+            var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+            return new HostFixture(app, client, scratch);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Client.Dispose();
+            await _app.StopAsync();
+            await _app.DisposeAsync();
+            Directory.Delete(_scratch.Parent, recursive: true);
+        }
+    }
+}

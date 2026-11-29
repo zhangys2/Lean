@@ -16,9 +16,13 @@
 using QuantConnect.Util;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using QuantConnect.Configuration;
+using QuantConnect.Optimizer;
 using QuantConnect.Optimizer.Parameters;
 using Log = QuantConnect.Logging.Log;
 
@@ -33,6 +37,11 @@ namespace QuantConnect.Optimizer.Launcher
         private readonly string _rootResultDirectory;
         private readonly string _extraLeanArguments;
         private readonly ConcurrentDictionary<string, Process> _processByBacktestId;
+        private readonly ConcurrentDictionary<string, ParameterSet> _capturedParameterSets = new();
+        private readonly bool _captureOptimizationTable;
+        private readonly WLTableOptions _tableOptions;
+        private readonly List<WLRunRow> _runRows = new();
+        private readonly object _runRowsLock = new();
 
         /// <summary>
         /// Creates a new instance
@@ -69,6 +78,27 @@ namespace QuantConnect.Optimizer.Launcher
             {
                 _extraLeanArguments += $" --algorithm-location \"{algorithmLocation}\"";
             }
+
+            _captureOptimizationTable = Config.GetBool("wl-optimization-table", false);
+            if (_captureOptimizationTable)
+            {
+                _tableOptions = WLTableConfig.ParseFromConfig();
+                Log.Trace("ConsoleLeanOptimizer: WL optimization table capture enabled.");
+            }
+        }
+
+        /// <summary>
+        /// Rows captured from completed child backtests when <c>wl-optimization-table</c> is enabled.
+        /// </summary>
+        public IReadOnlyList<WLRunRow> CapturedRunRows
+        {
+            get
+            {
+                lock (_runRowsLock)
+                {
+                    return _runRows.ToList();
+                }
+            }
         }
 
         /// <summary>
@@ -85,7 +115,15 @@ namespace QuantConnect.Optimizer.Launcher
             var resultDirectory = Path.Combine(_rootResultDirectory, backtestId);
             Directory.CreateDirectory(resultDirectory);
 
-            var arguments = $"--results-destination-folder \"{resultDirectory}\" --algorithm-id \"{backtestId}\" --optimization-id \"{optimizationId}\" --parameters {parameterSet} --backtest-name \"{backtestName}\" {_extraLeanArguments}";
+            var parameters = parameterSet.ToString();
+            var activeWindow = ReadActiveWalkForwardWindow();
+            if (activeWindow.HasValue)
+            {
+                parameters += string.Create(CultureInfo.InvariantCulture,
+                    $",{WLWalkForward.StartParameter}:{activeWindow.Value.Start:yyyyMMdd},{WLWalkForward.EndParameter}:{activeWindow.Value.EndExclusive:yyyyMMdd}");
+            }
+
+            var arguments = $"--results-destination-folder \"{resultDirectory}\" --algorithm-id \"{backtestId}\" --optimization-id \"{optimizationId}\" --parameters {parameters} --backtest-name \"{backtestName}\" {_extraLeanArguments}";
 
             var process = new Process
             {
@@ -93,6 +131,8 @@ namespace QuantConnect.Optimizer.Launcher
                 EnableRaisingEvents = true
             };
             _processByBacktestId[backtestId] = process;
+            // Registered before Start() so a child that exits immediately is still captured exactly once.
+            RegisterCapturedParameterSet(backtestId, parameterSet);
 
             process.Exited += (sender, args) =>
             {
@@ -102,16 +142,84 @@ namespace QuantConnect.Optimizer.Launcher
                     return;
                 }
 
-                _processByBacktestId.TryRemove(backtestId, out process);
+                var exitedProcess = process;
+                _processByBacktestId.TryRemove(backtestId, out _);
+                var exitCode = exitedProcess.ExitCode;
                 var backtestResult = $"{backtestId}.json";
                 var resultJson = Path.Combine(_rootResultDirectory, backtestId, backtestResult);
-                NewResult(File.Exists(resultJson) ? File.ReadAllText(resultJson) : null, backtestId);
-                process.DisposeSafely();
+                RecordResult(File.Exists(resultJson) ? File.ReadAllText(resultJson) : null, backtestId, exitCode);
+                exitedProcess.DisposeSafely();
             };
 
             process.Start();
 
             return backtestId;
+        }
+
+        internal void RegisterCapturedParameterSet(string backtestId, ParameterSet parameterSet)
+        {
+            if (_captureOptimizationTable && !string.IsNullOrEmpty(backtestId) && parameterSet != null)
+            {
+                _capturedParameterSets[backtestId] = parameterSet;
+            }
+        }
+
+        protected override void NewResult(string jsonBacktestResult, string backtestId)
+        {
+            // Results pushed before a process exit have no exit code available; the status in the
+            // result document still guards them. The Exited handler supplies the real exit code.
+            RecordResult(jsonBacktestResult, backtestId, null);
+        }
+
+        internal void RecordResult(string jsonBacktestResult, string backtestId, int? exitCode)
+        {
+            // LeanOptimizer.NewResult holds RunningParameterSetForBacktest while the strategy
+            // consumes the result with Target.MoveAhead. Capture the row under that same lock so
+            // completion-order tie breaks cannot disagree with the set the strategy kept.
+            // Monitor is reentrant, so the nested base.NewResult lock is safe.
+            lock (RunningParameterSetForBacktest)
+            {
+                try
+                {
+                    if (_captureOptimizationTable
+                            && _capturedParameterSets.TryRemove(backtestId, out var parameterSet)
+                            && parameterSet != null)
+                    {
+                        var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions, exitCode);
+                        lock (_runRowsLock)
+                        {
+                            _runRows.Add(row);
+                        }
+                    }
+                }
+                finally
+                {
+                    // A table-parse failure must not drop the optimizer's result.
+                    base.NewResult(jsonBacktestResult, backtestId);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Writes the captured optimization table when enabled.
+        /// </summary>
+        public void WriteOptimizationTableIfEnabled()
+        {
+            if (!_captureOptimizationTable)
+            {
+                return;
+            }
+
+            List<WLRunRow> snapshot;
+            lock (_runRowsLock)
+            {
+                snapshot = _runRows.ToList();
+            }
+
+            // Native selection kept by the strategy can disagree with the table when a child failed;
+            // the writer emits an explicit warning for that case without changing any rank.
+            var nativeSelectedParameters = Strategy.Solution?.ParameterSet?.Value;
+            WLOptimizationTable.Write(_rootResultDirectory, _tableOptions, snapshot, nativeSelectedParameters);
         }
 
         /// <summary>
@@ -152,6 +260,18 @@ namespace QuantConnect.Optimizer.Launcher
                 process.Kill();
                 process.DisposeSafely();
             }
+        }
+
+        private static (DateTime Start, DateTime EndExclusive)? ReadActiveWalkForwardWindow()
+        {
+            var startText = Config.Get("wl-active-wf-start");
+            var endText = Config.Get("wl-active-wf-end");
+            if (string.IsNullOrWhiteSpace(startText) || string.IsNullOrWhiteSpace(endText))
+            {
+                return null;
+            }
+
+            return (QuantConnect.Time.ParseDate(startText), QuantConnect.Time.ParseDate(endText));
         }
 
         /// <summary>

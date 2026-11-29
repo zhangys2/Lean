@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio — results</title>
+  <link rel="stylesheet" href="css/studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Studio <span class="brand-sub">results</span></div>
+    <div class="topbar-actions">
+      <label class="field-inline" for="result-select">Result</label>
+      <select id="result-select" aria-label="Result"></select>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <aside class="sidebar" aria-label="Results">
+      <h2>Runs</h2>
+      <ul id="result-list" class="result-list"></ul>
+      <p id="result-status" class="status" role="status"></p>
+    </aside>
+
+    <section class="content">
+      <div id="run-header" class="run-header" aria-live="polite"></div>
+      <div id="error" class="error" hidden></div>
+
+      <div class="tabs" role="tablist" aria-label="Result sections">
+        <button role="tab" id="tab-metrics" aria-controls="panel-metrics" aria-selected="true" data-tab="metrics">Metrics</button>
+        <button role="tab" id="tab-equity" aria-controls="panel-equity" aria-selected="false" data-tab="equity">Equity &amp; Drawdown</button>
+        <button role="tab" id="tab-trades" aria-controls="panel-trades" aria-selected="false" data-tab="trades">Trades</button>
+        <button role="tab" id="tab-nsf" aria-controls="panel-nsf" aria-selected="false" data-tab="nsf">NSF</button>
+        <button role="tab" id="tab-returns" aria-controls="panel-returns" aria-selected="false" data-tab="returns">Monthly/Annual</button>
+        <button role="tab" id="tab-optimizer" aria-controls="panel-optimizer" aria-selected="false" data-tab="optimizer">Optimizer</button>
+        <button role="tab" id="tab-chart" aria-controls="panel-chart" aria-selected="false" data-tab="chart">Chart</button>
+      </div>
+
+      <div class="panels">
+        <section role="tabpanel" id="panel-metrics" aria-labelledby="tab-metrics"></section>
+        <section role="tabpanel" id="panel-equity" aria-labelledby="tab-equity" hidden></section>
+        <section role="tabpanel" id="panel-trades" aria-labelledby="tab-trades" hidden></section>
+        <section role="tabpanel" id="panel-nsf" aria-labelledby="tab-nsf" hidden></section>
+        <section role="tabpanel" id="panel-returns" aria-labelledby="tab-returns" hidden></section>
+        <section role="tabpanel" id="panel-optimizer" aria-labelledby="tab-optimizer" hidden></section>
+        <section role="tabpanel" id="panel-chart" aria-labelledby="tab-chart" hidden></section>
+      </div>
+    </section>
+  </main>
+
+  <div id="login-overlay" class="login-overlay" hidden>
+    <form id="login-form" class="login-card">
+      <h2>Sign in to this Studio instance</h2>
+      <p id="login-message" class="login-message"></p>
+      <label for="login-credential">Credential</label>
+      <input id="login-credential" name="credential" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
