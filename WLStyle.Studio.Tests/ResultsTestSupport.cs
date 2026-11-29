@@ -83,9 +83,36 @@ internal static class ResultsTestSupport
                 CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
                 File.WriteAllText(Path.Combine(target, "storage", "wl-scorecard", "equity-drawdown.json"), "[]");
                 break;
+            case "no-direction":
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                WriteClosedTradesWithoutDirection(target);
+                break;
+            case "no-trades":
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                File.Delete(Path.Combine(target, "storage", "wl-scorecard", "closed-trades.json"));
+                break;
             default:
                 throw new ArgumentException($"Unknown fixture '{fixture}'.", nameof(fixture));
         }
+    }
+
+    private static void WriteClosedTradesWithoutDirection(string runDirectory)
+    {
+        var path = Path.Combine(runDirectory, "storage", "wl-scorecard", "closed-trades.json");
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        var rows = document.RootElement.EnumerateArray().Select(row =>
+        {
+            var copy = new Dictionary<string, object>();
+            foreach (var property in row.EnumerateObject())
+            {
+                if (!property.Name.Equals("Direction", StringComparison.OrdinalIgnoreCase))
+                {
+                    copy[property.Name] = property.Value.Clone();
+                }
+            }
+            return copy;
+        }).ToArray();
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(rows));
     }
 
     private static void CopyDirectory(string source, string destination)

@@ -58,6 +58,8 @@ public class ResultsImportTests
             Assert.AreEqual(100000m, document.ScoreCard.EquityAndDrawdownCurve.Value[0].Equity);
             Assert.AreEqual(1, document.ScoreCard.ClosedTrades.Value.Count);
             Assert.AreEqual("SPY R735QTJ8XC9X", document.ScoreCard.ClosedTrades.Value[0].Symbol);
+            Assert.AreEqual("Long", document.ScoreCard.ClosedTrades.Value[0].Direction.Value);
+            Assert.IsNull(document.ScoreCard.ClosedTrades.Value[0].Direction.Reason);
             Assert.AreEqual("available", document.ScoreCard.NsfPositions.Availability);
             Assert.AreEqual(0, document.ScoreCard.NsfPositions.Value.Count);
 
@@ -69,6 +71,24 @@ public class ResultsImportTests
             Assert.IsTrue(document.Artifacts.Any(artifact =>
                 artifact.Kind == "scorecard-closed-trades" && artifact.Availability == "available"
                 && artifact.Path == "storage/wl-scorecard/closed-trades.json"));
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void MissingTradeDirectionIsNullAndNeverInferred()
+    {
+        var scratch = ResultsTestSupport.NewScratch("no-direction");
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import("no-direction");
+            var direction = document.ScoreCard.ClosedTrades.Value[0].Direction;
+            Assert.IsNull(direction.Value);
+            Assert.AreEqual(ResultImporter.NotRecorded, direction.Reason);
         }
         finally
         {

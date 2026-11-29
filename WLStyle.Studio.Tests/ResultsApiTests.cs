@@ -93,13 +93,25 @@ public class ResultsApiTests
         Assert.AreEqual(HttpStatusCode.NotFound, curve.StatusCode);
         using var error = JsonDocument.Parse(await curve.Content.ReadAsStringAsync());
         Assert.AreEqual("unavailable", error.RootElement.GetProperty("error").GetString());
-        Assert.AreEqual("curve", error.RootElement.GetProperty("section").GetString());
+        Assert.AreEqual("equityAndDrawdownCurve", error.RootElement.GetProperty("section").GetString());
         Assert.AreEqual(ResultImporter.NotPersisted, error.RootElement.GetProperty("reason").GetString());
 
         var trades = await host.Client.GetAsync($"/api/results/{id}/trades");
         Assert.AreEqual(HttpStatusCode.OK, trades.StatusCode);
         using var tradesJson = JsonDocument.Parse(await trades.Content.ReadAsStringAsync());
         Assert.AreEqual(1, tradesJson.RootElement.GetArrayLength());
+    }
+
+    [Test]
+    public async Task UnavailableTradesReturnsNamed404WithContractSectionName()
+    {
+        await using var host = await HostFixture.StartAsync("no-trades");
+        var response = await host.Client.GetAsync("/api/results/no-trades/trades");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", error.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("closedTrades", error.RootElement.GetProperty("section").GetString());
+        Assert.AreEqual(ResultImporter.NotPersisted, error.RootElement.GetProperty("reason").GetString());
     }
 
     [Test]
