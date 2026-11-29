@@ -35,7 +35,7 @@ public sealed record BacktestConfiguration(
     DateTimeOffset? EndDate,
     SourceValue<string> StartingCapital,
     string AccountCurrency,
-    SourceValue<decimal> MarginFactor);
+    SourceValue<decimal?> MarginFactor);
 
 public sealed record SourceValue<T>(T? Value, string? Reason);
 
