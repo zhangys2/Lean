@@ -1,0 +1,791 @@
+{
+  "AlgorithmConfiguration": {
+    "AccountCurrency": "USD",
+    "AccountType": 0,
+    "Brokerage": 0,
+    "EndDate": "2013-10-07T23:59:59Z",
+    "Name": "local",
+    "OutOfSampleDays": 0,
+    "OutOfSampleMaxEndDate": null,
+    "Parameters": {
+      "ema-fast": "10",
+      "ema-slow": "20",
+      "intrinio-password": "",
+      "intrinio-username": ""
+    },
+    "StartDate": "2013-10-07T00:00:00Z",
+    "Tags": [],
+    "TradingDaysPerYear": 252
+  },
+  "Charts": {
+    "Assets Sales Volume": {
+      "ChartType": 0,
+      "Name": "Assets Sales Volume",
+      "Series": {
+        "SPY": {
+          "color": "",
+          "index": 0,
+          "name": "SPY",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 7,
+          "unit": "$",
+          "values": [
+            [
+              1381176000,
+              289.5116
+            ]
+          ]
+        }
+      }
+    },
+    "Benchmark": {
+      "ChartType": 0,
+      "Name": "Benchmark",
+      "Series": {
+        "Benchmark": {
+          "color": "",
+          "index": 0,
+          "name": "Benchmark",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "$",
+          "values": [
+            [
+              1381118400,
+              146.0268
+            ],
+            [
+              1381176000,
+              144.7558
+            ]
+          ]
+        }
+      }
+    },
+    "Capacity": {
+      "ChartType": 0,
+      "Name": "Capacity",
+      "Series": {
+        "Strategy Capacity": {
+          "color": "",
+          "index": 0,
+          "name": "Strategy Capacity",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "$",
+          "values": [
+            [
+              1381118400,
+              0.0
+            ],
+            [
+              1381176000,
+              19185000.0
+            ]
+          ]
+        }
+      }
+    },
+    "Drawdown": {
+      "ChartType": 0,
+      "Name": "Drawdown",
+      "Series": {
+        "Equity Drawdown": {
+          "color": "",
+          "index": 0,
+          "name": "Equity Drawdown",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "%",
+          "values": [
+            [
+              1381118400,
+              0.0
+            ],
+            [
+              1381176000,
+              0.0
+            ]
+          ]
+        }
+      }
+    },
+    "Exposure": {
+      "ChartType": 0,
+      "Name": "Exposure",
+      "Series": {
+        "Equity - Long Ratio": {
+          "color": "",
+          "index": 0,
+          "name": "Equity - Long Ratio",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "",
+          "values": [
+            [
+              1381118400,
+              0.0
+            ],
+            [
+              1381176000,
+              0.0
+            ]
+          ]
+        },
+        "Equity - Short Ratio": {
+          "color": "",
+          "index": 0,
+          "name": "Equity - Short Ratio",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "",
+          "values": [
+            [
+              1381118400,
+              0.0
+            ],
+            [
+              1381176000,
+              0.0
+            ]
+          ]
+        }
+      }
+    },
+    "Portfolio Margin": {
+      "ChartType": 0,
+      "LegendDisabled": true,
+      "Name": "Portfolio Margin",
+      "Series": {}
+    },
+    "Portfolio Turnover": {
+      "ChartType": 0,
+      "Name": "Portfolio Turnover",
+      "Series": {
+        "Portfolio Turnover": {
+          "color": "",
+          "index": 0,
+          "name": "Portfolio Turnover",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "%",
+          "values": [
+            [
+              1381176000,
+              0.002895176
+            ]
+          ]
+        }
+      }
+    },
+    "Strategy Equity": {
+      "ChartType": 0,
+      "Name": "Strategy Equity",
+      "Series": {
+        "Equity": {
+          "index": 0,
+          "name": "Equity",
+          "seriesType": 2,
+          "unit": "$",
+          "values": [
+            [
+              1381118400,
+              100000.0,
+              100000.0,
+              100000.0,
+              100000.0
+            ],
+            [
+              1381152660,
+              100000.0,
+              100000.0,
+              100000.0,
+              100000.0
+            ],
+            [
+              1381175760,
+              99997.9135,
+              99997.9135,
+              99997.9135,
+              99997.9135
+            ],
+            [
+              1381176000,
+              99997.9135,
+              99997.9135,
+              99997.9135,
+              99997.9135
+            ]
+          ]
+        },
+        "Return": {
+          "color": "",
+          "index": 1,
+          "name": "Return",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 3,
+          "unit": "%",
+          "values": [
+            [
+              1381118400,
+              0.0
+            ],
+            [
+              1381176000,
+              -0.002086463
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "Orders": {
+    "1": {
+      "brokerId": [
+        "1"
+      ],
+      "contingentId": 0,
+      "createdTime": "2013-10-07T13:31:00Z",
+      "direction": 0,
+      "id": 1,
+      "isMarketable": true,
+      "lastFillTime": "2013-10-07T13:32:00Z",
+      "orderSubmissionData": {
+        "askPrice": 144.78172417000,
+        "bidPrice": 144.77307790400,
+        "lastPrice": 144.77307790400
+      },
+      "price": 144.799016702,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "SubmittedLocalTime": "2013-10-07T09:31:00",
+        "timeInForce": {}
+      },
+      "quantity": 1.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "SPY R735QTJ8XC9X",
+        "permtick": "SPY",
+        "value": "SPY"
+      },
+      "tag": "WL ScoreCard entry",
+      "time": "2013-10-07T13:31:00Z",
+      "type": 0,
+      "value": 144.799016702
+    },
+    "2": {
+      "brokerId": [
+        "2"
+      ],
+      "contingentId": 0,
+      "createdTime": "2013-10-07T13:32:00Z",
+      "direction": 1,
+      "id": 2,
+      "isMarketable": true,
+      "lastFillTime": "2013-10-07T13:33:00Z",
+      "orderSubmissionData": {
+        "askPrice": 144.72120030800,
+        "bidPrice": 144.71255404200,
+        "lastPrice": 144.71255404200
+      },
+      "price": 144.712554042,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "SubmittedLocalTime": "2013-10-07T09:32:00",
+        "timeInForce": {}
+      },
+      "quantity": -1.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "SPY R735QTJ8XC9X",
+        "permtick": "SPY",
+        "value": "SPY"
+      },
+      "tag": "WL ScoreCard exit",
+      "time": "2013-10-07T13:32:00Z",
+      "type": 0,
+      "value": -144.712554042
+    }
+  },
+  "ProfitLoss": {
+    "2013-10-07T13:33:00Z": -2.086462660
+  },
+  "RollingWindow": {
+    "M12_20131007": {
+      "ClosedTrades": [],
+      "PortfolioStatistics": {
+        "Alpha": "0",
+        "AnnualStandardDeviation": "0",
+        "AnnualVariance": "0",
+        "AverageLossRate": "0",
+        "AverageWinRate": "0",
+        "Beta": "0",
+        "CompoundingAnnualReturn": "0",
+        "Drawdown": "0",
+        "DrawdownRecovery": "0",
+        "EndEquity": "99997.9135",
+        "Expectancy": "0",
+        "InformationRatio": "0",
+        "LossRate": "0",
+        "PortfolioTurnover": "0.0029",
+        "ProbabilisticSharpeRatio": "0",
+        "ProfitLossRatio": "0",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartEquity": "100000",
+        "TotalNetProfit": "0",
+        "TrackingError": "0",
+        "TreynorRatio": "0",
+        "ValueAtRisk95": "0",
+        "ValueAtRisk99": "0",
+        "WinRate": "0"
+      },
+      "TradeStatistics": {
+        "AverageEndTradeDrawdown": "-0.0865",
+        "AverageLosingTradeDuration": "00:01:00",
+        "AverageLoss": "-0.0865",
+        "AverageMAE": "-0.1643",
+        "AverageMFE": "0",
+        "AverageProfit": "0",
+        "AverageProfitLoss": "-0.0865",
+        "AverageTradeDuration": "00:01:00",
+        "AverageWinningTradeDuration": "00:00:00",
+        "EndDateTime": "2013-10-07T13:33:00Z",
+        "LargestLoss": "-0.0865",
+        "LargestMAE": "-0.1643",
+        "LargestMFE": "0",
+        "LargestProfit": "0",
+        "LossRate": "1",
+        "MaxConsecutiveLosingTrades": 1,
+        "MaxConsecutiveWinningTrades": 0,
+        "MaximumClosedTradeDrawdown": "-0.0865",
+        "MaximumDrawdownDuration": "00:00:00",
+        "MaximumEndTradeDrawdown": "0.1643",
+        "MaximumIntraTradeDrawdown": "-0.1643",
+        "MedianLosingTradeDuration": "00:01:00",
+        "MedianTradeDuration": "00:01:00",
+        "MedianWinningTradeDuration": "00:00:00",
+        "NumberOfLosingTrades": 1,
+        "NumberOfWinningTrades": 0,
+        "ProfitFactor": "0",
+        "ProfitLossDownsideDeviation": "0",
+        "ProfitLossRatio": "0",
+        "ProfitLossStandardDeviation": "0",
+        "ProfitToMaxDrawdownRatio": "-1",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartDateTime": "2013-10-07T13:32:00Z",
+        "TotalFees": "2",
+        "TotalLoss": "-0.0865",
+        "TotalNumberOfTrades": 1,
+        "TotalProfit": "0",
+        "TotalProfitLoss": "-0.0865",
+        "WinLossRatio": "0",
+        "WinRate": "0"
+      }
+    },
+    "M1_20131007": {
+      "ClosedTrades": [],
+      "PortfolioStatistics": {
+        "Alpha": "0",
+        "AnnualStandardDeviation": "0",
+        "AnnualVariance": "0",
+        "AverageLossRate": "0",
+        "AverageWinRate": "0",
+        "Beta": "0",
+        "CompoundingAnnualReturn": "0",
+        "Drawdown": "0",
+        "DrawdownRecovery": "0",
+        "EndEquity": "99997.9135",
+        "Expectancy": "0",
+        "InformationRatio": "0",
+        "LossRate": "0",
+        "PortfolioTurnover": "0.0029",
+        "ProbabilisticSharpeRatio": "0",
+        "ProfitLossRatio": "0",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartEquity": "100000",
+        "TotalNetProfit": "0",
+        "TrackingError": "0",
+        "TreynorRatio": "0",
+        "ValueAtRisk95": "0",
+        "ValueAtRisk99": "0",
+        "WinRate": "0"
+      },
+      "TradeStatistics": {
+        "AverageEndTradeDrawdown": "-0.0865",
+        "AverageLosingTradeDuration": "00:01:00",
+        "AverageLoss": "-0.0865",
+        "AverageMAE": "-0.1643",
+        "AverageMFE": "0",
+        "AverageProfit": "0",
+        "AverageProfitLoss": "-0.0865",
+        "AverageTradeDuration": "00:01:00",
+        "AverageWinningTradeDuration": "00:00:00",
+        "EndDateTime": "2013-10-07T13:33:00Z",
+        "LargestLoss": "-0.0865",
+        "LargestMAE": "-0.1643",
+        "LargestMFE": "0",
+        "LargestProfit": "0",
+        "LossRate": "1",
+        "MaxConsecutiveLosingTrades": 1,
+        "MaxConsecutiveWinningTrades": 0,
+        "MaximumClosedTradeDrawdown": "-0.0865",
+        "MaximumDrawdownDuration": "00:00:00",
+        "MaximumEndTradeDrawdown": "0.1643",
+        "MaximumIntraTradeDrawdown": "-0.1643",
+        "MedianLosingTradeDuration": "00:01:00",
+        "MedianTradeDuration": "00:01:00",
+        "MedianWinningTradeDuration": "00:00:00",
+        "NumberOfLosingTrades": 1,
+        "NumberOfWinningTrades": 0,
+        "ProfitFactor": "0",
+        "ProfitLossDownsideDeviation": "0",
+        "ProfitLossRatio": "0",
+        "ProfitLossStandardDeviation": "0",
+        "ProfitToMaxDrawdownRatio": "-1",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartDateTime": "2013-10-07T13:32:00Z",
+        "TotalFees": "2",
+        "TotalLoss": "-0.0865",
+        "TotalNumberOfTrades": 1,
+        "TotalProfit": "0",
+        "TotalProfitLoss": "-0.0865",
+        "WinLossRatio": "0",
+        "WinRate": "0"
+      }
+    },
+    "M3_20131007": {
+      "ClosedTrades": [],
+      "PortfolioStatistics": {
+        "Alpha": "0",
+        "AnnualStandardDeviation": "0",
+        "AnnualVariance": "0",
+        "AverageLossRate": "0",
+        "AverageWinRate": "0",
+        "Beta": "0",
+        "CompoundingAnnualReturn": "0",
+        "Drawdown": "0",
+        "DrawdownRecovery": "0",
+        "EndEquity": "99997.9135",
+        "Expectancy": "0",
+        "InformationRatio": "0",
+        "LossRate": "0",
+        "PortfolioTurnover": "0.0029",
+        "ProbabilisticSharpeRatio": "0",
+        "ProfitLossRatio": "0",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartEquity": "100000",
+        "TotalNetProfit": "0",
+        "TrackingError": "0",
+        "TreynorRatio": "0",
+        "ValueAtRisk95": "0",
+        "ValueAtRisk99": "0",
+        "WinRate": "0"
+      },
+      "TradeStatistics": {
+        "AverageEndTradeDrawdown": "-0.0865",
+        "AverageLosingTradeDuration": "00:01:00",
+        "AverageLoss": "-0.0865",
+        "AverageMAE": "-0.1643",
+        "AverageMFE": "0",
+        "AverageProfit": "0",
+        "AverageProfitLoss": "-0.0865",
+        "AverageTradeDuration": "00:01:00",
+        "AverageWinningTradeDuration": "00:00:00",
+        "EndDateTime": "2013-10-07T13:33:00Z",
+        "LargestLoss": "-0.0865",
+        "LargestMAE": "-0.1643",
+        "LargestMFE": "0",
+        "LargestProfit": "0",
+        "LossRate": "1",
+        "MaxConsecutiveLosingTrades": 1,
+        "MaxConsecutiveWinningTrades": 0,
+        "MaximumClosedTradeDrawdown": "-0.0865",
+        "MaximumDrawdownDuration": "00:00:00",
+        "MaximumEndTradeDrawdown": "0.1643",
+        "MaximumIntraTradeDrawdown": "-0.1643",
+        "MedianLosingTradeDuration": "00:01:00",
+        "MedianTradeDuration": "00:01:00",
+        "MedianWinningTradeDuration": "00:00:00",
+        "NumberOfLosingTrades": 1,
+        "NumberOfWinningTrades": 0,
+        "ProfitFactor": "0",
+        "ProfitLossDownsideDeviation": "0",
+        "ProfitLossRatio": "0",
+        "ProfitLossStandardDeviation": "0",
+        "ProfitToMaxDrawdownRatio": "-1",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartDateTime": "2013-10-07T13:32:00Z",
+        "TotalFees": "2",
+        "TotalLoss": "-0.0865",
+        "TotalNumberOfTrades": 1,
+        "TotalProfit": "0",
+        "TotalProfitLoss": "-0.0865",
+        "WinLossRatio": "0",
+        "WinRate": "0"
+      }
+    },
+    "M6_20131007": {
+      "ClosedTrades": [],
+      "PortfolioStatistics": {
+        "Alpha": "0",
+        "AnnualStandardDeviation": "0",
+        "AnnualVariance": "0",
+        "AverageLossRate": "0",
+        "AverageWinRate": "0",
+        "Beta": "0",
+        "CompoundingAnnualReturn": "0",
+        "Drawdown": "0",
+        "DrawdownRecovery": "0",
+        "EndEquity": "99997.9135",
+        "Expectancy": "0",
+        "InformationRatio": "0",
+        "LossRate": "0",
+        "PortfolioTurnover": "0.0029",
+        "ProbabilisticSharpeRatio": "0",
+        "ProfitLossRatio": "0",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartEquity": "100000",
+        "TotalNetProfit": "0",
+        "TrackingError": "0",
+        "TreynorRatio": "0",
+        "ValueAtRisk95": "0",
+        "ValueAtRisk99": "0",
+        "WinRate": "0"
+      },
+      "TradeStatistics": {
+        "AverageEndTradeDrawdown": "-0.0865",
+        "AverageLosingTradeDuration": "00:01:00",
+        "AverageLoss": "-0.0865",
+        "AverageMAE": "-0.1643",
+        "AverageMFE": "0",
+        "AverageProfit": "0",
+        "AverageProfitLoss": "-0.0865",
+        "AverageTradeDuration": "00:01:00",
+        "AverageWinningTradeDuration": "00:00:00",
+        "EndDateTime": "2013-10-07T13:33:00Z",
+        "LargestLoss": "-0.0865",
+        "LargestMAE": "-0.1643",
+        "LargestMFE": "0",
+        "LargestProfit": "0",
+        "LossRate": "1",
+        "MaxConsecutiveLosingTrades": 1,
+        "MaxConsecutiveWinningTrades": 0,
+        "MaximumClosedTradeDrawdown": "-0.0865",
+        "MaximumDrawdownDuration": "00:00:00",
+        "MaximumEndTradeDrawdown": "0.1643",
+        "MaximumIntraTradeDrawdown": "-0.1643",
+        "MedianLosingTradeDuration": "00:01:00",
+        "MedianTradeDuration": "00:01:00",
+        "MedianWinningTradeDuration": "00:00:00",
+        "NumberOfLosingTrades": 1,
+        "NumberOfWinningTrades": 0,
+        "ProfitFactor": "0",
+        "ProfitLossDownsideDeviation": "0",
+        "ProfitLossRatio": "0",
+        "ProfitLossStandardDeviation": "0",
+        "ProfitToMaxDrawdownRatio": "-1",
+        "SharpeRatio": "0",
+        "SortinoRatio": "0",
+        "StartDateTime": "2013-10-07T13:32:00Z",
+        "TotalFees": "2",
+        "TotalLoss": "-0.0865",
+        "TotalNumberOfTrades": 1,
+        "TotalProfit": "0",
+        "TotalProfitLoss": "-0.0865",
+        "WinLossRatio": "0",
+        "WinRate": "0"
+      }
+    }
+  },
+  "RuntimeStatistics": {
+    "Equity": "$99,997.91",
+    "Fees": "-$2.00",
+    "Holdings": "$0.00",
+    "Net Profit": "$-2.09",
+    "Probabilistic Sharpe Ratio": "0%",
+    "Return": "0.00 %",
+    "Unrealized": "$0.00",
+    "Volume": "$289.51"
+  },
+  "ServerStatistics": {
+    "CPU Usage": "0.0%",
+    "Hostname": "yz-Default-string",
+    "LEAN Version": "v2.5.0.0",
+    "Total RAM (MB)": "2147483647",
+    "Up Time": "0d 00:00:01",
+    "Used RAM (MB)": "93"
+  },
+  "State": {
+    "EndTime": "2026-11-29T12:37:53Z",
+    "Hostname": "yz-Default-string",
+    "InsightCount": "0",
+    "LogCount": "4",
+    "Name": "local",
+    "OrderCount": "2",
+    "RuntimeError": "",
+    "StackTrace": "",
+    "StartTime": "2026-11-29T12:37:51Z",
+    "Status": "Completed"
+  },
+  "Statistics": {
+    "Alpha": "0",
+    "Annual Standard Deviation": "0",
+    "Annual Variance": "0",
+    "Average Loss": "0%",
+    "Average Win": "0%",
+    "Beta": "0",
+    "Compounding Annual Return": "0%",
+    "Drawdown": "0%",
+    "Drawdown Recovery": "0",
+    "End Equity": "99997.91",
+    "Estimated Strategy Capacity": "$19000000.00",
+    "Expectancy": "0",
+    "Information Ratio": "0",
+    "Loss Rate": "0%",
+    "Lowest Capacity Asset": "SPY R735QTJ8XC9X",
+    "Net Profit": "0%",
+    "Portfolio Turnover": "0.29%",
+    "Probabilistic Sharpe Ratio": "0%",
+    "Profit-Loss Ratio": "0",
+    "Sharpe Ratio": "0",
+    "Sortino Ratio": "0",
+    "Start Equity": "100000",
+    "Total Fees": "$2.00",
+    "Total Orders": "2",
+    "Tracking Error": "0",
+    "Treynor Ratio": "0",
+    "WL_APR": "-2.77979993096549",
+    "WL_AvgBarsHeld": "1",
+    "WL_AvgProfitPct": "-1.4409370363985222140476245069",
+    "WL_BreakEvenTradeCount": "0",
+    "WL_ExposurePct": "0.2564102564102564102564102564",
+    "WL_GrossLoss": "-2.08646266",
+    "WL_GrossProfit": "0",
+    "WL_LosingTradeCount": "1",
+    "WL_MaxDrawdown": "-2.086462660",
+    "WL_MaxDrawdownMagnitudePct": "0.00208646266",
+    "WL_MaxDrawdownPct": "-0.00208646266",
+    "WL_NetProfit": "-2.086462660",
+    "WL_NetProfitPct": "-0.00208646266",
+    "WL_NsfCount": "0",
+    "WL_ProfitFactor": "0",
+    "WL_RecoveryFactor": "-1",
+    "WL_SortinoRatio": "-3.46410161513776",
+    "WL_TradeCount": "1",
+    "WL_WinRatePct": "0",
+    "WL_WinningTradeCount": "0",
+    "Win Rate": "0%"
+  },
+  "TotalPerformance": {
+    "ClosedTrades": [
+      {
+        "Direction": 0,
+        "Duration": "00:01:00",
+        "EndTradeDrawdown": 0.1642791,
+        "EntryPrice": 144.799016702,
+        "EntryTime": "2013-10-07T13:32:00Z",
+        "ExitPrice": 144.712554042,
+        "ExitTime": "2013-10-07T13:33:00Z",
+        "Id": "d9e1c294-d6fe-4e0d-ade9-b13d447e6940",
+        "IsWin": false,
+        "MAE": -0.1642791,
+        "MFE": 0.0,
+        "OrderIds": [
+          1,
+          2
+        ],
+        "ProfitLoss": -0.08646266,
+        "Quantity": 1.0,
+        "Symbols": [
+          {
+            "id": "SPY R735QTJ8XC9X",
+            "permtick": "SPY",
+            "value": "SPY"
+          }
+        ],
+        "TotalFees": 2.0
+      }
+    ],
+    "PortfolioStatistics": {
+      "Alpha": "0",
+      "AnnualStandardDeviation": "0",
+      "AnnualVariance": "0",
+      "AverageLossRate": "0",
+      "AverageWinRate": "0",
+      "Beta": "0",
+      "CompoundingAnnualReturn": "0",
+      "Drawdown": "0",
+      "DrawdownRecovery": "0",
+      "EndEquity": "99997.9135",
+      "Expectancy": "0",
+      "InformationRatio": "0",
+      "LossRate": "0",
+      "PortfolioTurnover": "0.0029",
+      "ProbabilisticSharpeRatio": "0",
+      "ProfitLossRatio": "0",
+      "SharpeRatio": "0",
+      "SortinoRatio": "0",
+      "StartEquity": "100000",
+      "TotalNetProfit": "0",
+      "TrackingError": "0",
+      "TreynorRatio": "0",
+      "ValueAtRisk95": "0",
+      "ValueAtRisk99": "0",
+      "WinRate": "0"
+    },
+    "TradeStatistics": {
+      "AverageEndTradeDrawdown": "-0.0865",
+      "AverageLosingTradeDuration": "00:01:00",
+      "AverageLoss": "-0.0865",
+      "AverageMAE": "-0.1643",
+      "AverageMFE": "0",
+      "AverageProfit": "0",
+      "AverageProfitLoss": "-0.0865",
+      "AverageTradeDuration": "00:01:00",
+      "AverageWinningTradeDuration": "00:00:00",
+      "EndDateTime": "2013-10-07T13:33:00Z",
+      "LargestLoss": "-0.0865",
+      "LargestMAE": "-0.1643",
+      "LargestMFE": "0",
+      "LargestProfit": "0",
+      "LossRate": "1",
+      "MaxConsecutiveLosingTrades": 1,
+      "MaxConsecutiveWinningTrades": 0,
+      "MaximumClosedTradeDrawdown": "-0.0865",
+      "MaximumDrawdownDuration": "00:00:00",
+      "MaximumEndTradeDrawdown": "0.1643",
+      "MaximumIntraTradeDrawdown": "-0.1643",
+      "MedianLosingTradeDuration": "00:01:00",
+      "MedianTradeDuration": "00:01:00",
+      "MedianWinningTradeDuration": "00:00:00",
+      "NumberOfLosingTrades": 1,
+      "NumberOfWinningTrades": 0,
+      "ProfitFactor": "0",
+      "ProfitLossDownsideDeviation": "0",
+      "ProfitLossRatio": "0",
+      "ProfitLossStandardDeviation": "0",
+      "ProfitToMaxDrawdownRatio": "-1",
+      "SharpeRatio": "0",
+      "SortinoRatio": "0",
+      "StartDateTime": "2013-10-07T13:32:00Z",
+      "TotalFees": "2",
+      "TotalLoss": "-0.0865",
+      "TotalNumberOfTrades": 1,
+      "TotalProfit": "0",
+      "TotalProfitLoss": "-0.0865",
+      "WinLossRatio": "0",
+      "WinRate": "0"
+    }
+  }
+}

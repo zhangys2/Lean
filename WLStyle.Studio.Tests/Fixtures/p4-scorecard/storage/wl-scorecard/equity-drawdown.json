@@ -1,0 +1,26 @@
+[
+  {
+    "Drawdown": 0.0,
+    "DrawdownPercent": 0,
+    "Equity": 100000.0,
+    "TimeUtc": "2013-10-07T13:31:00Z"
+  },
+  {
+    "Drawdown": -1.08646266000,
+    "DrawdownPercent": -0.00108646266,
+    "Equity": 99998.91353734000,
+    "TimeUtc": "2013-10-07T13:32:00Z"
+  },
+  {
+    "Drawdown": -2.086462660,
+    "DrawdownPercent": -0.00208646266,
+    "Equity": 99997.913537340,
+    "TimeUtc": "2013-10-07T19:59:00Z"
+  },
+  {
+    "Drawdown": -2.086462660,
+    "DrawdownPercent": -0.00208646266,
+    "Equity": 99997.913537340,
+    "TimeUtc": "2013-10-07T20:00:00Z"
+  }
+]
