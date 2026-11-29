@@ -214,7 +214,7 @@ public class StudioHostTests
 
         var page = await host.Client.GetAsync("/");
         Assert.AreEqual(HttpStatusCode.OK, page.StatusCode);
-        StringAssert.Contains("Local research host placeholder", await page.Content.ReadAsStringAsync());
+        StringAssert.Contains("<title>Studio", await page.Content.ReadAsStringAsync());
 
         Assert.IsFalse(File.Exists(host.CredentialPath), "local mode must not create a credential");
         CollectionAssert.AreEqual(before, Directory.GetFileSystemEntries(host.CredentialDirectory));
