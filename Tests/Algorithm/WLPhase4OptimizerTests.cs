@@ -19,7 +19,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
 using NUnit.Framework;
 using QuantConnect;
 using QuantConnect.Algorithm.CSharp.WLStyle;
@@ -28,7 +30,10 @@ using QuantConnect.Configuration;
 using QuantConnect.Logging;
 using QuantConnect.Optimizer;
 using QuantConnect.Optimizer.Launcher;
+using QuantConnect.Optimizer.Objectives;
 using QuantConnect.Optimizer.Parameters;
+using QuantConnect.Orders;
+using QuantConnect.Util;
 using QuantConnect.Tests;
 
 namespace QuantConnect.Tests.Algorithm
@@ -1014,6 +1019,141 @@ namespace QuantConnect.Tests.Algorithm
                 StartDate = start,
                 EndDate = endExclusive.AddDays(-1)
             };
+        }
+
+        [Test]
+        public void HashRecoveryMatchesNativeForTimeInForceAndSubmittedLocalTime()
+        {
+            // Orders payload from a real child result. The engine wrote properties.timeInForce in
+            // camelCase and submittedLocalTime from the derived WL adapter property; Messaging's
+            // native hash for this exact payload was 56da1ff25fec42442c646798a6387a3a.
+            const string childOrders = "{\"1\":{\"type\":0,\"id\":1,\"contingentId\":0,\"brokerId\":[\"1\"],"
+                + "\"symbol\":{\"value\":\"SPY\",\"id\":\"SPY R735QTJ8XC9X\",\"permtick\":\"SPY\"},"
+                + "\"price\":144.799016702,\"priceCurrency\":\"USD\",\"time\":\"2013-10-07T13:31:00Z\","
+                + "\"createdTime\":\"2013-10-07T13:31:00Z\",\"lastFillTime\":\"2013-10-07T13:32:00Z\","
+                + "\"quantity\":1.0,\"status\":3,\"tag\":\"WL optimizer entry\","
+                + "\"properties\":{\"submittedLocalTime\":\"2013-10-07T09:31:00\",\"timeInForce\":{}},"
+                + "\"securityType\":1,\"direction\":0,\"value\":144.799016702,"
+                + "\"orderSubmissionData\":{\"bidPrice\":144.77307790400,\"askPrice\":144.78172417000,"
+                + "\"lastPrice\":144.77307790400},\"isMarketable\":true,\"priceAdjustmentMode\":1}}";
+
+            var row = WLRunRow.FromBacktestResult(
+                "native-child",
+                new ParameterSet(1, new Dictionary<string, string>()),
+                "{\"orders\":" + childOrders + "}",
+                new WLTableOptions());
+
+            Assert.AreEqual("56da1ff25fec42442c646798a6387a3a", row.OrderListHash);
+        }
+
+        [Test]
+        public void HashRecoveryNormalizesPricesAboveOneThousand()
+        {
+            var order = new MarketOrder(
+                Symbol.Create("SPY", SecurityType.Equity, Market.USA),
+                2.0m,
+                new DateTime(2024, 1, 2, 15, 0, 0, DateTimeKind.Utc),
+                1234.5m,
+                "native parity");
+            AssertNativeHashParity(order);
+
+            var roundOrder = new MarketOrder(
+                Symbol.Create("SPY", SecurityType.Equity, Market.USA),
+                1.0m,
+                new DateTime(2024, 1, 2, 15, 0, 0, DateTimeKind.Utc),
+                2000m,
+                "native parity");
+            AssertNativeHashParity(roundOrder);
+        }
+
+        [Test]
+        public void EmptyOrdersUseNativeEmptyHash()
+        {
+            var json = "{\"orders\":{}}";
+            var row = WLRunRow.FromBacktestResult(
+                "no-trades",
+                new ParameterSet(1, new Dictionary<string, string>()),
+                json,
+                new WLTableOptions());
+
+            Assert.AreEqual(new Dictionary<int, Order>().GetHash(), row.OrderListHash);
+            Assert.AreEqual("d41d8cd98f00b204e9800998ecf8427e", row.OrderListHash);
+        }
+
+        [Test]
+        public void EqualObjectiveWalkForwardRankingKeepsNativeWinner()
+        {
+            var firstJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
+            var secondJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
+            var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
+            Assert.IsTrue(target.MoveAhead(firstJson));
+            Assert.IsFalse(target.MoveAhead(secondJson), "an equal objective must not displace the first completed set");
+
+            var options = new WLTableOptions
+            {
+                ObjectiveColumn = "Statistics.Sharpe Ratio",
+                MaximizeObjective = true,
+                TieByCompletionOrder = true
+            };
+            var rows = new[]
+            {
+                WLRunRow.FromBacktestResult("first", new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } }), firstJson, options),
+                WLRunRow.FromBacktestResult("later", new ParameterSet(2, new Dictionary<string, string> { { "Period", "10" } }), secondJson, options)
+            };
+
+            Assert.AreEqual("first", WLOptimizationTable.RankRows(options, rows)[0].RunId);
+        }
+
+        [Test]
+        public void ConstraintRejectedRowDoesNotTakeRankOne()
+        {
+            var constraint = new Constraint("Statistics.Drawdown", ComparisonOperatorTypes.LessOrEqual, 0.10m);
+            var infeasibleJson = "{\"Statistics\":{\"Sharpe Ratio\":\"2\",\"Drawdown\":\"0.20\"}}";
+            var feasibleJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Drawdown\":\"0.05\"}}";
+            Assert.IsFalse(constraint.IsMet(infeasibleJson));
+            Assert.IsTrue(constraint.IsMet(feasibleJson));
+
+            var options = new WLTableOptions
+            {
+                ObjectiveColumn = "Statistics.Sharpe Ratio",
+                MaximizeObjective = true,
+                Constraints = new[] { constraint }
+            };
+            var rows = new[]
+            {
+                WLRunRow.FromBacktestResult("infeasible", new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), infeasibleJson, options),
+                WLRunRow.FromBacktestResult("feasible", new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }), feasibleJson, options)
+            };
+
+            Assert.AreEqual("feasible", WLOptimizationTable.RankRows(options, rows)[0].RunId);
+        }
+
+        private static string ResultStyleOrdersJson(IReadOnlyDictionary<int, Order> orders)
+        {
+            var settings = new JsonSerializerSettings
+            {
+                ContractResolver = new DefaultContractResolver
+                {
+                    NamingStrategy = new CamelCaseNamingStrategy
+                    {
+                        ProcessDictionaryKeys = false,
+                        OverrideSpecifiedNames = true
+                    }
+                }
+            };
+            return JsonConvert.SerializeObject(new { orders }, settings);
+        }
+
+        private static void AssertNativeHashParity(Order order)
+        {
+            var orders = new Dictionary<int, Order> { { 1, order } };
+            var native = orders.GetHash();
+            var row = WLRunRow.FromBacktestResult(
+                "native",
+                new ParameterSet(1, new Dictionary<string, string>()),
+                ResultStyleOrdersJson(orders),
+                new WLTableOptions());
+            Assert.AreEqual(native, row.OrderListHash);
         }
 
         private sealed class CaptureProbeOptimizer : ConsoleLeanOptimizer

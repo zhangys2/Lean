@@ -272,7 +272,7 @@ namespace QuantConnect.Optimizer.Launcher
                 return;
             }
 
-            var options = WLTableConfig.ParseFromConfig();
+            var options = WLTableConfig.ParseFromConfig().WithWalkForwardTies();
             // Only in-sample candidates are ranked: the holdout is a sample, not a selection input.
             var rows = WLOptimizationTable.RankRows(options, inSampleRows).ToList();
             var parsedHoldout = WLRunRow.FromBacktestResult(

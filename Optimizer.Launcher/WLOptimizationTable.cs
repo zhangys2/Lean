@@ -46,12 +46,18 @@ namespace QuantConnect.Optimizer.Launcher
             var target = Newtonsoft.Json.JsonConvert.DeserializeObject<Target>(objective);
             var maximize = target?.Extremum is not Minimization;
 
+            var constraintsText = Config.Get("constraints", "[]");
+            var constraints = string.IsNullOrWhiteSpace(constraintsText)
+                ? new List<Constraint>()
+                : JsonConvert.DeserializeObject<List<Constraint>>(constraintsText) ?? new List<Constraint>();
+
             return new WLTableOptions
             {
                 MetricColumns = metricColumns,
                 ObjectiveColumn = objectiveColumn,
                 MaximizeObjective = maximize,
-                ParameterTieOrder = tieOrder.Count == 0 ? null : tieOrder
+                ParameterTieOrder = tieOrder.Count == 0 ? null : tieOrder,
+                Constraints = constraints
             };
         }
 
@@ -83,6 +89,28 @@ namespace QuantConnect.Optimizer.Launcher
         /// Parameter names in tie-break order. When null, ordinal parameter name order is used.
         /// </summary>
         public IReadOnlyList<string> ParameterTieOrder { get; init; }
+
+        /// <summary>Packet constraints used by the optimizer to reject candidate parameter sets.</summary>
+        internal IReadOnlyList<Constraint> Constraints { get; init; } = Array.Empty<Constraint>();
+
+        /// <summary>
+        /// Walk-forward tables keep completion order on objective ties so rank one is the set
+        /// StepBaseOptimizationStrategy actually selected; standard tables keep parameter tie-breaks.
+        /// </summary>
+        internal bool TieByCompletionOrder { get; init; }
+
+        internal WLTableOptions WithWalkForwardTies()
+        {
+            return new WLTableOptions
+            {
+                MetricColumns = MetricColumns,
+                ObjectiveColumn = ObjectiveColumn,
+                MaximizeObjective = MaximizeObjective,
+                ParameterTieOrder = ParameterTieOrder,
+                Constraints = Constraints,
+                TieByCompletionOrder = true
+            };
+        }
     }
 
     /// <summary>
@@ -110,6 +138,9 @@ namespace QuantConnect.Optimizer.Launcher
         /// ranking agrees with the optimizer's winner. Displayed objective stays in the spec's units.
         /// </summary>
         internal decimal? RankValue { get; init; }
+
+        /// <summary>True when the child satisfies every packet constraint.</summary>
+        internal bool IsFeasible { get; init; } = true;
 
         public int Rank { get; set; }
 
@@ -164,6 +195,8 @@ namespace QuantConnect.Optimizer.Launcher
                 }
             }
 
+            var feasible = MeetsConstraints(jsonBacktestResult, options?.Constraints);
+
             // Lean appends OrderListHash to the final result packet after the result JSON was stored,
             // so real child files usually lack it. Recompute the native hash from the saved orders.
             var hash = TryReadStatistic(parsed, "OrderListHash") ?? TryComputeOrderHash(jsonBacktestResult);
@@ -176,7 +209,8 @@ namespace QuantConnect.Optimizer.Launcher
                 OrderListHash = hash,
                 Metrics = metrics,
                 ObjectiveValue = objective,
-                RankValue = rankValue
+                RankValue = rankValue,
+                IsFeasible = feasible
             };
         }
 
@@ -287,10 +321,28 @@ namespace QuantConnect.Optimizer.Launcher
             return text;
         }
 
+        private static bool MeetsConstraints(string jsonBacktestResult, IReadOnlyList<Constraint> constraints)
+        {
+            if (constraints == null || constraints.Count == 0)
+            {
+                return true;
+            }
+
+            try
+            {
+                return constraints.All(constraint => constraint.IsMet(jsonBacktestResult));
+            }
+            catch (Exception exception)
+            {
+                Log.Debug($"WLRunRow.FromBacktestResult(): constraint check failed: {exception.Message}");
+                return false;
+            }
+        }
+
         /// <summary>
         /// Recomputes the hash Messaging.Messaging adds to the final packet from the orders saved in
-        /// the child result. Decimal scale is preserved by reading numbers as decimals; the WL
-        /// adapter's SubmittedLocalTime is re-serialized with the derived property's native name.
+        /// the child result. Decimal scale is preserved by reading numbers as decimals; result-file
+        /// camelCase keys are restored to the names default serialization uses in GetHash.
         /// </summary>
         private static string TryComputeOrderHash(string jsonBacktestResult)
         {
@@ -306,16 +358,16 @@ namespace QuantConnect.Optimizer.Launcher
                 }
 
                 if (!parsed.TryGetValue("orders", StringComparison.OrdinalIgnoreCase, out var ordersToken)
-                        || ordersToken is not JObject orders
-                        || orders.Count == 0)
+                        || ordersToken is not JObject orders)
                 {
                     return null;
                 }
 
+                // GetHash MD5s the empty join, which is the native hash for a no-order backtest.
                 var joinedOrders = string.Join(",", orders.Properties()
                     .OrderBy(property => int.Parse(property.Name, CultureInfo.InvariantCulture))
                     .Select(property => SerializeOrderForHash(property.Value as JObject)));
-                return string.IsNullOrEmpty(joinedOrders) ? null : joinedOrders.ToMD5();
+                return joinedOrders.ToMD5();
             }
             catch (Exception exception)
             {
@@ -335,33 +387,46 @@ namespace QuantConnect.Optimizer.Launcher
                 order = JObject.Load(reader);
             }
 
+            var price = order["price"]?.Value<decimal?>();
+            var quantity = order["quantity"]?.Value<decimal?>();
             foreach (var field in new[] { "price", "limitPrice", "stopPrice", "trailingAmount", "triggerPrice" })
             {
                 if (order[field] is JValue value && value.Value is decimal amount)
                 {
-                    order[field] = amount.SmartRounding();
+                    // Order.Price has a Normalize()-ing setter; auto-properties do not.
+                    order[field] = field == "price" ? amount.SmartRounding().Normalize() : amount.SmartRounding();
                 }
             }
 
-            var price = order["price"]?.Value<decimal?>();
-            var quantity = order["quantity"]?.Value<decimal?>();
             if (price.HasValue && quantity.HasValue)
             {
-                order["value"] = price.Value.SmartRounding() * quantity.Value.Normalize();
+                // Result-file decimals retain a scale the native order does not; normalize the
+                // stored quantity before multiplying, as verified against real child hashes.
+                order["value"] = price.Value.SmartRounding().Normalize() * quantity.Value.Normalize();
             }
 
-            if (order["properties"] is JObject properties && properties["submittedLocalTime"] != null)
+            if (order["properties"] is JObject properties && properties.HasValues)
             {
                 var renamed = new JObject();
                 foreach (var property in properties.Properties())
                 {
-                    renamed[property.Name == "submittedLocalTime" ? "SubmittedLocalTime" : property.Name] = property.Value;
+                    // The result file uses camelCase; GetHash uses default serialization and the
+                    // C# property names for OrderProperties members and the WL adapter's subclass.
+                    renamed[NativePropertyName(property.Name)] = property.Value;
                 }
 
                 order["properties"] = renamed;
             }
 
             return order.ToString(Formatting.None);
+        }
+
+        private static string NativePropertyName(string resultFileName)
+        {
+            // Verified against real child results: default serialization in the engine writes the
+            // inherited OrderProperties keys in camelCase; only the WL adapter's derived property
+            // is serialized under its C# name. Do not rename inherited keys such as timeInForce.
+            return resultFileName == "submittedLocalTime" ? "SubmittedLocalTime" : resultFileName;
         }
 
         private static string TryReadStatistic(JObject parsed, string statisticName)
@@ -476,12 +541,23 @@ namespace QuantConnect.Optimizer.Launcher
             WLRunRow left,
             WLRunRow right)
         {
+            var feasibleCompare = right.IsFeasible.CompareTo(left.IsFeasible);
+            if (feasibleCompare != 0)
+            {
+                return feasibleCompare;
+            }
+
             var objectiveCompare = CompareObjective(options,
                 left.RankValue ?? left.ObjectiveValue,
                 right.RankValue ?? right.ObjectiveValue);
             if (objectiveCompare != 0)
             {
                 return objectiveCompare;
+            }
+
+            if (options.TieByCompletionOrder)
+            {
+                return 0;
             }
 
             foreach (var name in parameterOrder)
