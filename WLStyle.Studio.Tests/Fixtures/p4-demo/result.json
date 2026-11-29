@@ -1788,16 +1788,16 @@
     "WL_ParityTransitions": "76"
   },
   "ServerStatistics": {
-    "CPU Usage": "0.0%",
-    "Hostname": "yz-Default-string",
+    "CPU Usage": "fixture-redacted",
+    "Hostname": "fixture-host",
     "LEAN Version": "v2.5.0.0",
-    "Total RAM (MB)": "2147483647",
-    "Up Time": "0d 00:00:06",
-    "Used RAM (MB)": "132"
+    "Total RAM (MB)": "fixture-redacted",
+    "Up Time": "fixture-redacted",
+    "Used RAM (MB)": "fixture-redacted"
   },
   "State": {
     "EndTime": "2026-11-29T12:36:58Z",
-    "Hostname": "yz-Default-string",
+    "Hostname": "fixture-host",
     "InsightCount": "0",
     "LogCount": "10",
     "Name": "local",
