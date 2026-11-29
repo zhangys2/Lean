@@ -527,7 +527,20 @@ public sealed class ResultImporter
         ParseDecimal(RawText(GetProperty(row, "EntryBasis"))) ?? 0m,
         ParseDecimal(RawText(GetProperty(row, "NetProfit"))) ?? 0m,
         ParseInt(ParseDecimal(RawText(GetProperty(row, "BarsHeld")))) ?? 0,
-        ParseDecimal(RawText(GetProperty(row, "ReturnPercent"))));
+        ParseDecimal(RawText(GetProperty(row, "ReturnPercent"))),
+        ReadDirection(row));
+
+    /// <summary>
+    /// Direction is optional in the object-store export. Preserve it verbatim when present;
+    /// never infer a side from price, quantity, or order records.
+    /// </summary>
+    private static Contract.SourceValue<string> ReadDirection(JsonElement row)
+    {
+        var value = GetString(GetProperty(row, "Direction"));
+        return string.IsNullOrWhiteSpace(value)
+            ? new Contract.SourceValue<string>(null, NotRecorded)
+            : new Contract.SourceValue<string>(value, null);
+    }
 
     private static Contract.NsfPosition ParseNsfPosition(JsonElement row) => new(
         GetString(GetProperty(row, "Symbol")) ?? string.Empty,

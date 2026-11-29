@@ -57,7 +57,7 @@ public static class ResultsEndpoints
                 var section = document.ScoreCard.EquityAndDrawdownCurve;
                 if (section.Availability != "available" || section.Value == null)
                 {
-                    return Unavailable("curve", section.Reason);
+                    return Unavailable("equityAndDrawdownCurve", section.Reason);
                 }
                 if (!TryRange(offset, limit, section.Value.Count, out var start, out var count, out var rangeError))
                 {
@@ -80,7 +80,7 @@ public static class ResultsEndpoints
                 var section = document.ScoreCard.ClosedTrades;
                 if (section.Availability != "available" || section.Value == null)
                 {
-                    return Unavailable("trades", section.Reason);
+                    return Unavailable("closedTrades", section.Reason);
                 }
                 if (!TryRange(offset, limit, section.Value.Count, out var start, out var count, out var rangeError))
                 {
