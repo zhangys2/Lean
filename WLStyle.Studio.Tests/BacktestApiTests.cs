@@ -1,0 +1,94 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Backtests;
+using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+[TestFixture]
+public class BacktestApiTests
+{
+    [Test]
+    public async Task StrategiesEndpointReturnsCatalogWithAvailability()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("api-catalog"));
+        var strategies = await host.Client.GetFromJsonAsync<JsonElement>("/api/strategies");
+        Assert.AreEqual(JsonValueKind.Array, strategies.ValueKind);
+        Assert.IsTrue(strategies.EnumerateArray().Any(item =>
+            item.GetProperty("typeName").GetString() == BacktestTestSupport.Strategy));
+    }
+
+    [Test]
+    public async Task BacktestEndpointRejectsUnsupportedSettings()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("api-invalid"));
+        var settings = BacktestTestSupport.Settings();
+        settings.Dataset = "custom-cloud";
+        settings.Symbols = new[] { "ZZZZ" };
+        settings.Resolution = "Weekly";
+
+        var response = await host.PostAsync("/api/backtests", settings);
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var fields = document.RootElement.GetProperty("errors").EnumerateArray()
+            .Select(item => item.GetProperty("field").GetString()).ToHashSet(StringComparer.Ordinal);
+        CollectionAssert.Contains(fields, "dataset");
+        CollectionAssert.Contains(fields, "symbols");
+        CollectionAssert.Contains(fields, "resolution");
+    }
+
+    [Test]
+    [Category("RealBacktest")]
+    public async Task RealLocalBacktestCompletesAndOpensThroughTheResultsApi()
+    {
+        var roots = BacktestTestSupport.NewScratch("real-run");
+        var dotnet = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".dotnet", "dotnet");
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Roots:LeanCheckout"] = BacktestTestSupport.RepoRoot,
+            ["Studio:Roots:Data"] = Path.Combine(BacktestTestSupport.RepoRoot, "Data"),
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "180"
+        };
+        await using var host = await BacktestHostFixture.StartAsync(roots, overrides);
+
+        var settings = BacktestTestSupport.Settings();
+        settings.StartDate = "2013-10-07";
+        settings.EndDate = "2013-10-07";
+        settings.Resolution = "Minute";
+        var response = await host.PostAsync("/api/backtests", settings);
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var started = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = started.RootElement.GetProperty("id").GetString() ?? string.Empty;
+        Assert.IsNotEmpty(id);
+
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, seconds: 180);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            $"reason: {manifest.FailureReason}; tail: {string.Join(" | ", manifest.Events.TakeLast(3).Select(item => item.Message))}");
+        Assert.AreEqual(BacktestTestSupport.Strategy.Split('.').Last(),
+            manifest.Strategy.Split('.').Last());
+        Assert.AreEqual("Minute", manifest.Resolution);
+        Assert.AreEqual(1m, manifest.MarginFactor);
+        StringAssert.StartsWith("sha256:", manifest.SourceHash);
+
+        // The completed run opens through A2's read-only importer, including its own ScoreCard storage.
+        var result = await host.Client.GetAsync($"/api/results/{id}");
+        Assert.AreEqual(HttpStatusCode.OK, result.StatusCode, await result.Content.ReadAsStringAsync());
+        var document = await result.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.AreEqual("available", document.GetProperty("scoreCard").GetProperty("availability").GetString());
+        StringAssert.Contains("WL_NetProfit", (await result.Content.ReadAsStringAsync()));
+
+        var runDirectory = Path.Combine(roots.Results, id);
+        Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "storage", "wl-scorecard", "closed-trades.json")));
+        Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "storage", "wl-scorecard", "nsf-positions.json")));
+    }
+}

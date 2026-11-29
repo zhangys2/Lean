@@ -1,0 +1,11 @@
+{
+  "environment": "backtesting",
+  "algorithm-type-name": "FixtureAlgorithm",
+  "algorithm-language": "CSharp",
+  "algorithm-location": "fixture.dll",
+  "data-folder": "./data",
+  "log-handler": "QuantConnect.Logging.CompositeLogHandler",
+  "object-store": "QuantConnect.Lean.Engine.Storage.LocalObjectStore",
+  "job-queue-handler": "QuantConnect.Queues.JobQueue",
+  "parameters": {}
+}

@@ -1,0 +1,203 @@
+using System.Collections.Concurrent;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using QuantConnect.WLStyle.Studio;
+using QuantConnect.WLStyle.Studio.Backtests;
+using QuantConnect.WLStyle.Studio.Configuration;
+using QuantConnect.WLStyle.Studio.Security;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>Per-test scratch host with fixture launchers. Nothing is written under the repo.</summary>
+internal static class BacktestTestSupport
+{
+    public const string Strategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm";
+    public const string ParityStrategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo";
+
+    public static string RepoRoot => Path.GetFullPath(Path.Combine(
+        AppContext.BaseDirectory, "..", "..", "..", ".."));
+
+    public static string TestDataDirectory => Path.Combine(RepoRoot, "WLStyle.Studio.Tests", "TestData", "backtest");
+
+    public static BacktestRoots NewScratch(string name)
+    {
+        var parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "tmp", "lean-p5", "tests", "b-" + name + "-" + Guid.NewGuid().ToString("N"));
+        var roots = new BacktestRoots(
+            Path.Combine(parent, "lean"),
+            Path.Combine(parent, "strategies"),
+            Path.Combine(parent, "data"),
+            Path.Combine(parent, "results"));
+        foreach (var path in new[] { roots.Lean, roots.Strategy, roots.Data, roots.Results })
+        {
+            Directory.CreateDirectory(path);
+        }
+
+        var fixtures = Path.Combine(roots.Lean, "fixtures");
+        Directory.CreateDirectory(fixtures);
+        foreach (var file in new[] { "base-config.json", "complete-launcher.py", "hang-launcher.py" })
+        {
+            File.Copy(Path.Combine(TestDataDirectory, file), Path.Combine(fixtures, file), overwrite: true);
+        }
+        var builtAssembly = Path.Combine(RepoRoot, "Launcher", "bin", "Release", "QuantConnect.Algorithm.CSharp.dll");
+        if (File.Exists(builtAssembly))
+        {
+            File.Copy(builtAssembly, Path.Combine(fixtures, "QuantConnect.Algorithm.CSharp.dll"), overwrite: true);
+        }
+        foreach (var file in Directory.GetFiles(TestDataDirectory, "*.parameter-export.json"))
+        {
+            File.Copy(file, Path.Combine(roots.Strategy, Path.GetFileName(file)), overwrite: true);
+        }
+        Directory.CreateDirectory(Path.Combine(roots.Data, "equity", "usa", "minute", "spy"));
+        Directory.CreateDirectory(Path.Combine(roots.Data, "equity", "usa", "daily", "spy"));
+        return roots;
+    }
+
+    public static BacktestRunOptions FixtureOptions() => new()
+    {
+        LauncherConfig = "fixtures/base-config.json",
+        AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
+        LauncherAssembly = "fixtures/hang-launcher.py"
+    };
+
+    public static Dictionary<string, string> BaseConfig(BacktestRoots roots)
+    {
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Bind"] = "127.0.0.1",
+            ["Studio:Port"] = "0",
+            ["Studio:RemoteAccessEnabled"] = "false",
+            ["Studio:Roots:LeanCheckout"] = roots.Lean,
+            ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
+            ["Studio:Roots:Data"] = roots.Data,
+            ["Studio:Roots:Results"] = roots.Results,
+            ["Studio:AllowedOrigins:0"] = "http://localhost",
+            ["Studio:Backtests:LauncherKind"] = "executable",
+            ["Studio:Backtests:LauncherAssembly"] = "fixtures/complete-launcher.py",
+            ["Studio:Backtests:LauncherConfig"] = "fixtures/base-config.json",
+            ["Studio:Backtests:AlgorithmAssembly"] = "fixtures/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "fixtures",
+            ["Studio:Backtests:TimeoutSeconds"] = "20"
+        };
+    }
+
+    public static BacktestSettings Settings(string strategy = Strategy) => new()
+    {
+        Strategy = strategy,
+        Dataset = "local-lean",
+        Symbols = new[] { "SPY" },
+        Resolution = "Minute",
+        StartDate = "2013-10-07",
+        EndDate = "2013-10-07",
+        StartingCapital = 100000m,
+        MarginFactor = 1m,
+        Sizer = "Quantity",
+        CommissionPerShare = 0m,
+        SlippagePercent = 0m
+    };
+
+    public static async Task<RunManifest> WaitForTerminal(BacktestHostFixture host, string id, int seconds = 30)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            var response = await host.Client.GetAsync($"/api/runs/{id}");
+            if (response.IsSuccessStatusCode)
+            {
+                var manifest = await response.Content.ReadFromJsonAsync<RunManifest>();
+                if (manifest != null && RunStatus.IsTerminal(manifest.Status))
+                {
+                    return manifest;
+                }
+            }
+            await Task.Delay(150);
+        }
+        throw new TimeoutException($"Run {id} did not reach a terminal state within {seconds}s.");
+    }
+}
+
+internal sealed record BacktestRoots(string Lean, string Strategy, string Data, string Results)
+{
+    public StudioRootPaths Paths => new(Lean, Strategy, Data, Results);
+}
+
+internal sealed class BacktestHostFixture : IAsyncDisposable
+{
+    private readonly WebApplication _app;
+    private readonly BacktestRoots _roots;
+    private string _csrf;
+
+    private BacktestHostFixture(WebApplication app, HttpClient client, BacktestRoots roots)
+    {
+        _app = app;
+        Client = client;
+        _roots = roots;
+    }
+
+    public HttpClient Client { get; }
+    public BacktestRoots Roots => _roots;
+
+    public static async Task<BacktestHostFixture> StartAsync(
+        BacktestRoots roots, IDictionary<string, string> overrides = null)
+    {
+        var builder = StudioHost.CreateBuilder(Array.Empty<string>(), BacktestTestSupport.RepoRoot);
+        var values = BacktestTestSupport.BaseConfig(roots);
+        if (overrides != null)
+        {
+            foreach (var (key, value) in overrides)
+            {
+                values[key] = value;
+            }
+        }
+        builder.Configuration.AddInMemoryCollection(values);
+        builder.Logging.ClearProviders();
+        var app = StudioHost.Build(builder);
+        await app.StartAsync();
+        var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        return new BacktestHostFixture(app, client, roots);
+    }
+
+    public async Task<string> CsrfAsync()
+    {
+        if (!string.IsNullOrEmpty(_csrf))
+        {
+            return _csrf;
+        }
+        var response = await Client.GetAsync("/");
+        if (!response.Headers.TryGetValues("Set-Cookie", out var headers))
+        {
+            throw new InvalidOperationException("Host did not set a CSRF cookie.");
+        }
+        foreach (var header in headers)
+        {
+            if (header.StartsWith(StudioSecurityMiddleware.CsrfCookie + "=", StringComparison.Ordinal))
+            {
+                _csrf = Uri.UnescapeDataString(header.Split(';')[0].Split('=', 2)[1]);
+                return _csrf;
+            }
+        }
+        throw new InvalidOperationException("No CSRF cookie in host response.");
+    }
+
+    public async Task<HttpResponseMessage> PostAsync(string path, object body)
+    {
+        var csrf = await CsrfAsync();
+        var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = JsonContent.Create(body)
+        };
+        request.Headers.Add("Origin", "http://localhost");
+        request.Headers.Add("Cookie", StudioSecurityMiddleware.CsrfCookie + "=" + csrf);
+        request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
+        return await Client.SendAsync(request);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Client.Dispose();
+        await _app.StopAsync();
+        await _app.DisposeAsync();
+    }
+}
