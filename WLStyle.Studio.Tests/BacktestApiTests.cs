@@ -73,12 +73,13 @@ public class BacktestApiTests
 
         var manifest = await BacktestTestSupport.WaitForTerminal(host, id, seconds: 180);
         Assert.AreEqual(RunStatus.Completed, manifest.Status,
-            $"reason: {manifest.FailureReason}; tail: {string.Join(" | ", manifest.Events.TakeLast(3).Select(item => item.Message))}");
+            $"code: {manifest.FailureCode}; tail: {string.Join(" | ", manifest.Events.TakeLast(3).Select(item => item.Code))}");
         Assert.AreEqual(BacktestTestSupport.Strategy.Split('.').Last(),
             manifest.Strategy.Split('.').Last());
         Assert.AreEqual("Minute", manifest.Resolution);
         Assert.AreEqual(1m, manifest.MarginFactor);
-        StringAssert.StartsWith("sha256:", manifest.SourceHash);
+        StringAssert.StartsWith("sha256:", manifest.BuildDigest);
+        Assert.AreEqual(BacktestTestSupport.Strategy, manifest.BuiltType);
 
         // The completed run opens through A2's read-only importer, including its own ScoreCard storage.
         var result = await host.Client.GetAsync($"/api/results/{id}");

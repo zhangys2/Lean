@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# P5-B headless browser smoke: configure -> start a small local fixture backtest -> watch
-# status -> open the result; then cancel a hanging run and assert it is never "completed".
+# P5-B fix-round-1 headless smoke: drives the real form submit and Cancel button in Chromium,
+# watches live structured SSE phases, opens the result, and verifies CSRF/origin denials.
 # Local-only, not a CI dependency. Writes only under $HOME/tmp/lean-p5.
 set -euo pipefail
 
@@ -10,44 +10,45 @@ DOTNET="$HOME/.dotnet/dotnet"
 DLL="$REPO/WLStyle.Studio/bin/Release/net10.0/QuantConnect.WLStyle.Studio.dll"
 TESTDATA="$REPO/WLStyle.Studio.Tests/TestData/backtest"
 OUT="$HOME/tmp/lean-p5/smoke-b"
-# Pick two free ephemeral-local ports so a stale smoke host can never answer for this run.
-read -r BASE_PORT CANCEL_PORT < <(python3 - <<'PY'
-import socket
-chosen = []
-for _ in range(2):
-    probe = socket.socket()
-    probe.bind(('127.0.0.1', 0))
-    chosen.append(probe.getsockname()[1])
-    probe.close()
-print(*chosen)
-PY
-)
-BASE="http://127.0.0.1:${BASE_PORT}"
-CANCEL_BASE="http://127.0.0.1:${CANCEL_PORT}"
+BODY='{"strategy":"QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm","dataset":"local-lean","symbols":["SPY"],"resolution":"Minute","startDate":"2013-10-07","endDate":"2013-10-07","startingCapital":100000,"marginFactor":1,"sizer":"Quantity","commissionPerShare":0,"slippagePercent":0,"parameters":{}}'
 
 if [[ ! -x "$CHROME" || ! -f "$DLL" ]]; then
   echo "chromium or Studio build output missing" >&2
   exit 2
 fi
-
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+read -r BASE_PORT CANCEL_PORT < <(python3 - <<'PY'
+import socket
+ports = []
+for _ in range(2):
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    ports.append(s.getsockname()[1])
+    s.close()
+print(*ports)
+PY
+)
+BASE="http://127.0.0.1:${BASE_PORT}"
+CANCEL_BASE="http://127.0.0.1:${CANCEL_PORT}"
+
 stage() {
   local root="$1"
-  mkdir -p "$root/content" "$root/results" "$root/lean/fixtures" "$root/strategies" "$root/data/equity/usa/minute/spy"
-  cp "$TESTDATA/base-config.json" "$TESTDATA/complete-launcher.py" "$TESTDATA/hang-launcher.py" "$root/lean/fixtures/"
+  mkdir -p "$root/content" "$root/results" "$root/lean/fixtures" "$root/strategies" \
+    "$root/data/equity/usa/minute/spy" "$root/data/equity/usa/daily"
+  cp "$TESTDATA"/* "$root/lean/fixtures/"
   cp "$REPO/Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll" "$root/lean/fixtures/"
   cp "$TESTDATA"/*.parameter-export.json "$root/strategies/"
-  cp "$REPO/WLStyle.Studio/wwwroot/index.html" "$root/content/" 2>/dev/null || true
-  mkdir -p "$root/content/WLStyle.Studio"
-  cp -a "$REPO/WLStyle.Studio/wwwroot" "$root/content/WLStyle.Studio/"
+  cp "$REPO/Data/equity/usa/minute/spy/20131007_trade.zip" "$root/data/equity/usa/minute/spy/" 2>/dev/null || true
+  cp "$REPO/Data/equity/usa/minute/spy/20131007_quote.zip" "$root/data/equity/usa/minute/spy/" 2>/dev/null || true
+  cp -a "$REPO/WLStyle.Studio/wwwroot" "$root/content/"
 }
 
 start_host() {
   local root="$1" port="$2" launcher="$3" log="$4"
   (
-    cd "$root/content/WLStyle.Studio"
+    cd "$root/content"
     exec env Studio__Bind=127.0.0.1 Studio__Port="$port" Studio__RemoteAccessEnabled=false \
       Studio__Roots__LeanCheckout="$root/lean" \
       Studio__Roots__StrategyWorkspace="$root/strategies" \
@@ -55,11 +56,10 @@ start_host() {
       Studio__Roots__Results="$root/results" \
       Studio__Backtests__LauncherKind=executable \
       Studio__Backtests__LauncherAssembly="fixtures/$launcher" \
-      Studio__Backtests__LauncherConfig=fixtures/base-config.json \
-      Studio__Backtests__AlgorithmAssembly=fixtures/QuantConnect.Algorithm.CSharp.dll \
+      Studio__Backtests__AlgorithmAssembly="fixtures/QuantConnect.Algorithm.CSharp.dll" \
       Studio__Backtests__WorkingDirectory=fixtures \
-      Studio__Backtests__TimeoutSeconds=30 \
-      TMPDIR="$HOME/tmp" "$DOTNET" "$DLL" > "$log" 2>&1
+      Studio__Backtests__TimeoutSeconds=120 \
+      TMPDIR="$HOME/tmp" DOTNET_ROOT="$HOME/.dotnet" "$DOTNET" "$DLL" > "$log" 2>&1
   ) &
   echo $! > "$OUT/host-$port.pid"
   for attempt in $(seq 1 30); do
@@ -82,19 +82,14 @@ post_json() {
   local token
   token="$(csrf_cookie "$port")"
   curl -s -b "$OUT/cookies-$port.txt" \
-    -H "Origin: http://127.0.0.1:$port" \
-    -H "X-CSRF-Token: $token" \
-    -H 'Content-Type: application/json' \
-    -X POST --data "$body" "http://127.0.0.1:$port$path"
+    -H "Origin: http://127.0.0.1:$port" -H "X-CSRF-Token: $token" \
+    -H 'Content-Type: application/json' -X POST --data "$body" "http://127.0.0.1:$port$path"
 }
 
 run_id() { python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'; }
 run_status() {
-  local port="$1" id="$2"
-  curl -s "http://127.0.0.1:$port/api/runs/$id" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])'
+  curl -s "http://127.0.0.1:$1/api/runs/$2" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])'
 }
-
-BODY='{"strategy":"QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm","dataset":"local-lean","symbols":["SPY"],"resolution":"Minute","startDate":"2013-10-07","endDate":"2013-10-07","startingCapital":100000,"marginFactor":1,"sizer":"Quantity","commissionPerShare":0,"slippagePercent":0,"parameters":{}}'
 
 stage "$OUT/complete"
 stage "$OUT/cancel"
@@ -102,48 +97,49 @@ start_host "$OUT/complete" "$BASE_PORT" complete-launcher.py "$OUT/host-complete
 start_host "$OUT/cancel" "$CANCEL_PORT" hang-launcher.py "$OUT/host-cancel.log"
 trap 'for f in "$OUT"/host-*.pid; do kill "$(cat "$f")" 2>/dev/null || true; done' EXIT
 
-# --- start / watch / open ---
-CREATED="$(post_json "$BASE_PORT" /api/backtests "$BODY")"
-RUN_ID="$(printf '%s' "$CREATED" | run_id)"
-test -n "$RUN_ID"
-for attempt in $(seq 1 40); do
-  STATUS="$(run_status "$BASE_PORT" "$RUN_ID")"
-  [[ "$STATUS" == completed || "$STATUS" == failed || "$STATUS" == cancelled ]] && break
-  sleep 1
-done
-[[ "$STATUS" == completed ]] || { echo "fixture backtest did not complete: $STATUS" >&2; exit 3; }
+# --- CSRF / origin denials ---
+TOKEN="$(csrf_cookie "$BASE_PORT")"
+NO_ORIGIN="$(curl -s -o /dev/null -w '%{http_code}' -b "$OUT/cookies-$BASE_PORT.txt" \
+  -H "X-CSRF-Token: $TOKEN" -H 'Content-Type: application/json' -X POST --data "$BODY" \
+  "$BASE/api/backtests")"
+[[ "$NO_ORIGIN" == 403 ]] || { echo "origin guard failed: $NO_ORIGIN" >&2; exit 3; }
+BAD_CSRF="$(curl -s -o /dev/null -w '%{http_code}' -b "$OUT/cookies-$BASE_PORT.txt" \
+  -H "Origin: $BASE" -H 'X-CSRF-Token: not-the-cookie' -H 'Content-Type: application/json' \
+  -X POST --data "$BODY" "$BASE/api/backtests")"
+[[ "$BAD_CSRF" == 403 ]] || { echo "CSRF guard failed: $BAD_CSRF" >&2; exit 3; }
 
+# --- real form submit + live structured SSE in Chromium ---
 "$CHROME" --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-  --virtual-time-budget=5000 --dump-dom "$BASE/backtest/index.html?run=$RUN_ID" \
+  --virtual-time-budget=12000 --dump-dom \
+  "$BASE/backtest/index.html?smoke=start&strategy=QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm" \
   > "$OUT/backtest-page.html" 2> "$OUT/backtest-page.err"
 grep -q '<title>Studio — backtests</title>' "$OUT/backtest-page.html"
-grep -q "Run $RUN_ID — completed" "$OUT/backtest-page.html"
+RUN_ID="$(python3 - "$OUT/backtest-page.html" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding='utf-8').read()
+match = re.search(r'Run (run-[0-9A-Za-z-]+) — completed', text)
+print(match.group(1) if match else '')
+PY
+)"
+test -n "$RUN_ID" || { echo "form submit did not complete" >&2; exit 4; }
 grep -q 'Open result in viewer' "$OUT/backtest-page.html"
-grep -q 'Strategy parameters' "$OUT/backtest-page.html"
+grep -q 'launcher-started' "$OUT/backtest-page.html"
+grep -q 'run-completed' "$OUT/backtest-page.html"
+grep -q 'fixed by strategy' "$OUT/backtest-page.html"
 
-"$CHROME" --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-  --virtual-time-budget=5000 --dump-dom "$BASE/api/results/$RUN_ID" \
-  > "$OUT/result-page.html" 2> "$OUT/result-page.err"
-grep -q 'WL_NetProfit' "$OUT/result-page.html"
-grep -q '"availability":"available"' "$OUT/result-page.html"
+curl -sf "$BASE/api/results/$RUN_ID" > "$OUT/result.json"
+grep -q 'WL_NetProfit' "$OUT/result.json"
+grep -q '"availability":"available"' "$OUT/result.json"
 
-# --- cancel / never completed ---
-CANCEL_CREATED="$(post_json "$CANCEL_PORT" /api/backtests "$BODY")"
-CANCEL_ID="$(printf '%s' "$CANCEL_CREATED" | run_id)"
+# --- cancel button in Chromium; never completed ---
+CANCEL_ID="$(post_json "$CANCEL_PORT" /api/backtests "$BODY" | run_id)"
+test -n "$CANCEL_ID"
 for attempt in $(seq 1 30); do
-  [[ "$(run_status "$CANCEL_PORT" "$CANCEL_ID")" == running ]] && break
+  [[ -f "$OUT/cancel/results/$CANCEL_ID/hang.pid" ]] && break
   sleep 1
 done
-post_json "$CANCEL_PORT" "/api/runs/$CANCEL_ID/cancel" '{}' > "$OUT/cancel-response.json"
-for attempt in $(seq 1 30); do
-  C_STATUS="$(run_status "$CANCEL_PORT" "$CANCEL_ID")"
-  [[ "$C_STATUS" == cancelled || "$C_STATUS" == completed || "$C_STATUS" == failed ]] && break
-  sleep 1
-done
-[[ "$C_STATUS" == cancelled ]] || { echo "cancelled run ended as $C_STATUS" >&2; exit 4; }
-
 "$CHROME" --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-  --virtual-time-budget=5000 --dump-dom "$CANCEL_BASE/backtest/index.html?run=$CANCEL_ID" \
+  --virtual-time-budget=8000 --dump-dom "$CANCEL_BASE/backtest/index.html?run=$CANCEL_ID&smoke=cancel" \
   > "$OUT/cancel-page.html" 2> "$OUT/cancel-page.err"
 grep -q "Run $CANCEL_ID — cancelled" "$OUT/cancel-page.html"
 if grep -q 'Open result in viewer' "$OUT/cancel-page.html"; then
@@ -151,4 +147,4 @@ if grep -q 'Open result in viewer' "$OUT/cancel-page.html"; then
   exit 5
 fi
 
-echo "smoke passed: start/watch/open result and cancel-not-completed verified headlessly"
+echo "smoke passed: UI submit, live phases, result open, cancel-not-completed, CSRF/origin denials"

@@ -37,7 +37,12 @@ internal static class BacktestTestSupport
 
         var fixtures = Path.Combine(roots.Lean, "fixtures");
         Directory.CreateDirectory(fixtures);
-        foreach (var file in new[] { "base-config.json", "complete-launcher.py", "hang-launcher.py" })
+        foreach (var file in new[]
+                 {
+                     "base-config.json", "complete-launcher.py", "hang-launcher.py",
+                     "marker-launcher.py", "gate-launcher.py", "fixture_result.py",
+                     "unicode-launcher.py", "corrupt-launcher.py"
+                 })
         {
             File.Copy(Path.Combine(TestDataDirectory, file), Path.Combine(fixtures, file), overwrite: true);
         }
@@ -50,8 +55,16 @@ internal static class BacktestTestSupport
         {
             File.Copy(file, Path.Combine(roots.Strategy, Path.GetFileName(file)), overwrite: true);
         }
-        Directory.CreateDirectory(Path.Combine(roots.Data, "equity", "usa", "minute", "spy"));
-        Directory.CreateDirectory(Path.Combine(roots.Data, "equity", "usa", "daily", "spy"));
+        var sourceData = Path.Combine(RepoRoot, "Data", "equity", "usa");
+        CopyIfPresent(Path.Combine(sourceData, "minute", "spy", "20131007_trade.zip"),
+            Path.Combine(roots.Data, "equity", "usa", "minute", "spy", "20131007_trade.zip"));
+        CopyIfPresent(Path.Combine(sourceData, "minute", "spy", "20131007_quote.zip"),
+            Path.Combine(roots.Data, "equity", "usa", "minute", "spy", "20131007_quote.zip"));
+        foreach (var ticker in new[] { "spy", "qqq", "iwm" })
+        {
+            CopyIfPresent(Path.Combine(sourceData, "daily", ticker + ".zip"),
+                Path.Combine(roots.Data, "equity", "usa", "daily", ticker + ".zip"));
+        }
         return roots;
     }
 
@@ -61,6 +74,24 @@ internal static class BacktestTestSupport
         AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
         LauncherAssembly = "fixtures/hang-launcher.py"
     };
+
+    private static void CopyIfPresent(string source, string destination)
+    {
+        if (!File.Exists(source)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(source, destination, overwrite: true);
+    }
+
+    public static async Task WaitForFile(string path, int seconds = 15)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(path)) return;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("Fixture barrier file did not appear: " + Path.GetFileName(path));
+    }
 
     public static Dictionary<string, string> BaseConfig(BacktestRoots roots)
     {
@@ -138,6 +169,18 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
 
     public HttpClient Client { get; }
     public BacktestRoots Roots => _roots;
+    public IServiceProvider Services => _app.Services;
+
+    public static async Task WaitForFile(string path, int seconds = 15)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(path)) return;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("Fixture barrier file did not appear: " + Path.GetFileName(path));
+    }
 
     public static async Task<BacktestHostFixture> StartAsync(
         BacktestRoots roots, IDictionary<string, string> overrides = null)

@@ -40,8 +40,9 @@ public class RunLifecycleTests
             Assert.AreEqual("backtesting", root.GetProperty("environment").GetString());
             Assert.AreEqual(Path.Combine(runDirectory, "storage"), root.GetProperty("object-store-root").GetString());
             Assert.AreEqual(runDirectory, root.GetProperty("results-destination-folder").GetString());
-            Assert.AreEqual(BacktestTestSupport.Strategy.Split('.').Last(),
-                root.GetProperty("algorithm-type-name").GetString());
+            Assert.AreEqual(BacktestTestSupport.Strategy, root.GetProperty("algorithm-type-name").GetString());
+            Assert.IsFalse(root.TryGetProperty("environments", out _), "environment overrides leaked into the run config");
+            Assert.IsFalse(root.TryGetProperty("api-access-token", out _), "base credentials leaked into the run config");
             Assert.IsTrue(Directory.Exists(Path.Combine(runDirectory, "storage")));
             Assert.IsTrue(root.GetProperty("parameters").EnumerateObject().All(property =>
                 !property.Name.Contains("intrinio", StringComparison.OrdinalIgnoreCase)),
@@ -88,7 +89,7 @@ public class RunLifecycleTests
         var response = await host.PostAsync("/api/backtests", BacktestTestSupport.Settings());
         Assert.AreEqual(System.Net.HttpStatusCode.Accepted, response.StatusCode);
         var id = Id(await response.Content.ReadAsStringAsync());
-        await WaitForPhase(host, id, RunStatus.Running);
+        await BacktestTestSupport.WaitForFile(Path.Combine(host.Roots.Results, id, "hang.pid"));
 
         var cancel = await host.PostAsync($"/api/runs/{id}/cancel", new { });
         Assert.AreEqual(System.Net.HttpStatusCode.Accepted, cancel.StatusCode);
@@ -103,7 +104,7 @@ public class RunLifecycleTests
         AssertGrandchildGone(runDirectory);
 
         var again = await host.PostAsync($"/api/runs/{id}/cancel", new { });
-        Assert.AreEqual(System.Net.HttpStatusCode.Accepted, again.StatusCode);
+        Assert.AreEqual(System.Net.HttpStatusCode.Conflict, again.StatusCode);
         Assert.AreEqual(RunStatus.Cancelled, (await host.Client.GetFromJsonAsync<RunManifest>($"/api/runs/{id}"))!.Status);
     }
 
@@ -121,7 +122,7 @@ public class RunLifecycleTests
         var id = Id(await response.Content.ReadAsStringAsync());
         var manifest = await BacktestTestSupport.WaitForTerminal(host, id);
         Assert.AreEqual(RunStatus.Failed, manifest.Status);
-        StringAssert.Contains("Timeout", manifest.FailureReason);
+        StringAssert.Contains("timeout", manifest.FailureCode);
         Assert.AreNotEqual(RunStatus.Completed, manifest.Status);
         AssertGrandchildGone(Path.Combine(host.Roots.Results, id));
     }

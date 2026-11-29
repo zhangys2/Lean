@@ -4,8 +4,22 @@
   "algorithm-language": "CSharp",
   "algorithm-location": "fixture.dll",
   "data-folder": "./data",
+  "job-user-id": "12345",
+  "api-access-token": "fixture-secret-token",
   "log-handler": "QuantConnect.Logging.CompositeLogHandler",
   "object-store": "QuantConnect.Lean.Engine.Storage.LocalObjectStore",
   "job-queue-handler": "QuantConnect.Queues.JobQueue",
-  "parameters": {}
+  "parameters": {
+    "intrinio-username": "fixture-user",
+    "intrinio-password": "fixture-password"
+  },
+  "environments": {
+    "backtesting": {
+      "results-destination-folder": "shared-results",
+      "object-store-root": "shared-storage",
+      "algorithm-type-name": "EnvironmentOverrideAlgorithm",
+      "live-mode": true,
+      "result-handler": "Some.Live.ResultHandler"
+    }
+  }
 }
