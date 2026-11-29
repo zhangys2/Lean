@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Logging;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using Contract = WLStyle.Studio.Contracts;
 
@@ -29,38 +30,42 @@ public static class ResultsEndpoints
             }
         });
 
-        endpoints.MapGet("/api/results/{id}", (string id, ResultImporter importer) =>
-        {
-            try
+        endpoints.MapGet("/api/results/{id}",
+            (string id, ResultImporter importer, ILoggerFactory loggerFactory) =>
             {
-                return Results.Json(importer.Import(id), json);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return RejectedPath(id);
-            }
-            catch (ResultNotFoundException exception)
-            {
-                return NotFound(id, exception);
-            }
-            catch (ResultLimitException exception)
-            {
-                return LimitRejected(id, exception);
-            }
-            catch (Exception exception) when (exception is ResultImportException
-                                              or JsonException
-                                              or FormatException
-                                              or IOException
-                                              or ArgumentException)
-            {
-                return BadImport(id, exception);
-            }
-        });
+                var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
+                try
+                {
+                    return Results.Json(importer.Import(id), json);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return RejectedPath(id);
+                }
+                catch (ResultNotFoundException)
+                {
+                    return NotFound(id);
+                }
+                catch (ResultLimitException exception)
+                {
+                    return LimitRejected(id, exception);
+                }
+                catch (Exception exception) when (exception is ResultImportException
+                                                  or JsonException
+                                                  or FormatException
+                                                  or IOException
+                                                  or ArgumentException)
+                {
+                    return BadImport(id, exception, logger);
+                }
+            });
 
         endpoints.MapGet("/api/results/{id}/curve",
-            (string id, ResultImporter importer, HttpContext context, string offset = null, string limit = null) =>
+            (string id, ResultImporter importer, HttpContext context, ILoggerFactory loggerFactory,
+                string offset = null, string limit = null) =>
             {
-                if (!TryImport(id, importer, out var document, out var error))
+                var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
+                if (!TryImport(id, importer, logger, out var document, out var error))
                 {
                     return error;
                 }
@@ -81,9 +86,11 @@ public static class ResultsEndpoints
             });
 
         endpoints.MapGet("/api/results/{id}/trades",
-            (string id, ResultImporter importer, HttpContext context, string offset = null, string limit = null) =>
+            (string id, ResultImporter importer, HttpContext context, ILoggerFactory loggerFactory,
+                string offset = null, string limit = null) =>
             {
-                if (!TryImport(id, importer, out var document, out var error))
+                var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
+                if (!TryImport(id, importer, logger, out var document, out var error))
                 {
                     return error;
                 }
@@ -115,16 +122,21 @@ public static class ResultsEndpoints
         reason = "Path rejected."
     }, id));
 
-    private static IResult NotFound(string id, ResultNotFoundException exception) =>
-        Results.Json(WithId(new { error = "not found" }, id, exception.Message),
+    private static IResult NotFound(string id) =>
+        Results.Json(WithId(new { error = "not found" }, id),
             statusCode: StatusCodes.Status404NotFound);
 
     private static IResult LimitRejected(string id, ResultLimitException exception) =>
         Results.Json(WithId(new { error = "unavailable", reason = exception.Message }, id),
             statusCode: StatusCodes.Status404NotFound);
 
-    private static IResult BadImport(string id, Exception exception) =>
-        Results.BadRequest(WithId(new { error = "Unable to import result.", reason = exception.Message }, id));
+    private static IResult BadImport(string id, Exception exception, ILogger logger)
+    {
+        // Framework/I/O messages can carry absolute paths. Log the detail server-side only; the
+        // wire body carries a single importer-owned, generic reason.
+        logger.LogError(exception, "Result import failed for id {ResultId}", id);
+        return Results.BadRequest(WithId(new { error = "Unable to import result.", reason = "import failed" }, id));
+    }
 
     /// <summary>Echo the id only when it is short and contains no path or markup characters.</summary>
     private static Dictionary<string, object> WithId<T>(T payload, string id, string reason = null)
@@ -193,7 +205,8 @@ public static class ResultsEndpoints
     }
 
     private static bool TryImport(
-        string id, ResultImporter importer, out Contract.StudioResultDocument document, out IResult error)
+        string id, ResultImporter importer, ILogger logger,
+        out Contract.StudioResultDocument document, out IResult error)
     {
         try
         {
@@ -207,10 +220,10 @@ public static class ResultsEndpoints
             error = RejectedPath(id);
             return false;
         }
-        catch (ResultNotFoundException exception)
+        catch (ResultNotFoundException)
         {
             document = null;
-            error = NotFound(id, exception);
+            error = NotFound(id);
             return false;
         }
         catch (ResultLimitException exception)
@@ -226,7 +239,7 @@ public static class ResultsEndpoints
                                           or ArgumentException)
         {
             document = null;
-            error = BadImport(id, exception);
+            error = BadImport(id, exception, logger);
             return false;
         }
     }
