@@ -217,9 +217,11 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             // Native selection kept by the strategy can disagree with the table when a child failed;
-            // the writer emits an explicit warning for that case without changing any rank.
-            var nativeSelectedParameters = Strategy.Solution?.ParameterSet?.Value;
-            WLOptimizationTable.Write(_rootResultDirectory, _tableOptions, snapshot, nativeSelectedParameters);
+            // the writer emits an explicit warning for that case without changing any rank. Identity
+            // is preferred over parameter values so a failed sibling with the same values is not blamed.
+            var solution = Strategy.Solution;
+            WLOptimizationTable.Write(_rootResultDirectory, _tableOptions, snapshot,
+                solution?.ParameterSet?.Value, solution?.BacktestId);
         }
 
         /// <summary>
