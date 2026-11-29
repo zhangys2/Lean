@@ -1,5 +1,12 @@
 # P5-D1 editor workspace + compile service
 
+Wired into the Studio host on `feature/wl-p5-d3-editor-wire`: the host references
+this library, maps the endpoints behind A1's login/CSRF middleware, and uses
+`Studio:Roots:StrategyWorkspace` as the app-managed strategy folder. Generated
+build projects go to `Studio:Editor:BuildRoot` when configured, otherwise to a
+`.studio-editor-build` sibling of the workspace (never inside it). The snippet
+below records the wiring for reference.
+
 Server side of P5-D. The host project and test project belong to P5-A1
 (`feature/wl-p5-a-host`), so this is a standalone class library until that branch
 lands. No UI files are owned here; another agent builds `wwwroot/editor/` against

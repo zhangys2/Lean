@@ -240,12 +240,19 @@ public sealed class StrategyWorkspace
                 ? new FileInfo(candidate)
                 : (FileSystemInfo)new DirectoryInfo(candidate);
 
-            if (!info.Exists && !isLast && throwIfMissing)
+            if (!info.Exists)
             {
-                // A missing intermediate directory will be created by the caller;
-                // the parent components checked so far are already known safe.
-                current = new DirectoryInfo(candidate);
-                continue;
+                if (!isLast && throwIfMissing)
+                {
+                    // A missing intermediate directory will be created by the
+                    // caller; the parent components checked so far are safe.
+                    current = new DirectoryInfo(candidate);
+                    continue;
+                }
+
+                // A new file has no entry to inspect; ResolveLinkTarget on a
+                // missing path throws on some platforms, so stop here.
+                return;
             }
 
             var link = isLast && fileExists

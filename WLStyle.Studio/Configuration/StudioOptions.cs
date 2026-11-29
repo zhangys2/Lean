@@ -27,6 +27,25 @@ public sealed class StudioOptions
     public string CredentialPath { get; init; } = string.Empty;
 
     public StudioRootOptions Roots { get; init; } = new();
+
+    /// <summary>Bounded child-build settings for the strategy editor.</summary>
+    public StudioEditorOptions Editor { get; init; } = new();
+}
+
+/// <summary>Compile settings for the app-managed strategy workspace.</summary>
+public sealed class StudioEditorOptions
+{
+    /// <summary>
+    /// Scratch root for generated build projects. When empty, a sibling of the
+    /// strategy workspace is used so user-visible sources stay untouched.
+    /// </summary>
+    public string BuildRoot { get; init; } = string.Empty;
+
+    public string DotnetPath { get; init; } = "dotnet";
+
+    public int TimeoutSeconds { get; init; } = 90;
+
+    public int MaxCpuCount { get; init; } = 2;
 }
 
 /// <summary>The four explicit roots Studio is allowed to resolve paths beneath.</summary>

@@ -2,6 +2,8 @@ using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
+using WLStyle.Studio.Api;
+using WLStyle.Studio.Editor;
 
 namespace QuantConnect.WLStyle.Studio;
 
@@ -40,6 +42,21 @@ public static class StudioHost
             builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
         }
         builder.Services.AddSingleton<ResultImporter>();
+        builder.Services.AddEditorServices(
+            new EditorWorkspaceOptions
+            {
+                RootPath = roots.StrategyWorkspace,
+                MaxFiles = 200,
+                MaxFileBytes = 1_048_576
+            },
+            new CompileOptions
+            {
+                DotnetPath = string.IsNullOrWhiteSpace(options.Editor.DotnetPath)
+                    ? "dotnet" : options.Editor.DotnetPath,
+                BuildRoot = ResolveEditorBuildRoot(options.Editor.BuildRoot, roots.StrategyWorkspace),
+                Timeout = TimeSpan.FromSeconds(Math.Clamp(options.Editor.TimeoutSeconds, 1, 3600)),
+                MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8)
+            });
 
         var app = builder.Build();
         app.UseStudioSecurity();
@@ -49,6 +66,8 @@ public static class StudioHost
         app.UseStaticFiles();
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
+        // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
+        app.MapEditorEndpoints();
         configure?.Invoke(app);
         return app;
     }
@@ -87,6 +106,33 @@ public static class StudioHost
             Path.GetFullPath(options.StrategyWorkspace),
             Path.GetFullPath(options.Data),
             Path.GetFullPath(options.Results));
+    }
+
+    private static string ResolveEditorBuildRoot(string configured, string strategyWorkspace)
+    {
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (!Path.IsPathRooted(configured))
+            {
+                throw new InvalidOperationException("The editor build root must be an absolute directory.");
+            }
+
+            var explicitRoot = Path.GetFullPath(configured);
+            Directory.CreateDirectory(explicitRoot);
+            return explicitRoot;
+        }
+
+        // Generated projects must never live inside the editable workspace: their
+        // obj/ files would otherwise be picked up as user sources.
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(strategyWorkspace));
+        if (string.IsNullOrEmpty(parent))
+        {
+            throw new InvalidOperationException("The strategy workspace needs a parent for editor scratch.");
+        }
+
+        var sibling = Path.Combine(parent, ".studio-editor-build");
+        Directory.CreateDirectory(sibling);
+        return sibling;
     }
 
     private static string ResolveCredentialPath(string configured, IEnumerable<string> canonicalRoots)

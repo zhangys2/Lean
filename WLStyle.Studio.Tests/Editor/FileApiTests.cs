@@ -37,6 +37,20 @@ public class FileApiTests
     }
 
     [Test]
+    public void PutCreatesNewFileWithEmptyBaseHash()
+    {
+        using var harness = new WorkspaceHarness();
+        var path = Path.Combine(harness.WorkspaceRoot, "NewStrategy.cs");
+
+        var saved = harness.Workspace.Write("NewStrategy.cs",
+            new SaveFileRequest("public class NewStrategy { }\n", string.Empty));
+
+        Assert.That(File.Exists(path), Is.True);
+        Assert.That(saved.SourceHash, Is.EqualTo(SourceHash.Compute(File.ReadAllBytes(path))));
+        Assert.That(harness.Workspace.ListFiles(), Does.Contain("NewStrategy.cs"));
+    }
+
+    [Test]
     public void PutWithStaleBaseHashConflictsWithoutWriting()
     {
         using var harness = new WorkspaceHarness();

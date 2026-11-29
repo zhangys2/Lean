@@ -45,7 +45,14 @@ export function createApi(baseUrl = '/api/editor') {
 
   async function request(path, init) {
     const response = await fetch(`${root}${path}`, init);
-    if (response.status === 409) throw apiError(409, 'Conflict');
+    if (response.status === 409) {
+      // P5-D1 conflict body: { error, currentSourceHash }.
+      let detail = null;
+      try { detail = await response.json(); } catch { /* non-JSON conflict */ }
+      const conflict = apiError(409, detail?.error || 'Conflict');
+      conflict.currentSourceHash = detail?.currentSourceHash || null;
+      throw conflict;
+    }
     if (!response.ok) throw apiError(response.status, `HTTP ${response.status}`);
     const contentType = response.headers.get('content-type') || '';
     return contentType.includes('json') ? response.json() : null;
@@ -57,13 +64,9 @@ export function createApi(baseUrl = '/api/editor') {
 
   return {
     async listFiles() {
+      // P5-D1 shape: { "files": ["AlphaOne.cs", ...] } — plain path strings.
       const data = await request('/files');
-      const entries = Array.isArray(data) ? data : (data?.files || []);
-      return entries.map((entry) => {
-        if (typeof entry === 'string') return { path: entry, label: entry };
-        const path = String(entry.path ?? entry.name ?? entry.file ?? '');
-        return { path, label: String(entry.label ?? path) };
-      });
+      return (data?.files || []).map((path) => ({ path: String(path), label: String(path) }));
     },
     getFile(path) {
       return request(fileUrl(path));
@@ -76,6 +79,8 @@ export function createApi(baseUrl = '/api/editor') {
       });
     },
     compile() {
+      // The request body is optional; P5-D1 computes the workspace hash itself.
+      // Sending '{}' avoids claiming a per-file hash is the workspace revision.
       return request('/compile', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -124,7 +129,7 @@ export function createFixtureApi() {
       if (baseSourceHash !== sourceHash) throw apiError(409, 'Conflict');
       text = nextText;
       sourceHash = fixtureHash(text);
-      return { sourceHash };
+      return { path, text, sourceHash };
     },
     async compile() {
       const broken = text.includes('// BROKEN');
@@ -350,7 +355,10 @@ export async function mountEditor(host, options = {}) {
       say('Saved.');
     } catch (error) {
       if (error.status === 409) {
-        setConflict('This file changed on the server. Your local edits were not sent; reload before saving again.');
+        const server = error.currentSourceHash
+          ? ` Server revision ${String(error.currentSourceHash).slice(0, 12)}.`
+          : '';
+        setConflict(`This file changed on the server.${server} Your local edits were not sent; reload before saving again.`);
         say('Save blocked: conflict.');
       } else {
         say(`Save failed: ${error.message}`);
