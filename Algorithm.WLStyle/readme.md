@@ -17,7 +17,22 @@ composite (all three MACD, ADX, and Stochastic outputs) stays NaN until the
 whole indicator is ready, even if that component is ready earlier. `AddParameter` reads
 values through `GetParameter`, so Lean's existing parameter overrides remain
 the source of values. The declared minimum, maximum, and step validate
-overrides locally; they are not exported to Lean's optimizer configuration.
+overrides locally. After a completed discovery backtest, a strategy may call
+`ExportWLParameters(path, options)` from `BacktestComplete` to write a standalone
+Lean optimizer config fragment using the registered ranges and native
+`GridSearchOptimizationStrategy`. The export rejects empty or inconsistent
+discovery, invalid optimizer objectives, CLI-incompatible parameter names, and
+Cartesian grids above `MaximumGridRuns`; it never edits the caller's base
+config. The strategy helper exports every registered range as an enabled step
+dimension because `WLParameterRange` and `AddParameter` have no enabled flag;
+callers of `WLParameterExport.Write` can set `Enabled = false` to fix a
+dimension at its declared default (`min = max = default`), even when that
+default lies off the enabled step grid. Declarations must remain identical
+across symbols and data windows; declare unconditional parameters in regular
+`Initialize()` when possible. Run optimization with the generated fragment
+merged into a separate Lean config. `minStep` equals `step`; Euler search is
+not exported as a presumed match for WealthLab's undocumented shrinking-window
+schedule.
 
 Each symbol has independent history and initialization state. `Initialize`
 receives its first bar already appended; `Execute` receives the index of the
@@ -195,3 +210,93 @@ Rule details and limits of this example:
   statistics are not a performance estimate. Over this sample the example
   submits 78 stop-limits: 37 fill, 33 are canceled untouched after one real
   bar, and 8 trigger without filling inside the limit. All 37 exits fill.
+
+## Phase 4: WealthLab parity
+
+Phase 4 adds opt-in pieces that aim for functional parity with WealthLab 8's
+**published** position-sizing, portfolio/NSF, and optimizer-parameter docs. It is
+still a clean-room adapter: no WealthLab binaries, source, assets, or logins.
+Defaults keep Phase 1–3 behavior and their pinned `OrderListHash` values.
+
+### Position sizers (T2)
+
+`WLPositionSizing` implements amount-based modes documented by WealthLab's public
+[PositionSize](https://www.wealth-lab.com/Support/ApiReference/PositionSize) /
+[PositionSizer](https://www.wealth-lab.com/Support/ExtensionApi/PositionSizer)
+material: `Quantity`, `FixedValue`, `PercentEquity`, and `MaxRiskPercent`.
+
+**WL-documented:** percent-of-equity and max-risk formulas that divide a dollar
+budget by basis (or by `abs(basis − stop)` for risk).
+
+**Our convention:** sizers are pure math; call `Calculate` then `Constrain`, then
+pass the unsigned quantity to `PlaceTrade` (explicit quantity remains mandatory).
+There is no implicit strategy-level sizing until a future transaction layer opts
+in. Margin factor never multiplies equity size. Risk sizing requires an explicit
+stop on the correct side of the basis; it does not place that stop for you.
+
+```csharp
+var qty = WLPositionSizing.Calculate(
+    new WLSizeRule(WLSizeMode.MaxRiskPercent, riskPct),
+    new WLSizeContext(WLTradeSide.Long, equity, cash: null, basis, riskStop: stop));
+qty = WLPositionSizing.Constrain(qty, lotSize: 1m, roundLotSize: null, null, null);
+PlaceTrade(bars, TransactionType.Buy, OrderType.Market, qty);
+```
+
+### Portfolio rules and NSF (T3)
+
+`WLPortfolioRules` / `WLPortfolioAdmission` cover starting capital, a margin
+overlay factor, max open positions, and per-bar signal/entry caps. NSF is counted
+only for buying-power and max-open rejections (see public WL NSF discussions).
+
+**WL-documented:** starting capital, leverage-style capacity, and “not sufficient
+funds” when an entry cannot be taken.
+
+**Our convention:** admission is opt-in and fed by the strategy (Lean holdings +
+pending reservations via `RestorePending`). Exits never become NSF. Retention of
+NSF rows never changes Lean holdings. Settled-cash and other native buying-power
+failures stay broker vetoes, not NSF. Call `Apply(algorithm)` after securities
+exist so capital/leverage are applied once.
+
+### Optimizer parameter export (T6)
+
+`AddParameter` still validates locally through `GetParameter`. After a completed
+discovery backtest, `ExportWLParameters` writes a standalone Lean
+`GridSearchOptimizationStrategy` config fragment from the registered ranges.
+
+**WL-documented:** named parameters with min/max/step used by an exhaustive grid.
+
+**Our convention:** export is opt-in from `BacktestComplete`; it never edits the
+caller's base config; disabled dimensions fix at the declared default;
+`minStep = step`; CLI-incompatible names are rejected. Euler/shrinking schedules
+are not claimed as WealthLab matches.
+
+### Runnable demo
+
+`Algorithm.CSharp.WLStyle.WLParityDemo` runs SPY/QQQ/IWM daily from 2010-01-01
+through 2020-12-31. Each month-end it ranks eligible names by `lookback` return
+and keeps the top two as pending candidates. If a holding must change, the exit
+is submitted first; the intended entry and the second candidate's NSF admission
+run only on a later bar after the exit has filled and the book is flat. The
+month is stamped after that attempt finishes. Runtime statistics record the
+decision date, actual exit fill and actual entry fill for each completed
+transition (76 in the pinned run).
+
+**QQQ data hole (documented deviation):** the bundled `qqq.zip` has no bars
+from 2004-11-30 through 2011-03-22. Early ranks therefore contain only SPY and
+IWM; the first NSF is IWM under `MaxOpen`, not a three-name comparison. QQQ
+first becomes rank-eligible on 2011-04-29 in the pinned run. The 2010 start is
+kept so the documented hand check still applies.
+
+**End handling:** the last decision month is 2020-11. No exit is submitted in
+December 2020, because a market-on-open exit on the final session could not
+fill inside the sample; the December holding is simply marked to market.
+This is a demo convention, not a WealthLab rule.
+
+The admitted name is sized with `MaxRiskPercent` (`riskPct` / `stopPct`);
+`MaxOpenPositions = 1` makes the second candidate NSF. `riskPct`, `stopPct` and
+`lookback` are exported to a run-local path (override with the
+`wl-parity-export-path` config key); no shared profile file is deleted. The
+pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
+`89116a398c2d4a5c9ad345784daed23c`, and a first SPY entry of 465 shares from
+the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
+prints the session date (2010-01-29), not the Friday bar's end timestamp.

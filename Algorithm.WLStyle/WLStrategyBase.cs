@@ -449,8 +449,9 @@ namespace QuantConnect.Algorithm.WLStyle
         // T4 freeze of the signal slice after user code.
         partial void CloseWLSignals(Slice slice);
 
-        // T5 sampling after the closing scan.
+        // T5 sampling after the closing scan, and one final report at end of algorithm.
         partial void SampleWLScoreCard(Slice slice);
+        partial void FinalizeWLScoreCard();
 
         /// <summary>
         /// One registered strategy parameter range.
@@ -468,6 +469,9 @@ namespace QuantConnect.Algorithm.WLStyle
         /// </summary>
         public override void OnEndOfAlgorithm()
         {
+            // Final report, summary and artifacts are published once, before BacktestComplete
+            // reads them and before the engine flushes the final results packet.
+            FinalizeWLScoreCard();
             if (!_backtestCompleted)
             {
                 _backtestCompleted = true;
