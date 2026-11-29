@@ -472,6 +472,8 @@ namespace QuantConnect.Algorithm.WLStyle
             // Final report, summary and artifacts are published once, before BacktestComplete
             // reads them and before the engine flushes the final results packet.
             FinalizeWLScoreCard();
+            // P5-F opt-in Studio chart artifacts: single end-of-run serialization point.
+            FinalizeWLStudioCharts();
             if (!_backtestCompleted)
             {
                 _backtestCompleted = true;
