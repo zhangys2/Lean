@@ -19,6 +19,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
@@ -893,6 +895,15 @@ namespace QuantConnect.Tests.Algorithm
                         Assert.IsFalse(string.IsNullOrEmpty(emitted), $"window {windowIndex} row {runId} has no order hash");
                         if (runId.StartsWith("oos-", StringComparison.Ordinal))
                         {
+                            // The launcher deletes the holdout's temp result folder, so the window
+                            // table persists that child's own log with its native hash line.
+                            var oosLogPath = Path.Combine(
+                                resultsDirectory, $"wl-window-{windowIndex:00}", $"{runId}-log.txt");
+                            var nativeOosHash = ReadNativeOrderHash(oosLogPath);
+                            Assert.IsFalse(string.IsNullOrEmpty(nativeOosHash),
+                                $"window {windowIndex} holdout {runId} has no native hash log");
+                            Assert.AreEqual(nativeOosHash, emitted,
+                                $"window {windowIndex} holdout row {runId} hash differs from the native child hash");
                             continue;
                         }
 
@@ -1128,6 +1139,174 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual("feasible", WLOptimizationTable.RankRows(options, rows)[0].RunId);
         }
 
+        [Test]
+        public void ConcurrentEqualObjectiveWalkForwardRankingTracksNativeWinner()
+        {
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousResults = Config.Get("results-destination-folder", string.Empty);
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var previousConstraints = Config.Get("constraints", "[]");
+            var previousParameters = Config.Get("parameters", "[]");
+            var directory = Path.Combine(Path.GetTempPath(), $"wl-concurrent-tie-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("results-destination-folder", directory);
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("constraints", "[]");
+                Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":10,\"step\":1}]");
+
+                const string equalObjectiveJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"shared\"}}";
+                var mismatches = new List<string>();
+                for (var iteration = 0; iteration < 200; ++iteration)
+                {
+                    // A fresh optimizer gives a fresh Target.Current, so the first completion wins again.
+                    var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
+                    var earlierId = $"early-{iteration}";
+                    var laterId = $"late-{iteration}";
+                    var firstSet = new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } });
+                    var secondSet = new ParameterSet(2, new Dictionary<string, string> { { "Period", "10" } });
+                    optimizer.RegisterCapturedParameterSet(earlierId, firstSet);
+                    optimizer.RegisterCapturedParameterSet(laterId, secondSet);
+                    optimizer.RegisterRunning(earlierId, firstSet);
+                    optimizer.RegisterRunning(laterId, secondSet);
+
+                    using var barrier = new Barrier(2);
+                    var tasks = new[]
+                    {
+                        Task.Run(() => { barrier.SignalAndWait(); optimizer.Emit(equalObjectiveJson, earlierId); }),
+                        Task.Run(() => { barrier.SignalAndWait(); optimizer.Emit(equalObjectiveJson, laterId); })
+                    };
+                    Task.WaitAll(tasks);
+
+                    var winner = optimizer.WinningPeriod;
+                    var rows = optimizer.CapturedRunRows.ToList();
+                    Assert.AreEqual(2, rows.Count, "both completions must be captured");
+                    var ranked = WLOptimizationTable.RankRows(WLTableConfig.ParseFromConfig(), rows);
+                    var rankOne = ranked[0].Parameters["Period"];
+                    if (rankOne != winner)
+                    {
+                        mismatches.Add($"iteration {iteration}: native winner Period={winner}, table rank 1 Period={rankOne}");
+                    }
+                }
+
+                Assert.IsEmpty(mismatches,
+                    "concurrent equal-objective completions must publish the set MoveAhead kept: " + string.Join("; ", mismatches.Take(5)));
+            }
+            finally
+            {
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("results-destination-folder", previousResults);
+                Config.Set("optimization-criterion", previousCriterion);
+                Config.Set("constraints", previousConstraints);
+                Config.Set("parameters", previousParameters);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void FailedRowIsInfeasibleAndNeverTakesRankOne()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"wl-failed-row-{Guid.NewGuid():N}");
+            var constraint = new Constraint("Statistics.Total Orders", ComparisonOperatorTypes.Greater, 0m);
+            var options = new WLTableOptions
+            {
+                ObjectiveColumn = "Statistics.Sharpe Ratio",
+                MaximizeObjective = true,
+                Constraints = new[] { constraint }
+            };
+            var crashed = WLRunRow.FromBacktestResult("crashed",
+                new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), null, options);
+            var rejected = WLRunRow.FromBacktestResult("rejected",
+                new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
+                "{\"Statistics\":{\"Sharpe Ratio\":\"5\",\"Total Orders\":\"0\"}}", options);
+            var accepted = WLRunRow.FromBacktestResult("accepted",
+                new ParameterSet(3, new Dictionary<string, string> { { "Period", "3" } }),
+                "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Total Orders\":\"1\"}}", options);
+            try
+            {
+                Assert.IsFalse(crashed.IsFeasible, "a failed child must not be treated as constraint-satisfying");
+                Assert.IsFalse(rejected.IsFeasible);
+                Assert.IsTrue(accepted.IsFeasible);
+
+                WLOptimizationTable.Write(directory, options, new[] { crashed, rejected, accepted });
+                var json = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                var rows = ((JArray)json["rows"]).ToDictionary(row => row["runId"].ToString(), row => row);
+                Assert.AreEqual("accepted", rows.Single(pair => (int)pair.Value["rank"] == 1).Key);
+                Assert.AreNotEqual(1, (int)rows["crashed"]["rank"]);
+                Assert.IsFalse((bool)rows["crashed"]["feasible"]);
+                Assert.IsTrue((bool)rows["crashed"]["failed"]);
+                Assert.IsFalse((bool)rows["rejected"]["feasible"]);
+                Assert.IsFalse((bool)rows["rejected"]["failed"]);
+                Assert.IsTrue((bool)rows["accepted"]["feasible"]);
+
+                var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
+                StringAssert.Contains(",feasible,failed", csv.Split('\n')[0]);
+                StringAssert.Contains(",false,true", csv);
+                StringAssert.Contains(",false,false", csv);
+
+                // With no accepted row at all, no row may be published as rank 1.
+                WLOptimizationTable.Write(directory, options, new[] { crashed, rejected });
+                var noWinner = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                Assert.IsTrue(((JArray)noWinner["rows"]).All(row => (int)row["rank"] == 0),
+                    "a failed/rejected-only table has no rank 1");
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void StandardTableObjectiveTieMatchesNativeSelection()
+        {
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var previousMetrics = Config.Get("wl-optimization-table-metrics", string.Empty);
+            var previousTieOrder = Config.Get("wl-optimization-table-parameter-tie-order", string.Empty);
+            try
+            {
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("wl-optimization-table-metrics", string.Empty);
+                Config.Set("wl-optimization-table-parameter-tie-order", string.Empty);
+                var options = WLTableConfig.ParseFromConfig();
+                Assert.IsTrue(options.TieByCompletionOrder, "standard tables must keep native completion order on ties");
+
+                var firstJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"first\"}}";
+                var secondJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"second\"}}";
+                var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
+                Assert.IsTrue(target.MoveAhead(firstJson));
+                Assert.IsFalse(target.MoveAhead(secondJson), "native keeps the first completion on an equal objective");
+
+                var rows = new[]
+                {
+                    WLRunRow.FromBacktestResult("first", new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } }), firstJson, options),
+                    WLRunRow.FromBacktestResult("later", new ParameterSet(2, new Dictionary<string, string> { { "Period", "10" } }), secondJson, options)
+                };
+                Assert.AreEqual("first", WLOptimizationTable.RankRows(options, rows)[0].RunId,
+                    "ordinal text '10' < '2' must not displace the native winner");
+            }
+            finally
+            {
+                Config.Set("optimization-criterion", previousCriterion);
+                Config.Set("wl-optimization-table-metrics", previousMetrics);
+                Config.Set("wl-optimization-table-parameter-tie-order", previousTieOrder);
+            }
+        }
+
+        [Test]
+        public void EfficiencyRatioIsNullWhenInSampleReturnIsNotPositive()
+        {
+            Assert.IsNull(new WLWalkForwardWindow { InSampleAnnualReturn = 0m, OutOfSampleAnnualReturn = 0.1m }.EfficiencyRatio);
+            Assert.IsNull(new WLWalkForwardWindow { InSampleAnnualReturn = -0.2m, OutOfSampleAnnualReturn = -0.1m }.EfficiencyRatio);
+            Assert.AreEqual(0.5m, new WLWalkForwardWindow { InSampleAnnualReturn = 0.2m, OutOfSampleAnnualReturn = 0.1m }.EfficiencyRatio);
+        }
+
         private static string ResultStyleOrdersJson(IReadOnlyDictionary<int, Order> orders)
         {
             var settings = new JsonSerializerSettings
@@ -1166,6 +1345,15 @@ namespace QuantConnect.Tests.Algorithm
             {
                 NewResult(jsonBacktestResult, backtestId);
             }
+
+            public void RegisterRunning(string backtestId, ParameterSet parameterSet)
+            {
+                RunningParameterSetForBacktest[backtestId] = parameterSet;
+            }
+
+            public string WinningPeriod => Strategy.Solution?.ParameterSet?.Value.TryGetValue("Period", out var period) == true
+                ? period
+                : null;
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase

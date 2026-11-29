@@ -164,23 +164,30 @@ namespace QuantConnect.Optimizer.Launcher
 
         protected override void NewResult(string jsonBacktestResult, string backtestId)
         {
-            try
+            // LeanOptimizer.NewResult holds RunningParameterSetForBacktest while the strategy
+            // consumes the result with Target.MoveAhead. Capture the row under that same lock so
+            // completion-order tie breaks cannot disagree with the set the strategy kept.
+            // Monitor is reentrant, so the nested base.NewResult lock is safe.
+            lock (RunningParameterSetForBacktest)
             {
-                if (_captureOptimizationTable
-                        && _capturedParameterSets.TryRemove(backtestId, out var parameterSet)
-                        && parameterSet != null)
+                try
                 {
-                    var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions);
-                    lock (_runRowsLock)
+                    if (_captureOptimizationTable
+                            && _capturedParameterSets.TryRemove(backtestId, out var parameterSet)
+                            && parameterSet != null)
                     {
-                        _runRows.Add(row);
+                        var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions);
+                        lock (_runRowsLock)
+                        {
+                            _runRows.Add(row);
+                        }
                     }
                 }
-            }
-            finally
-            {
-                // A table-parse failure must not drop the optimizer's result.
-                base.NewResult(jsonBacktestResult, backtestId);
+                finally
+                {
+                    // A table-parse failure must not drop the optimizer's result.
+                    base.NewResult(jsonBacktestResult, backtestId);
+                }
             }
         }
 

@@ -38,6 +38,9 @@ namespace QuantConnect.Optimizer.Launcher
     {
         public string Json { get; init; }
 
+        /// <summary>The child's own log, carrying the native STATISTICS:: OrderListHash line.</summary>
+        public string LogText { get; init; }
+
         public string FailureReason { get; init; }
     }
 
@@ -211,7 +214,7 @@ namespace QuantConnect.Optimizer.Launcher
                         var oosJson = oosResult.Json;
                         var inSampleRows = (windowOptimizer as ConsoleLeanOptimizer)?.CapturedRunRows?.ToList()
                             ?? new List<WLRunRow>();
-                        WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson);
+                        WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson, oosResult.LogText);
                         var oosApr = TryReadStatistic(oosJson, "Compounding Annual Return");
                         var isApr = TryReadStatistic(windowResult?.JsonBacktestResult, "Compounding Annual Return");
                         completed.Add(new WLWalkForwardWindow
@@ -265,7 +268,8 @@ namespace QuantConnect.Optimizer.Launcher
             int windowIndex,
             IReadOnlyList<WLRunRow> inSampleRows,
             IReadOnlyDictionary<string, string> selectedParameters,
-            string oosJson)
+            string oosJson,
+            string oosLog = null)
         {
             if (!Config.GetBool("wl-optimization-table", false))
             {
@@ -291,7 +295,16 @@ namespace QuantConnect.Optimizer.Launcher
                 ObjectiveValue = parsedHoldout.ObjectiveValue
             });
 
-            WLOptimizationTable.WritePreRanked(Path.Combine(resultRoot, $"wl-window-{windowIndex:00}"), options, rows);
+            var windowDirectory = Path.Combine(resultRoot, $"wl-window-{windowIndex:00}");
+            // The holdout child runs in a temp folder that is deleted after parsing. Keep its
+            // result alongside the published table so the oos-* row hash can be re-checked.
+            Directory.CreateDirectory(windowDirectory);
+            File.WriteAllText(Path.Combine(windowDirectory, $"oos-{windowIndex:00}.json"), oosJson);
+            if (oosLog != null)
+            {
+                File.WriteAllText(Path.Combine(windowDirectory, $"oos-{windowIndex:00}-log.txt"), oosLog);
+            }
+            WLOptimizationTable.WritePreRanked(windowDirectory, options, rows);
         }
 
         private static void RunStandardOptimization(LeanOptimizer optimizer, ManualResetEvent endedEvent)
@@ -442,9 +455,19 @@ namespace QuantConnect.Optimizer.Launcher
                 }
 
                 var json = File.ReadAllText(jsonPath);
-                return string.IsNullOrWhiteSpace(json)
-                    ? FailedSingleBacktest("out-of-sample result JSON was empty.")
-                    : new WLSingleBacktestResult { Json = json };
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    return FailedSingleBacktest("out-of-sample result JSON was empty.");
+                }
+
+                // The holdout result folder is deleted below; keep its native log so the
+                // published holdout row can be checked against the child's own hash line.
+                var logPath = Path.Combine(root, "log.txt");
+                return new WLSingleBacktestResult
+                {
+                    Json = json,
+                    LogText = File.Exists(logPath) ? File.ReadAllText(logPath) : null
+                };
             }
             catch (Exception exception)
             {

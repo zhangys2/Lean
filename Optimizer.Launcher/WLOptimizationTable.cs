@@ -57,7 +57,10 @@ namespace QuantConnect.Optimizer.Launcher
                 ObjectiveColumn = objectiveColumn,
                 MaximizeObjective = maximize,
                 ParameterTieOrder = tieOrder.Count == 0 ? null : tieOrder,
-                Constraints = constraints
+                Constraints = constraints,
+                // Target.MoveAhead keeps the first completion on an equal objective. Standard
+                // tables must rank ties the same way as the optimizer, not by parameter text.
+                TieByCompletionOrder = true
             };
         }
 
@@ -139,8 +142,11 @@ namespace QuantConnect.Optimizer.Launcher
         /// </summary>
         internal decimal? RankValue { get; init; }
 
-        /// <summary>True when the child satisfies every packet constraint.</summary>
+        /// <summary>True when the child completed and satisfies every packet constraint.</summary>
         internal bool IsFeasible { get; init; } = true;
+
+        /// <summary>True when the child produced no usable result.</summary>
+        internal bool IsFailed => string.Equals(ProcessStatus, "failed", StringComparison.Ordinal);
 
         public int Rank { get; set; }
 
@@ -158,6 +164,7 @@ namespace QuantConnect.Optimizer.Launcher
                     RunId = runId,
                     Parameters = parameters,
                     ProcessStatus = "failed",
+                    IsFeasible = false,
                     Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
                 };
             }
@@ -174,6 +181,7 @@ namespace QuantConnect.Optimizer.Launcher
                     RunId = runId,
                     Parameters = parameters,
                     ProcessStatus = "failed",
+                    IsFeasible = false,
                     Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
                 };
             }
@@ -527,9 +535,12 @@ namespace QuantConnect.Optimizer.Launcher
                 .OrderBy(row => row, Comparer<WLRunRow>.Create((left, right) => CompareRows(options, parameterOrder, left, right)))
                 .ToList();
 
+            // With no constraint-satisfying completion the strategy accepted no solution, so
+            // publishing a rank 1 would claim a winner that MoveAhead never selected.
+            var hasAcceptedRow = materialized.Any(row => row.IsFeasible && !row.IsFailed);
             for (var index = 0; index < ordered.Count; index++)
             {
-                ordered[index].Rank = index + 1;
+                ordered[index].Rank = hasAcceptedRow ? index + 1 : 0;
             }
 
             return ordered;
@@ -613,6 +624,8 @@ namespace QuantConnect.Optimizer.Launcher
                     rank = row.Rank,
                     runId = row.RunId,
                     processStatus = row.ProcessStatus,
+                    feasible = row.IsFeasible,
+                    failed = row.IsFailed,
                     orderListHash = row.OrderListHash,
                     parameters = row.Parameters,
                     metrics = row.Metrics,
@@ -645,6 +658,7 @@ namespace QuantConnect.Optimizer.Launcher
                 builder.Append($",metric_{SanitizeHeader(metric)}");
             }
 
+            builder.Append(",feasible,failed");
             builder.AppendLine();
 
             foreach (var row in rows)
@@ -663,6 +677,7 @@ namespace QuantConnect.Optimizer.Launcher
                     builder.Append($",{Escape(value)}");
                 }
 
+                builder.Append($",{(row.IsFeasible ? "true" : "false")},{(row.IsFailed ? "true" : "false")}");
                 builder.AppendLine();
             }
 
