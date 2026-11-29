@@ -506,6 +506,113 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void PromotedZeroSizeEntryIsTerminalAndCannotResurrect()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m);
+            var spy = algorithm.Symbol;
+            algorithm.SetSignals((spy, new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market,
+                SizeRule: new WLSizeRule(WLSizeMode.FixedValue, 50m), Tag: "ff-zero")));
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(0, algorithm.OrdersCount);
+
+            algorithm.OpeningBars(ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+            Assert.AreEqual(WLIntentStatus.Invalid, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLAdmissionReason.Invalid, algorithm.Intent(1).AdmissionReason);
+
+            // A later dip or volume spike must not turn the stale signal into a fill.
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 50m);
+            algorithm.OpeningBars(ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 34, 0), 50m));
+            Assert.AreEqual(0, algorithm.OrdersCount);
+        }
+
+        [Test]
+        public void MaxEntriesPerBarUsesTheDispatchBarForMixedAgeIntents()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxEntriesPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 10m, Tag: "prior-signal")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 1m, Tag: "promoted-ff")));
+            algorithm.OnBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.AreEqual(1, algorithm.OrdersCount);
+            Assert.IsNotNull(algorithm.TicketFor("prior-signal"));
+            Assert.IsNull(algorithm.TicketFor("promoted-ff"));
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, algorithm.Intent(2).AdmissionReason);
+        }
+
+        [Test]
+        public void MaxEntriesPerBarCountsDifferentSliceIdsInOneSortedDispatch()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxEntriesPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            var aapl = algorithm.AddSymbol("AAPL");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 30m, Tag: "signal-a")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 20m, Tag: "promoted-b")),
+                (aapl, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 10m, Tag: "signal-c")));
+            algorithm.OnBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                ReservationProbe.Bar(aapl, new DateTime(2013, 10, 7, 9, 31, 0), 100m));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(aapl, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.AreEqual(1, algorithm.OrdersCount);
+            Assert.IsNotNull(algorithm.TicketFor("signal-a"));
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, algorithm.Intent(2).AdmissionReason);
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, algorithm.Intent(3).AdmissionReason);
+        }
+
+        [Test]
+        public void PromotionLeavesTheSignalSlotForTheLowerWeightEntryThatFits()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(100m, rules: new WLPortfolioRules(
+                StartingCapital: 100m, MarginFactor: 1m, MaxSignalsPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 10m,
+                    Weight: 10m, Tag: "too-big")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 1m, Tag: "fits")));
+            algorithm.OnFillForwardBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.AreEqual(WLIntentStatus.Nsf, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLAdmissionReason.BuyingPower, algorithm.Intent(1).AdmissionReason);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+            Assert.AreEqual(1, algorithm.OrdersCount);
+            Assert.IsNull(algorithm.TicketFor("too-big"));
+            Assert.IsNotNull(algorithm.TicketFor("fits"));
+        }
+
+        [Test]
         public void NextOpenRegressionFillsOnTheDispatchBarAtItsOpen()
         {
             var run = AlgorithmRunner.RunLocalBacktest(

@@ -340,6 +340,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     SignalBarEnd = nextOpenFill ? bar.Time : bar.EndTime,
                     DeferredUntilSliceId = 0,
                     SizeAtDispatch = false,
+                    PromotedFromFillForward = true,
                     FrozenEquity = intent.FrozenEquity ?? Portfolio.TotalPortfolioValue
                 });
             }
@@ -348,6 +349,8 @@ namespace QuantConnect.Algorithm.WLStyle
             foreach (var candidate in promoted)
             {
                 var bar = slice.Bars[candidate.Symbol];
+                // Reserve a signal slot only after this candidate survives admission, so a
+                // higher-priority entry that cannot fit leaves the cap for the next one.
                 if (candidate.Planned.Side == WLIntentSide.Entry && !SignalSlotAvailable(candidate.SliceId))
                 {
                     MarkIntent(candidate with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
@@ -365,14 +368,17 @@ namespace QuantConnect.Algorithm.WLStyle
 
                 var entryVolume = candidate.Planned.Side == WLIntentSide.Entry && _wlOptions.EntryVolumePercent.HasValue
                     ? bar.Volume : (decimal?)null;
-                if (!TrySizeWithBasis(candidate, basis, entryVolume, out var sized) || sized.SizedQuantity <= 0m)
+                if (!TrySizeWithBasis(candidate, basis, entryVolume, out var sized))
                 {
                     continue;
                 }
 
-                if (sized.Planned.Side == WLIntentSide.Entry)
+                if (sized.SizedQuantity <= 0m)
                 {
-                    TakeSignalSlot(candidate.SliceId);
+                    // A promoted size rule that floors to zero is terminal, not retryable on a
+                    // later real bar; freeze gives the same disposition to a zero-size entry.
+                    MarkIntent(sized with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.Invalid);
+                    continue;
                 }
 
                 _wlIntents[sized.Id] = sized with { Status = WLIntentStatus.Queued };
@@ -432,6 +438,38 @@ namespace QuantConnect.Algorithm.WLStyle
             due.Sort(CompareIntents);
             foreach (var intent in due)
             {
+                // Promoted fill-forward intents were never admitted at a signal freeze. Admit
+                // them here, in the same sorted batch as every other due intent, and only take
+                // a signal slot after admission succeeds. A rejected winner leaves the slot free.
+                if (intent.PromotedFromFillForward && intent.Planned.Side == WLIntentSide.Entry)
+                {
+                    if (!SignalSlotAvailable(intent.SliceId))
+                    {
+                        MarkIntent(intent with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
+                        continue;
+                    }
+
+                    var promotedDecision = _wlAdmission.Evaluate(BuildAdmissionContext(
+                        intent,
+                        Securities[intent.Symbol],
+                        intent.SizedQuantity,
+                        intent.Exposure,
+                        intent.EstimatedFee,
+                        WLAdmissionPhase.Execution,
+                        WLAdmissionGate.Entry,
+                        slice.Time.Ticks));
+                    if (!promotedDecision.Admitted)
+                    {
+                        MarkIntent(intent with
+                        {
+                            Status = promotedDecision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid
+                        }, promotedDecision.Reason);
+                        continue;
+                    }
+
+                    TakeSignalSlot(intent.SliceId);
+                }
+
                 if (TrySubmitIntent(intent, slice, out var submittedScan))
                 {
                     needsOpeningScan |= submittedScan;
@@ -933,7 +971,10 @@ namespace QuantConnect.Algorithm.WLStyle
                 intent.Exposure,
                 intent.EstimatedFee,
                 WLAdmissionPhase.Execution,
-                gate));
+                gate,
+                // MaxEntriesPerBar is an execution-slice cap: every ticket admitted in this
+                // dispatch shares the dispatch bar, regardless of its original signal slice.
+                slice.Time.Ticks));
             if (!decision.Admitted)
             {
                 MarkIntent(intent with { Status = decision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid }, decision.Reason);
@@ -1412,7 +1453,8 @@ namespace QuantConnect.Algorithm.WLStyle
             decimal exposure,
             decimal fee,
             WLAdmissionPhase phase,
-            WLAdmissionGate gate)
+            WLAdmissionGate gate,
+            long? executionSliceId = null)
         {
             var holdings = new List<Symbol>();
             var filled = 0m;
@@ -1441,7 +1483,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 Portfolio.TotalPortfolioValue,
                 filled,
                 holdings,
-                intent.SliceId == 0 ? _wlSliceId : intent.SliceId,
+                executionSliceId ?? (intent.SliceId == 0 ? _wlSliceId : intent.SliceId),
                 phase);
         }
 
@@ -1681,6 +1723,7 @@ namespace QuantConnect.Algorithm.WLStyle
             int? OrderId = null,
             WLAdmissionReason? AdmissionReason = null,
             bool HadExecutablePrice = false,
-            bool SizeAtDispatch = false);
+            bool SizeAtDispatch = false,
+            bool PromotedFromFillForward = false);
     }
 }
