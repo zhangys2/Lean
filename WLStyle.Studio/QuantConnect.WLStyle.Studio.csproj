@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>QuantConnect.WLStyle.Studio</RootNamespace>
+    <AssemblyName>QuantConnect.WLStyle.Studio</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AnalysisMode>Default</AnalysisMode>
+    <Description>Lean WLStyle Studio host (local research UI shell).</Description>
+  </PropertyGroup>
+  <!-- Uses the ASP.NET Core shared framework: no new NuGet runtime packages. -->
+</Project>
