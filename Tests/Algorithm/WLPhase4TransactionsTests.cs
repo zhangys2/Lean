@@ -783,6 +783,187 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsNull(algorithm.TicketFor("entry-last"));
         }
 
+        [Test]
+        public void QueuedEntryCancelReleasesTheBuyingPowerReservation()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 9m,
+                Tag: "canceled-queued-entry"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(1).Status);
+
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+
+            // A queued signal-close entry is reserved at freeze. Without the release the
+            // next entry is rejected for buying power even though no order is working.
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 9m,
+                Tag: "fits-after-cancel"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(2).Status);
+        }
+
+        [Test]
+        public void QueuedExitCancelReleasesTheQuantityReservation()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 10m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "canceled-queued-exit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(1).Status);
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "sized-after-cancel"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(2).Status,
+                "the canceled exit must not keep the full holding reserved");
+
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            var ticket = algorithm.TicketFor("sized-after-cancel");
+            Assert.IsNotNull(ticket);
+            Assert.AreEqual(-10m, ticket!.Quantity);
+        }
+
+        [Test]
+        public void WorkingExitCancelReleasesOnlyItsOwnReservation()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            // BacktestingBrokerage publishes Canceled synchronously from ticket.Cancel, while
+            // CancelWLIntent still holds the pre-cancel snapshot. Reproduce that call order.
+            algorithm.EmitCanceledEventOnTicketCancel();
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 10m, Tag: "cancel-this-exit")),
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 1m, Tag: "sibling-exit")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+
+            // 20 shares are held, one of the two 10-share exits is still reserved. The new
+            // exit must be clipped to the true 10-share remainder, not to a double-decremented 20.
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 20m,
+                Tag: "third-exit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(3).Status);
+
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            var ticket = algorithm.TicketFor("third-exit");
+            Assert.IsNotNull(ticket);
+            Assert.AreEqual(-10m, ticket!.Quantity,
+                "one cancel must not subtract the sibling exit's reserved quantity");
+        }
+
+        [Test]
+        public void InvalidExitTicketReleasesOnlyItsOwnReservation()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.Processor.RejectsOrder = requests => requests.Any(request => request.Tag == "rejected-exit");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 10m, Tag: "rejected-exit")),
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 1m, Tag: "sibling-exit")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.BrokerVeto, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+
+            // The brokerage's Invalid event arrives after the Invalid ticket branch already
+            // released the reservation; both must count as one release for the intent.
+            var rejected = algorithm.TicketFor("rejected-exit");
+            Assert.IsNotNull(rejected);
+            algorithm.OnOrderEvent(new OrderEvent(
+                rejected!.OrderId, spy, algorithm.UtcTime, OrderStatus.Invalid,
+                OrderDirection.Sell, 0m, 0m, OrderFee.Zero));
+
+            // 20 shares are held and the sibling still reserves 10, so the new exit can
+            // only be sized to 10 unless the Invalid intent was released twice.
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 20m,
+                Tag: "third-exit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(3).Status);
+
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            var ticket = algorithm.TicketFor("third-exit");
+            Assert.IsNotNull(ticket);
+            Assert.AreEqual(-10m, ticket!.Quantity,
+                "an Invalid ticket must not subtract the sibling exit's reserved quantity");
+        }
+
+        [Test]
+        public void BrokerVetoOnPromotedEntryLeavesTheSignalSlotForThePeer()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxSignalsPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.Processor.RejectsOrder = requests => requests.Any(request => request.Tag == "vetoed-high");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 10m, Tag: "vetoed-high")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 1m, Tag: "fits-low")));
+            algorithm.OnFillForwardBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.AreEqual(WLIntentStatus.BrokerVeto, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
+                "a rejected promoted entry must not consume the bar's signal slot");
+            var vetoed = algorithm.TicketFor("vetoed-high");
+            Assert.IsNotNull(vetoed);
+            Assert.AreEqual(OrderStatus.Invalid, vetoed!.Status);
+            Assert.IsNotNull(algorithm.TicketFor("fits-low"));
+        }
+
+        [Test]
+        public void DeferredSliceIdSkipsOneDispatchAndSubmitsOnTheLaterBar()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var signalEnd = new DateTime(2013, 10, 7, 9, 32, 0);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                Tag: "deferred", DeferredSliceId: signalEnd.AddMinutes(1).Ticks));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(1).Status);
+
+            // The first dispatch is on 09:32's bar; the deferral targets the following slice.
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.IsNull(algorithm.TicketFor("deferred"), "the deferred order must skip this dispatch");
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.IsNull(algorithm.TicketFor("deferred"));
+
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.IsNotNull(algorithm.TicketFor("deferred"));
+        }
+
         private sealed class ReservationProbe : WLStrategyBase
         {
             private WLTradeIntent? _next;
@@ -833,6 +1014,20 @@ namespace QuantConnect.Tests.Algorithm
             public WLIntentState Intent(long id)
             {
                 return GetWLIntent(new WLIntentId(id));
+            }
+
+            public bool Cancel(WLIntentId id)
+            {
+                return CancelWLIntent(id);
+            }
+
+            public void EmitCanceledEventOnTicketCancel()
+            {
+                var processor = new CancelEventProcessor(_processor);
+                processor.Canceled = ticket => OnOrderEvent(new OrderEvent(
+                    ticket.OrderId, ticket.Symbol, UtcTime, OrderStatus.Canceled,
+                    OrderDirection.Sell, 0m, 0m, OrderFee.Zero));
+                Transactions.SetOrderProcessor(processor);
             }
 
             public void OnBar(DateTime time, decimal price)
@@ -929,6 +1124,48 @@ namespace QuantConnect.Tests.Algorithm
                 }
 
                 return slice;
+            }
+        }
+
+        /// <summary>Delivers a brokerage-style Canceled event from inside ticket.Cancel.</summary>
+        private sealed class CancelEventProcessor : IOrderProcessor
+        {
+            private readonly IOrderProcessor _inner;
+
+            public Action<OrderTicket>? Canceled { get; set; }
+
+            public CancelEventProcessor(IOrderProcessor inner)
+            {
+                _inner = inner;
+            }
+
+            public int OrdersCount => _inner.OrdersCount;
+
+            public Order GetOrderById(int orderId) => _inner.GetOrderById(orderId);
+
+            public List<Order> GetOrdersByBrokerageId(string brokerageId) => _inner.GetOrdersByBrokerageId(brokerageId);
+
+            public IEnumerable<OrderTicket> GetOrderTickets(Func<OrderTicket, bool> filter = null) => _inner.GetOrderTickets(filter);
+
+            public IEnumerable<OrderTicket> GetOpenOrderTickets(Func<OrderTicket, bool> filter = null) => _inner.GetOpenOrderTickets(filter);
+
+            public OrderTicket GetOrderTicket(int orderId) => _inner.GetOrderTicket(orderId);
+
+            public IEnumerable<Order> GetOrders(Func<Order, bool> filter = null) => _inner.GetOrders(filter);
+
+            public List<Order> GetOpenOrders(Func<Order, bool> filter = null) => _inner.GetOpenOrders(filter);
+
+            public ProjectedHoldings GetProjectedHoldings(Security security) => _inner.GetProjectedHoldings(security);
+
+            public OrderTicket Process(OrderRequest request)
+            {
+                var ticket = _inner.Process(request);
+                if (request.OrderRequestType == OrderRequestType.Cancel)
+                {
+                    Canceled?.Invoke(ticket);
+                }
+
+                return ticket;
             }
         }
     }

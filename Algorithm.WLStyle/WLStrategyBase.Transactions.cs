@@ -129,6 +129,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<long, WLQueuedIntent> _wlIntents = new();
         private readonly Dictionary<int, long> _wlOrderToIntent = new();
         private readonly Dictionary<Symbol, decimal> _wlExitReserved = new();
+        private readonly HashSet<long> _wlExitReleased = new();
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime, int BarsSeen, int ExpiryBars)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
         private readonly HashSet<Symbol> _wlFillWrapped = new();
@@ -199,7 +200,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 bars.Symbol,
                 intent,
                 EmissionIndex: _wlQueued.Count,
-                bars.DateTimes[bars.Count - 1]);
+                bars.DateTimes[bars.Count - 1],
+                DeferredUntilSliceId: intent.DeferredSliceId);
             _wlQueued.Add(queued);
             _wlIntents[id] = queued with { Status = WLIntentStatus.Queued };
             return new WLIntentId(id);
@@ -235,6 +237,10 @@ namespace QuantConnect.Algorithm.WLStyle
             if (intent.Status == WLIntentStatus.Queued)
             {
                 _wlQueued.RemoveAll(item => item.Id == id.Value);
+                // A signal-close intent is already reserved at freeze even though no order
+                // exists to cancel. Give both reservations back to the caller.
+                ReleaseExitReservation(intent);
+                _wlAdmission.Release(id.Value);
                 _wlIntents[id.Value] = intent with { Status = WLIntentStatus.Canceled };
                 return true;
             }
@@ -443,8 +449,8 @@ namespace QuantConnect.Algorithm.WLStyle
             foreach (var intent in due)
             {
                 // Promoted fill-forward intents were never admitted at a signal freeze. Admit
-                // them here, in the same sorted batch as every other due intent, and only take
-                // a signal slot after admission succeeds. A rejected winner leaves the slot free.
+                // them here, in the same sorted batch as every other due intent. A signal slot
+                // is taken only after submission succeeds, so a rejected winner leaves it free.
                 if (intent.PromotedFromFillForward && intent.Planned.Side == WLIntentSide.Entry)
                 {
                     if (!SignalSlotAvailable(intent.SliceId))
@@ -470,12 +476,15 @@ namespace QuantConnect.Algorithm.WLStyle
                         }, promotedDecision.Reason);
                         continue;
                     }
-
-                    TakeSignalSlot(intent.SliceId);
                 }
 
                 if (TrySubmitIntent(intent, slice, out var submittedScan))
                 {
+                    if (intent.PromotedFromFillForward && intent.Planned.Side == WLIntentSide.Entry)
+                    {
+                        TakeSignalSlot(intent.SliceId);
+                    }
+
                     needsOpeningScan |= submittedScan;
                 }
             }
@@ -1577,7 +1586,10 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private void ReleaseExitReservation(WLQueuedIntent intent)
         {
-            if (intent.Planned.Side != WLIntentSide.Exit)
+            // A working exit can be released by its order event and again by CancelWLIntent,
+            // or by the Invalid ticket branch and its brokerage event. A per-intent marker
+            // keeps the second call from subtracting the quantity from a sibling exit.
+            if (intent.Planned.Side != WLIntentSide.Exit || !_wlExitReleased.Add(intent.Id))
             {
                 return;
             }
