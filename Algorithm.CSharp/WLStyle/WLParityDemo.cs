@@ -11,14 +11,16 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
-*/
+ */
 
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using QuantConnect;
 using QuantConnect.Algorithm.WLStyle;
+using QuantConnect.Configuration;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 
@@ -29,8 +31,12 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     /// and AddParameter ranges exported for Lean's grid optimizer.
     /// </summary>
     /// <remarks>
-    /// Monthly: rank SPY/QQQ/IWM by lookback return, try the top two with MaxOpenPositions=1
-    /// so the second entry is NSF, and size the admitted entry with MaxRiskPercent plus a stop.
+    /// Monthly: rank eligible SPY/QQQ/IWM by lookback return, keep the top two as pending
+    /// candidates, exit an existing holding, then submit the entry only after that exit has
+    /// filled and the book is flat. With MaxOpenPositions=1 the second candidate is NSF.
+    /// QQQ has no daily bars in this checkout from 2004-11-30 to 2011-03-22, so early ranks
+    /// contain only SPY and IWM. The last decision is November 2020: no exit is submitted on
+    /// the final session of the sample, so the December holding is simply marked to market.
     /// </remarks>
     public sealed class WLParityDemo : WLStrategyBase, IRegressionAlgorithmDefinition
     {
@@ -43,10 +49,25 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         private decimal _stopPct;
         private int _lookback;
         private DateTime _lastDecisionMonth;
+        private DateTime _pendingDecisionMonth;
+        private bool _rebalancePending;
+        private readonly List<Symbol> _pendingCandidates = new();
         private bool _parametersReady;
         private bool _exportDone;
 
-        // Hand-check captures for the first admitted entry and the first NSF.
+        // Deterministic transition evidence: decision, actual exit fill, actual entry fill.
+        private sealed class RotationEvidence
+        {
+            public DateTime DecisionDate { get; init; }
+            public Symbol Target { get; init; }
+            public DateTime ExitFillDate { get; set; }
+            public DateTime EntryFillDate { get; set; }
+        }
+
+        private RotationEvidence _pendingEvidence;
+        private readonly List<RotationEvidence> _rotations = new();
+
+        // Hand-check captures for the first admitted entry, the first NSF and rank eligibility.
         private bool _capturedEntry;
         private bool _capturedNsf;
         private Symbol _firstEntrySymbol;
@@ -54,12 +75,15 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         private decimal _firstEntryBasis;
         private decimal _firstEntryStop;
         private decimal _firstEntryEquity;
-        private DateTime _firstEntrySignalUtc;
+        private DateTime _firstEntrySession;
         private Symbol _firstNsfSymbol;
         private WLAdmissionReason _firstNsfReason;
         private decimal _firstNsfQty;
         private int _nsfTotal;
         private int _admittedEntries;
+        private int _firstDecisionRankCount;
+        private bool _firstDecisionRankHadQqq;
+        private DateTime _firstQqqRankDate;
 
         public bool CanRunLocally => true;
         public List<Language> Languages => new() { Language.CSharp };
@@ -67,9 +91,10 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         public int AlgorithmHistoryDataPoints => 0;
         public AlgorithmStatus AlgorithmStatus => AlgorithmStatus.Completed;
 
+        // Pins are updated to the corrected rotation; see Algorithm.WLStyle/readme.md.
         public Dictionary<string, string> ExpectedStatistics => new()
         {
-            { "OrderListHash", "3de4ce72945ea97c5ce9a38c9690dfcb" }
+            { "OrderListHash", "89116a398c2d4a5c9ad345784daed23c" }
         };
 
         public override void Initialize()
@@ -122,32 +147,87 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             var sessionDate = time.AddTicks(-1).Date;
             var nextOpen = Securities[_universe[0]].Exchange.Hours.GetNextMarketOpen(time.AddTicks(-1), false);
             var monthEnd = nextOpen.Year != sessionDate.Year || nextOpen.Month != sessionDate.Month;
-            if (!monthEnd || (_lastDecisionMonth.Year == sessionDate.Year && _lastDecisionMonth.Month == sessionDate.Month))
+            var newMonth = _lastDecisionMonth.Year != sessionDate.Year || _lastDecisionMonth.Month != sessionDate.Month;
+
+            // Never submit an exit on the last session of the sample: an MOO there cannot fill.
+            if (monthEnd && newMonth && sessionDate < new DateTime(2020, 12, 1))
+            {
+                DecideRotation(histories, time, sessionDate);
+            }
+
+            AdvancePendingRotation(histories, time, sessionDate);
+        }
+
+        public override void OnOrderEvent(OrderEvent orderEvent)
+        {
+            base.OnOrderEvent(orderEvent);
+            if (orderEvent.Status != OrderStatus.Filled || _pendingEvidence == null)
             {
                 return;
             }
 
-            _lastDecisionMonth = sessionDate;
-
-            // Exit any filled holding before considering new entries this month.
-            foreach (var symbol in _universe)
+            var order = Transactions.GetOrderById(orderEvent.OrderId);
+            if (order == null || !order.Tag.StartsWith(OrderTagPrefix, StringComparison.Ordinal))
             {
-                if (Portfolio[symbol].Quantity == 0)
-                {
-                    continue;
-                }
+                return;
+            }
 
-                var held = FindHistory(histories, symbol);
-                if (held == null || HasOpenAdapterOrder(symbol))
+            if (order.Tag.Contains(" exit ", StringComparison.Ordinal))
+            {
+                _pendingEvidence.ExitFillDate = orderEvent.UtcTime;
+            }
+            else if (order.Tag.Contains(" entry ", StringComparison.Ordinal))
+            {
+                _pendingEvidence.EntryFillDate = orderEvent.UtcTime;
+                if (_pendingEvidence.ExitFillDate != default
+                        && _pendingEvidence.EntryFillDate > _pendingEvidence.ExitFillDate)
                 {
-                    continue;
+                    _rotations.Add(_pendingEvidence);
+                    _pendingEvidence = null;
                 }
+            }
+        }
 
-                var exitDecision = _admission.Evaluate(BuildContext(held, _nextIntentId++, WLAdmissionGate.Exit, Math.Abs(Portfolio[symbol].Quantity), 0m));
-                Ensure(exitDecision.Admitted && !exitDecision.IsNsf, "Exit was not admitted.");
-                ClosePosition(held, $"{OrderTagPrefix} exit {sessionDate:yyyyMMdd}");
-                FeedLeanOrders();
-                return; // wait for the exit to fill before entering
+        private void DecideRotation(List<BarHistory> histories, DateTime time, DateTime sessionDate)
+        {
+            var ranked = RankByLookback(histories, time, sessionDate);
+            Ensure(ranked.Count > 0, $"No eligible rank on {sessionDate:yyyy-MM-dd}.");
+            if (_firstDecisionRankCount == 0)
+            {
+                _firstDecisionRankCount = ranked.Count;
+                _firstDecisionRankHadQqq = ranked.Contains(_universe[1]);
+            }
+
+            _pendingCandidates.Clear();
+            _pendingCandidates.AddRange(ranked.Take(2));
+            _pendingDecisionMonth = sessionDate;
+            _rebalancePending = true;
+
+            var held = _universe.FirstOrDefault(symbol => Portfolio[symbol].Quantity != 0);
+            if (held != null && held != _pendingCandidates[0])
+            {
+                var exitHistory = FindHistory(histories, held);
+                if (exitHistory != null && IsCurrentRealBar(exitHistory, time) && !HasOpenAdapterOrder(held))
+                {
+                    _pendingEvidence = new RotationEvidence
+                    {
+                        DecisionDate = sessionDate,
+                        Target = _pendingCandidates[0]
+                    };
+                    var exitDecision = _admission.Evaluate(BuildContext(exitHistory, _nextIntentId++,
+                        WLAdmissionGate.Exit, Math.Abs(Portfolio[held].Quantity), 0m));
+                    Ensure(exitDecision.Admitted && !exitDecision.IsNsf, "Exit was not admitted.");
+                    ClosePosition(exitHistory, $"{OrderTagPrefix} exit {sessionDate:yyyyMMdd}");
+                    FeedLeanOrders();
+                }
+            }
+        }
+
+        private void AdvancePendingRotation(List<BarHistory> histories, DateTime time, DateTime sessionDate)
+        {
+            if (!_rebalancePending)
+            {
+                return;
             }
 
             if (HasOpenAdapterOrder())
@@ -155,82 +235,121 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 return;
             }
 
-            var ranked = RankByLookback(histories, time);
-            var attempts = 0;
-            foreach (var symbol in ranked)
+            var held = _universe.FirstOrDefault(symbol => Portfolio[symbol].Quantity != 0);
+            if (held != null && held != _pendingCandidates[0])
             {
-                if (attempts >= 2)
+                var exitHistory = FindHistory(histories, held);
+                if (exitHistory != null && IsCurrentRealBar(exitHistory, time))
                 {
-                    break;
+                    if (_pendingEvidence == null)
+                    {
+                        _pendingEvidence = new RotationEvidence
+                        {
+                            DecisionDate = _pendingDecisionMonth,
+                            Target = _pendingCandidates[0]
+                        };
+                    }
+
+                    var exitDecision = _admission.Evaluate(BuildContext(exitHistory, _nextIntentId++,
+                        WLAdmissionGate.Exit, Math.Abs(Portfolio[held].Quantity), 0m));
+                    Ensure(exitDecision.Admitted && !exitDecision.IsNsf, "Exit was not admitted.");
+                    ClosePosition(exitHistory, $"{OrderTagPrefix} exit {sessionDate:yyyyMMdd}");
+                    FeedLeanOrders();
                 }
 
-                attempts++;
-                var history = FindHistory(histories, symbol);
-                if (!IsCurrentRealBar(history, time) || Portfolio[symbol].Quantity != 0)
-                {
-                    continue;
-                }
+                return;
+            }
 
-                var close = (decimal)history.Close[history.Count - 1];
-                if (close <= 0m)
-                {
-                    continue;
-                }
+            if (held == _pendingCandidates[0])
+            {
+                CompleteDecision();
+                return;
+            }
 
-                var stop = close * (1m - _stopPct / 100m);
-                var equity = Portfolio.TotalPortfolioValue;
-                var rawQty = WLPositionSizing.Calculate(
-                    new WLSizeRule(WLSizeMode.MaxRiskPercent, _riskPct),
-                    new WLSizeContext(WLTradeSide.Long, equity, Portfolio.Cash, close, stop));
-                var quantity = WLPositionSizing.Constrain(rawQty, lotSize: 1m, roundLotSize: null, entryVolume: null, volumePercent: null);
-                if (quantity <= 0m)
-                {
-                    continue;
-                }
+            foreach (var symbol in _pendingCandidates)
+            {
+                SubmitEntryIfEligible(symbol, histories, time, sessionDate);
+            }
 
-                var intentId = _nextIntentId++;
-                var exposure = quantity * close;
-                var decision = _admission.Evaluate(BuildContext(history, intentId, WLAdmissionGate.Entry, quantity, exposure));
-                if (!decision.Admitted)
+            if (_admittedEntries > 0 || _nsfTotal > 0)
+            {
+                CompleteDecision();
+            }
+        }
+
+        private void CompleteDecision()
+        {
+            _lastDecisionMonth = _pendingDecisionMonth;
+            _rebalancePending = false;
+            _pendingCandidates.Clear();
+        }
+
+        private void SubmitEntryIfEligible(Symbol symbol, List<BarHistory> histories, DateTime time, DateTime sessionDate)
+        {
+            var history = FindHistory(histories, symbol);
+            if (!IsCurrentRealBar(history, time) || Portfolio[symbol].Quantity != 0)
+            {
+                return;
+            }
+
+            var close = (decimal)history.Close[history.Count - 1];
+            if (close <= 0m)
+            {
+                return;
+            }
+
+            var stop = close * (1m - _stopPct / 100m);
+            var equity = Portfolio.TotalPortfolioValue;
+            var rawQty = WLPositionSizing.Calculate(
+                new WLSizeRule(WLSizeMode.MaxRiskPercent, _riskPct),
+                new WLSizeContext(WLTradeSide.Long, equity, Portfolio.Cash, close, stop));
+            var quantity = WLPositionSizing.Constrain(rawQty, lotSize: 1m, roundLotSize: null, entryVolume: null, volumePercent: null);
+            if (quantity <= 0m)
+            {
+                return;
+            }
+
+            var intentId = _nextIntentId++;
+            var exposure = quantity * close;
+            var decision = _admission.Evaluate(BuildContext(history, intentId, WLAdmissionGate.Entry, quantity, exposure));
+            if (!decision.Admitted)
+            {
+                if (decision.IsNsf)
                 {
-                    if (!_capturedNsf && decision.IsNsf)
+                    _nsfTotal++;
+                    if (!_capturedNsf)
                     {
                         _capturedNsf = true;
                         _firstNsfSymbol = symbol;
                         _firstNsfReason = decision.Reason;
                         _firstNsfQty = quantity;
                     }
-
-                    if (decision.IsNsf)
-                    {
-                        _nsfTotal++;
-                    }
-
-                    continue;
                 }
 
-                var ticket = PlaceTrade(
-                    history,
-                    TransactionType.Buy,
-                    OrderType.Market,
-                    quantity,
-                    signalName: $"{OrderTagPrefix} entry {sessionDate:yyyyMMdd}");
-                _entryIntents[ticket.OrderId] = intentId;
-                _admittedEntries++;
-
-                if (!_capturedEntry)
-                {
-                    _capturedEntry = true;
-                    _firstEntrySymbol = symbol;
-                    _firstEntryQty = quantity;
-                    _firstEntryBasis = close;
-                    _firstEntryStop = stop;
-                    _firstEntryEquity = equity;
-                    _firstEntrySignalUtc = history.DateTimes[history.Count - 1];
-                }
-
-                FeedLeanOrders();
+                return;
             }
+
+            var ticket = PlaceTrade(
+                history,
+                TransactionType.Buy,
+                OrderType.Market,
+                quantity,
+                signalName: $"{OrderTagPrefix} entry {sessionDate:yyyyMMdd}");
+            _entryIntents[ticket.OrderId] = intentId;
+            _admittedEntries++;
+
+            if (!_capturedEntry)
+            {
+                _capturedEntry = true;
+                _firstEntrySymbol = symbol;
+                _firstEntryQty = quantity;
+                _firstEntryBasis = close;
+                _firstEntryStop = stop;
+                _firstEntryEquity = equity;
+                _firstEntrySession = sessionDate;
+            }
+
+            FeedLeanOrders();
         }
 
         protected override void BacktestComplete()
@@ -240,17 +359,10 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 return;
             }
 
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "tmp",
-                "lean-p4-demo");
-            Directory.CreateDirectory(dir);
-            var path = Path.Combine(dir, "wl-parity-optimizer.json");
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-
+            var configured = Config.Get("wl-parity-export-path", string.Empty);
+            var path = string.IsNullOrWhiteSpace(configured)
+                ? Path.Combine(Path.GetTempPath(), $"wl-parity-{Guid.NewGuid():N}", "wl-parity-optimizer.json")
+                : configured;
             ExportWLParameters(path, new WLOptimizationExportOptions
             {
                 MaximumGridRuns = 1000,
@@ -267,46 +379,77 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             Ensure(_capturedNsf, "No NSF entry was captured for the hand check.");
             Ensure(_firstNsfReason == WLAdmissionReason.MaxOpen,
                 $"First NSF reason was {_firstNsfReason}, expected MaxOpen.");
-            Ensure(_nsfTotal >= 1, "Expected at least one NSF over the sample.");
-            Ensure(_admittedEntries >= 1, "Expected at least one admitted entry.");
+            Ensure(_nsfTotal > 0, "Expected at least one NSF over the sample.");
+            Ensure(_admittedEntries > 0, "Expected at least one admitted entry.");
+            Ensure(_firstDecisionRankCount == 2 && !_firstDecisionRankHadQqq,
+                "The first rank must contain SPY and IWM only while QQQ has no bars.");
+            Ensure(_firstQqqRankDate >= new DateTime(2011, 3, 23),
+                $"QQQ ranked on {_firstQqqRankDate:yyyy-MM-dd} before its real data resumed.");
+            Ensure(_rotations.Count > 0, "No complete decision -> exit fill -> entry fill transition was observed.");
+            foreach (var rotation in _rotations)
+            {
+                Ensure(rotation.ExitFillDate > rotation.DecisionDate
+                        && rotation.EntryFillDate > rotation.ExitFillDate,
+                    $"Broken rotation transition: decision={rotation.DecisionDate:yyyy-MM-dd} "
+                    + $"exit={rotation.ExitFillDate:yyyy-MM-dd} entry={rotation.EntryFillDate:yyyy-MM-dd}.");
+            }
 
-            // Hand check #1: first admitted size matches MaxRiskPercent on the recorded basis/stop/equity.
+            // Hand check #1: first admitted size from the published constants, not live outputs.
+            const decimal firstClose = 85.97480958m;
+            const decimal riskPercent = 2m;
+            const decimal stopPercent = 5m;
+            const decimal startingCash = 100000m;
+            var firstStop = firstClose * (1m - stopPercent / 100m);
             var expectedRaw = WLPositionSizing.Calculate(
-                new WLSizeRule(WLSizeMode.MaxRiskPercent, _riskPct),
-                new WLSizeContext(
-                    WLTradeSide.Long,
-                    _firstEntryEquity,
-                    null,
-                    _firstEntryBasis,
-                    _firstEntryStop));
+                new WLSizeRule(WLSizeMode.MaxRiskPercent, riskPercent),
+                new WLSizeContext(WLTradeSide.Long, startingCash, null, firstClose, firstStop));
             var expectedQty = WLPositionSizing.Constrain(expectedRaw, 1m, null, null, null);
-            Ensure(_firstEntryQty == expectedQty,
-                $"First entry qty {_firstEntryQty} != hand-check {expectedQty} "
-                + $"(equity={_firstEntryEquity} basis={_firstEntryBasis} stop={_firstEntryStop}).");
+            Ensure(_firstEntrySymbol.Value == "SPY", $"First entry symbol was {_firstEntrySymbol.Value}, expected SPY.");
+            Ensure(_firstEntrySession == new DateTime(2010, 1, 29),
+                $"First entry session was {_firstEntrySession:yyyy-MM-dd}, expected 2010-01-29.");
+            Ensure(_firstEntryBasis == firstClose, $"First entry basis {_firstEntryBasis} != {firstClose}.");
+            Ensure(_firstEntryStop == firstStop, $"First entry stop {_firstEntryStop} != {firstStop}.");
+            Ensure(_firstEntryQty == expectedQty && expectedQty == 465m,
+                $"First entry qty {_firstEntryQty} != independently checked 465.");
 
-            // Hand check #2: first NSF was a second-symbol attempt while max-open was 1.
-            Ensure(_firstNsfSymbol != null && _firstNsfSymbol != _firstEntrySymbol,
-                "First NSF should be a different symbol than the first admitted entry.");
+            // Hand check #2: first NSF was a different symbol while max-open was 1.
+            Ensure(_firstNsfSymbol.Value == "IWM", $"First NSF symbol was {_firstNsfSymbol.Value}, expected IWM.");
+            Ensure(_firstNsfSymbol != _firstEntrySymbol, "First NSF should be a different symbol than the first entry.");
             Ensure(_firstNsfQty > 0m, "First NSF quantity should be positive.");
+
+            SetRuntimeStatistic("WL_ParityNsfTotal", _nsfTotal.ToStringInvariant());
+            SetRuntimeStatistic("WL_ParityAdmittedEntries", _admittedEntries.ToStringInvariant());
+            SetRuntimeStatistic("WL_ParityFirstEntryQty", _firstEntryQty.ToStringInvariant());
+            SetRuntimeStatistic("WL_ParityFirstEntrySymbol", _firstEntrySymbol.Value);
+            SetRuntimeStatistic("WL_ParityFirstEntrySession", _firstEntrySession.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            SetRuntimeStatistic("WL_ParityFirstNsfSymbol", _firstNsfSymbol.Value);
+            SetRuntimeStatistic("WL_ParityFirstNsfReason", _firstNsfReason.ToString());
+            SetRuntimeStatistic("WL_ParityFirstRankCount", _firstDecisionRankCount.ToStringInvariant());
+            SetRuntimeStatistic("WL_ParityFirstRankHasQqq", _firstDecisionRankHadQqq.ToString(CultureInfo.InvariantCulture));
+            SetRuntimeStatistic("WL_ParityFirstQqqRankDate", _firstQqqRankDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            SetRuntimeStatistic("WL_ParityTransitions", _rotations.Count.ToStringInvariant());
 
             Log(string.Format(
                 CultureInfo.InvariantCulture,
-                "WL-PARITY entry={0} qty={1} basis={2} stop={3} equity={4} signal={5:yyyy-MM-dd} nsf={6} reason={7} nsfTotal={8} entries={9}",
+                "WL-PARITY entry={0} qty={1} basis={2} stop={3} equity={4} session={5:yyyy-MM-dd} nsf={6} reason={7} nsfTotal={8} entries={9} transitions={10} firstQqqRank={11:yyyy-MM-dd} firstRankCount={12} firstRankQqq={13}",
                 _firstEntrySymbol.Value,
                 _firstEntryQty,
                 _firstEntryBasis,
                 _firstEntryStop,
                 _firstEntryEquity,
-                _firstEntrySignalUtc,
+                _firstEntrySession,
                 _firstNsfSymbol.Value,
                 _firstNsfReason,
                 _nsfTotal,
-                _admittedEntries));
-
+                _admittedEntries,
+                _rotations.Count,
+                _firstQqqRankDate,
+                _firstDecisionRankCount,
+                _firstDecisionRankHadQqq));
             base.OnEndOfAlgorithm();
         }
 
-        private List<Symbol> RankByLookback(List<BarHistory> histories, DateTime time)
+        private List<Symbol> RankByLookback(List<BarHistory> histories, DateTime time, DateTime sessionDate)
         {
             var scored = new List<(Symbol Symbol, double Return)>();
             foreach (var symbol in _universe)
@@ -329,6 +472,11 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 if (previous <= 0 || !double.IsFinite(previous) || !double.IsFinite(current))
                 {
                     continue;
+                }
+
+                if (symbol == _universe[1] && _firstQqqRankDate == default)
+                {
+                    _firstQqqRankDate = sessionDate;
                 }
 
                 scored.Add((symbol, current / previous - 1d));

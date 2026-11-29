@@ -273,8 +273,30 @@ are not claimed as WealthLab matches.
 ### Runnable demo
 
 `Algorithm.CSharp.WLStyle.WLParityDemo` runs SPY/QQQ/IWM daily from 2010-01-01
-through 2020-12-31. Each month-end it ranks by `lookback` return, sizes the first
-admitted name with `MaxRiskPercent` (`riskPct` / `stopPct`), enforces
-`MaxOpenPositions = 1` so a second candidate is NSF, and exports `riskPct`,
-`stopPct`, and `lookback` for the grid. See that type for the pinned
-`OrderListHash` and the two trade hand checks.
+through 2020-12-31. Each month-end it ranks eligible names by `lookback` return
+and keeps the top two as pending candidates. If a holding must change, the exit
+is submitted first; the intended entry and the second candidate's NSF admission
+run only on a later bar after the exit has filled and the book is flat. The
+month is stamped after that attempt finishes. Runtime statistics record the
+decision date, actual exit fill and actual entry fill for each completed
+transition (76 in the pinned run).
+
+**QQQ data hole (documented deviation):** the bundled `qqq.zip` has no bars
+from 2004-11-30 through 2011-03-22. Early ranks therefore contain only SPY and
+IWM; the first NSF is IWM under `MaxOpen`, not a three-name comparison. QQQ
+first becomes rank-eligible on 2011-04-29 in the pinned run. The 2010 start is
+kept so the documented hand check still applies.
+
+**End handling:** the last decision month is 2020-11. No exit is submitted in
+December 2020, because a market-on-open exit on the final session could not
+fill inside the sample; the December holding is simply marked to market.
+This is a demo convention, not a WealthLab rule.
+
+The admitted name is sized with `MaxRiskPercent` (`riskPct` / `stopPct`);
+`MaxOpenPositions = 1` makes the second candidate NSF. `riskPct`, `stopPct` and
+`lookback` are exported to a run-local path (override with the
+`wl-parity-export-path` config key); no shared profile file is deleted. The
+pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
+`89116a398c2d4a5c9ad345784daed23c`, and a first SPY entry of 465 shares from
+the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
+prints the session date (2010-01-29), not the Friday bar's end timestamp.
