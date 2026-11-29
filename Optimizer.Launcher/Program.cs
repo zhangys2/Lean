@@ -217,9 +217,12 @@ namespace QuantConnect.Optimizer.Launcher
                         WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson, oosResult.LogText);
                         var oosApr = TryReadStatistic(oosJson, "Compounding Annual Return");
                         var isApr = TryReadStatistic(windowResult?.JsonBacktestResult, "Compounding Annual Return");
+                        // Report, never re-rank: the window's native selection may be a row the table marks failed.
+                        var nativeWarning = WLNativeSelectionWarning.Create(selected, inSampleRows);
                         completed.Add(new WLWalkForwardWindow
                         {
                             Index = window.Index,
+                            NativeSelectionWarning = nativeWarning?.Message,
                             InSampleStart = window.InSampleStart,
                             InSampleEndExclusive = window.InSampleEndExclusive,
                             OutOfSampleStart = window.OutOfSampleStart,
@@ -304,7 +307,7 @@ namespace QuantConnect.Optimizer.Launcher
             {
                 File.WriteAllText(Path.Combine(windowDirectory, $"oos-{windowIndex:00}-log.txt"), oosLog);
             }
-            WLOptimizationTable.WritePreRanked(windowDirectory, options, rows);
+            WLOptimizationTable.WritePreRanked(windowDirectory, options, rows, selectedParameters);
         }
 
         private static void RunStandardOptimization(LeanOptimizer optimizer, ManualResetEvent endedEvent)

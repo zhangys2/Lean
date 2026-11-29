@@ -148,6 +148,12 @@ namespace QuantConnect.Optimizer.Launcher
         /// <summary>True when the child produced no usable result.</summary>
         internal bool IsFailed => string.Equals(ProcessStatus, "failed", StringComparison.Ordinal);
 
+        /// <summary>State.Status read from the child's result document; null when there was no usable result.</summary>
+        internal string StateStatus { get; init; }
+
+        /// <summary>The child's observed process exit code; null when no process exit was observed.</summary>
+        internal int? ExitCode { get; init; }
+
         public int Rank { get; set; }
 
         /// <summary>
@@ -165,14 +171,7 @@ namespace QuantConnect.Optimizer.Launcher
             var parameters = ParseParameters(parameterSet);
             if (string.IsNullOrEmpty(jsonBacktestResult))
             {
-                return new WLRunRow
-                {
-                    RunId = runId,
-                    Parameters = parameters,
-                    ProcessStatus = "failed",
-                    IsFeasible = false,
-                    Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
-                };
+                return FailedRow(runId, parameters, null, exitCode);
             }
 
             JObject parsed;
@@ -182,14 +181,7 @@ namespace QuantConnect.Optimizer.Launcher
             }
             catch (JsonException)
             {
-                return new WLRunRow
-                {
-                    RunId = runId,
-                    Parameters = parameters,
-                    ProcessStatus = "failed",
-                    IsFeasible = false,
-                    Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
-                };
+                return FailedRow(runId, parameters, null, exitCode);
             }
 
             // BaseResultsHandler writes State.Status = "RuntimeError" on a failed child while still
@@ -200,14 +192,7 @@ namespace QuantConnect.Optimizer.Launcher
                 && string.Equals(status, nameof(AlgorithmStatus.Completed), StringComparison.OrdinalIgnoreCase);
             if (!completed)
             {
-                return new WLRunRow
-                {
-                    RunId = runId,
-                    Parameters = parameters,
-                    ProcessStatus = "failed",
-                    IsFeasible = false,
-                    Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
-                };
+                return FailedRow(runId, parameters, status, exitCode);
             }
 
             var metrics = ExtractMetrics(parsed, options?.MetricColumns);
@@ -242,7 +227,23 @@ namespace QuantConnect.Optimizer.Launcher
                 Metrics = metrics,
                 ObjectiveValue = objective,
                 RankValue = rankValue,
-                IsFeasible = feasible
+                IsFeasible = feasible,
+                StateStatus = status,
+                ExitCode = exitCode
+            };
+        }
+
+        private static WLRunRow FailedRow(string runId, Dictionary<string, string> parameters, string stateStatus, int? exitCode)
+        {
+            return new WLRunRow
+            {
+                RunId = runId,
+                Parameters = parameters,
+                ProcessStatus = "failed",
+                IsFeasible = false,
+                StateStatus = stateStatus,
+                ExitCode = exitCode,
+                Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
             };
         }
 
@@ -511,6 +512,70 @@ namespace QuantConnect.Optimizer.Launcher
     }
 
     /// <summary>
+    /// Describes the disagreement between native selection (Strategy.Solution / the walk-forward
+    /// window's selected parameter set) and a table row the writer marked failed. The table keeps its
+    /// own verdict; this is only an explicit, visible warning for consumers of the published outputs.
+    /// </summary>
+    internal sealed class WLNativeSelectionWarning
+    {
+        /// <summary>The failed row native selection picked.</summary>
+        internal string RunId { get; init; }
+
+        /// <summary>One-line warning naming State.Status and the process exit code.</summary>
+        internal string Message { get; init; }
+
+        /// <summary>
+        /// Returns a warning when the natively selected parameter set is one of the table's failed
+        /// rows, otherwise null. Matching is on the full parameter set, not on rank, so no ranking
+        /// decision is changed by the warning.
+        /// </summary>
+        internal static WLNativeSelectionWarning Create(
+            IReadOnlyDictionary<string, string> nativeSelectedParameters,
+            IEnumerable<WLRunRow> rows)
+        {
+            if (nativeSelectedParameters == null || nativeSelectedParameters.Count == 0 || rows == null)
+            {
+                return null;
+            }
+
+            var failed = rows.FirstOrDefault(row => row.IsFailed && ParametersMatch(row.Parameters, nativeSelectedParameters));
+            if (failed == null)
+            {
+                return null;
+            }
+
+            var status = string.IsNullOrEmpty(failed.StateStatus) ? "unknown" : failed.StateStatus;
+            var exit = failed.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
+            return new WLNativeSelectionWarning
+            {
+                RunId = failed.RunId,
+                Message = $"native optimizer selected a failed child (State.Status={status}, exit={exit})"
+            };
+        }
+
+        private static bool ParametersMatch(
+            IReadOnlyDictionary<string, string> rowParameters,
+            IReadOnlyDictionary<string, string> selectedParameters)
+        {
+            if (rowParameters == null || rowParameters.Count != selectedParameters.Count)
+            {
+                return false;
+            }
+
+            foreach (var pair in selectedParameters)
+            {
+                if (!rowParameters.TryGetValue(pair.Key, out var value)
+                        || !string.Equals(value, pair.Value, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Writes immutable CSV and JSON tables for WL optimization runs.
     /// </summary>
     public static class WLOptimizationTable
@@ -518,31 +583,52 @@ namespace QuantConnect.Optimizer.Launcher
         public const string CsvFileName = "wl-optimization-table.csv";
         public const string JsonFileName = "wl-optimization-table.json";
 
-        public static void Write(string directory, WLTableOptions options, IEnumerable<WLRunRow> rows)
+        /// <summary>
+        /// Writes a ranked table. <paramref name="nativeSelectedParameters"/> is the set native
+        /// selection kept; when it is a failed row the outputs carry an explicit warning.
+        /// </summary>
+        public static void Write(
+            string directory,
+            WLTableOptions options,
+            IEnumerable<WLRunRow> rows,
+            IReadOnlyDictionary<string, string> nativeSelectedParameters = null)
         {
             ArgumentNullException.ThrowIfNull(rows);
-            WriteRows(directory, options, RankRows(options, rows));
+            WriteRows(directory, options, RankRows(options, rows), nativeSelectedParameters);
         }
 
         /// <summary>
         /// Writes rows with their existing ranks. Walk-forward holdout rows are labelled samples and
         /// must not compete with the in-sample candidates that selected the parameters.
         /// </summary>
-        internal static void WritePreRanked(string directory, WLTableOptions options, IEnumerable<WLRunRow> rows)
+        internal static void WritePreRanked(
+            string directory,
+            WLTableOptions options,
+            IEnumerable<WLRunRow> rows,
+            IReadOnlyDictionary<string, string> nativeSelectedParameters = null)
         {
             ArgumentNullException.ThrowIfNull(rows);
-            WriteRows(directory, options, rows.ToList());
+            WriteRows(directory, options, rows.ToList(), nativeSelectedParameters);
         }
 
-        private static void WriteRows(string directory, WLTableOptions options, IReadOnlyList<WLRunRow> rows)
+        private static void WriteRows(
+            string directory,
+            WLTableOptions options,
+            IReadOnlyList<WLRunRow> rows,
+            IReadOnlyDictionary<string, string> nativeSelectedParameters)
         {
             ArgumentException.ThrowIfNullOrEmpty(directory);
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(rows);
 
+            var warning = WLNativeSelectionWarning.Create(nativeSelectedParameters, rows);
             Directory.CreateDirectory(directory);
-            WriteJson(Path.Combine(directory, JsonFileName), options, rows);
-            WriteCsv(Path.Combine(directory, CsvFileName), options, rows);
+            WriteJson(Path.Combine(directory, JsonFileName), options, rows, warning);
+            WriteCsv(Path.Combine(directory, CsvFileName), options, rows, warning);
+            if (warning != null)
+            {
+                Log.Error($"WARNING: {warning.Message} (run '{warning.RunId}')", overrideMessageFloodProtection: true);
+            }
         }
 
         internal static IReadOnlyList<WLRunRow> RankRows(WLTableOptions options, IEnumerable<WLRunRow> rows)
@@ -643,7 +729,11 @@ namespace QuantConnect.Optimizer.Launcher
             return options.MaximizeObjective ? -delta : delta;
         }
 
-        private static void WriteJson(string path, WLTableOptions options, IReadOnlyList<WLRunRow> rows)
+        private static void WriteJson(
+            string path,
+            WLTableOptions options,
+            IReadOnlyList<WLRunRow> rows,
+            WLNativeSelectionWarning warning)
         {
             var payload = new
             {
@@ -651,6 +741,7 @@ namespace QuantConnect.Optimizer.Launcher
                 maximize = options.MaximizeObjective,
                 metricColumns = options.MetricColumns,
                 numericUnitConvention = "Invariant decimal; percent signs removed without scaling; currency remains in the source statistic's native unit; non-numeric values preserved.",
+                nativeSelectionWarning = warning?.Message,
                 rows = rows.Select(row => new
                 {
                     rank = row.Rank,
@@ -668,7 +759,11 @@ namespace QuantConnect.Optimizer.Launcher
             File.WriteAllText(path, JsonConvert.SerializeObject(payload, Formatting.Indented));
         }
 
-        private static void WriteCsv(string path, WLTableOptions options, IReadOnlyList<WLRunRow> rows)
+        private static void WriteCsv(
+            string path,
+            WLTableOptions options,
+            IReadOnlyList<WLRunRow> rows,
+            WLNativeSelectionWarning warning)
         {
             var parameterNames = rows
                 .SelectMany(row => row.Parameters.Keys)
@@ -690,7 +785,7 @@ namespace QuantConnect.Optimizer.Launcher
                 builder.Append($",metric_{SanitizeHeader(metric)}");
             }
 
-            builder.Append(",feasible,failed");
+            builder.Append(",feasible,failed,native_selection_warning");
             builder.AppendLine();
 
             foreach (var row in rows)
@@ -710,6 +805,7 @@ namespace QuantConnect.Optimizer.Launcher
                 }
 
                 builder.Append($",{(row.IsFeasible ? "true" : "false")},{(row.IsFailed ? "true" : "false")}");
+                builder.Append($",{Escape(warning != null && row.RunId == warning.RunId ? warning.Message : null)}");
                 builder.AppendLine();
             }
 

@@ -73,6 +73,12 @@ namespace QuantConnect.Optimizer.Launcher
 
         public IReadOnlyDictionary<string, string> SelectedParameters { get; init; }
 
+        /// <summary>
+        /// Set when the natively selected parameter set is a row the in-sample table marks failed.
+        /// Reported for visibility only; it does not change the table's ranking.
+        /// </summary>
+        public string NativeSelectionWarning { get; init; }
+
         public decimal? InSampleAnnualReturn { get; init; }
 
         public decimal? OutOfSampleAnnualReturn { get; init; }
@@ -505,6 +511,7 @@ namespace QuantConnect.Optimizer.Launcher
                     leanEnd = window.LeanOutOfSampleEndInclusive.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
                 },
                 selectedParameters = window.SelectedParameters,
+                nativeSelectionWarning = window.NativeSelectionWarning,
                 inSampleAnnualReturn = window.InSampleAnnualReturn,
                 outOfSampleAnnualReturn = window.OutOfSampleAnnualReturn,
                 efficiencyRatio = window.EfficiencyRatio
