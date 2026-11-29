@@ -112,7 +112,7 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         // P5-G optional Studio overrides (implemented in WLStrategyBase.StudioOverrides.cs).
-        partial void ApplyStudioOverrides();
+        protected partial void ApplyStudioOverrides();
 
         /// <summary>
         /// Gets the most recently closed trade for the supplied symbol.

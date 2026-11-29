@@ -17,24 +17,38 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
+using QuantConnect.Data.UniverseSelection;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
+    /// <summary>Which Studio keys a derived strategy actually consumes.</summary>
+    public sealed record WLStudioCapabilities(bool HonorsSymbols, bool HonorsSizer)
+    {
+        /// <summary>No strategy-level keys are consumed.</summary>
+        public static readonly WLStudioCapabilities None = new(false, false);
+
+        /// <summary>The strategy resolves both symbols and the size rule through base helpers.</summary>
+        public static readonly WLStudioCapabilities SymbolsAndSizer = new(true, true);
+    }
+
     /// <summary>
-    /// Optional Studio run-setting overrides. All values come from Lean's
-    /// <see cref="QCAlgorithm.GetParameter(string, string)"/>; an absent key is never
-    /// replaced by a default. A present but malformed value fails immediately.
+    /// Optional Studio run-setting overrides. Every value is read through Lean's
+    /// parameter dictionary; an absent key is never replaced by a default, and a
+    /// supplied key with a null, empty or malformed value fails immediately.
     /// </summary>
     /// <remarks>
-    /// Engine-level settings (dates, cash, margin, fee and slippage models) are applied
-    /// from the single <c>PostInitialize</c> call site, while the engine is still unlocked.
-    /// Strategy-level values (symbols and the Phase 4 size rule) are exposed to derived
-    /// strategies through the protected properties below. A strategy that adds its
-    /// subscriptions in <c>Initialize()</c> can call <see cref="ApplyWLStudioOverrides()"/>
-    /// first so its subscriptions see the overridden dates and cash.
+    /// Dates and cash are resolved by helpers a strategy may call before subscribing,
+    /// and applied authoritatively once in <c>PostInitialize</c> after the engine has
+    /// applied its job dates and out-of-sample cap. Security models are also applied
+    /// once at that point, and to later universe additions. Symbols and the size rule
+    /// are opt-in: they only take effect when a strategy declares the capability and
+    /// resolves them through <see cref="WLSymbolsOrDefault"/> /
+    /// <see cref="WLSizeRuleOrDefault"/>. Supplied keys that the running strategy does
+    /// not honour are rejected during initialization.
     /// </remarks>
     public abstract partial class WLStrategyBase
     {
@@ -65,73 +79,265 @@ namespace QuantConnect.Algorithm.WLStyle
         /// <summary>Constant slippage as a fraction, 0 through 1 (0.001 is 0.1%).</summary>
         public const string StudioSlippageKey = "wl-slippage";
 
-        private StudioOverrideValues _studioOverrides;
+        private static readonly Regex TickerPattern = new(
+            @"^[A-Z0-9][A-Z0-9.\-]{0,15}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-        /// <summary>Override tickers in form order. Empty when the key is absent.</summary>
+        private static readonly Dictionary<string, WLSizeMode> SizerNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Quantity"] = WLSizeMode.Quantity,
+            ["FixedValue"] = WLSizeMode.FixedValue,
+            ["PercentEquity"] = WLSizeMode.PercentEquity,
+            ["MaxRiskPercent"] = WLSizeMode.MaxRiskPercent
+        };
+
+        private StudioOverrideValues _studioOverrides;
+        private bool _symbolsResolved;
+        private bool _sizerResolved;
+        private bool _modelsApplied;
+
+        /// <summary>Declares the strategy-level keys this strategy consumes. Default: none.</summary>
+        protected virtual WLStudioCapabilities StudioCapabilities => WLStudioCapabilities.None;
+
+        /// <summary>Declared margin factor of a Phase 4 admission overlay, if the strategy uses one.</summary>
+        protected virtual decimal? WLStudioAdmissionMarginFactor => null;
+
+        /// <summary>Resolved override tickers; empty when no key was supplied.</summary>
         protected IReadOnlyList<string> WLStudioSymbols => StudioOverrides.Symbols;
 
-        /// <summary>Override start date, or null when the key is absent.</summary>
+        /// <summary>Resolved override start date, or null when absent.</summary>
         protected DateTime? WLStudioStartDate => StudioOverrides.StartDate;
 
-        /// <summary>Override end date, or null when the key is absent.</summary>
+        /// <summary>Resolved override end date, or null when absent.</summary>
         protected DateTime? WLStudioEndDate => StudioOverrides.EndDate;
 
-        /// <summary>Override starting cash, or null when the key is absent.</summary>
+        /// <summary>Resolved override cash, or null when absent.</summary>
         protected decimal? WLStudioCash => StudioOverrides.Cash;
 
-        /// <summary>Override equity leverage factor, or null when the key is absent.</summary>
+        /// <summary>Resolved override leverage, or null when absent.</summary>
         protected decimal? WLStudioMarginFactor => StudioOverrides.MarginFactor;
 
-        /// <summary>Override Phase 4 size rule, or null when no sizer key is present.</summary>
+        /// <summary>Resolved Phase 4 size rule, or null when absent.</summary>
         protected WLSizeRule WLStudioSizeRule => StudioOverrides.SizeRule;
 
-        /// <summary>Override flat per-order fee, or null when the key is absent.</summary>
+        /// <summary>Resolved flat per-order fee, or null when absent.</summary>
         protected decimal? WLStudioCommission => StudioOverrides.Commission;
 
-        /// <summary>Override slippage fraction, or null when the key is absent.</summary>
+        /// <summary>Resolved slippage fraction, or null when absent.</summary>
         protected decimal? WLStudioSlippage => StudioOverrides.Slippage;
 
         /// <summary>
-        /// Applies the overrides now. The engine calls this once from <c>PostInitialize</c>;
-        /// a strategy may also call it at the top of its own <c>Initialize()</c> so that
-        /// subscriptions are created with the overridden dates and cash.
+        /// Resolves the effective start date for use before subscribing. Does not mutate
+        /// engine state; <c>PostInitialize</c> applies the final value once.
         /// </summary>
-        protected void ApplyWLStudioOverrides()
+        protected DateTime WLStartDateOrDefault(DateTime fallback)
         {
-            ApplyStudioOverrides();
+            return StudioOverrides.StartDate ?? fallback;
+        }
+
+        /// <summary>Resolves the effective end date for use before subscribing.</summary>
+        protected DateTime WLEndDateOrDefault(DateTime fallback)
+        {
+            return StudioOverrides.EndDate ?? fallback;
+        }
+
+        /// <summary>Resolves the effective starting cash for use before subscribing.</summary>
+        protected decimal WLCashOrDefault(decimal fallback)
+        {
+            return StudioOverrides.Cash ?? fallback;
+        }
+
+        /// <summary>
+        /// Resolves the effective symbol list. Call before subscribing; the capability
+        /// must declare <see cref="WLStudioCapabilities.HonorsSymbols"/> when the key is supplied.
+        /// </summary>
+        protected IReadOnlyList<string> WLSymbolsOrDefault(params string[] defaults)
+        {
+            _symbolsResolved = true;
+            var symbols = StudioOverrides.Symbols;
+            return symbols.Count > 0 ? symbols : defaults ?? Array.Empty<string>();
+        }
+
+        /// <summary>
+        /// Resolves the effective size rule. Call before sizing; the capability must
+        /// declare <see cref="WLStudioCapabilities.HonorsSizer"/> when a sizer key is supplied.
+        /// </summary>
+        protected WLSizeRule WLSizeRuleOrDefault(WLSizeRule defaultRule)
+        {
+            _sizerResolved = true;
+            return StudioOverrides.SizeRule ?? defaultRule;
+        }
+
+        /// <summary>Fails when a supplied strategy-level key is not consumed by this strategy.</summary>
+        protected void ValidateWLStudioCapabilities()
+        {
+            var values = StudioOverrides;
+            var capability = StudioCapabilities;
+            if (IsSupplied(StudioSymbolsKey)
+                && (!capability.HonorsSymbols || !_symbolsResolved))
+            {
+                throw new InvalidOperationException(
+                    $"Strategy {GetType().FullName} does not honour parameter '{StudioSymbolsKey}'. "
+                    + "Declare WLStudioCapabilities.HonorsSymbols and resolve WLSymbolsOrDefault() before subscribing, "
+                    + "or remove the parameter.");
+            }
+            if ((IsSupplied(StudioSizerKey) || IsSupplied(StudioSizerAmountKey))
+                && (!capability.HonorsSizer || !_sizerResolved))
+            {
+                throw new InvalidOperationException(
+                    $"Strategy {GetType().FullName} does not honour parameter "
+                    + $"{(IsSupplied(StudioSizerKey) ? StudioSizerKey : StudioSizerAmountKey)}. "
+                    + "Declare WLStudioCapabilities.HonorsSizer and resolve WLSizeRuleOrDefault() before sizing, "
+                    + "or remove the parameter.");
+            }
         }
 
         // Single lifecycle call site: implemented here, invoked from WLStrategyBase.cs.
-        partial void ApplyStudioOverrides()
+        protected partial void ApplyStudioOverrides()
         {
             var values = StudioOverrides;
-            if (values.StartDate.HasValue)
+            ValidateWLStudioCapabilities();
+            ValidateEffectiveWindow(values);
+
+            if (values.StartDate.HasValue && StartDate.Date != values.StartDate.Value)
             {
                 SetStartDate(values.StartDate.Value);
             }
-            if (values.EndDate.HasValue)
+            if (values.EndDate.HasValue && EndDate.Date != values.EndDate.Value)
             {
                 SetEndDate(values.EndDate.Value);
             }
-            if (values.Cash.HasValue)
+            if (values.Cash.HasValue && Portfolio.Cash != values.Cash.Value)
             {
                 SetCash(values.Cash.Value);
             }
+            if (values.MarginFactor.HasValue
+                || values.Commission.HasValue
+                || values.Slippage.HasValue)
+            {
+                ApplySecuritySettings(Securities.Values);
+            }
+        }
+
+        /// <summary>Applies margin and execution models to securities added after initialization.</summary>
+        public override void OnSecuritiesChanged(SecurityChanges changes)
+        {
+            base.OnSecuritiesChanged(changes);
+            if (!_modelsApplied || changes == null)
+            {
+                return;
+            }
+
+            var values = StudioOverrides;
+            if (values.MarginFactor.HasValue || values.Commission.HasValue || values.Slippage.HasValue)
+            {
+                ApplySecuritySettings(changes.AddedSecurities);
+            }
+        }
+
+        private void ValidateEffectiveWindow(StudioOverrideValues values)
+        {
+            // With no date override the engine's own (possibly single-day) window stands unchanged.
+            if (!values.StartDate.HasValue && !values.EndDate.HasValue)
+            {
+                return;
+            }
+
+            // EndDate here is already job-period-adjusted and out-of-sample capped by the engine.
+            var allowedEnd = EndDate.Date;
+            if (values.EndDate.HasValue && values.EndDate.Value > allowedEnd)
+            {
+                throw new ArgumentException(
+                    $"'{StudioEndDateKey}' value {values.EndDate.Value:yyyy-MM-dd} cannot extend past "
+                    + $"the engine's allowed end date {allowedEnd:yyyy-MM-dd}.");
+            }
+            if (values.StartDate.HasValue && values.StartDate.Value > allowedEnd)
+            {
+                throw new ArgumentException(
+                    $"'{StudioStartDateKey}' value {values.StartDate.Value:yyyy-MM-dd} cannot be after "
+                    + $"the engine's allowed end date {allowedEnd:yyyy-MM-dd}.");
+            }
+
+            var effectiveStart = values.StartDate ?? StartDate.Date;
+            var effectiveEnd = values.EndDate ?? allowedEnd;
+            if (effectiveStart >= effectiveEnd)
+            {
+                var key = values.StartDate.HasValue && values.EndDate.HasValue
+                    ? $"'{StudioStartDateKey}'/'{StudioEndDateKey}'"
+                    : values.StartDate.HasValue ? $"'{StudioStartDateKey}'" : $"'{StudioEndDateKey}'";
+                throw new ArgumentException(
+                    $"Studio window {key} must end after it starts: "
+                    + $"{effectiveStart:yyyy-MM-dd} >= {effectiveEnd:yyyy-MM-dd}.");
+            }
+        }
+
+        private void ApplySecuritySettings(IEnumerable<Security> securities)
+        {
+            var values = StudioOverrides;
+            var targets = new List<Security>();
+            foreach (var security in securities)
+            {
+                if (security.Type == SecurityType.Equity)
+                {
+                    targets.Add(security);
+                }
+            }
+
             if (values.MarginFactor.HasValue)
             {
-                ApplyMarginFactor(values.MarginFactor.Value);
+                var factor = values.MarginFactor.Value;
+                if (factor > 1m && BrokerageModel.AccountType != AccountType.Margin)
+                {
+                    throw new InvalidOperationException(
+                        $"'{StudioMarginFactorKey}' above 1 requires a margin account.");
+                }
+                var declared = WLStudioAdmissionMarginFactor;
+                if (declared.HasValue && declared.Value != factor)
+                {
+                    throw new InvalidOperationException(
+                        $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's Phase 4 "
+                        + $"admission margin factor ({declared.Value}).");
+                }
+                if (targets.Count == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"'{StudioMarginFactorKey}' has no equity security to apply to.");
+                }
+
+                var changed = false;
+                foreach (var security in targets)
+                {
+                    var before = security.BuyingPowerModel.GetLeverage(security);
+                    security.SetLeverage(factor);
+                    changed |= security.BuyingPowerModel.GetLeverage(security) != before;
+                }
+                if (!changed)
+                {
+                    throw new InvalidOperationException(
+                        $"'{StudioMarginFactorKey}' is a no-op with the current buying-power model.");
+                }
             }
-            if (values.Commission.HasValue || values.Slippage.HasValue)
+
+            foreach (var security in targets)
             {
-                ApplyExecutionModels(values.Commission, values.Slippage);
+                if (values.Commission.HasValue)
+                {
+                    security.FeeModel = new ConstantFeeModel(values.Commission.Value, AccountCurrency);
+                }
+                if (values.Slippage.HasValue)
+                {
+                    security.SlippageModel = new ConstantSlippageModel(values.Slippage.Value);
+                }
             }
+            _modelsApplied = true;
         }
 
         private StudioOverrideValues StudioOverrides => _studioOverrides ??= ParseStudioOverrides();
 
         private StudioOverrideValues ParseStudioOverrides()
         {
-            var symbols = ParseSymbols(GetParameter(StudioSymbolsKey));
+            EnsureBacktestOnly();
+            var symbols = ParseSymbols(ReadRaw(StudioSymbolsKey));
             var startDate = ParseDate(StudioStartDateKey);
             var endDate = ParseDate(StudioEndDateKey);
             if (startDate.HasValue && endDate.HasValue && startDate.Value >= endDate.Value)
@@ -144,8 +350,8 @@ namespace QuantConnect.Algorithm.WLStyle
             var cash = ParseDecimal(StudioCashKey, decimal.Zero, inclusiveMinimum: false);
             var marginFactor = ParseDecimal(StudioMarginFactorKey, 1m);
 
-            var sizerText = GetParameter(StudioSizerKey);
-            var sizerAmountText = GetParameter(StudioSizerAmountKey);
+            var sizerText = ReadRaw(StudioSizerKey);
+            var sizerAmountText = ReadRaw(StudioSizerAmountKey);
             WLSizeRule sizeRule = null;
             if (sizerText != null || sizerAmountText != null)
             {
@@ -159,23 +365,63 @@ namespace QuantConnect.Algorithm.WLStyle
                     throw new ArgumentException(
                         $"'{StudioSizerKey}' requires '{StudioSizerAmountKey}' to be set.");
                 }
-
-                if (!Enum.TryParse(sizerText.Trim(), ignoreCase: true, out WLSizeMode mode)
-                    || !Enum.IsDefined(mode))
+                if (!SizerNames.TryGetValue(sizerText.Trim(), out var mode))
                 {
                     throw new ArgumentException(
-                        $"Parameter '{StudioSizerKey}' value '{sizerText}' is not a supported size mode "
-                        + "(Quantity, FixedValue, PercentEquity, MaxRiskPercent).");
+                        $"Parameter '{StudioSizerKey}' value '{sizerText}' is not one of the four "
+                        + "supported size modes: Quantity, FixedValue, PercentEquity, MaxRiskPercent.");
                 }
 
-                var amount = ParseDecimal(StudioSizerAmountKey, decimal.Zero);
-                sizeRule = new WLSizeRule(mode, amount.Value);
+                var amount = ParseDecimal(StudioSizerAmountKey, decimal.Zero).Value;
+                sizeRule = new WLSizeRule(mode, amount);
             }
 
             var commission = ParseDecimal(StudioCommissionKey, decimal.Zero);
             var slippage = ParseDecimal(StudioSlippageKey, decimal.Zero, maximum: 1m);
             return new StudioOverrideValues(
                 symbols, startDate, endDate, cash, marginFactor, sizeRule, commission, slippage);
+        }
+
+        private void EnsureBacktestOnly()
+        {
+            if (!LiveMode)
+            {
+                return;
+            }
+
+            foreach (var key in AllKeys)
+            {
+                if (IsSupplied(key))
+                {
+                    throw new InvalidOperationException(
+                        $"Studio parameter '{key}' is a backtest-only setting and cannot be used in live mode "
+                        + $"for strategy {GetType().FullName}.");
+                }
+            }
+        }
+
+        private static readonly string[] AllKeys =
+        {
+            StudioSymbolsKey, StudioStartDateKey, StudioEndDateKey, StudioCashKey,
+            StudioMarginFactorKey, StudioSizerKey, StudioSizerAmountKey,
+            StudioCommissionKey, StudioSlippageKey
+        };
+
+        private bool IsSupplied(string key) => GetParameters().ContainsKey(key);
+
+        private string ReadRaw(string key)
+        {
+            if (!IsSupplied(key))
+            {
+                return null;
+            }
+            var supplied = GetParameters()[key];
+            if (string.IsNullOrWhiteSpace(supplied))
+            {
+                throw new ArgumentException($"Parameter '{key}' is present but has no value.");
+            }
+            // Presence comes from the parameter dictionary; the value comes from GetParameter.
+            return GetParameter(key, supplied);
         }
 
         private static IReadOnlyList<string> ParseSymbols(string text)
@@ -191,12 +437,9 @@ namespace QuantConnect.Algorithm.WLStyle
             foreach (var part in parts)
             {
                 var ticker = part.Trim();
-                if (ticker.Length == 0)
-                {
-                    throw new ArgumentException($"Parameter '{StudioSymbolsKey}' contains an empty ticker.");
-                }
-                if (ticker.Length > 20 || ticker.Any(character =>
-                        !(char.IsAsciiLetterOrDigit(character) || character == '.' || character == '-')))
+                if (!TickerPattern.IsMatch(ticker)
+                    || Array.Exists(ticker.Split('.'), component =>
+                        component.Length == 0 || component.All(character => !(char.IsAsciiLetterOrDigit(character)))))
                 {
                     throw new ArgumentException(
                         $"Parameter '{StudioSymbolsKey}' ticker '{ticker}' is not a supported equity ticker.");
@@ -214,7 +457,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private DateTime? ParseDate(string key)
         {
-            var text = GetParameter(key);
+            var text = ReadRaw(key);
             if (text == null)
             {
                 return null;
@@ -226,12 +469,20 @@ namespace QuantConnect.Algorithm.WLStyle
                     $"Parameter '{key}' value '{text}' is not an ISO date in yyyy-MM-dd format.");
             }
 
-            return date.Date;
+            date = date.Date;
+            var today = DateTime.UtcNow.ConvertFromUtc(TimeZone).Date;
+            if (date < new DateTime(1900, 1, 1) || date > (key == StudioStartDateKey ? today : today.AddDays(-1)))
+            {
+                throw new ArgumentOutOfRangeException(
+                    key, date, $"Parameter '{key}' must be between 1900-01-01 and "
+                    + $"{(key == StudioStartDateKey ? today : today.AddDays(-1)):yyyy-MM-dd}.");
+            }
+            return date;
         }
 
         private decimal? ParseDecimal(string key, decimal minimum, bool inclusiveMinimum = true, decimal? maximum = null)
         {
-            var text = GetParameter(key);
+            var text = ReadRaw(key);
             if (text == null)
             {
                 return null;
@@ -255,38 +506,6 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             return value;
-        }
-
-        private void ApplyMarginFactor(decimal factor)
-        {
-            if (factor > 1m && BrokerageModel.AccountType != AccountType.Margin)
-            {
-                throw new InvalidOperationException(
-                    $"'{StudioMarginFactorKey}' above 1 requires a margin account.");
-            }
-
-            foreach (var security in Securities.Values)
-            {
-                if (security.Type == SecurityType.Equity)
-                {
-                    security.SetLeverage(factor);
-                }
-            }
-        }
-
-        private void ApplyExecutionModels(decimal? commission, decimal? slippage)
-        {
-            foreach (var security in Securities.Values)
-            {
-                if (commission.HasValue)
-                {
-                    security.FeeModel = new ConstantFeeModel(commission.Value);
-                }
-                if (slippage.HasValue)
-                {
-                    security.SlippageModel = new ConstantSlippageModel(slippage.Value);
-                }
-            }
         }
 
         private sealed record StudioOverrideValues(
