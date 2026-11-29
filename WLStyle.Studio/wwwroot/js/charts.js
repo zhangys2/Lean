@@ -1,0 +1,90 @@
+import { utcSeconds } from './format.js';
+
+function library() {
+  return window.LightweightCharts || null;
+}
+
+export function chartAvailable() { return Boolean(library()); }
+
+function ordered(data) {
+  const seen = new Set();
+  return data
+    .filter((point) => point !== null && point !== undefined)
+    .map((point) => ({ ...point, time: typeof point.time === 'number' ? point.time : utcSeconds(point.timeUtc) }))
+    .filter((point) => Number.isFinite(point.time) && !seen.has(point.time) && seen.add(point.time))
+    .sort((a, b) => a.time - b.time);
+}
+
+export function lineChart(container, points, { color = '#64b5f6', title = '' } = {}) {
+  const lib = library();
+  if (!lib || !points.length) return false;
+  const chart = lib.createChart(container, {
+    width: Math.max(320, container.clientWidth || 640),
+    height: 260,
+    layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
+    grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
+    timeScale: { timeVisible: true, secondsVisible: false },
+    rightPriceScale: { borderColor: '#33404e' }
+  });
+  const series = chart.addLineSeries({ color, lineWidth: 2, title });
+  series.setData(points);
+  chart.timeScale().fitContent();
+  const observer = new ResizeObserver(() => {
+    chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+  });
+  observer.observe(container);
+  container._wlResizeObserver = observer;
+  return true;
+}
+
+export function candlestickChart(container, bars) {
+  const lib = library();
+  if (!lib || !bars.length) return false;
+  const chart = lib.createChart(container, {
+    width: Math.max(320, container.clientWidth || 640),
+    height: 300,
+    layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
+    grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
+    timeScale: { timeVisible: true, secondsVisible: false }
+  });
+  const series = chart.addCandlestickSeries();
+  series.setData(bars.map((bar) => ({
+    time: bar.time,
+    open: Number(bar.open),
+    high: Number(bar.high),
+    low: Number(bar.low),
+    close: Number(bar.close)
+  })));
+  chart.timeScale().fitContent();
+  const observer = new ResizeObserver(() => {
+    chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+  });
+  observer.observe(container);
+  container._wlResizeObserver = observer;
+  return true;
+}
+
+export function equityPoints(curve) {
+  return ordered((curve || []).map((point) => ({
+    timeUtc: point.timeUtc,
+    value: Number(point.equity)
+  })));
+}
+
+export function drawdownPoints(curve) {
+  return ordered((curve || [])
+    .filter((point) => point.drawdownPercent !== null && point.drawdownPercent !== undefined)
+    .map((point) => ({ timeUtc: point.timeUtc, value: Number(point.drawdownPercent) })));
+}
+
+export function priceBars(bars, symbol) {
+  return ordered((bars || [])
+    .filter((bar) => !symbol || bar.symbol === symbol)
+    .map((bar) => ({
+      timeUtc: bar.timeUtc,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close
+    })));
+}
