@@ -18,6 +18,7 @@ using System.Collections.Generic;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
+using QuantConnect.Statistics;
 
 namespace QuantConnect.Algorithm.CSharp.WLStyle
 {
@@ -93,6 +94,9 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             Ensure(report.StartingEquity == 100000m, $"Unexpected starting equity {report.StartingEquity}.");
             Ensure(report.ClosedTrades.Count == 1, $"Expected one closed trade; got {report.ClosedTrades.Count}.");
             Ensure(report.TradeCount == 1, "Trade count did not match the fills-derived closed trade list.");
+            var trade = report.ClosedTrades[0];
+            Ensure(trade.Direction == TradeDirection.Long.ToString(), $"Unexpected trade side {trade.Direction}.");
+            Ensure(trade.BarsHeld > 0, $"Expected a real held bar for the market round trip; got {trade.BarsHeld}.");
             Ensure(report.EquityAndDrawdownCurve.Count > 0, "Equity/drawdown curve was empty.");
             Ensure(report.NsfCount == 0, "Unexpected NSF positions.");
             Ensure(ObjectStore.ContainsKey("wl-scorecard/equity-drawdown.json"), "Equity artifact was not saved.");

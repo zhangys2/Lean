@@ -14,15 +14,18 @@
  */
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Reflection;
 using NUnit.Framework;
 using NodaTime;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
+using QuantConnect.Packets;
 using QuantConnect.Statistics;
 
 namespace QuantConnect.Tests.Algorithm
@@ -164,6 +167,35 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalculateBarsHeldUsesBarEndFillStampsForMarketAndStopExits()
+        {
+            var bars = new[]
+            {
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 9, 30, 0), new DateTime(2024, 1, 1, 9, 31, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 9, 31, 0), new DateTime(2024, 1, 1, 9, 32, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 9, 32, 0), new DateTime(2024, 1, 1, 9, 33, 0), false),
+                new WLScoreCardBar(new DateTime(2024, 1, 1, 9, 33, 0), new DateTime(2024, 1, 1, 9, 34, 0), true)
+            };
+            var entry = new DateTime(2024, 1, 1, 9, 31, 0);
+            var oneBarExit = new DateTime(2024, 1, 1, 9, 32, 0);
+            var threeBarExit = new DateTime(2024, 1, 1, 9, 33, 0);
+
+            Assert.AreEqual(1, WLScoreCard.CalculateBarsHeld(bars, entry, oneBarExit,
+                exitAtOpen: true, exitStampIsBarEnd: true));
+            Assert.AreEqual(2, WLScoreCard.CalculateBarsHeld(bars, entry, oneBarExit,
+                exitAtOpen: true, countMarketExitAsFullBar: true, exitStampIsBarEnd: true));
+            Assert.AreEqual(2, WLScoreCard.CalculateBarsHeld(bars, entry, oneBarExit,
+                exitAtOpen: false, exitStampIsBarEnd: true), "a stop exit keeps its stamped bar");
+
+            Assert.AreEqual(2, WLScoreCard.CalculateBarsHeld(bars, entry, threeBarExit,
+                exitAtOpen: true, exitStampIsBarEnd: true));
+            Assert.AreEqual(3, WLScoreCard.CalculateBarsHeld(bars, entry, threeBarExit,
+                exitAtOpen: true, countMarketExitAsFullBar: true, exitStampIsBarEnd: true));
+            Assert.AreEqual(3, WLScoreCard.CalculateBarsHeld(bars, entry, threeBarExit,
+                exitAtOpen: false, exitStampIsBarEnd: true));
+        }
+
+        [Test]
         public void CalculateUsesNullDrawdownForAnEmptyWindow()
         {
             var report = WLScoreCard.Calculate(new WLScoreCardInput(
@@ -277,6 +309,23 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalculateKeepsUndefinedPercentAtTheWorstDollarDrawdown()
+        {
+            var date = Utc(2024, 1, 1);
+            var report = WLScoreCard.Calculate(new WLScoreCardInput(0m, new[]
+            {
+                new WLScoreCardEquityPoint(date, 0m, false),
+                new WLScoreCardEquityPoint(date.AddDays(1), -20m, false),
+                new WLScoreCardEquityPoint(date.AddDays(2), 10m, false)
+            }, Array.Empty<WLScoreCardTrade>()));
+
+            Assert.AreEqual(-20m, report.MaximumDrawdown);
+            Assert.IsNull(report.MaximumDrawdownPercent);
+            Assert.IsNull(report.MaximumDrawdownMagnitude);
+            Assert.AreEqual(0.5d, (double)report.RecoveryFactor.Value, 1e-12);
+        }
+
+        [Test]
         public void CalculateUsesSparseUnsortedMarksAndLocalMonthCloses()
         {
             var points = new[]
@@ -317,6 +366,51 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void FutureEntryBasisIsAllocatedFromTheClosedTradeBeforeTheOpenSnapshotChanges()
+        {
+            var symbol = Symbol.Create("ES", SecurityType.Future, Market.CME);
+            var partial = FutureAllocation(symbol, 3m, 1500m);
+            Assert.AreEqual(500m, InvokeFutureBasis(Trade(symbol, TradeDirection.Long, 1m), symbol, partial));
+            Assert.AreEqual(1000m, RemainingMargin(partial, symbol), "the remaining two lots keep their margin");
+
+            var flatten = FutureAllocation(symbol, 2m, 1000m);
+            Assert.AreEqual(500m, InvokeFutureBasis(Trade(symbol, TradeDirection.Long, 1m), symbol, flatten));
+            Assert.AreEqual(500m, InvokeFutureBasis(Trade(symbol, TradeDirection.Long, 1m), symbol, flatten));
+            Assert.AreEqual(0m, RemainingMargin(flatten, symbol));
+
+            var reversal = FutureAllocation(symbol, 1m, 500m);
+            Assert.AreEqual(500m, InvokeFutureBasis(Trade(symbol, TradeDirection.Long, 1m), symbol, reversal),
+                "a reversal must use the closed long's margin, not the new short's");
+            Assert.AreEqual(0m, InvokeFutureBasis(Trade(symbol, TradeDirection.Long, 1m), symbol, null),
+                "a trade with no captured margin has an undefined (zero) basis, never notional");
+        }
+
+        [Test]
+        public void ConvertTradeCarriesTheClosedTradeSide()
+        {
+            var algorithm = new ScoreCardSamplingProbe();
+            algorithm.Initialize();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var snapshotType = SnapshotType();
+            var allocationType = typeof(IReadOnlyDictionary<,>).MakeGenericType(typeof(Symbol), snapshotType);
+            var convert = typeof(WLStrategyBase).GetMethod(
+                "ConvertTrade",
+                BindingFlags.Instance | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(Trade), allocationType },
+                null);
+            Assert.IsNotNull(convert);
+
+            var longRow = (WLScoreCardTrade)convert.Invoke(
+                algorithm, new object[] { Trade(symbol, TradeDirection.Long, 1m), Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Symbol), snapshotType)) });
+            var shortRow = (WLScoreCardTrade)convert.Invoke(
+                algorithm, new object[] { Trade(symbol, TradeDirection.Short, 1m), Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Symbol), snapshotType)) });
+
+            Assert.AreEqual(TradeDirection.Long.ToString(), longRow.Direction);
+            Assert.AreEqual(TradeDirection.Short.ToString(), shortRow.Direction);
+        }
+
+        [Test]
         public void ScoreCardSamplingRecordsTheSliceUtcTimeAcrossLocalMonthBoundary()
         {
             var algorithm = new ScoreCardSamplingProbe();
@@ -331,12 +425,13 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.SetCurrentSlice(slice);
             algorithm.OnData(slice);
             ((IBacktestSliceHooks)algorithm).AfterClosingScan(slice);
+            algorithm.Complete();
 
             Assert.AreEqual(utcTime, algorithm.Report.EquityAndDrawdownCurve[0].TimeUtc);
         }
 
         [Test]
-        public void ScoreCardClearsASummaryValueWhenItsRatioBecomesUndefined()
+        public void ScoreCardPublishesSummaryOnceAtCompletionAndKeepsUndefinedNull()
         {
             var algorithm = new ScoreCardSamplingProbe();
             algorithm.Initialize();
@@ -347,12 +442,65 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Feed(Utc(2024, 1, 20), 110m);
             algorithm.Feed(Utc(2024, 2, 20), 121m);
             algorithm.Feed(Utc(2024, 3, 20), 121m);
-            Assert.IsNotEmpty(statistics.Summary["WL_SharpeRatio"]);
-
             algorithm.Feed(Utc(2024, 3, 21), 133.1m);
+            Assert.IsEmpty(statistics.Summary, "no intermediate summary may go stale");
 
-            Assert.IsTrue(statistics.Summary.ContainsKey("WL_SharpeRatio"));
-            Assert.AreEqual(string.Empty, statistics.Summary["WL_SharpeRatio"]);
+            algorithm.Complete();
+            Assert.IsTrue(statistics.Summary.ContainsKey("WL_NetProfit"));
+            Assert.IsFalse(statistics.Summary.ContainsKey("WL_SharpeRatio"),
+                "an undefined final ratio has no key at all, not a stale number");
+            var afterFirst = statistics.Writes;
+            algorithm.Complete();
+            Assert.AreEqual(afterFirst, statistics.Writes, "finalization must be idempotent");
+        }
+
+        [Test]
+        public void ScoreCardWritesTheThreeArtifactsOnlyAtCompletion()
+        {
+            var algorithm = new ScoreCardSamplingProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+
+            for (var day = 1; day <= 5; day++)
+            {
+                algorithm.Feed(Utc(2024, 1, day), 100m + day);
+            }
+            Assert.AreEqual(0, store.Saves, "per-slice sampling must not rewrite artifacts");
+            Assert.IsNull(algorithm.Report);
+            var closedTrades = (List<Trade>)typeof(QuantConnect.Statistics.TradeBuilder)
+                .GetField("_closedTrades", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(algorithm.TradeBuilder);
+            closedTrades.Add(new Trade
+            {
+                Id = "probe-short",
+                Symbols = new List<Symbol> { Symbol.Create("SPY", SecurityType.Equity, Market.USA) },
+                Direction = TradeDirection.Short,
+                Quantity = 1m,
+                EntryTime = Utc(2024, 1, 3),
+                ExitTime = Utc(2024, 1, 4),
+                EntryPrice = 100m,
+                ExitPrice = 100m,
+                ProfitLoss = -1m,
+                TotalFees = 1m
+            });
+
+            Assert.AreEqual(1, algorithm.TradeBuilder.ClosedTrades.Count, "probe closed trade is present before completion");
+            algorithm.Complete();
+            Assert.AreEqual(1, algorithm.Report.TradeCount, "final report includes the probe closed trade");
+            Assert.AreEqual(3, store.Saves);
+            Assert.IsTrue(store.ContainsKey("wl-scorecard/equity-drawdown.json"));
+            Assert.IsTrue(store.ContainsKey("wl-scorecard/closed-trades.json"));
+            Assert.IsTrue(store.ContainsKey("wl-scorecard/nsf-positions.json"));
+            var tradesJson = System.Text.Encoding.UTF8.GetString(store.ReadBytes("wl-scorecard/closed-trades.json"));
+            StringAssert.Contains("\"Direction\"", tradesJson, "the exported trade rows carry the side");
+            Assert.IsNotNull(algorithm.Report);
+            Assert.AreEqual(5, algorithm.Report.EquityAndDrawdownCurve.Count, "per-slice sampling is preserved");
+
+            var afterFirst = store.Saves;
+            algorithm.Complete();
+            Assert.AreEqual(afterFirst, store.Saves);
         }
 
         [Test]
@@ -371,9 +519,64 @@ namespace QuantConnect.Tests.Algorithm
                     new[] { Trade(date, 1m) with { EntryTimeUtc = date.AddDays(3) } })));
         }
 
+        private static Type SnapshotType()
+        {
+            return typeof(WLStrategyBase).Assembly.GetType(
+                "QuantConnect.Algorithm.WLStyle.WLStrategyBase+WLFutureMarginSnapshot");
+        }
+
+        private static IDictionary FutureAllocation(Symbol symbol, decimal quantity, decimal margin)
+        {
+            var snapshotType = SnapshotType();
+            var dictionary = (IDictionary)Activator.CreateInstance(
+                typeof(Dictionary<,>).MakeGenericType(typeof(Symbol), snapshotType));
+            dictionary[symbol] = snapshotType.GetConstructor(new[] { typeof(decimal), typeof(decimal) })
+                .Invoke(new object[] { quantity, margin });
+            return dictionary;
+        }
+
+        private static decimal InvokeFutureBasis(Trade trade, Symbol symbol, IDictionary allocation)
+        {
+            var method = typeof(WLStrategyBase).GetMethod(
+                "TakeFutureEntryBasis", BindingFlags.Static | BindingFlags.NonPublic);
+            return (decimal)method.Invoke(null, new[]
+            {
+                trade,
+                symbol,
+                allocation ?? Activator.CreateInstance(
+                    typeof(Dictionary<,>).MakeGenericType(typeof(Symbol), SnapshotType()))
+            });
+        }
+
+        private static decimal RemainingMargin(IDictionary allocation, Symbol symbol)
+        {
+            return (decimal)allocation[symbol].GetType().GetProperty("Margin").GetValue(allocation[symbol]);
+        }
+
+        private static Trade Trade(Symbol symbol, TradeDirection direction, decimal quantity)
+        {
+            return new Trade
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Symbols = new List<Symbol> { symbol },
+                Direction = direction,
+                Quantity = quantity,
+                EntryTime = Utc(2024, 1, 1),
+                ExitTime = Utc(2024, 1, 2),
+                EntryPrice = 10m,
+                ExitPrice = 10m,
+                ProfitLoss = 0m
+            };
+        }
+
         private sealed class ScoreCardSamplingProbe : WLStrategyBase
         {
             public WLBacktestReport Report => WLBacktestReport;
+
+            public void Complete()
+            {
+                OnEndOfAlgorithm();
+            }
 
             public static decimal UpdateMargin(
                 decimal previousQuantity,
@@ -416,12 +619,59 @@ namespace QuantConnect.Tests.Algorithm
         private sealed class CapturingStatisticsService : IStatisticsService
         {
             public Dictionary<string, string> Summary { get; } = new(StringComparer.Ordinal);
+            public int Writes { get; private set; }
 
             public StatisticsResults StatisticsResults() => new();
 
             public void SetSummaryStatistic(string name, string value)
             {
+                Writes++;
                 Summary[name] = value;
+            }
+        }
+
+        private sealed class CountingObjectStore : IObjectStore
+        {
+            private readonly Dictionary<string, byte[]> _items = new(StringComparer.Ordinal);
+            public int Saves { get; private set; }
+
+            public long MaxSize => long.MaxValue;
+            public int MaxFiles => int.MaxValue;
+            public ICollection<string> Keys => _items.Keys;
+
+            public event EventHandler<ObjectStoreErrorRaisedEventArgs> ErrorRaised
+            {
+                add { }
+                remove { }
+            }
+
+            public void Initialize(int userId, int projectId, string userToken, Controls controls, AlgorithmMode algorithmMode)
+            {
+            }
+
+            public bool ContainsKey(string path) => _items.ContainsKey(path);
+
+            public byte[] ReadBytes(string path) => _items[path];
+
+            public bool SaveBytes(string path, byte[] contents)
+            {
+                Saves++;
+                _items[path] = contents;
+                return true;
+            }
+
+            public bool Delete(string path) => _items.Remove(path);
+
+            public string GetFilePath(string path) => path;
+
+            public void Clear() => _items.Clear();
+
+            public IEnumerator<KeyValuePair<string, byte[]>> GetEnumerator() => _items.GetEnumerator();
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            public void Dispose()
+            {
             }
         }
 

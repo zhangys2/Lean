@@ -17,6 +17,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using NodaTime;
+using System.Text.Json.Serialization;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
@@ -34,7 +35,8 @@ namespace QuantConnect.Algorithm.WLStyle
         decimal Fees,
         decimal EntryBasis,
         decimal NetProfit,
-        int BarsHeld)
+        int BarsHeld,
+        [property: JsonIgnore] string Direction = "Long")
     {
         /// <summary>Net return as a percentage of positive entry basis, or null when undefined.</summary>
         public decimal? ReturnPercent => EntryBasis > 0m ? 100m * NetProfit / EntryBasis : null;
@@ -150,12 +152,26 @@ namespace QuantConnect.Algorithm.WLStyle
                 : SafeDecimal(100d * (Math.Pow((double)(endingEquity / input.StartingEquity), 365d / elapsedDays) - 1d));
 
             var curves = BuildCurve(points, input.StartingEquity);
-            decimal? worstDrawdown = curves.Count == 0 ? null : curves.Min(point => point.Drawdown);
-            var worstDrawdownPercent = curves.Select(point => point.DrawdownPercent).Min();
-            decimal? maxDrawdownMagnitude = worstDrawdown.HasValue ? Math.Abs(worstDrawdown.Value) : null;
-            decimal? recovery = !maxDrawdownMagnitude.HasValue || maxDrawdownMagnitude == 0m
+            // Keep the percent that belongs to the worst dollar point. A later 0% at a zero peak
+            // must not replace an undefined percent at the actual worst point.
+            var worstPoint = curves.Count == 0
                 ? null
-                : netProfit / maxDrawdownMagnitude.Value;
+                : curves.Aggregate((worst, point) => point.Drawdown < worst.Drawdown ? point : worst);
+            decimal? worstDrawdown = worstPoint?.Drawdown;
+            // Numeric worst-percent stays independent of the worst dollar point, as the pinned
+            // oracle requires. Only an undefined percent at the worst dollar point must stay
+            // null instead of being replaced by a later 0% mark.
+            var worstDrawdownPercent = worstPoint != null && !worstPoint.DrawdownPercent.HasValue
+                ? (decimal?)null
+                : curves.Select(point => point.DrawdownPercent).Min();
+            decimal? maxDrawdownMagnitude = worstDrawdownPercent.HasValue
+                ? Math.Abs(worstDrawdownPercent.Value)
+                : null;
+            // Recovery always uses the worst dollar drawdown, even when its percent is undefined.
+            decimal? worstDollarMagnitude = worstDrawdown.HasValue ? Math.Abs(worstDrawdown.Value) : null;
+            decimal? recovery = !worstDollarMagnitude.HasValue || worstDollarMagnitude == 0m
+                ? null
+                : netProfit / worstDollarMagnitude.Value;
 
             var winners = trades.Where(trade => trade.NetProfit > 0m).ToArray();
             var losers = trades.Where(trade => trade.NetProfit < 0m).ToArray();
@@ -219,29 +235,47 @@ namespace QuantConnect.Algorithm.WLStyle
             DateTime entryTimeLocal,
             DateTime exitTimeLocal,
             bool exitAtOpen,
-            bool countMarketExitAsFullBar = false)
+            bool countMarketExitAsFullBar = false,
+            bool exitStampIsBarEnd = false)
         {
             ArgumentNullException.ThrowIfNull(bars);
             if (exitTimeLocal < entryTimeLocal)
             {
                 throw new ArgumentOutOfRangeException(nameof(exitTimeLocal), "Exit time cannot precede entry time.");
             }
-            if (exitTimeLocal == entryTimeLocal || bars.Any(bar =>
-                    !bar.FillForward && bar.StartTimeLocal <= entryTimeLocal
-                    && bar.EndTimeLocal >= exitTimeLocal))
+            if (exitTimeLocal == entryTimeLocal)
             {
                 return 0;
             }
 
-            var heldBars = bars.Count(bar => !bar.FillForward
-                && bar.StartTimeLocal < exitTimeLocal
-                && bar.EndTimeLocal > entryTimeLocal);
-            if (exitAtOpen && countMarketExitAsFullBar
-                && bars.Any(bar => !bar.FillForward && bar.StartTimeLocal == exitTimeLocal))
+            var realBars = bars.Where(bar => !bar.FillForward)
+                .OrderBy(bar => bar.EndTimeLocal)
+                .ToArray();
+            var entryIndex = Array.FindIndex(realBars, bar =>
+                bar.EndTimeLocal == entryTimeLocal
+                || (bar.StartTimeLocal <= entryTimeLocal && entryTimeLocal < bar.EndTimeLocal));
+            // Lean stamps fills at security.LocalTime (the bar end), so the stamped bar itself is
+            // the exit bar. A caller supplying a bar-open stamp opts into the legacy convention.
+            var exitIndex = exitAtOpen && !exitStampIsBarEnd
+                ? Array.FindIndex(realBars, bar => bar.StartTimeLocal == exitTimeLocal)
+                : -1;
+            if (exitIndex < 0)
             {
-                heldBars++;
+                exitIndex = Array.FindIndex(realBars, bar =>
+                    bar.EndTimeLocal == exitTimeLocal
+                    || (bar.StartTimeLocal < exitTimeLocal && exitTimeLocal < bar.EndTimeLocal));
             }
-            return heldBars;
+            if (entryIndex < 0 || exitIndex < 0 || exitIndex <= entryIndex)
+            {
+                return 0;
+            }
+
+            var heldBars = exitIndex - entryIndex + 1;
+            if (exitAtOpen && !countMarketExitAsFullBar)
+            {
+                heldBars--;
+            }
+            return Math.Max(0, heldBars);
         }
 
         /// <summary>Converts an annual effective yield into an effective monthly yield.</summary>

@@ -54,6 +54,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private Func<WLScoreCardNsfSnapshot> _wlScoreCardNsf;
         private decimal _wlScoreCardStartingEquity;
         private WLBacktestReport _wlBacktestReport;
+        private bool _wlScoreCardFinalized;
 
         /// <summary>Gets the latest calculated report, or null when ScoreCard is disabled/not sampled.</summary>
         protected WLBacktestReport WLBacktestReport => _wlBacktestReport;
@@ -104,16 +105,30 @@ namespace QuantConnect.Algorithm.WLStyle
             var exposure = Securities.Values.Any(security => security.Holdings.Quantity != 0m);
             _wlScoreCardEquityPoints.Add(
                 new WLScoreCardEquityPoint(timeUtc, Portfolio.TotalPortfolioValue, exposure));
+            ConvertNewClosedTrades();
+        }
 
-            CaptureFutureEntryMargins();
-            var trades = TradeBuilder.ClosedTrades.Select(GetOrConvertTrade).ToArray();
-            RemoveClosedFutureEntryMargins();
-            var nsf = _wlScoreCardNsf?.Invoke();
+        /// <summary>
+        /// Reports, summary keys and artifacts are published exactly once, after the last slice,
+        /// before BacktestComplete and before the engine flushes the final results packet.
+        /// </summary>
+        partial void FinalizeWLScoreCard()
+        {
+            if (_wlScoreCardOptions == null || _wlScoreCardFinalized)
+            {
+                return;
+            }
+            _wlScoreCardFinalized = true;
+
+            var allocation = _wlFutureEntryMargins.ToDictionary(
+                pair => pair.Key,
+                pair => new WLFutureMarginSnapshot(pair.Value.Quantity, pair.Value.Margin));
+            var trades = TradeBuilder.ClosedTrades.Select(trade => GetOrConvertTrade(trade, allocation)).ToArray();
             var input = new WLScoreCardInput(
                 _wlScoreCardStartingEquity,
                 _wlScoreCardEquityPoints.ToArray(),
                 trades,
-                nsf,
+                _wlScoreCardNsf?.Invoke(),
                 _wlScoreCardOptions.MonthlyMinimumAcceptableReturn,
                 _wlScoreCardOptions.MonthlyRiskFreeReturns,
                 TimeZone);
@@ -122,18 +137,35 @@ namespace QuantConnect.Algorithm.WLStyle
             SaveArtifacts(_wlBacktestReport);
         }
 
-        private WLScoreCardTrade GetOrConvertTrade(Trade trade)
+        private void ConvertNewClosedTrades()
+        {
+            // Margin belongs to the position that was open before this sample; assign it to the
+            // trades that just closed, then let the open snapshot follow the remaining quantity.
+            var allocation = _wlFutureEntryMargins.ToDictionary(
+                pair => pair.Key,
+                pair => new WLFutureMarginSnapshot(pair.Value.Quantity, pair.Value.Margin));
+            CaptureFutureEntryMargins();
+            foreach (var trade in TradeBuilder.ClosedTrades)
+            {
+                GetOrConvertTrade(trade, allocation);
+            }
+            RemoveClosedFutureEntryMargins();
+        }
+
+        private WLScoreCardTrade GetOrConvertTrade(
+            Trade trade, IReadOnlyDictionary<Symbol, WLFutureMarginSnapshot> allocation)
         {
             var key = trade.Id ?? string.Join(",", trade.OrderIds.OrderBy(orderId => orderId));
             if (!_wlClosedTradeRows.TryGetValue(key, out var converted))
             {
-                converted = ConvertTrade(trade);
+                converted = ConvertTrade(trade, allocation);
                 _wlClosedTradeRows.Add(key, converted);
             }
             return converted;
         }
 
-        private WLScoreCardTrade ConvertTrade(Trade trade)
+        private WLScoreCardTrade ConvertTrade(
+            Trade trade, IReadOnlyDictionary<Symbol, WLFutureMarginSnapshot> allocation)
         {
             var symbols = trade.Symbols ?? new List<Symbol>();
             var symbolNames = symbols.Select(symbol => symbol.ID.ToString()).OrderBy(name => name, StringComparer.Ordinal);
@@ -143,10 +175,11 @@ namespace QuantConnect.Algorithm.WLStyle
             if (representativeSymbol != null && Securities.TryGetValue(representativeSymbol, out var security))
             {
                 var multiplier = security.SymbolProperties.ContractMultiplier;
-                if (security.Type == SecurityType.Future
-                    && _wlFutureEntryMargins.TryGetValue(representativeSymbol, out var marginSnapshot))
+                if (security.Type == SecurityType.Future)
                 {
-                    entryBasis = marginSnapshot.Margin;
+                    // Only a margin captured while the position was open can fund a closed trade's
+                    // basis. Without one the basis is undefined (0), never notional or live margin.
+                    entryBasis = TakeFutureEntryBasis(trade, representativeSymbol, allocation);
                 }
                 else
                 {
@@ -171,7 +204,30 @@ namespace QuantConnect.Algorithm.WLStyle
                 fees,
                 entryBasis,
                 trade.ProfitLoss - fees,
-                barsHeld);
+                barsHeld,
+                trade.Direction.ToString());
+        }
+
+        private static decimal TakeFutureEntryBasis(
+            Trade trade,
+            Symbol symbol,
+            IReadOnlyDictionary<Symbol, WLFutureMarginSnapshot> allocation)
+        {
+            if (allocation == null || !allocation.TryGetValue(symbol, out var snapshot)
+                || snapshot.Margin <= 0m || snapshot.Quantity == 0m
+                || Math.Sign(snapshot.Quantity) != (trade.Direction == TradeDirection.Long ? 1 : -1)
+                || Math.Abs(snapshot.Quantity) < trade.Quantity)
+            {
+                return 0m;
+            }
+
+            var basis = snapshot.Margin / Math.Abs(snapshot.Quantity) * trade.Quantity;
+            // The dictionary is owned by the caller; replace the consumed slice with what is left.
+            var mutable = (Dictionary<Symbol, WLFutureMarginSnapshot>)allocation;
+            mutable[symbol] = new WLFutureMarginSnapshot(
+                snapshot.Quantity - Math.Sign(snapshot.Quantity) * trade.Quantity,
+                snapshot.Margin - basis);
+            return basis;
         }
 
         private void CaptureFutureEntryMargins()
@@ -263,7 +319,8 @@ namespace QuantConnect.Algorithm.WLStyle
             var exitLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(exitUtc, DateTimeKind.Utc))
                 .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
             return WLScoreCard.CalculateBarsHeld(
-                bars, entryLocal, exitLocal, exitAtOpen, _wlScoreCardOptions.CountMarketExitAsFullBar);
+                bars, entryLocal, exitLocal, exitAtOpen,
+                _wlScoreCardOptions.CountMarketExitAsFullBar, exitStampIsBarEnd: true);
         }
 
         private bool IsExitAtOpen(Trade trade)
@@ -338,7 +395,24 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
             SaveArtifact($"{prefix}/equity-drawdown.json", report.EquityAndDrawdownCurve);
-            SaveArtifact($"{prefix}/closed-trades.json", report.ClosedTrades);
+            // The calculator row keeps its stable wire shape; the artifact adds the side from
+            // the producer's fills-derived trade.
+            var tradeRows = report.ClosedTrades.Select(trade => new
+            {
+                trade.Symbol,
+                trade.EntryTimeUtc,
+                trade.ExitTimeUtc,
+                trade.Quantity,
+                trade.EntryPrice,
+                trade.ExitPrice,
+                trade.Fees,
+                trade.EntryBasis,
+                trade.NetProfit,
+                trade.BarsHeld,
+                trade.ReturnPercent,
+                Direction = trade.Direction
+            }).ToArray();
+            SaveArtifact($"{prefix}/closed-trades.json", tradeRows);
             SaveArtifact($"{prefix}/nsf-positions.json", report.NsfPositions);
         }
 
