@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "run": {
+    "id": "sample-run-001",
+    "startedUtc": "2025-01-02T14:30:00Z",
+    "completedUtc": "2025-01-02T21:00:00Z",
+    "status": "completed"
+  },
+  "strategy": {
+    "typeName": "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo",
+    "sourceRevision": "0123456789abcdef",
+    "parameters": {
+      "riskPct": 2,
+      "stopPct": 5,
+      "lookback": 20
+    }
+  },
+  "configuration": {
+    "dataset": "local-equity-daily",
+    "symbols": ["SPY"],
+    "resolution": "Daily",
+    "startDate": "2025-01-02",
+    "endDate": "2025-01-02",
+    "startingCapital": 100000,
+    "accountCurrency": "USD",
+    "marginFactor": 1
+  },
+  "artifacts": [
+    {
+      "kind": "scorecard-equity-drawdown",
+      "relativePath": "wl-scorecard/equity-drawdown.json",
+      "mediaType": "application/json"
+    },
+    {
+      "kind": "scorecard-closed-trades",
+      "relativePath": "wl-scorecard/closed-trades.json",
+      "mediaType": "application/json"
+    },
+    {
+      "kind": "scorecard-nsf-positions",
+      "relativePath": "wl-scorecard/nsf-positions.json",
+      "mediaType": "application/json"
+    }
+  ],
+  "leanStatistics": {
+    "availability": "available",
+    "values": {
+      "Total Trades": { "value": 2, "unit": "count" },
+      "Total Net Profit": { "value": 1250.5, "unit": "USD" }
+    }
+  },
+  "wlStatistics": {
+    "availability": "available",
+    "values": {
+      "WL_NetProfit": { "value": 1250.5, "unit": "USD" },
+      "WL_NetProfitPct": { "value": 1.2505, "unit": "percent" },
+      "WL_MaxDrawdownPct": { "value": -0.8, "unit": "percent" },
+      "WL_TradeCount": { "value": 2, "unit": "count" },
+      "WL_ProfitFactor": { "value": 1.75, "unit": "ratio" }
+    }
+  },
+  "scoreCard": {
+    "availability": "available",
+    "startingEquity": 100000,
+    "endingEquity": 101250.5,
+    "netProfit": 1250.5,
+    "netProfitPercent": 1.2505,
+    "aprPercent": 4.2,
+    "maximumDrawdown": -800,
+    "maximumDrawdownPercent": -0.8,
+    "maximumDrawdownMagnitude": 0.8,
+    "recoveryFactor": 1.563125,
+    "profitFactor": 1.75,
+    "grossProfit": 1750,
+    "grossLoss": 1000,
+    "sharpeRatio": 0.95,
+    "sortinoRatio": 1.2,
+    "winRatePercent": 50,
+    "averageProfitPercent": 0.62525,
+    "averageBarsHeld": 3,
+    "exposurePercent": 50,
+    "tradeCount": 2,
+    "winningTradeCount": 1,
+    "losingTradeCount": 1,
+    "breakEvenTradeCount": 0,
+    "nsfCount": 1,
+    "equityAndDrawdownCurve": [
+      {
+        "timeUtc": "2025-01-02T21:00:00Z",
+        "equity": 101250.5,
+        "drawdown": 0,
+        "drawdownPercent": 0
+      }
+    ],
+    "closedTrades": [
+      {
+        "symbol": "SPY",
+        "entryTimeUtc": "2025-01-02T14:30:00Z",
+        "exitTimeUtc": "2025-01-02T18:00:00Z",
+        "quantity": 10,
+        "entryPrice": 500,
+        "exitPrice": 510,
+        "fees": 1,
+        "entryBasis": 5000,
+        "netProfit": 99,
+        "barsHeld": 3,
+        "returnPercent": 1.98,
+        "direction": "Long"
+      }
+    ],
+    "nsfPositions": [
+      {
+        "symbol": "QQQ",
+        "signalTimeUtc": "2025-01-02T15:00:00Z",
+        "reason": "BuyingPower",
+        "quantity": 5
+      }
+    ]
+  },
+  "monthlyReturns": {
+    "availability": "unavailable",
+    "unit": "percent",
+    "values": []
+  },
+  "annualReturns": {
+    "availability": "unavailable",
+    "unit": "percent",
+    "values": []
+  },
+  "optimizer": {
+    "availability": "unavailable",
+    "contractStatus": "provisional-pr-9",
+    "objective": null,
+    "objectiveUnit": null,
+    "candidates": [],
+    "walkForwardWindows": []
+  },
+  "priceChart": {
+    "availability": "unavailable",
+    "reason": "No per-symbol price-bar artifact is present in this result.",
+    "bars": []
+  }
+}
