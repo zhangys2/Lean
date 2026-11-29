@@ -238,6 +238,18 @@ namespace QuantConnect.Optimizer
         /// <param name="backtestId">The associated backtest id</param>
         protected virtual void NewResult(string jsonBacktestResult, string backtestId)
         {
+            NewResult(jsonBacktestResult, backtestId, null);
+        }
+
+        /// <summary>
+        /// Handles a new backtest json result matching a requested backtest id, including the
+        /// child process exit code when one was observed.
+        /// </summary>
+        /// <param name="jsonBacktestResult">The backtest json result</param>
+        /// <param name="backtestId">The associated backtest id</param>
+        /// <param name="exitCode">The child process exit code; null when it was not observed</param>
+        protected void NewResult(string jsonBacktestResult, string backtestId, int? exitCode)
+        {
             lock (RunningParameterSetForBacktest)
             {
                 ParameterSet parameterSet;
@@ -284,7 +296,18 @@ namespace QuantConnect.Optimizer
                     }
                 }
 
-                // always notify the strategy
+                // Every recognized terminal child notifies the strategy exactly once. An ineligible
+                // child goes as a null payload (the launch-failure convention) so strategies like
+                // Euler can close their round and refine; its failed JSON never reaches MoveAhead.
+                var eligible = (!exitCode.HasValue || exitCode.Value == 0)
+                    && !string.IsNullOrEmpty(jsonBacktestResult)
+                    && Target.IsCompletedResult(jsonBacktestResult);
+                if (!eligible)
+                {
+                    Log.Debug($"LeanOptimizer.NewResult({GetLogDetails()}): ignoring failed child '{backtestId}', exit: {exitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}");
+                    result = new OptimizationResult(null, parameterSet, backtestId);
+                }
+
                 Strategy.PushNewResults(result);
 
                 // strategy could of added more
