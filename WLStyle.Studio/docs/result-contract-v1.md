@@ -1,41 +1,57 @@
 # Studio result contract v1
 
-`StudioResultDocument` is a normalized, read-only projection of a completed Lean run. `schemaVersion` is `1`. Source artifacts stay immutable; artifact paths are relative to the configured result root. Optional data is represented by an explicit availability value (`available` or `unavailable`), never by invented rows. Numeric values retain the source value and unit; formatting belongs to the UI.
+`StudioResultDocument` is a normalized, read-only view; it does not claim every field comes from a Lean result file. `schemaVersion` and availability labels are Studio envelope metadata. Keep exact source strings. Parse only when the source syntax and unit are known, and never fill missing data with zero or fabricated rows. Casing of Lean result JSON varies; importers must accept both PascalCase and camelCase.
 
-## Run, strategy, configuration, artifacts
+## Run, strategy, configuration, and artifacts
 
-`run` identifies the terminal run and UTC lifecycle timestamps. `strategy` preserves the fully-qualified type, source revision and selected parameter values. `configuration` records dataset, symbols, resolution, inclusive date bounds, starting capital, account currency and optional margin factor. `artifacts` contains only relative paths and media types.
+`run.id` is the result-folder name, not an ID inferred from a child JSON property. Status preserves the source enum string (for example `Completed`). Start/end timestamps preserve the full UTC timestamps. Strategy keeps the recorded short name in `name`; `typeName` and `sourceRevision` are `SourceValue` fields and use reason `not recorded by source` when absent. Parameter values are raw strings.
 
-Sources: `Algorithm.WLStyle/WLPortfolioRules.cs` (starting capital, margin factor); `Algorithm.CSharp/WLStyle/WLParityDemo.cs` (`AddParameter` names/ranges and configured start/end/cash/symbols/resolution). The source revision, run identity, dataset and artifact reference wrapper are Studio envelope metadata; they are not asserted to be fields emitted by the P4 ScoreCard.
+Dataset, resolution, and margin factor use the same nullable `SourceValue` representation and exact absence reason. Symbols can be derived from result events/trades and must be labelled as derived; do not imply they are the configured universe. Start/end bounds preserve source timestamps, including end-of-day semantics. Starting capital preserves the source summary string. Account currency comes from `AlgorithmConfiguration.AccountCurrency`.
 
-## Statistics
+`ArtifactReference.PathKind` distinguishes a result-folder relative path from a Lean ObjectStore key. ObjectStore keys are logical keys (such as `wl-scorecard/closed-trades.json`), not physical files in the result folder. Mark these unavailable unless the corresponding object-store output is actually exported. Media type is not emitted by Lean and remains nullable/inferred by the importer.
 
-`leanStatistics.values` and `wlStatistics.values` preserve source statistic names and raw values. Each value carries its unit as a string; no scale conversion or metric renaming is permitted. `WL_*` keys are emitted by `WLStrategyBase.ScoreCard.cs`; nullable values are omitted from Lean's summary output when undefined, so consumers must not replace them with zero. Lean summary statistics are imported as emitted by Lean and retain their original string names/representations.
+Sources: `Engine/Results/BacktestingResultHandler.cs` (result/summary/order-event files); `Engine/Initializer.cs` (`log.txt`); `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`ObjectStore` keys); `Common/Statistics/StatisticsBuilder.cs` (`AlgorithmConfiguration`/summary fields).
 
-Sources: `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`WL_NetProfit`, `WL_NetProfitPct`, `WL_APR`, `WL_MaxDrawdown`, `WL_MaxDrawdownPct`, `WL_MaxDrawdownMagnitudePct`, `WL_RecoveryFactor`, `WL_ProfitFactor`, `WL_GrossProfit`, `WL_GrossLoss`, `WL_SharpeRatio`, `WL_SortinoRatio`, `WL_WinRatePct`, `WL_AvgProfitPct`, `WL_AvgBarsHeld`, `WL_ExposurePct`, `WL_TradeCount`, `WL_WinningTradeCount`, `WL_LosingTradeCount`, `WL_BreakEvenTradeCount`, `WL_NsfCount`); `Common/Statistics/StatisticsBuilder.cs` (Lean summary generation).
+## Lean and WL statistics
 
-Units follow the source fields: currency amounts use account currency; `*Pct` uses percentage points; ratios are unitless; counts are counts; average bars held is bars. The metric `unit` string is explicit for every entry.
+Lean summary statistics are strings. `LeanMetricValue.RawValue` preserves the exact string; `ParsedValue` and `Unit` are optional and only populated for recognized numeric forms and known suffixes. For example, `%` is percent, `$` is currency, and a bare numeric value has no unit unless the statistic's documented name establishes one. Do not parse identifiers such as `Lowest Capacity Asset` as decimals.
+
+`WLStatistics.Values` preserves raw values keyed by the exact source key. The P4 publisher's documented summary keys are:
+
+`WL_NetProfit`, `WL_NetProfitPct`, `WL_APR`, `WL_MaxDrawdown`, `WL_MaxDrawdownPct`, `WL_MaxDrawdownMagnitudePct`, `WL_RecoveryFactor`, `WL_ProfitFactor`, `WL_GrossProfit`, `WL_GrossLoss`, `WL_SharpeRatio`, `WL_SortinoRatio`, `WL_WinRatePct`, `WL_AvgProfitPct`, `WL_AvgBarsHeld`, `WL_ExposurePct`, `WL_TradeCount`, `WL_WinningTradeCount`, `WL_LosingTradeCount`, `WL_BreakEvenTradeCount`, and `WL_NsfCount`.
+
+Any additional `WL_*` keys go to `additionalStatistics` unchanged and are labelled undocumented; never drop unfamiliar keys. Undefined values may be absent or emitted as an empty string when a previously published nullable value is cleared. Empty values are not zero. `WL_SharpeRatio` is optional in real summaries.
+
+Units of documented WL keys follow their source meanings: profit/equity/drawdown dollar fields use account currency; `*Pct` fields are percentage points; ratios are unitless; counts are counts; `WL_AvgBarsHeld` is bars. `WL_GrossLoss` remains negative; consumers may use its absolute value for profit-factor calculations but must not rewrite the source value.
+
+Sources: `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`AddSummaryMetrics`, null clearing); `Algorithm.WLStyle/WLScoreCard.cs` (metric calculations); `Common/Statistics/StatisticsBuilder.cs` and `Common/Statistics/PerformanceMetrics.cs` (Lean statistic names/formatting).
 
 ## ScoreCard
 
-`scoreCard` mirrors `WLBacktestReport`: starting/ending equity, net profit and percent, APR percent, drawdown amount/percent/magnitude, recovery/profit factors, gross profit/loss, Sharpe/Sortino, win rate, average trade return, average bars held, exposure, trade outcome counts, NSF count, curve, closed trades, and NSF rows. Curve and trade timestamps are UTC. Equity/drawdown, prices, fees and net profit use account currency; quantities and volume preserve the source quantity/volume; returns are percentage points; bars held is bars. `returnPercent` is null when the source entry basis is not positive. The closed-trade artifact adds `Direction` from the producer even though the report's base trade record excludes it.
+The entire ScoreCard may be unavailable with a reason. When present, every scalar remains nullable where its source can be undefined or not present. The curve, closed-trade, and NSF payloads each have independent availability because P4 writes separate ObjectStore artifacts; missing one does not invalidate the others. Counts and rows are distinct: `NsfCount` may exceed the number of exported NSF rows.
 
-Sources: `Algorithm.WLStyle/WLScoreCard.cs` (`WLScoreCardTrade`, `WLScoreCardNsfPosition`, `WLScoreCardCurvePoint`, `WLBacktestReport`); `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (serialization of `equity-drawdown.json`, `closed-trades.json`, and `nsf-positions.json`). A missing artifact makes its relevant section unavailable; do not reconstruct trades or NSF rows from the curve.
+`MaximumDrawdown` is a signed account-currency amount. `MaximumDrawdownPercent` and `MaximumDrawdownMagnitude` are percentage points, with magnitude nonnegative. `GrossLoss` is negative as emitted. `SharpeRatio` can be absent. Trade `netProfit` is after fees in the P4 report. P4's object-store closed-trade serialization adds `Direction`, while the report record's base JSON ignores that property; this contract omits it because it is not available in the on-disk result artifacts surveyed by the Dell map. `Symbol` preserves the producer's symbol ID string, which may be a semicolon-separated multi-symbol value rather than a display ticker.
+
+ScoreCard wire casing follows the actual serializer used by the producer (`JsonSerializer.Serialize` default PascalCase); parsers should also tolerate fixture/API camelCase. `EntryBasis`, bars held, return percent, curve points, and NSF rows are only available when a corresponding real artifact exists. Never synthesize these from Lean's equity chart or closed-trade rows.
+
+Sources: `Algorithm.WLStyle/WLScoreCard.cs` (`WLBacktestReport`, trade/curve/NSF records, signed gross loss and drawdown units); `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`SaveArtifacts`, summary publication); `Common/Statistics/StatisticsResults.cs` (string summary values).
 
 ## Monthly and annual returns
 
-The P4 report calculates monthly returns internally for Sharpe/Sortino but `WLBacktestReport` does not expose the series. Annual returns are likewise not present in that report. Therefore both sections are explicitly `unavailable` in this contract until a source artifact supplies them; ratios do not substitute for return rows.
+Both sections remain explicitly unavailable when there is no real series artifact. P4 calculates monthly returns internally for Sharpe/Sortino but does not expose the series in `WLBacktestReport`; APR and annual-yield inputs are not annual-return series.
 
-Source: `Algorithm.WLStyle/WLScoreCard.cs` (`BuildMonthlyReturns` is internal to calculation; the public report record has no monthly/annual series).
+Source: `Algorithm.WLStyle/WLScoreCard.cs` (`BuildMonthlyReturns`, public report shape).
 
-## Optimizer and walk-forward
+## Optimizer and walk-forward (provisional)
 
-`optimizer` is provisional, marked with `contractStatus: "provisional-pr-9"`. Its candidate shape carries attempt status, parameter values, rank, objective value/unit and metric values; windows keep IS and OOS ranges/metrics separate, and selected parameters are recorded with each window. Do not treat it as a supported parser contract or use OOS metrics for candidate rank. PR #9 is open and its table/WFO output is not stable.
+The optimizer section remains `provisional-pr-9` until the upstream table contract is stable. Objective name and unit are top-level table metadata; the unit can be absent because the current output does not emit a dedicated unit. Metrics may be empty. Candidate and selected parameter values are raw Lean strings, not decimals; UI consumers may parse numerically only for sorting and heat maps, retaining the original string. Objective values retain the table's numeric value without inferred unit conversion.
 
-Sources: `Optimizer/OptimizationResult.cs` (current optimizer result exposes parameter set, backtest id and serialized backtest result); `SPEC.md`, “P5-C — Native optimizer and walk-forward UI” (intended candidate and distinct IS/OOS view). PR #9 table rows remain unavailable to this v1 fixture/importer until merged.
+Walk-forward preserves both `endExclusive` and `leanEnd`, rather than choosing one boundary interpretation. The current output has scalar `inSampleAnnualReturn`, `outOfSampleAnnualReturn`, and optional `efficiencyRatio`, not metric dictionaries. OOS values remain distinct and never affect IS candidate ranking.
+
+Sources: `Optimizer/OptimizationResult.cs` (Lean optimizer result); `Optimizer.Launcher/WLOptimizationTable.cs` and `WLWalkForward.cs` (provisional PR #9 outputs); `SPEC.md`, P5-C (intended table and IS/OOS behavior).
 
 ## Price chart
 
-Price bars carry symbol, UTC time, OHLC and volume only when a source artifact exists. The P4 ScoreCard does not capture per-symbol bars, so an absent chart is `unavailable` with a reason; do not synthesize bars or markers from trades.
+Price chart remains explicitly unavailable until P5-F defines and emits its per-symbol bar/indicator/marker artifact. Existing Lean equity chart values are not symbol OHLCV. Do not convert them into price bars or synthesize fills from trade rows.
 
-Source: `SPEC.md`, “Result contract” (charts only when source outputs contain them); `Algorithm.WLStyle/WLScoreCard.cs` (no price-bar artifact in its report).
+Sources: `SPEC.md`, P5-F and Result contract; `Algorithm.WLStyle/WLScoreCard.cs` (ScoreCard has no per-symbol bar artifact).
