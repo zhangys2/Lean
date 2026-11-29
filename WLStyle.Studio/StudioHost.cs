@@ -1,4 +1,6 @@
+using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
+using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio;
@@ -29,6 +31,7 @@ public static class StudioHost
         builder.Services.AddSingleton(roots);
         builder.Services.AddSingleton(new RootedPathResolver(roots));
         builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
+        builder.Services.AddSingleton<ResultImporter>();
 
         var app = builder.Build();
         app.UseStudioSecurity();
@@ -40,6 +43,7 @@ public static class StudioHost
             remote = options.RemoteAccessEnabled,
             bind
         }));
+        app.MapResultsEndpoints();
         return app;
     }
 
