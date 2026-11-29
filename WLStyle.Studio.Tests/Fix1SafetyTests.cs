@@ -98,25 +98,26 @@ public class Fix1SafetyTests
             new Dictionary<string, string>
             {
                 ["Studio:Backtests:LauncherAssembly"] = "fixtures/gate-launcher.py",
-                ["Studio:Backtests:TimeoutSeconds"] = "90"
+                ["Studio:Backtests:TimeoutSeconds"] = "90",
+                ["Studio:Backtests:TeardownMilliseconds"] = "300"
             });
         var (entered, release) = await InstallGate(host, "postexit");
         var id = await StartAsync(host, BacktestTestSupport.Settings());
         var runDirectory = Path.Combine(host.Roots.Results, id);
         await BacktestTestSupport.WaitForFile(Path.Combine(runDirectory, "ready"));
-        await BacktestTestSupport.WaitForFile(Path.Combine(runDirectory, "grandchild.pid"));
+        var launcher = int.Parse((await File.ReadAllTextAsync(Path.Combine(runDirectory, "launcher.pid"))).Trim());
         var grandchild = int.Parse((await File.ReadAllTextAsync(Path.Combine(runDirectory, "grandchild.pid"))).Trim());
+        Assert.AreNotEqual(launcher, grandchild);
         File.WriteAllText(Path.Combine(runDirectory, "parent-first"), "1");
         File.WriteAllText(Path.Combine(runDirectory, "release"), "1");
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        var launcher = ProcessIds(id).FirstOrDefault();
-        Assert.NotZero(launcher, "launcher process was not observable");
+        // The worker reaches postexit only after the whole tree, including the pipe holder, is gone.
+        await AssertProcessGone(launcher);
+        await AssertProcessGone(grandchild);
         var cancel = await host.PostAsync($"/api/runs/{id}/cancel", new { });
         Assert.AreEqual(HttpStatusCode.Accepted, cancel.StatusCode);
         release.TrySetResult();
         Assert.AreEqual(RunStatus.Cancelled, (await BacktestTestSupport.WaitForTerminal(host, id, 20)).Status);
-        await AssertProcessGone(launcher);
-        await AssertProcessGone(grandchild);
     }
 
     [Test]
@@ -131,14 +132,14 @@ public class Fix1SafetyTests
         var id = await StartAsync(host, BacktestTestSupport.Settings());
         var runDirectory = Path.Combine(host.Roots.Results, id);
         await BacktestTestSupport.WaitForFile(Path.Combine(runDirectory, "ready"));
-        await BacktestTestSupport.WaitForFile(Path.Combine(runDirectory, "grandchild.pid"));
+        var launcher = int.Parse((await File.ReadAllTextAsync(Path.Combine(runDirectory, "launcher.pid"))).Trim());
         var grandchild = int.Parse((await File.ReadAllTextAsync(Path.Combine(runDirectory, "grandchild.pid"))).Trim());
-        File.WriteAllText(Path.Combine(runDirectory, "parent-first"), "1");
-        File.WriteAllText(Path.Combine(runDirectory, "release"), "1");
-        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 20);
+        // No release: the root keeps running and the grandchild keeps the pipes until the timeout.
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 30);
         Assert.AreEqual(RunStatus.Failed, manifest.Status);
         using var document = JsonDocument.Parse(await Json(host, id));
         Assert.AreEqual("timeout", document.RootElement.GetProperty("failureCode").GetString());
+        await AssertProcessGone(launcher);
         await AssertProcessGone(grandchild);
     }
 

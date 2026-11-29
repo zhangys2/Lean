@@ -6,88 +6,156 @@ using QuantConnect.WLStyle.Studio.Security;
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
 /// <summary>
-/// Checks real Lean local-data layout, not just directory existence. Daily/hour data is a single
-/// zip at equity/usa/&lt;resolution&gt;/&lt;symbol&gt;.zip; minute/tick/second data lives in dated
-/// archives under equity/usa/&lt;resolution&gt;/&lt;symbol&gt;/. No network source is consulted.
+/// Result of checking one symbol against the real Lean local-data layout. <see cref="Verified"/>
+/// means readable archives exist for the requested kind and dates; it does not claim that every
+/// trading day is present (Studio has no market calendar of its own).
 /// </summary>
 public sealed record LocalDataCheck(bool Verified, string? Reason);
 
+/// <summary>
+/// Daily/hour data is one zip at equity/usa/&lt;resolution&gt;/&lt;symbol&gt;.zip whose CSV rows start
+/// with yyyyMMdd; minute/second/tick data lives in dated archives
+/// equity/usa/&lt;resolution&gt;/&lt;symbol&gt;/yyyyMMdd_trade.zip. No network source is consulted.
+/// </summary>
 public static class LocalDataCatalog
 {
     public const int MaxCoverageDays = 31;
+    private const long MaxScannedBytes = 64L * 1024 * 1024;
 
     public static LocalDataCheck Check(RootedPathResolver resolver, string symbol, string resolution,
-        string startDate, string endDate)
+        DateOnly start, DateOnly end)
     {
         var ticker = symbol.ToLowerInvariant();
         var folder = resolution.ToLowerInvariant();
+        var label = symbol.ToUpperInvariant();
         if (folder is "daily" or "hour")
         {
-            var archive = $"equity/usa/{folder}/{ticker}.zip";
-            string path;
-            try
+            if (!TryResolve(resolver, $"equity/usa/{folder}/{ticker}.zip", out var path))
             {
-                path = resolver.Resolve(StudioRootPaths.NameOfData, archive);
-            }
-            catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException)
-            {
-                return new LocalDataCheck(false, "Data path rejected.");
+                return new LocalDataCheck(false, $"Data path for '{label}' rejected.");
             }
             if (!File.Exists(path))
             {
-                return new LocalDataCheck(false, $"No local Lean data for '{symbol}' at {resolution} resolution.");
+                return new LocalDataCheck(false, $"No local Lean {resolution} data for '{label}'.");
             }
-            try
-            {
-                using var zip = ZipFile.OpenRead(path);
-                return zip.Entries.Any(entry => entry.FullName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
-                    ? new LocalDataCheck(true, null)
-                    : new LocalDataCheck(false, "Local archive has no data file.");
-            }
-            catch (InvalidDataException)
-            {
-                return new LocalDataCheck(false, "Local data archive is unreadable.");
-            }
+            return HasRowsInRange(path, start, end)
+                ? new LocalDataCheck(true, null)
+                : new LocalDataCheck(false,
+                    $"Local {resolution} data for '{label}' is unreadable or has no rows between "
+                    + $"{start:yyyy-MM-dd} and {end:yyyy-MM-dd}.");
         }
 
         if (folder is "minute" or "tick" or "second")
         {
-            if (!DateOnly.TryParseExact(startDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var start)
-                || !DateOnly.TryParseExact(endDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var end))
-            {
-                return new LocalDataCheck(false, "Valid dates are required to verify data coverage.");
-            }
             var days = end.ToDateTime(TimeOnly.MinValue) - start.ToDateTime(TimeOnly.MinValue);
             if (days.Days > MaxCoverageDays)
             {
                 return new LocalDataCheck(false,
-                    $"Coverage for more than {MaxCoverageDays} days is not verified by Studio; narrow the range.");
+                    $"Coverage for more than {MaxCoverageDays} days is not checked by Studio; narrow the range.");
             }
+            var found = false;
             for (var date = start; date <= end; date = date.AddDays(1))
             {
                 var stamp = date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
                 foreach (var kind in new[] { "trade", "quote" })
                 {
-                    var relative = $"equity/usa/{folder}/{ticker}/{stamp}_{kind}.zip";
-                    try
+                    if (!TryResolve(resolver, $"equity/usa/{folder}/{ticker}/{stamp}_{kind}.zip", out var archive))
                     {
-                        if (File.Exists(resolver.Resolve(StudioRootPaths.NameOfData, relative)))
-                        {
-                            return new LocalDataCheck(true, null);
-                        }
+                        return new LocalDataCheck(false, $"Data path for '{label}' rejected.");
                     }
-                    catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException)
+                    if (!File.Exists(archive))
                     {
-                        return new LocalDataCheck(false, "Data path rejected.");
+                        continue;
+                    }
+                    if (!HasNonEmptyCsv(archive))
+                    {
+                        return new LocalDataCheck(false,
+                            $"Local {resolution} archive for '{label}' on {date:yyyy-MM-dd} is empty or unreadable.");
+                    }
+                    found |= kind == "trade";
+                }
+            }
+            return found
+                ? new LocalDataCheck(true, null)
+                : new LocalDataCheck(false,
+                    $"No local {resolution} trade archives for '{label}' between {start:yyyy-MM-dd} and {end:yyyy-MM-dd}.");
+        }
+
+        return new LocalDataCheck(false, "Unsupported resolution.");
+    }
+
+    private static bool TryResolve(RootedPathResolver resolver, string relative, out string path)
+    {
+        try
+        {
+            path = resolver.Resolve(StudioRootPaths.NameOfData, relative);
+            return true;
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException)
+        {
+            path = string.Empty;
+            return false;
+        }
+    }
+
+    private static bool HasNonEmptyCsv(string path)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(path);
+            foreach (var entry in zip.Entries)
+            {
+                if (!entry.FullName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) || entry.Length == 0)
+                {
+                    continue;
+                }
+                using var stream = entry.Open();
+                return stream.ReadByte() >= 0;
+            }
+            return false;
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>True when some CSV row's leading yyyyMMdd falls inside the requested interval.</summary>
+    private static bool HasRowsInRange(string path, DateOnly start, DateOnly end)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(path);
+            long scanned = 0;
+            foreach (var entry in zip.Entries)
+            {
+                if (!entry.FullName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                using var reader = new StreamReader(entry.Open());
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    scanned += line.Length + 1;
+                    if (scanned > MaxScannedBytes)
+                    {
+                        return false;
+                    }
+                    if (line.Length >= 8
+                        && DateOnly.TryParseExact(line.AsSpan(0, 8), "yyyyMMdd", CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out var day)
+                        && day >= start && day <= end)
+                    {
+                        return true;
                     }
                 }
             }
-            return new LocalDataCheck(false,
-                $"No local {resolution} archives for '{symbol}' between {startDate} and {endDate}.");
+            return false;
         }
-
-        return new LocalDataCheck(false, $"Unsupported resolution '{resolution}'.");
+        catch (Exception exception) when (exception is InvalidDataException or IOException)
+        {
+            return false;
+        }
     }
 }

@@ -13,6 +13,9 @@ namespace QuantConnect.WLStyle.Studio.Tests;
 /// <summary>Per-test scratch host with fixture launchers. Nothing is written under the repo.</summary>
 internal static class BacktestTestSupport
 {
+    /// <summary>Scratch roots created by this run; removed once the whole fixture run is over.</summary>
+    public static readonly ConcurrentBag<string> Scratch = new();
+
     public const string Strategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm";
     public const string ParityStrategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo";
 
@@ -25,6 +28,7 @@ internal static class BacktestTestSupport
     {
         var parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "tmp", "lean-p5", "tests", "b-" + name + "-" + Guid.NewGuid().ToString("N"));
+        Scratch.Add(parent);
         var roots = new BacktestRoots(
             Path.Combine(parent, "lean"),
             Path.Combine(parent, "strategies"),
@@ -37,23 +41,37 @@ internal static class BacktestTestSupport
 
         var fixtures = Path.Combine(roots.Lean, "fixtures");
         Directory.CreateDirectory(fixtures);
-        foreach (var file in new[]
-                 {
-                     "base-config.json", "complete-launcher.py", "hang-launcher.py",
-                     "marker-launcher.py", "gate-launcher.py", "fixture_result.py",
-                     "unicode-launcher.py", "corrupt-launcher.py"
-                 })
+        foreach (var file in Directory.GetFiles(TestDataDirectory))
         {
-            File.Copy(Path.Combine(TestDataDirectory, file), Path.Combine(fixtures, file), overwrite: true);
+            if (!file.EndsWith(".parameter-export.json", StringComparison.Ordinal))
+            {
+                File.Copy(file, Path.Combine(fixtures, Path.GetFileName(file)), overwrite: true);
+            }
         }
         var builtAssembly = Path.Combine(RepoRoot, "Launcher", "bin", "Release", "QuantConnect.Algorithm.CSharp.dll");
+        var digest = string.Empty;
         if (File.Exists(builtAssembly))
         {
             File.Copy(builtAssembly, Path.Combine(fixtures, "QuantConnect.Algorithm.CSharp.dll"), overwrite: true);
+            var pdb = Path.ChangeExtension(builtAssembly, ".pdb");
+            if (File.Exists(pdb))
+            {
+                File.Copy(pdb, Path.Combine(fixtures, "QuantConnect.Algorithm.CSharp.pdb"), overwrite: true);
+            }
+            digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                File.ReadAllBytes(builtAssembly))).ToLowerInvariant();
         }
         foreach (var file in Directory.GetFiles(TestDataDirectory, "*.parameter-export.json"))
         {
-            File.Copy(file, Path.Combine(roots.Strategy, Path.GetFileName(file)), overwrite: true);
+            // A valid export names its strategy and the exact build it was produced from.
+            var text = File.ReadAllText(file);
+            if (text.Contains("\"strategy\"", StringComparison.Ordinal) && digest.Length != 0)
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(text)!.AsObject();
+                node["buildHash"] = digest;
+                text = node.ToJsonString();
+            }
+            File.WriteAllText(Path.Combine(roots.Strategy, Path.GetFileName(file)), text);
         }
         var sourceData = Path.Combine(RepoRoot, "Data", "equity", "usa");
         CopyIfPresent(Path.Combine(sourceData, "minute", "spy", "20131007_trade.zip"),
@@ -183,9 +201,9 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
     }
 
     public static async Task<BacktestHostFixture> StartAsync(
-        BacktestRoots roots, IDictionary<string, string> overrides = null)
+        BacktestRoots roots, IDictionary<string, string> overrides = null, string[] args = null)
     {
-        var builder = StudioHost.CreateBuilder(Array.Empty<string>(), BacktestTestSupport.RepoRoot);
+        var builder = StudioHost.CreateBuilder(args ?? Array.Empty<string>(), BacktestTestSupport.RepoRoot);
         var values = BacktestTestSupport.BaseConfig(roots);
         if (overrides != null)
         {
@@ -197,9 +215,20 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
         builder.Configuration.AddInMemoryCollection(values);
         builder.Logging.ClearProviders();
         var app = StudioHost.Build(builder);
-        await app.StartAsync();
+        try
+        {
+            await app.StartAsync();
+        }
+        catch
+        {
+            await app.DisposeAsync();
+            throw;
+        }
         var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
-        return new BacktestHostFixture(app, client, roots);
+        var fixture = new BacktestHostFixture(app, client, roots);
+        // Read the CSRF cookie first: once the client's cookie jar holds it, it is not re-issued.
+        await fixture.CsrfAsync();
+        return fixture;
     }
 
     public async Task<string> CsrfAsync()
@@ -242,5 +271,29 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
         Client.Dispose();
         await _app.StopAsync();
         await _app.DisposeAsync();
+    }
+}
+
+/// <summary>Deletes this run's scratch roots after every test has finished (and its hosts stopped).</summary>
+[NUnit.Framework.SetUpFixture]
+public sealed class BacktestScratchCleanup
+{
+    [NUnit.Framework.OneTimeTearDown]
+    public void RemoveScratchRoots()
+    {
+        if (Environment.GetEnvironmentVariable("STUDIO_KEEP_SCRATCH") == "1")
+        {
+            return;
+        }
+        foreach (var path in BacktestTestSupport.Scratch)
+        {
+            try
+            {
+                Directory.Delete(path, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
     }
 }

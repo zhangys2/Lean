@@ -1,28 +1,36 @@
 // Studio backtest module. Plain ES module: no build step, no framework.
 // The browser sees only allowlisted structured event codes, never raw child output.
+// Every mutation (start, cancel) happens only from an explicit click on a visible control.
 
 const $ = (id) => document.getElementById(id);
 const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
 const maxEvents = 50;
+const fields = {
+  'wl-symbols': 'symbols', 'wl-resolution': 'resolution', 'wl-start': 'startDate',
+  'wl-end': 'endDate', 'wl-cash': 'startingCapital', 'wl-margin-factor': 'marginFactor',
+  'wl-sizer': 'sizer', 'wl-commission': 'commissionPerShare', 'wl-slippage': 'slippagePercent'
+};
 let strategies = [];
+// The watcher (SSE + polling) of the run shown in the panel. A start request has its own
+// controller, so a rejected start never disturbs the run that is being watched.
 let generation = 0;
 let currentId = null;
 let controller = null;
 let source = null;
+let pollTimer = null;
 
 function csrf() {
   const match = document.cookie.split('; ').find((row) => row.startsWith('studio-csrf='));
   return match ? decodeURIComponent(match.split('=').slice(1).join('=')) : '';
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, signal = controller?.signal) {
   const headers = { ...(options.headers || {}) };
   if (options.method && options.method !== 'GET') {
     headers['X-CSRF-Token'] = csrf();
-    headers['Origin'] = location.origin;
     headers['Content-Type'] = 'application/json';
   }
-  const response = await fetch(path, { ...options, headers, credentials: 'same-origin', signal: controller?.signal });
+  const response = await fetch(path, { ...options, headers, credentials: 'same-origin', signal });
   const text = await response.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { error: 'invalid-response' }; }
@@ -36,7 +44,7 @@ async function api(path, options = {}) {
 
 async function loadStrategies() {
   try {
-    strategies = await api('/api/strategies');
+    strategies = await api('/api/strategies', {}, undefined);
   } catch (error) {
     $('form-error').textContent = 'catalog-unavailable: ' + error.message;
     return;
@@ -56,50 +64,41 @@ function renderSettings() {
   const strategy = strategies.find((item) => item.typeName === $('strategy').value);
   const note = $('parameter-note');
   if (!strategy) return;
-  const fields = {
-    'wl-symbols': 'symbols', 'wl-resolution': 'resolution', 'wl-start': 'startDate',
-    'wl-end': 'endDate', 'wl-cash': 'startingCapital', 'wl-margin-factor': 'marginFactor',
-    'wl-sizer': 'sizer', 'wl-commission': 'commissionPerShare', 'wl-slippage': 'slippagePercent'
-  };
   for (const capability of strategy.capabilities || []) {
     const element = $(fields[capability.key]);
     if (!element) continue;
-    if (capability.fixedValue != null) element.value = capability.fixedValue;
-    element.readOnly = true;
-    if (element.tagName === 'SELECT') element.disabled = true;
+    // An unpublished fixed value is shown as unknown, never as the previous strategy's value.
+    element.value = capability.fixedValue ?? '';
+    element.placeholder = capability.fixedValue == null ? 'unknown (not published)' : '';
+    element.readOnly = !capability.applicable;
+    if (element.tagName === 'SELECT') element.disabled = !capability.applicable;
   }
+  $('start').disabled = !strategy.runnable;
+  $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
 
   const holder = $('parameters');
   holder.querySelectorAll('.parameter').forEach((node) => node.remove());
-  if (!strategy.parametersApplicable) {
-    note.textContent = 'Declared defaults only — parameter ranges unavailable until P4 export metadata is valid.';
-    note.className = '';
-    for (const parameter of strategy.parameters || []) {
-      const row = document.createElement('label');
-      row.className = 'parameter';
-      row.append(document.createTextNode(parameter.name));
-      const value = document.createElement('input');
-      value.type = 'text';
-      value.value = parameter.defaultValue ?? '';
-      value.readOnly = true;
-      row.append(value);
-      holder.append(row);
-    }
-    return;
-  }
-  note.textContent = 'Ranges from validated P4 export metadata.';
-  note.className = 'muted';
+  const anyApplicable = (strategy.parameters || []).some((parameter) => parameter.applicable);
+  note.textContent = anyApplicable
+    ? 'Ranges from validated P4 export metadata; other declarations show their declared default.'
+    : 'Declared defaults only — parameter ranges unavailable until P4 export metadata is valid.';
+  note.className = anyApplicable ? 'muted' : '';
   for (const parameter of strategy.parameters || []) {
     const row = document.createElement('label');
     row.className = 'parameter';
-    row.append(document.createTextNode(parameter.name));
+    row.append(document.createTextNode(parameter.applicable
+      ? parameter.name
+      : `${parameter.name} (${parameter.availability})`));
     const input = document.createElement('input');
-    input.dataset.parameter = parameter.name;
     input.type = 'text';
     input.value = parameter.defaultValue ?? '';
-    input.step = parameter.step ?? 'any';
-    if (parameter.min != null) input.min = parameter.min;
-    if (parameter.max != null) input.max = parameter.max;
+    if (parameter.applicable) {
+      input.dataset.parameter = parameter.name;
+      if (parameter.min != null) input.min = parameter.min;
+      if (parameter.max != null) input.max = parameter.max;
+    } else {
+      input.readOnly = true;
+    }
     row.append(input);
     holder.append(row);
   }
@@ -127,12 +126,20 @@ function payload() {
 }
 
 function resetPanel() {
-  if (source) { source.close(); source = null; }
   $('events').replaceChildren();
   $('run-summary').replaceChildren();
-  $('excerpt').textContent = '(none)';
   $('result-link').classList.add('hidden');
   $('cancel').disabled = true;
+}
+
+function appendLine(text, level) {
+  const list = $('events');
+  const item = document.createElement('li');
+  item.dataset.level = level;
+  item.textContent = text;
+  list.append(item);
+  while (list.children.length > maxEvents) list.firstElementChild.remove();
+  list.scrollTop = list.scrollHeight;
 }
 
 function appendEvent(event) {
@@ -141,7 +148,8 @@ function appendEvent(event) {
   item.dataset.level = event.level || 'info';
   const time = document.createElement('time');
   time.textContent = new Date(event.atUtc).toISOString().slice(11, 19);
-  item.append(time, document.createTextNode(`${event.phase}: ${event.code}`));
+  const counters = Object.entries(event.counters || {}).map(([key, value]) => `${key}=${value}`).join(' ');
+  item.append(time, document.createTextNode(`${event.phase}: ${event.code}${counters ? ' (' + counters + ')' : ''}`));
   list.append(item);
   while (list.children.length > maxEvents) list.firstElementChild.remove();
   list.scrollTop = list.scrollHeight;
@@ -154,13 +162,13 @@ function renderManifest(manifest) {
   const rows = {
     strategy: manifest.strategy,
     'requested symbols': (manifest.requested?.symbols || []).join(', '),
-    'effective symbols': manifest.effective?.symbols,
+    'traded symbols (from result events/trades, not the universe)': manifest.effective?.tradedSymbols,
     'requested dates': `${manifest.requested?.start} → ${manifest.requested?.end}`,
     'effective dates': `${manifest.effective?.start} → ${manifest.effective?.end}`,
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none',
-    'source hash': manifest.buildDigest
+    'build digest': manifest.buildDigest
   };
   for (const [key, value] of Object.entries(rows)) {
     const dt = document.createElement('dt');
@@ -170,29 +178,31 @@ function renderManifest(manifest) {
     summary.append(dt, dd);
   }
   $('cancel').disabled = terminal.has(manifest.status);
-  if (manifest.status === 'completed') {
-    const link = $('result-link');
-    link.href = manifest.resultUrl || `/?result=${manifest.id}`;
+  const link = $('result-link');
+  if (manifest.status === 'completed' && manifest.resultUrl) {
+    link.href = manifest.resultUrl;
     link.textContent = 'Open result in viewer';
     link.classList.remove('hidden');
+  } else {
+    link.classList.add('hidden');
   }
 }
 
 async function poll(id, mine) {
   let manifest;
   try {
-    manifest = await api(`/api/runs/${id}`);
+    manifest = await api(`/api/runs/${encodeURIComponent(id)}`);
   } catch (error) {
-    if (mine === generation) $('form-error').textContent = error.message;
+    if (mine === generation && error.name !== 'AbortError') $('form-error').textContent = error.message;
     return;
   }
   if (mine !== generation) return; // stale poll from a previous run
   renderManifest(manifest);
-  if (!terminal.has(manifest.status) && mine === generation) {
-    setTimeout(() => poll(id, mine), 600);
-  } else if (source) {
-    source.close();
-    source = null;
+  // Polling never closes the event stream: only the stream's own terminal frame does.
+  if (!terminal.has(manifest.status)) {
+    // One timer per page: concurrent polls (cancel, terminal frame) collapse into one loop.
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => { if (mine === generation) poll(id, mine); }, 600);
   }
 }
 
@@ -200,20 +210,30 @@ function watch(id) {
   const mine = ++generation;
   if (controller) controller.abort();
   controller = new AbortController();
-  if (source) source.close();
+  if (source) { source.close(); source = null; }
   resetPanel();
   currentId = id;
-  source = new EventSource(`/api/runs/${id}/events`);
+  const stream = new EventSource(`/api/runs/${encodeURIComponent(id)}/events`);
+  source = stream;
   const onEvent = (message) => {
     if (mine !== generation) return;
     try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
   };
-  source.onmessage = onEvent;
-  source.addEventListener('phase', onEvent);
-  source.addEventListener('terminal', (message) => {
+  stream.onmessage = onEvent;
+  stream.addEventListener('phase', onEvent);
+  stream.addEventListener('gap', (message) => {
+    if (mine !== generation) return;
+    try {
+      const gap = JSON.parse(message.data);
+      appendLine(`events ${gap.from}–${gap.to} are no longer retained`, 'warning');
+    } catch { /* ignore malformed frame */ }
+  });
+  stream.addEventListener('terminal', (message) => {
     if (mine !== generation) return;
     try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
-    if (source) { source.close(); source = null; }
+    stream.close();
+    if (source === stream) source = null;
+    poll(id, mine);
   });
   poll(id, mine);
 }
@@ -221,71 +241,33 @@ function watch(id) {
 $('run-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   $('form-error').textContent = '';
-  if (controller) controller.abort();
-  controller = new AbortController();
-  const mine = ++generation;
-  $('start').disabled = true;
+  const start = $('start');
+  start.disabled = true;
+  const request = new AbortController();
   try {
-    const result = await api('/api/backtests', { method: 'POST', body: JSON.stringify(payload()) });
-    if (mine !== generation) return;
-    watchFromResult(result.id, mine);
+    const result = await api('/api/backtests', { method: 'POST', body: JSON.stringify(payload()) }, request.signal);
+    // Only an accepted start replaces the watched run.
+    watch(result.id);
   } catch (error) {
-    if (mine === generation) $('form-error').textContent = error.message;
+    // Rejected: the run already shown keeps its stream and polling untouched.
+    $('form-error').textContent = error.message;
   } finally {
-    $('start').disabled = false;
+    const strategy = strategies.find((item) => item.typeName === $('strategy').value);
+    start.disabled = !(strategy?.runnable);
   }
 });
-
-function watchFromResult(id, mine) {
-  if (source) source.close();
-  resetPanel();
-  currentId = id;
-  source = new EventSource(`/api/runs/${id}/events`);
-  const onEvent = (message) => {
-    if (mine !== generation) return;
-    try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
-  };
-  source.onmessage = onEvent;
-  source.addEventListener('phase', onEvent);
-  source.addEventListener('terminal', (message) => {
-    if (mine !== generation) return;
-    try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
-    if (source) { source.close(); source = null; }
-  });
-  poll(id, mine);
-}
 
 $('cancel').addEventListener('click', async () => {
   const mine = generation;
-  if (!currentId) return;
+  const id = currentId;
+  if (!id) return;
   try {
-    await api(`/api/runs/${currentId}/cancel`, { method: 'POST', body: '{}' });
-    if (mine === generation) await poll(currentId, mine);
+    await api(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' }, undefined);
   } catch (error) {
     if (mine === generation) $('form-error').textContent = error.message;
   }
+  if (mine === generation) poll(id, mine);
 });
 
 $('strategy').addEventListener('change', renderSettings);
-const ready = loadStrategies();
-const query = new URLSearchParams(location.search);
-const initialRun = query.get('run');
-if (initialRun) {
-  currentId = initialRun;
-  watch(initialRun);
-}
-// Local headless smoke hooks: drive the real form/cancel handlers without a browser automation dep.
-if (query.get('smoke') === 'start') {
-  await ready;
-  const wanted = query.get('strategy');
-  if (wanted && [...$('strategy').options].some(option => option.value === wanted)) {
-    $('strategy').value = wanted;
-    renderSettings();
-  }
-  $('run-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
-}
-if (query.get('smoke') === 'cancel') {
-  const button = $('cancel');
-  button.disabled = false;
-  button.click();
-}
+loadStrategies();

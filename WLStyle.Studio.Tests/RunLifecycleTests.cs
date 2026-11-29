@@ -24,12 +24,23 @@ public class RunLifecycleTests
         var basePath = resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, options.LauncherConfig);
         var before = SHA256.HashData(File.ReadAllBytes(basePath));
         var writer = new RunConfigWriter(roots.Paths, resolver, options);
-
-        var settings = BacktestTestSupport.Settings();
-        var firstDirectory = Directory.CreateDirectory(resolver.Resolve(StudioRootPaths.NameOfResults, "run-first")).FullName;
-        var secondDirectory = Directory.CreateDirectory(resolver.Resolve(StudioRootPaths.NameOfResults, "run-second")).FullName;
-        var first = writer.Write(firstDirectory, BacktestTestSupport.Strategy, settings);
-        var second = writer.Write(secondDirectory, BacktestTestSupport.Strategy, settings);
+        var store = new RunStore(roots.Paths, resolver);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var runId in new[] { "run-first", "run-second" })
+        {
+            store.Create(new RunManifest
+            {
+                Id = runId, Status = RunStatus.Queued, Phase = RunStatus.Queued,
+                Strategy = BacktestTestSupport.Strategy, CreatedUtc = now, UpdatedUtc = now
+            });
+        }
+        var firstDirectory = store.RunDirectory("run-first");
+        var secondDirectory = store.RunDirectory("run-second");
+        var noParameters = new Dictionary<string, string>(StringComparer.Ordinal);
+        var first = writer.Write(store, "run-first", BacktestTestSupport.Strategy,
+            store.Leaf("run-first", "build/QuantConnect.Algorithm.CSharp.dll"), noParameters);
+        var second = writer.Write(store, "run-second", BacktestTestSupport.Strategy,
+            store.Leaf("run-second", "build/QuantConnect.Algorithm.CSharp.dll"), noParameters);
 
         Assert.AreNotEqual(first, second);
         Assert.AreEqual(before, SHA256.HashData(File.ReadAllBytes(basePath)), "Launcher/config.json was modified");
@@ -41,6 +52,11 @@ public class RunLifecycleTests
             Assert.AreEqual(Path.Combine(runDirectory, "storage"), root.GetProperty("object-store-root").GetString());
             Assert.AreEqual(runDirectory, root.GetProperty("results-destination-folder").GetString());
             Assert.AreEqual(BacktestTestSupport.Strategy, root.GetProperty("algorithm-type-name").GetString());
+            CollectionAssert.AreEquivalent(RunConfigWriter.AllowedKeys,
+                root.EnumerateObject().Select(property => property.Name).ToArray(), "config keys are not exactly the allowlist");
+            Assert.AreEqual(RunConfigWriter.LogHandler, root.GetProperty("log-handler").GetString());
+            Assert.AreEqual(Path.Combine(runDirectory, "build", "QuantConnect.Algorithm.CSharp.dll"),
+                root.GetProperty("algorithm-location").GetString());
             Assert.IsFalse(root.TryGetProperty("environments", out _), "environment overrides leaked into the run config");
             Assert.IsFalse(root.TryGetProperty("api-access-token", out _), "base credentials leaked into the run config");
             Assert.IsTrue(Directory.Exists(Path.Combine(runDirectory, "storage")));
@@ -62,7 +78,10 @@ public class RunLifecycleTests
         var manifest = await BacktestTestSupport.WaitForTerminal(host, id);
         Assert.AreEqual(RunStatus.Completed, manifest.Status);
         Assert.AreEqual(id, manifest.ResultId);
-        Assert.AreEqual("/?result=" + id, manifest.ResultUrl);
+        using (var view = JsonDocument.Parse(await host.Client.GetStringAsync($"/api/runs/{id}")))
+        {
+            Assert.AreEqual("/?result=" + id, view.RootElement.GetProperty("resultUrl").GetString());
+        }
 
         var runDirectory = Path.Combine(host.Roots.Results, id);
         Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "result.json")));

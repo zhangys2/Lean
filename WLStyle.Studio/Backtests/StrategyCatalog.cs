@@ -9,9 +9,14 @@ using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
+/// <summary>
+/// One declared parameter. <see cref="Applicable"/> is true only when this exact declaration is
+/// bound to the strategy and build by a valid P4 export; otherwise the strategy's own declared
+/// default is shown and no override is accepted.
+/// </summary>
 public sealed record ParameterDescriptor(
-    string Name, string Type, string DefaultValue, decimal? Min, decimal? Max, decimal? Step,
-    string Availability, string? Reason);
+    string Name, string Type, string? DefaultValue, decimal? Min, decimal? Max, decimal? Step,
+    string Availability, string? Reason, bool Applicable);
 
 public sealed record StrategyDescriptor(
     string TypeName,
@@ -20,18 +25,25 @@ public sealed record StrategyDescriptor(
     bool ParametersApplicable,
     IReadOnlyList<SettingCapability> Capabilities,
     string MetadataAvailability,
-    string? MetadataReason);
+    string? MetadataReason,
+    bool Runnable,
+    string? RunnableReason,
+    string BuildDigest);
 
 /// <summary>
 /// Read-only catalog of WLStyle strategies in the configured build. Type names come from assembly
-/// metadata (no assembly is loaded). Ranges/defaults come only from a build-bound P4 export sidecar;
-/// when it is absent or invalid, Lean's own declared defaults are left untouched.
+/// metadata (no assembly is loaded). The catalog is keyed by the build's bytes: discovery, metadata
+/// binding and the digest all come from one read of the file, and a changed build is re-read.
+/// Ranges come only from a P4 export sidecar that names this strategy and this build's digest.
 /// </summary>
 public sealed class StrategyCatalog
 {
     public const string BaseTypeName = "QuantConnect.Algorithm.WLStyle.WLStrategyBase";
     public const string MetadataAvailable = "available";
     public const string MetadataUnavailable = "metadata unavailable";
+    public const string UnknownType = "unknown";
+    public const string FixedByStrategy = "fixed by strategy";
+    public const string FixedValueUnpublished = "fixed by strategy; value not published by the catalog";
 
     // Declared AddParameter defaults in the public Phase 4 example strategies. These are values,
     // not ranges; a range is shown only when a valid, build-bound P4 export is present.
@@ -52,8 +64,8 @@ public sealed class StrategyCatalog
             }
         };
 
-    // Values fixed inside the strategy sources. Null means "fixed, but the value is not published
-    // by this catalog"; such a key rejects every non-default request until P5-G lands.
+    // Values fixed inside the strategy sources. A strategy without an entry is listed but is not
+    // runnable: its fixed values are unknown, so no request can be shown to match them.
     private static readonly Dictionary<string, Dictionary<string, string>> FixedSettings =
         new(StringComparer.Ordinal)
         {
@@ -68,53 +80,101 @@ public sealed class StrategyCatalog
         };
 
     private readonly RootedPathResolver _resolver;
-    private readonly string _algorithmAssembly;
+    private readonly string _configuredAssembly;
     private readonly string _metadataFileName;
-    private readonly Lazy<IReadOnlyList<StrategyDescriptor>> _strategies;
+    private readonly object _sync = new();
+    private Snapshot _snapshot;
 
+    /// <summary>Does no disk I/O; the build is read on first use and whenever its file changes.</summary>
     public StrategyCatalog(StudioRootPaths roots, RootedPathResolver resolver, BacktestRunOptions options)
     {
         ArgumentNullException.ThrowIfNull(roots);
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
         ArgumentNullException.ThrowIfNull(options);
-        _algorithmAssembly = resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, options.AlgorithmAssembly);
+        _configuredAssembly = options.AlgorithmAssembly;
         _metadataFileName = options.MetadataFileName;
-        _strategies = new Lazy<IReadOnlyList<StrategyDescriptor>>(Load, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
-    public IReadOnlyList<StrategyDescriptor> List() => _strategies.Value;
+    public string AssemblyPath => _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _configuredAssembly);
+
+    public IReadOnlyList<StrategyDescriptor> List() => Current().Strategies;
 
     public StrategyDescriptor Find(string typeName) => string.IsNullOrWhiteSpace(typeName)
         ? null
         : List().FirstOrDefault(strategy => string.Equals(strategy.TypeName, typeName, StringComparison.Ordinal));
 
-    /// <summary>Exact launched assembly hash, used to bind discovery metadata and manifest identity.</summary>
-    public string BuildDigest(string path)
+    /// <summary>Lowercase hex SHA-256 of exactly these bytes; the same format P4 sidecars bind to.</summary>
+    public static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    public static string Digest(string path)
     {
-        if (!File.Exists(path))
-        {
-            return "unavailable";
-        }
-        using var sha = SHA256.Create();
         using var stream = File.OpenRead(path);
-        return Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
-    public static IReadOnlyList<string> ReadStrategyTypeNames(string assemblyPath)
+    private Snapshot Current()
     {
-        if (!File.Exists(assemblyPath))
+        var path = AssemblyPath;
+        var info = new FileInfo(path);
+        var stamp = info.Exists ? (info.Length, info.LastWriteTimeUtc.Ticks) : (-1L, 0L);
+        lock (_sync)
         {
-            return Array.Empty<string>();
+            if (_snapshot != null && _snapshot.Stamp == stamp)
+            {
+                return _snapshot;
+            }
+            _snapshot = Load(path, stamp);
+            return _snapshot;
         }
-        using var stream = File.OpenRead(assemblyPath);
-        using var peReader = new PEReader(stream);
+    }
+
+    private Snapshot Load(string path, (long, long) stamp)
+    {
+        if (stamp.Item1 < 0)
+        {
+            return new Snapshot(stamp, Array.Empty<StrategyDescriptor>());
+        }
+        var bytes = File.ReadAllBytes(path);
+        var digest = Digest(bytes);
+        var result = new List<StrategyDescriptor>();
+        foreach (var typeName in ReadStrategyTypeNames(bytes))
+        {
+            var (parameters, availability, reason) = ReadParameters(typeName, digest);
+            var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
+            FixedSettings.TryGetValue(typeName, out var fixedValues);
+            var capabilities = SettingKeys.All.Select(key =>
+            {
+                var known = fixedValues != null && fixedValues.TryGetValue(key, out var value);
+                return new SettingCapability(key, false, known ? fixedValues[key] : null,
+                    known ? FixedByStrategy : FixedValueUnpublished);
+            }).ToArray();
+            var runnable = capabilities.All(capability => capability.Applicable || capability.FixedValue != null);
+            result.Add(new StrategyDescriptor(
+                typeName, shortName, parameters, parameters.Any(parameter => parameter.Applicable),
+                capabilities, availability, reason, runnable,
+                runnable ? null : $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}.",
+                digest));
+        }
+        return new Snapshot(stamp, result);
+    }
+
+    public static IReadOnlyList<string> ReadStrategyTypeNames(string assemblyPath) =>
+        File.Exists(assemblyPath) ? ReadStrategyTypeNames(File.ReadAllBytes(assemblyPath)) : Array.Empty<string>();
+
+    /// <summary>
+    /// Public, non-abstract, non-generic WLStrategyBase subclasses with a public parameterless
+    /// constructor (what Lean's loader can activate) and an unambiguous short name.
+    /// </summary>
+    public static IReadOnlyList<string> ReadStrategyTypeNames(byte[] assembly)
+    {
+        using var peReader = new PEReader(new MemoryStream(assembly, writable: false));
         if (!peReader.HasMetadata)
         {
             return Array.Empty<string>();
         }
         var reader = peReader.GetMetadataReader();
         var baseNames = new Dictionary<string, string>(StringComparer.Ordinal);
-        var publicTypes = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = new HashSet<string>(StringComparer.Ordinal);
         foreach (var handle in reader.TypeDefinitions)
         {
             var definition = reader.GetTypeDefinition(handle);
@@ -124,9 +184,12 @@ public sealed class StrategyCatalog
                 continue;
             }
             var visibility = definition.Attributes & TypeAttributes.VisibilityMask;
-            if (visibility == TypeAttributes.Public && (definition.Attributes & TypeAttributes.Abstract) == 0)
+            if (visibility == TypeAttributes.Public
+                && (definition.Attributes & TypeAttributes.Abstract) == 0
+                && definition.GetGenericParameters().Count == 0
+                && HasPublicParameterlessConstructor(reader, definition))
             {
-                publicTypes.Add(fullName);
+                candidates.Add(fullName);
             }
             var baseName = DescribeBase(reader, definition.BaseType);
             if (baseName.Length != 0)
@@ -136,7 +199,7 @@ public sealed class StrategyCatalog
         }
 
         var matches = new List<string>();
-        foreach (var typeName in publicTypes)
+        foreach (var typeName in candidates)
         {
             var current = typeName;
             for (var depth = 0; depth < 12 && current.Length != 0; depth++)
@@ -157,26 +220,32 @@ public sealed class StrategyCatalog
             .OrderBy(name => name, StringComparer.Ordinal).ToArray();
     }
 
-    private IReadOnlyList<StrategyDescriptor> Load()
+    private static bool HasPublicParameterlessConstructor(MetadataReader reader, TypeDefinition definition)
     {
-        var digest = BuildDigest(_algorithmAssembly);
-        var result = new List<StrategyDescriptor>();
-        foreach (var typeName in ReadStrategyTypeNames(_algorithmAssembly))
+        foreach (var handle in definition.GetMethods())
         {
-            var (parameters, applicable, availability, reason) = ReadParameters(typeName, digest);
-            var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
-            FixedSettings.TryGetValue(typeName, out var fixedValues);
-            var capabilities = SettingKeys.All.Select(key => new SettingCapability(
-                key, false,
-                fixedValues?.TryGetValue(key, out var value) == true ? value : null,
-                "fixed by strategy")).ToArray();
-            result.Add(new StrategyDescriptor(
-                typeName, shortName, parameters, applicable, capabilities, availability, reason));
+            var method = reader.GetMethodDefinition(handle);
+            if (!reader.StringComparer.Equals(method.Name, ".ctor")
+                || (method.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Public
+                || (method.Attributes & MethodAttributes.Static) != 0)
+            {
+                continue;
+            }
+            var signature = reader.GetBlobReader(method.Signature);
+            var header = signature.ReadSignatureHeader();
+            if (header.IsGeneric)
+            {
+                signature.ReadCompressedInteger();
+            }
+            if (signature.ReadCompressedInteger() == 0)
+            {
+                return true;
+            }
         }
-        return result;
+        return false;
     }
 
-    private (IReadOnlyList<ParameterDescriptor>, bool, string, string?) ReadParameters(string typeName, string buildDigest)
+    private (IReadOnlyList<ParameterDescriptor>, string, string?) ReadParameters(string typeName, string buildDigest)
     {
         var declared = DeclaredDefaults.TryGetValue(typeName, out var values)
             ? values
@@ -187,67 +256,71 @@ public sealed class StrategyCatalog
             metadataPath = _resolver.Resolve(StudioRootPaths.NameOfStrategyWorkspace,
                 $"{typeName}.{_metadataFileName}");
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException)
         {
-            return (FromDeclared(declared), false, MetadataUnavailable, "Metadata path rejected by root resolver.");
+            return (FromDeclared(declared, "Metadata path rejected by root resolver."), MetadataUnavailable,
+                "Metadata path rejected by root resolver.");
         }
         if (!File.Exists(metadataPath))
         {
-            return (FromDeclared(declared), false, MetadataUnavailable, "P4 parameter export metadata not present.");
+            return (FromDeclared(declared, "P4 parameter export metadata not present."), MetadataUnavailable,
+                "P4 parameter export metadata not present.");
         }
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllText(metadataPath));
             var ranges = ReadValidRanges(document.RootElement, typeName, buildDigest);
-            if (ranges.Count == 0)
+            if (ranges == null)
             {
-                return (FromDeclared(declared), false, MetadataUnavailable,
-                    "P4 parameter export metadata is invalid or not bound to this build.");
+                const string reason = "P4 parameter export metadata is invalid or not bound to this strategy and build.";
+                return (FromDeclared(declared, reason), MetadataUnavailable, reason);
             }
-            var descriptors = ranges.Select(range =>
+            var descriptors = declared.Select(declaration =>
             {
-                var declaration = declared.FirstOrDefault(value =>
-                    string.Equals(value.Name, range.Name, StringComparison.Ordinal));
-                return new ParameterDescriptor(range.Name, range.Type,
-                    declaration.Default ?? range.Default, range.Min, range.Max, range.Step,
-                    MetadataAvailable, null);
+                var range = ranges.FirstOrDefault(item => string.Equals(item.Name, declaration.Name, StringComparison.Ordinal));
+                if (range.Name == null)
+                {
+                    return Unavailable(declaration, "No verified export for this declaration.");
+                }
+                if (range.Default != null
+                    && (!BacktestValidation.TryParseEngineValue(range.Type, declaration.Default, out var declaredValue)
+                        || declaredValue != range.Default.Value))
+                {
+                    return Unavailable(declaration, "Exported default does not match the declared default.");
+                }
+                if (!BacktestValidation.TryParseEngineValue(range.Type, declaration.Default, out _))
+                {
+                    return Unavailable(declaration, "Declared default does not parse as the exported type.");
+                }
+                return new ParameterDescriptor(declaration.Name, range.Type, declaration.Default,
+                    range.Min, range.Max, range.Step, MetadataAvailable, null, true);
             }).ToArray();
-            var missing = declared.Where(value => !ranges.Any(range =>
-                    string.Equals(range.Name, value.Name, StringComparison.Ordinal)))
-                .Select(value => new ParameterDescriptor(
-                    value.Name, InferType(value.Default), value.Default, null, null, null,
-                    MetadataUnavailable, "No verified export for this declaration."));
-            return (descriptors.Concat(missing).ToArray(), true, MetadataAvailable, null);
+            return descriptors.Any(descriptor => descriptor.Applicable)
+                ? (descriptors, MetadataAvailable, null)
+                : (descriptors, MetadataUnavailable, "No declared parameter is covered by the P4 export.");
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or IOException)
         {
-            return (FromDeclared(declared), false, MetadataUnavailable, "P4 parameter export metadata is malformed.");
+            return (FromDeclared(declared, "P4 parameter export metadata is malformed."), MetadataUnavailable,
+                "P4 parameter export metadata is malformed.");
         }
     }
 
-    private static IReadOnlyList<(string Name, string Type, string Default, decimal Min, decimal Max, decimal Step)>
+    /// <summary>
+    /// Null unless the export names exactly this strategy and this build's digest, and every entry
+    /// is well formed. Missing identity fields mean the export is not bound, never "assume a match".
+    /// </summary>
+    private static IReadOnlyList<(string Name, string Type, decimal? Default, decimal Min, decimal Max, decimal Step)>
         ReadValidRanges(JsonElement root, string typeName, string buildDigest)
     {
-        if (root.ValueKind != JsonValueKind.Object) return Array.Empty<(string, string, string, decimal, decimal, decimal)>();
-        JsonElement parameters = default;
-        foreach (var property in root.EnumerateObject())
+        if (root.ValueKind != JsonValueKind.Object
+            || !TryString(root, "strategy", out var strategy) || !string.Equals(strategy, typeName, StringComparison.Ordinal)
+            || !TryString(root, "buildHash", out var hash) || !string.Equals(hash, buildDigest, StringComparison.Ordinal)
+            || !root.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Array)
         {
-            if (string.Equals(property.Name, "parameters", StringComparison.Ordinal)) parameters = property.Value;
-            if (string.Equals(property.Name, "strategy", StringComparison.Ordinal)
-                && (property.Value.ValueKind != JsonValueKind.String
-                    || !string.Equals(property.Value.GetString(), typeName, StringComparison.Ordinal)))
-            {
-                return Array.Empty<(string, string, string, decimal, decimal, decimal)>();
-            }
-            if (string.Equals(property.Name, "buildHash", StringComparison.Ordinal)
-                && (property.Value.ValueKind != JsonValueKind.String
-                    || !string.Equals(property.Value.GetString(), buildDigest, StringComparison.Ordinal)))
-            {
-                return Array.Empty<(string, string, string, decimal, decimal, decimal)>();
-            }
+            return null;
         }
-        if (parameters.ValueKind != JsonValueKind.Array) return Array.Empty<(string, string, string, decimal, decimal, decimal)>();
-        var result = new List<(string, string, string, decimal, decimal, decimal)>();
+        var result = new List<(string, string, decimal?, decimal, decimal, decimal)>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in parameters.EnumerateArray())
         {
@@ -260,16 +333,18 @@ public sealed class StrategyCatalog
                 || !TryDecimal(item, "step", out var step)
                 || step <= 0m || min > max || !seen.Add(name))
             {
-                return Array.Empty<(string, string, string, decimal, decimal, decimal)>();
+                return null;
             }
-            var defaultText = TryDecimal(item, "default", out var fallback) ? fallback.ToString(CultureInfo.InvariantCulture)
-                : min.ToString(CultureInfo.InvariantCulture);
-            result.Add((name, type, defaultText, min, max, step));
+            decimal? exportedDefault = null;
+            if (item.TryGetProperty("default", out _))
+            {
+                if (!TryDecimal(item, "default", out var value)) return null;
+                exportedDefault = value;
+            }
+            result.Add((name, type, exportedDefault, min, max, step));
         }
         return result;
     }
-
-    private static string InferType(string text) => text.Contains('.', StringComparison.Ordinal) ? "double" : "int";
 
     private static bool TryString(JsonElement parent, string name, out string value)
     {
@@ -291,16 +366,17 @@ public sealed class StrategyCatalog
             if (!string.Equals(property.Name, name, StringComparison.Ordinal)) continue;
             if (property.Value.ValueKind == JsonValueKind.Number) return property.Value.TryGetDecimal(out value);
             if (property.Value.ValueKind == JsonValueKind.String)
-                return decimal.TryParse(property.Value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+                return decimal.TryParse(property.Value.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out value);
             return false;
         }
         return false;
     }
 
-    private static ParameterDescriptor[] FromDeclared((string Name, string Default)[] declared) =>
-        declared.Select(value => new ParameterDescriptor(
-            value.Name, InferType(value.Default), value.Default, null, null, null,
-            MetadataUnavailable, "P4 parameter export metadata is invalid or absent.")).ToArray();
+    private static ParameterDescriptor Unavailable((string Name, string Default) declaration, string reason) =>
+        new(declaration.Name, UnknownType, declaration.Default, null, null, null, MetadataUnavailable, reason, false);
+
+    private static ParameterDescriptor[] FromDeclared((string Name, string Default)[] declared, string reason) =>
+        declared.Select(value => Unavailable(value, reason)).ToArray();
 
     private static Dictionary<string, string> Fixed(string symbols, string resolution, string start,
         string end, string cash, string margin, string sizer, string commission, string slippage) =>
@@ -344,4 +420,6 @@ public sealed class StrategyCatalog
             return FullName(reader, reader.GetTypeDefinition((TypeDefinitionHandle)handle));
         return string.Empty;
     }
+
+    private sealed record Snapshot((long, long) Stamp, IReadOnlyList<StrategyDescriptor> Strategies);
 }

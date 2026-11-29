@@ -12,20 +12,36 @@ public static class StrategiesEndpoints
     {
         endpoints.MapGet("/api/strategies", (RunCoordinator coordinator) =>
         {
-            var strategies = coordinator.Catalog.List();
-            return strategies.Count == 0
-                ? Results.Json(new { error = "Strategy catalog unavailable." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable)
-                : Results.Json(strategies, Json);
+            try
+            {
+                var strategies = coordinator.Catalog.List();
+                return strategies.Count == 0
+                    ? Unavailable()
+                    : Results.Json(strategies, Json);
+            }
+            catch (Exception)
+            {
+                return Unavailable();
+            }
         });
 
         endpoints.MapGet("/api/strategies/{typeName}", (string typeName, RunCoordinator coordinator) =>
         {
-            var descriptor = coordinator.Catalog.Find(typeName);
-            return descriptor == null
-                ? Results.NotFound(new { error = "Unknown strategy.", typeName })
-                : Results.Json(descriptor, Json);
+            try
+            {
+                var descriptor = coordinator.Catalog.Find(typeName);
+                return descriptor == null
+                    ? Results.Json(new { error = "unknown-strategy" }, Json, statusCode: StatusCodes.Status404NotFound)
+                    : Results.Json(descriptor, Json);
+            }
+            catch (Exception)
+            {
+                return Unavailable();
+            }
         });
         return endpoints;
     }
+
+    private static IResult Unavailable() =>
+        Results.Json(new { error = "catalog-unavailable" }, Json, statusCode: StatusCodes.Status503ServiceUnavailable);
 }

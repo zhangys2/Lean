@@ -21,10 +21,14 @@ def main():
     os.makedirs(results, exist_ok=True)
     # A grandchild inherits stdout/stderr and keeps the pipes open after the parent exits.
     grandchild = subprocess.Popen(["sleep", "300"])
-    with open(os.path.join(results, "grandchild.pid"), "w", encoding="utf-8") as stream:
-        stream.write(str(grandchild.pid))
-    with open(os.path.join(results, "ready"), "w", encoding="utf-8") as stream:
+    # PID files are published atomically (write, then rename) so a reader never sees a partial id.
+    for name, value in (("grandchild.pid", grandchild.pid), ("launcher.pid", os.getpid())):
+        with open(os.path.join(results, name + ".tmp"), "w", encoding="utf-8") as stream:
+            stream.write(str(value))
+        os.replace(os.path.join(results, name + ".tmp"), os.path.join(results, name))
+    with open(os.path.join(results, "ready.tmp"), "w", encoding="utf-8") as stream:
         stream.write("ready")
+    os.replace(os.path.join(results, "ready.tmp"), os.path.join(results, "ready"))
     release = os.path.join(results, "release")
     while not os.path.exists(release):
         time.sleep(0.02)

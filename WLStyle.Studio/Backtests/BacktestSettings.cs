@@ -25,15 +25,27 @@ public static class SettingKeys
     };
 }
 
+/// <summary>
+/// One setting's capability. <see cref="FixedValue"/> is null when the catalog does not know the
+/// value the strategy hard-codes; such a strategy is not runnable until P5-G overrides land.
+/// </summary>
 public sealed record SettingCapability(string Key, bool Applicable, string? FixedValue, string? Reason);
 
-/// <summary>Values actually observed in the produced result; "unknown" when the source lacks them.</summary>
+/// <summary>
+/// Values actually observed in the produced result; "unknown" when the source lacks them. Traded
+/// symbols are reported separately because A2 derives them from events/trades, not the universe.
+/// </summary>
 public sealed record EffectiveSettings(
     string Symbols, string Resolution, string Start, string End, string Cash,
-    string Margin, string Sizer, string Commission, string Slippage, string Source)
+    string Margin, string Sizer, string Commission, string Slippage, string Source,
+    string TradedSymbols, string TradedSymbolsSource)
 {
+    public const string UnknownValue = "unknown";
+    public const string TradedSymbolsProvenance = "derived from result events/trades; not the configured universe";
+
     public static EffectiveSettings Unknown() => new(
-        "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown");
+        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue,
+        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue);
 }
 
 /// <summary>Runner options with explicit ceilings; invalid or excessive values fall back to safe defaults.</summary>
@@ -48,10 +60,11 @@ public sealed class BacktestRunOptions
     public string MetadataFileName { get; init; } = "parameter-export.json";
     public int TimeoutSeconds { get; init; } = 900;
     public int MaxLogBytes { get; init; } = 262144;
-    public int MaxExcerptLines { get; init; } = 40;
     public int MaxEventCount { get; init; } = 200;
+    public int OutputEventLines { get; init; } = 500;
     public int TeardownMilliseconds { get; init; } = 3000;
     public int DrainMilliseconds { get; init; } = 2000;
+    public int ReapHardCapMilliseconds { get; init; } = 15000;
 
     public static BacktestRunOptions Load(Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
@@ -74,10 +87,11 @@ public sealed class BacktestRunOptions
             MetadataFileName = section["MetadataFileName"] ?? "parameter-export.json",
             TimeoutSeconds = Bounded(section["TimeoutSeconds"], 900, 1, 3600),
             MaxLogBytes = Bounded(section["MaxLogBytes"], 262144, 1024, 8 * 1024 * 1024),
-            MaxExcerptLines = Bounded(section["MaxExcerptLines"], 40, 1, 500),
             MaxEventCount = Bounded(section["MaxEventCount"], 200, 10, 2000),
+            OutputEventLines = Bounded(section["OutputEventLines"], 500, 1, 1_000_000),
             TeardownMilliseconds = Bounded(section["TeardownMilliseconds"], 3000, 100, 30000),
-            DrainMilliseconds = Bounded(section["DrainMilliseconds"], 2000, 100, 30000)
+            DrainMilliseconds = Bounded(section["DrainMilliseconds"], 2000, 100, 30000),
+            ReapHardCapMilliseconds = Bounded(section["ReapHardCapMilliseconds"], 15000, 1000, 120000)
         };
     }
 
@@ -110,18 +124,19 @@ public sealed class BacktestSettings
 public sealed record ValidationError(string Field, string Message);
 
 /// <summary>
-/// Boundary validation. A setting the strategy cannot apply must match its declared fixed value;
-/// otherwise the request is rejected instead of being silently ignored.
+/// Boundary validation. A setting the strategy cannot apply must equal its declared fixed value
+/// exactly (typed comparison); otherwise the request is rejected instead of being silently ignored.
 /// </summary>
 public static class BacktestValidation
 {
     public const string LocalDataset = "local-lean";
     public const string RequiresOverrides = "requires Studio overrides (P5-G)";
+    public const int MaxParameterText = 64;
 
     public static readonly string[] Resolutions = { "Tick", "Second", "Minute", "Hour", "Daily" };
     public static readonly string[] Sizers = { "Quantity", "FixedValue", "PercentEquity", "MaxRiskPercent" };
 
-    private static readonly Regex SymbolPattern = new("^[A-Za-z][A-Za-z0-9._-]{0,19}$", RegexOptions.Compiled);
+    internal static readonly Regex SymbolPattern = new("^[A-Za-z][A-Za-z0-9._-]{0,19}$", RegexOptions.Compiled);
 
     public static IReadOnlyList<ValidationError> Validate(
         BacktestSettings settings, StrategyDescriptor descriptor, RootedPathResolver resolver)
@@ -134,7 +149,7 @@ public static class BacktestValidation
         }
         foreach (var name in settings.Unknown?.Keys ?? new Dictionary<string, JsonElement>().Keys)
         {
-            errors.Add(new ValidationError(name, "Unrecognized setting."));
+            errors.Add(new ValidationError(SafeField(name), "Unrecognized setting."));
         }
 
         if (string.IsNullOrWhiteSpace(settings.Strategy))
@@ -143,30 +158,38 @@ public static class BacktestValidation
         }
         else if (descriptor == null)
         {
-            errors.Add(new ValidationError("strategy",
-                $"'{settings.Strategy}' is not a supported strategy in the configured build."));
+            errors.Add(new ValidationError("strategy", "Not a supported strategy in the configured build."));
         }
 
-        if (!string.Equals(settings.Dataset, LocalDataset, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(settings.Dataset, LocalDataset, StringComparison.Ordinal))
         {
             errors.Add(new ValidationError("dataset", $"Only the '{LocalDataset}' local Lean dataset is supported."));
         }
 
         var resolution = settings.Resolution ?? string.Empty;
-        if (!Resolutions.Any(value => string.Equals(value, resolution, StringComparison.OrdinalIgnoreCase)))
+        var resolutionValid = Resolutions.Contains(resolution, StringComparer.Ordinal);
+        if (!resolutionValid)
         {
-            errors.Add(new ValidationError("resolution",
-                "Unsupported resolution: " + (resolution.Length == 0 ? "(empty)" : resolution)));
+            errors.Add(new ValidationError("resolution", "Unsupported resolution."));
         }
 
         var symbols = settings.Symbols ?? Array.Empty<string>();
+        var symbolsValid = false;
         if (symbols.Length == 0 || symbols.Length > 20)
         {
             errors.Add(new ValidationError("symbols", "Between 1 and 20 symbols are required."));
         }
-        else if (symbols.Any(symbol => string.IsNullOrWhiteSpace(symbol) || !SymbolPattern.IsMatch(symbol)))
+        else if (symbols.Any(symbol => symbol == null || !SymbolPattern.IsMatch(symbol)))
         {
             errors.Add(new ValidationError("symbols", "Invalid symbol list."));
+        }
+        else if (symbols.Select(symbol => symbol.ToUpperInvariant()).Distinct(StringComparer.Ordinal).Count() != symbols.Length)
+        {
+            errors.Add(new ValidationError("symbols", "Duplicate symbols are not allowed."));
+        }
+        else
+        {
+            symbolsValid = true;
         }
 
         var start = ParseDate(settings.StartDate);
@@ -184,8 +207,8 @@ public static class BacktestValidation
             errors.Add(new ValidationError("startingCapital", "Starting capital must be between 1 and 1000000000."));
         if (settings.MarginFactor < 0.01m || settings.MarginFactor > 1m)
             errors.Add(new ValidationError("marginFactor", "Margin factor must be between 0.01 and 1."));
-        if (!Sizers.Any(value => string.Equals(value, settings.Sizer, StringComparison.OrdinalIgnoreCase)))
-            errors.Add(new ValidationError("sizer", $"Unsupported position sizer '{settings.Sizer}'."));
+        if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
+            errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
         if (settings.CommissionPerShare < 0m || settings.CommissionPerShare > 100m)
             errors.Add(new ValidationError("commissionPerShare", "Commission per share must be between 0 and 100."));
         if (settings.SlippagePercent < 0m || settings.SlippagePercent > 10m)
@@ -193,109 +216,185 @@ public static class BacktestValidation
 
         if (descriptor != null)
         {
-            CheckCapabilities(descriptor, settings, errors);
-            if (!descriptor.ParametersApplicable && (settings.Parameters?.Count ?? 0) > 0)
+            if (!descriptor.Runnable)
             {
-                errors.Add(new ValidationError("parameters",
-                    $"not applied by {descriptor.DisplayName}; {RequiresOverrides}"));
+                errors.Add(new ValidationError("strategy",
+                    $"fixed settings of {descriptor.DisplayName} are not published; {RequiresOverrides}"));
             }
-            foreach (var (name, value) in settings.Parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
+            else
             {
-                var known = descriptor.Parameters.FirstOrDefault(parameter =>
-                    string.Equals(parameter.Name, name, StringComparison.Ordinal));
-                if (known == null)
-                {
-                    errors.Add(new ValidationError("parameters", $"Unknown parameter '{name}' for this strategy."));
-                    continue;
-                }
-                if (value == null || !decimal.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var numeric))
-                {
-                    errors.Add(new ValidationError("parameters", $"Parameter '{name}' must be numeric."));
-                    continue;
-                }
-                if (known.Type == "int" && decimal.Truncate(numeric) != numeric)
-                {
-                    errors.Add(new ValidationError("parameters", $"Parameter '{name}' must be an integer."));
-                }
-                if (known.Min != null && known.Max != null && (numeric < known.Min || numeric > known.Max))
-                {
-                    errors.Add(new ValidationError("parameters", $"Parameter '{name}' must be between {known.Min} and {known.Max}."));
-                }
+                CheckCapabilities(descriptor, settings, symbolsValid, errors);
             }
-            if (descriptor.Parameters.Select(parameter => parameter.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()
-                != descriptor.Parameters.Count)
-            {
-                errors.Add(new ValidationError("strategy", "Parameter declarations have case-colliding names."));
-            }
+            CheckParameters(descriptor, settings, errors);
         }
 
-        if (errors.Count == 0 && start != null && end != null && symbols.Length > 0)
+        if (errors.Count == 0 && start != null && end != null && symbolsValid && resolutionValid)
         {
-            var check = LocalDataCatalog.Check(resolver, symbols[0], settings.Resolution, settings.StartDate, settings.EndDate);
-            if (!check.Verified)
+            foreach (var symbol in symbols)
             {
-                errors.Add(new ValidationError("symbols", check.Reason ?? "Local data coverage could not be established."));
+                var check = LocalDataCatalog.Check(resolver, symbol, resolution, start.Value, end.Value);
+                if (!check.Verified)
+                {
+                    errors.Add(new ValidationError("symbols", check.Reason ?? "Local data could not be established."));
+                }
             }
         }
         return errors;
     }
 
-    private static void CheckCapabilities(StrategyDescriptor descriptor, BacktestSettings settings,
+    private static void CheckParameters(StrategyDescriptor descriptor, BacktestSettings settings,
         List<ValidationError> errors)
     {
-        var requested = new Dictionary<string, string>(StringComparer.Ordinal)
+        if (descriptor.Parameters.Select(parameter => parameter.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()
+            != descriptor.Parameters.Count)
         {
-            [SettingKeys.Symbols] = string.Join(",", (settings.Symbols ?? Array.Empty<string>())
-                .Select(symbol => symbol.Trim().ToLowerInvariant()).OrderBy(symbol => symbol, StringComparer.Ordinal)),
-            [SettingKeys.Resolution] = settings.Resolution ?? string.Empty,
-            [SettingKeys.Start] = settings.StartDate ?? string.Empty,
-            [SettingKeys.End] = settings.EndDate ?? string.Empty,
-            [SettingKeys.Cash] = settings.StartingCapital.ToString(CultureInfo.InvariantCulture),
-            [SettingKeys.Margin] = settings.MarginFactor.ToString(CultureInfo.InvariantCulture),
-            [SettingKeys.Sizer] = settings.Sizer ?? string.Empty,
-            [SettingKeys.Commission] = settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture),
-            [SettingKeys.Slippage] = settings.SlippagePercent.ToString(CultureInfo.InvariantCulture)
-        };
+            errors.Add(new ValidationError("strategy", "Parameter declarations have case-colliding names."));
+        }
+        foreach (var (name, value) in settings.Parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
+        {
+            var known = descriptor.Parameters.FirstOrDefault(parameter =>
+                string.Equals(parameter.Name, name, StringComparison.Ordinal));
+            if (known == null)
+            {
+                errors.Add(new ValidationError("parameters", "Unknown parameter for this strategy."));
+                continue;
+            }
+            if (!known.Applicable)
+            {
+                errors.Add(new ValidationError("parameters",
+                    $"'{known.Name}' is not applied by {descriptor.DisplayName}; {RequiresOverrides}"));
+                continue;
+            }
+            if (!TryParseEngineValue(known.Type, value, out var numeric))
+            {
+                errors.Add(new ValidationError("parameters", known.Type == "int"
+                    ? $"Parameter '{known.Name}' must be an integer."
+                    : $"Parameter '{known.Name}' must be a valid {known.Type}."));
+                continue;
+            }
+            if (known.Min != null && known.Max != null && (numeric < known.Min || numeric > known.Max))
+            {
+                errors.Add(new ValidationError("parameters",
+                    $"Parameter '{known.Name}' must be between {known.Min} and {known.Max}."));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Mirrors Lean's <c>Convert.ChangeType(text, T, InvariantCulture)</c> in WLStrategyBase: the same
+    /// parser and number styles as the engine, applied to the original text that is passed through.
+    /// </summary>
+    public static bool TryParseEngineValue(string type, string text, out decimal numeric)
+    {
+        numeric = 0m;
+        if (text == null || text.Length > MaxParameterText)
+        {
+            return false;
+        }
+        switch (type)
+        {
+            case "int":
+                if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var integer)) return false;
+                numeric = integer;
+                return true;
+            case "decimal":
+                return decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out numeric);
+            case "double":
+                if (!double.TryParse(text, NumberStyles.Float | NumberStyles.AllowThousands,
+                        CultureInfo.InvariantCulture, out var real) || !double.IsFinite(real)
+                    || Math.Abs(real) > 7.9e27)
+                {
+                    return false;
+                }
+                numeric = (decimal)real;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void CheckCapabilities(StrategyDescriptor descriptor, BacktestSettings settings,
+        bool symbolsValid, List<ValidationError> errors)
+    {
         foreach (var capability in descriptor.Capabilities)
         {
             if (capability.Applicable)
             {
                 continue;
             }
-            var wanted = requested.TryGetValue(capability.Key, out var value) ? value : string.Empty;
             var fixedValue = capability.FixedValue ?? string.Empty;
-            var equal = capability.Key == SettingKeys.Symbols
-                ? NormalizeSymbols(wanted) == NormalizeSymbols(fixedValue)
-                : string.Equals(NormalizeDecimal(wanted), NormalizeDecimal(fixedValue), StringComparison.OrdinalIgnoreCase);
+            bool equal;
+            switch (capability.Key)
+            {
+                case SettingKeys.Symbols:
+                    if (!symbolsValid)
+                    {
+                        // The malformed list already has its own field error.
+                        continue;
+                    }
+                    equal = SymbolSet(settings.Symbols).SetEquals(SymbolSet(fixedValue.Split(',')));
+                    break;
+                case SettingKeys.Resolution:
+                    equal = string.Equals(settings.Resolution, fixedValue, StringComparison.Ordinal);
+                    break;
+                case SettingKeys.Start:
+                    equal = string.Equals(settings.StartDate, fixedValue, StringComparison.Ordinal);
+                    break;
+                case SettingKeys.End:
+                    equal = string.Equals(settings.EndDate, fixedValue, StringComparison.Ordinal);
+                    break;
+                case SettingKeys.Sizer:
+                    equal = string.Equals(settings.Sizer, fixedValue, StringComparison.Ordinal);
+                    break;
+                case SettingKeys.Cash:
+                    equal = DecimalEquals(settings.StartingCapital, fixedValue);
+                    break;
+                case SettingKeys.Margin:
+                    equal = DecimalEquals(settings.MarginFactor, fixedValue);
+                    break;
+                case SettingKeys.Commission:
+                    equal = DecimalEquals(settings.CommissionPerShare, fixedValue);
+                    break;
+                case SettingKeys.Slippage:
+                    equal = DecimalEquals(settings.SlippagePercent, fixedValue);
+                    break;
+                default:
+                    equal = false;
+                    break;
+            }
             if (!equal)
             {
-                var field = capability.Key switch
-                {
-                    SettingKeys.Symbols => "symbols",
-                    SettingKeys.Resolution => "resolution",
-                    SettingKeys.Start => "startDate",
-                    SettingKeys.End => "endDate",
-                    SettingKeys.Cash => "startingCapital",
-                    SettingKeys.Margin => "marginFactor",
-                    SettingKeys.Sizer => "sizer",
-                    SettingKeys.Commission => "commissionPerShare",
-                    SettingKeys.Slippage => "slippagePercent",
-                    _ => capability.Key
-                };
-                errors.Add(new ValidationError(field,
+                errors.Add(new ValidationError(FieldFor(capability.Key),
                     $"not applied by {descriptor.DisplayName}; {RequiresOverrides}"));
             }
         }
     }
 
-    private static string NormalizeSymbols(string text) => string.Join(",",
-        text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(value => value.ToLowerInvariant()).OrderBy(value => value, StringComparer.Ordinal));
+    public static string FieldFor(string key) => key switch
+    {
+        SettingKeys.Symbols => "symbols",
+        SettingKeys.Resolution => "resolution",
+        SettingKeys.Start => "startDate",
+        SettingKeys.End => "endDate",
+        SettingKeys.Cash => "startingCapital",
+        SettingKeys.Margin => "marginFactor",
+        SettingKeys.Sizer => "sizer",
+        SettingKeys.Commission => "commissionPerShare",
+        SettingKeys.Slippage => "slippagePercent",
+        _ => "settings"
+    };
 
-    private static string NormalizeDecimal(string text) =>
-        decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-            ? value.ToString("0.########", CultureInfo.InvariantCulture)
-            : text;
+    /// <summary>Exact typed equality: decimal equality ignores scale only (1.0 == 1), never rounds.</summary>
+    private static bool DecimalEquals(decimal requested, string fixedText) =>
+        decimal.TryParse(fixedText, NumberStyles.Number, CultureInfo.InvariantCulture, out var fixedValue)
+        && requested == fixedValue;
+
+    private static HashSet<string> SymbolSet(IEnumerable<string> symbols) =>
+        new((symbols ?? Array.Empty<string>()).Where(symbol => !string.IsNullOrEmpty(symbol))
+            .Select(symbol => symbol.Trim().ToUpperInvariant()), StringComparer.Ordinal);
+
+    private static string SafeField(string name) =>
+        name != null && Regex.IsMatch(name, "^[A-Za-z][A-Za-z0-9_-]{0,39}$") ? name : "request";
 
     private static DateOnly? ParseDate(string text) =>
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
