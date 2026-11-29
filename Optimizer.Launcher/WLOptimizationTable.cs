@@ -525,25 +525,43 @@ namespace QuantConnect.Optimizer.Launcher
         internal string Message { get; init; }
 
         /// <summary>
-        /// Returns a warning when the natively selected parameter set is one of the table's failed
-        /// rows, otherwise null. Matching is on the full parameter set, not on rank, so no ranking
-        /// decision is changed by the warning.
+        /// Returns a warning when the natively selected result is one of the table's failed rows,
+        /// otherwise null. A known selected backtest id is authoritative (no row, no warning);
+        /// parameter values are only a fallback when no id was supplied, so a successful winner
+        /// sharing values with a failed sibling is not reported. No ranking decision is changed.
         /// </summary>
         internal static WLNativeSelectionWarning Create(
             IReadOnlyDictionary<string, string> nativeSelectedParameters,
-            IEnumerable<WLRunRow> rows)
+            IEnumerable<WLRunRow> rows,
+            string nativeSelectedRunId = null)
         {
-            if (nativeSelectedParameters == null || nativeSelectedParameters.Count == 0 || rows == null)
+            if (rows == null
+                || (nativeSelectedParameters == null || nativeSelectedParameters.Count == 0)
+                    && string.IsNullOrEmpty(nativeSelectedRunId))
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(nativeSelectedRunId))
+            {
+                // A known id is authoritative: do not blame a failed sibling with the same parameter
+                // values, and do not guess when the winner's row was not captured.
+                var identified = rows.FirstOrDefault(row =>
+                    string.Equals(row.RunId, nativeSelectedRunId, StringComparison.Ordinal));
+                return identified != null && identified.IsFailed ? Describe(identified) : null;
+            }
+
+            if (nativeSelectedParameters == null || nativeSelectedParameters.Count == 0)
             {
                 return null;
             }
 
             var failed = rows.FirstOrDefault(row => row.IsFailed && ParametersMatch(row.Parameters, nativeSelectedParameters));
-            if (failed == null)
-            {
-                return null;
-            }
+            return failed == null ? null : Describe(failed);
+        }
 
+        private static WLNativeSelectionWarning Describe(WLRunRow failed)
+        {
             var status = string.IsNullOrEmpty(failed.StateStatus) ? "unknown" : failed.StateStatus;
             var exit = failed.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
             return new WLNativeSelectionWarning
@@ -587,14 +605,29 @@ namespace QuantConnect.Optimizer.Launcher
         /// Writes a ranked table. <paramref name="nativeSelectedParameters"/> is the set native
         /// selection kept; when it is a failed row the outputs carry an explicit warning.
         /// </summary>
+        public static void Write(string directory, WLTableOptions options, IEnumerable<WLRunRow> rows)
+        {
+            Write(directory, options, rows, null, null);
+        }
+
         public static void Write(
             string directory,
             WLTableOptions options,
             IEnumerable<WLRunRow> rows,
-            IReadOnlyDictionary<string, string> nativeSelectedParameters = null)
+            IReadOnlyDictionary<string, string> nativeSelectedParameters)
+        {
+            Write(directory, options, rows, nativeSelectedParameters, null);
+        }
+
+        public static void Write(
+            string directory,
+            WLTableOptions options,
+            IEnumerable<WLRunRow> rows,
+            IReadOnlyDictionary<string, string> nativeSelectedParameters,
+            string nativeSelectedRunId)
         {
             ArgumentNullException.ThrowIfNull(rows);
-            WriteRows(directory, options, RankRows(options, rows), nativeSelectedParameters);
+            WriteRows(directory, options, RankRows(options, rows), nativeSelectedParameters, nativeSelectedRunId);
         }
 
         /// <summary>
@@ -604,24 +637,43 @@ namespace QuantConnect.Optimizer.Launcher
         internal static void WritePreRanked(
             string directory,
             WLTableOptions options,
+            IEnumerable<WLRunRow> rows)
+        {
+            WritePreRanked(directory, options, rows, null, null);
+        }
+
+        internal static void WritePreRanked(
+            string directory,
+            WLTableOptions options,
             IEnumerable<WLRunRow> rows,
-            IReadOnlyDictionary<string, string> nativeSelectedParameters = null)
+            IReadOnlyDictionary<string, string> nativeSelectedParameters)
+        {
+            WritePreRanked(directory, options, rows, nativeSelectedParameters, null);
+        }
+
+        internal static void WritePreRanked(
+            string directory,
+            WLTableOptions options,
+            IEnumerable<WLRunRow> rows,
+            IReadOnlyDictionary<string, string> nativeSelectedParameters,
+            string nativeSelectedRunId)
         {
             ArgumentNullException.ThrowIfNull(rows);
-            WriteRows(directory, options, rows.ToList(), nativeSelectedParameters);
+            WriteRows(directory, options, rows.ToList(), nativeSelectedParameters, nativeSelectedRunId);
         }
 
         private static void WriteRows(
             string directory,
             WLTableOptions options,
             IReadOnlyList<WLRunRow> rows,
-            IReadOnlyDictionary<string, string> nativeSelectedParameters)
+            IReadOnlyDictionary<string, string> nativeSelectedParameters,
+            string nativeSelectedRunId)
         {
             ArgumentException.ThrowIfNullOrEmpty(directory);
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(rows);
 
-            var warning = WLNativeSelectionWarning.Create(nativeSelectedParameters, rows);
+            var warning = WLNativeSelectionWarning.Create(nativeSelectedParameters, rows, nativeSelectedRunId);
             Directory.CreateDirectory(directory);
             WriteJson(Path.Combine(directory, JsonFileName), options, rows, warning);
             WriteCsv(Path.Combine(directory, CsvFileName), options, rows, warning);

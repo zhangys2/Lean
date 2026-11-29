@@ -214,11 +214,12 @@ namespace QuantConnect.Optimizer.Launcher
                         var oosJson = oosResult.Json;
                         var inSampleRows = (windowOptimizer as ConsoleLeanOptimizer)?.CapturedRunRows?.ToList()
                             ?? new List<WLRunRow>();
-                        WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson, oosResult.LogText);
+                        WriteWalkForwardWindowTable(resultRoot, window.Index, inSampleRows, selected, oosJson,
+                            oosResult.LogText, windowResult?.BacktestId);
                         var oosApr = TryReadStatistic(oosJson, "Compounding Annual Return");
                         var isApr = TryReadStatistic(windowResult?.JsonBacktestResult, "Compounding Annual Return");
                         // Report, never re-rank: the window's native selection may be a row the table marks failed.
-                        var nativeWarning = WLNativeSelectionWarning.Create(selected, inSampleRows);
+                        var nativeWarning = WLNativeSelectionWarning.Create(selected, inSampleRows, windowResult?.BacktestId);
                         completed.Add(new WLWalkForwardWindow
                         {
                             Index = window.Index,
@@ -272,7 +273,8 @@ namespace QuantConnect.Optimizer.Launcher
             IReadOnlyList<WLRunRow> inSampleRows,
             IReadOnlyDictionary<string, string> selectedParameters,
             string oosJson,
-            string oosLog = null)
+            string oosLog = null,
+            string nativeSelectedRunId = null)
         {
             if (!Config.GetBool("wl-optimization-table", false))
             {
@@ -307,7 +309,7 @@ namespace QuantConnect.Optimizer.Launcher
             {
                 File.WriteAllText(Path.Combine(windowDirectory, $"oos-{windowIndex:00}-log.txt"), oosLog);
             }
-            WLOptimizationTable.WritePreRanked(windowDirectory, options, rows, selectedParameters);
+            WLOptimizationTable.WritePreRanked(windowDirectory, options, rows, selectedParameters, nativeSelectedRunId);
         }
 
         private static void RunStandardOptimization(LeanOptimizer optimizer, ManualResetEvent endedEvent)
