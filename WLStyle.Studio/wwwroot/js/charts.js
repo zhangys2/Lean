@@ -1,4 +1,4 @@
-import { utcSeconds } from './format.js';
+import { field, utcSeconds } from './format.js';
 
 function library() {
   return window.LightweightCharts || null;
@@ -10,7 +10,9 @@ function ordered(data) {
   const seen = new Set();
   return data
     .filter((point) => point !== null && point !== undefined)
-    .map((point) => ({ ...point, time: typeof point.time === 'number' ? point.time : utcSeconds(point.timeUtc) }))
+    .map((point) => ({ ...point, time: typeof point.time === 'number'
+      ? point.time
+      : utcSeconds(field(point, 'timeUtc', 'TimeUtc')) }))
     .filter((point) => Number.isFinite(point.time) && !seen.has(point.time) && seen.add(point.time))
     .sort((a, b) => a.time - b.time);
 }
@@ -66,25 +68,29 @@ export function candlestickChart(container, bars) {
 
 export function equityPoints(curve) {
   return ordered((curve || []).map((point) => ({
-    timeUtc: point.timeUtc,
-    value: Number(point.equity)
+    timeUtc: field(point, 'timeUtc', 'TimeUtc'),
+    value: Number(field(point, 'equity', 'Equity'))
   })));
 }
 
 export function drawdownPoints(curve) {
   return ordered((curve || [])
-    .filter((point) => point.drawdownPercent !== null && point.drawdownPercent !== undefined)
-    .map((point) => ({ timeUtc: point.timeUtc, value: Number(point.drawdownPercent) })));
+    .filter((point) => field(point, 'drawdownPercent', 'DrawdownPercent') !== null
+      && field(point, 'drawdownPercent', 'DrawdownPercent') !== undefined)
+    .map((point) => ({
+      timeUtc: field(point, 'timeUtc', 'TimeUtc'),
+      value: Number(field(point, 'drawdownPercent', 'DrawdownPercent'))
+    })));
 }
 
 export function priceBars(bars, symbol) {
   return ordered((bars || [])
-    .filter((bar) => !symbol || bar.symbol === symbol)
+    .filter((bar) => !symbol || field(bar, 'symbol', 'Symbol') === symbol)
     .map((bar) => ({
-      timeUtc: bar.timeUtc,
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close
+      timeUtc: field(bar, 'timeUtc', 'TimeUtc'),
+      open: field(bar, 'open', 'Open'),
+      high: field(bar, 'high', 'High'),
+      low: field(bar, 'low', 'Low'),
+      close: field(bar, 'close', 'Close')
     })));
 }

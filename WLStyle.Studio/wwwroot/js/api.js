@@ -1,6 +1,8 @@
 // All result data comes from the read-only API. Fixture mode is a local dev
 // convenience that reads the committed v1 sample through fetch(), never files.
 
+import { pick, sectionValue, sourceReason } from './format.js';
+
 const params = new URLSearchParams(window.location.search);
 const fixtureMode = params.get('fixture') === '1';
 const FIXTURE_URL = 'fixtures/sample-result-v1.json';
@@ -37,10 +39,13 @@ function asList(payload) {
 export async function listResults() {
   if (fixtureMode) {
     const doc = await fixture();
+    const run = doc.run || {};
+    const strategy = doc.strategy || {};
+    const id = pick(run, 'id', 'Id') || 'sample-result';
     return [{
-      id: doc.run?.id || 'sample-result',
-      label: `${doc.run?.id || 'sample-result'} · ${doc.strategy?.typeName || ''}`.trim(),
-      status: doc.run?.status || ''
+      id,
+      label: `${id} · ${pick(strategy, 'name', 'Name') || ''} — ${pick(run, 'status', 'Status') || ''}`,
+      status: pick(run, 'status', 'Status') || ''
     }];
   }
   return asList(await getJson('/api/results')).map((item) => ({
@@ -53,8 +58,9 @@ export async function listResults() {
 export async function getResult(id) {
   if (fixtureMode) {
     const doc = await fixture();
-    if (id && doc.run?.id && id !== doc.run.id) {
-      throw new Error(`Fixture is ${doc.run.id}; requested ${id}.`);
+    const actual = pick(doc.run || {}, 'id', 'Id');
+    if (id && actual && id !== actual) {
+      throw new Error(`Fixture is ${actual}; requested ${id}.`);
     }
     return doc;
   }
@@ -62,10 +68,14 @@ export async function getResult(id) {
   return getJson(`/api/results/${encodeURIComponent(id)}`);
 }
 
+function artifactSection(doc, camel, pascal) {
+  return pick(doc.scoreCard || {}, camel, pascal) || null;
+}
+
 export async function getCurve(id) {
   if (fixtureMode) {
     const doc = await fixture();
-    return doc.scoreCard?.equityAndDrawdownCurve ?? null;
+    return sectionValue(artifactSection(doc, 'equityAndDrawdownCurve', 'EquityAndDrawdownCurve'));
   }
   return getJson(`/api/results/${encodeURIComponent(id)}/curve`);
 }
@@ -73,12 +83,23 @@ export async function getCurve(id) {
 export async function getTrades(id) {
   if (fixtureMode) {
     const doc = await fixture();
-    return doc.scoreCard?.closedTrades ?? null;
+    return sectionValue(artifactSection(doc, 'closedTrades', 'ClosedTrades'));
   }
   return getJson(`/api/results/${encodeURIComponent(id)}/trades`);
 }
 
 export function artifactFor(doc, kind) {
-  const artifact = (doc.artifacts || []).find((entry) => entry.kind === kind);
-  return artifact?.relativePath || kind;
+  const artifacts = Array.isArray(doc.artifacts) ? doc.artifacts : [];
+  const match = artifacts.find((entry) => pick(entry, 'kind', 'Kind') === kind);
+  return match ? pick(match, 'path', 'Path') || kind : kind;
+}
+
+export function artifactInfo(doc, kind) {
+  const artifacts = Array.isArray(doc.artifacts) ? doc.artifacts : [];
+  const match = artifacts.find((entry) => pick(entry, 'kind', 'Kind') === kind);
+  return {
+    path: match ? pick(match, 'path', 'Path') || kind : kind,
+    reason: match ? sourceReason(match) : '',
+    availability: match ? pick(match, 'availability', 'Availability') || '' : ''
+  };
 }

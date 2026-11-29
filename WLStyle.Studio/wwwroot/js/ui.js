@@ -1,4 +1,4 @@
-import { cell } from './format.js';
+import { cell, unwrap } from './format.js';
 
 export function clear(element) {
   for (const node of element.querySelectorAll('.chart')) {
@@ -8,7 +8,7 @@ export function clear(element) {
   return element;
 }
 
-export function unavailable(title, source) {
+export function unavailable(title, source, reason = '') {
   const box = document.createElement('div');
   box.className = 'unavailable';
   const heading = document.createElement('strong');
@@ -17,10 +17,38 @@ export function unavailable(title, source) {
   const body = document.createElement('div');
   body.append('Missing source artifact: ');
   const code = document.createElement('code');
-  code.textContent = source;
+  code.textContent = source || 'unspecified source';
+  if (reason) code.title = reason;
   body.append(code, '.');
+  if (reason) {
+    const detail = document.createElement('div');
+    detail.className = 'unavailable-reason';
+    detail.textContent = reason;
+    body.append(detail);
+  }
   box.append(body);
   return box;
+}
+
+export function sourceSpan(source, formatter = (value) => String(value)) {
+  const { value, reason } = unwrap(source);
+  const span = document.createElement('span');
+  const present = value !== null && value !== undefined && value !== '';
+  span.textContent = present ? formatter(value) : 'not recorded';
+  span.title = present
+    ? (reason || String(value))
+    : (reason || 'not recorded in this result');
+  return span;
+}
+
+export function rawSpan(raw, reason) {
+  const span = document.createElement('span');
+  const present = raw !== null && raw !== undefined && raw !== '';
+  span.textContent = present ? String(raw) : 'not recorded';
+  span.title = present
+    ? (reason || String(raw))
+    : (reason || 'empty value in source; not zero');
+  return span;
 }
 
 export function section(title) {

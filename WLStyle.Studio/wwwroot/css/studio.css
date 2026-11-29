@@ -68,7 +68,9 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .sidebar h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 10px; }
 .result-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .result-list button {
+  display: block;
   width: 100%;
+  max-width: 100%;
   text-align: left;
   border-color: transparent;
   background: transparent;
@@ -134,6 +136,7 @@ dl h3 { grid-column: 1 / -1; }
 }
 .unavailable strong { color: var(--text); display: block; margin-bottom: 5px; }
 .unavailable code { font-family: var(--mono); color: var(--accent); }
+.unavailable-reason { margin-top: 6px; font-size: 11px; }
 
 .chart { height: 320px; width: 100%; }
 .chart + .chart { margin-top: 10px; }

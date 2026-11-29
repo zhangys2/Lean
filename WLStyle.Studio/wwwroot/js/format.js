@@ -2,6 +2,38 @@
 
 const CURRENCY_CODES = /^[A-Z]{3}$/;
 
+// Lean result JSON casing varies; fixture/API payloads may use either form.
+export function pick(object, camel, pascal) {
+  if (!object || typeof object !== 'object') return undefined;
+  if (object[camel] !== undefined) return object[camel];
+  return object[pascal];
+}
+
+export function field(row, camel, pascal = camel.charAt(0).toUpperCase() + camel.slice(1)) {
+  return pick(row, camel, pascal);
+}
+
+export function unwrap(source) {
+  return {
+    value: pick(source, 'value', 'Value') ?? null,
+    reason: pick(source, 'reason', 'Reason') ?? null
+  };
+}
+
+export function sectionValue(section) {
+  if (!section) return null;
+  return pick(section, 'value', 'Value') ?? null;
+}
+
+export function sourceReason(section) {
+  return pick(section, 'reason', 'Reason') || '';
+}
+
+export function isAvailable(section) {
+  const value = pick(section, 'availability', 'Availability');
+  return typeof value === 'string' && value.toLowerCase() === 'available';
+}
+
 export function text(value) {
   if (value === null || value === undefined || value === '') return '—';
   return String(value);
@@ -19,7 +51,7 @@ export function metric(value, unit) {
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n)) return '—';
   const label = typeof unit === 'string' ? unit : '';
-  if (label === 'percent') return `${number(n, 4)}%`;
+  if (label === 'percent' || label === 'percentage points' || label.endsWith('Pct')) return `${number(n, 4)}%`;
   if (CURRENCY_CODES.test(label)) {
     try {
       return new Intl.NumberFormat(undefined, { style: 'currency', currency: label }).format(n);
@@ -48,8 +80,9 @@ export function utcSeconds(iso) {
 }
 
 export function cell(tagName, value, className = '') {
-  const cell = document.createElement(tagName);
-  cell.textContent = value;
-  if (className) cell.className = className;
-  return cell;
+  const element = document.createElement(tagName);
+  if (value instanceof Node) element.append(value);
+  else element.textContent = value;
+  if (className) element.className = className;
+  return element;
 }

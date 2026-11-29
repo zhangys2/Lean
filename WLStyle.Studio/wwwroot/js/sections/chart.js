@@ -1,5 +1,6 @@
 import { clear, section, unavailable } from '../ui.js';
 import { candlestickChart, chartAvailable, priceBars } from '../charts.js';
+import { pick, sourceReason } from '../format.js';
 
 export function renderChart(panel, doc) {
   clear(panel);
@@ -7,8 +8,9 @@ export function renderChart(panel, doc) {
   panel.append(card);
 
   const chart = doc.priceChart || {};
-  if (chart.availability !== 'available' || !Array.isArray(chart.bars) || chart.bars.length === 0) {
-    card.append(unavailable('Per-symbol price bars', chart.reason || 'per-symbol bar artifact'));
+  const bars = pick(chart, 'bars', 'Bars') || [];
+  if (pick(chart, 'availability', 'Availability') !== 'available' || !Array.isArray(bars) || bars.length === 0) {
+    card.append(unavailable('Per-symbol price bars', 'per-symbol bar artifact', sourceReason(chart)));
     return;
   }
   if (!chartAvailable()) {
@@ -16,7 +18,7 @@ export function renderChart(panel, doc) {
     return;
   }
 
-  const symbols = [...new Set(chart.bars.map((bar) => bar.symbol))];
+  const symbols = [...new Set(bars.map((bar) => pick(bar, 'symbol', 'Symbol')))];
   for (const symbol of symbols) {
     const label = document.createElement('p');
     label.className = 'chart-label';
@@ -24,6 +26,6 @@ export function renderChart(panel, doc) {
     const canvas = document.createElement('div');
     canvas.className = 'chart';
     card.append(label, canvas);
-    candlestickChart(canvas, priceBars(chart.bars, symbol));
+    candlestickChart(canvas, priceBars(bars, symbol));
   }
 }

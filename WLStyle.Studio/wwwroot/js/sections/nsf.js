@@ -1,5 +1,5 @@
-import { artifactFor } from '../api.js';
-import { dateTime, number } from '../format.js';
+import { artifactInfo } from '../api.js';
+import { dateTime, field, isAvailable, number, pick, sourceReason } from '../format.js';
 import { clear, section, table, unavailable } from '../ui.js';
 
 export function renderNsf(panel, doc) {
@@ -7,17 +7,28 @@ export function renderNsf(panel, doc) {
   const card = section('Not sufficient funds positions');
   panel.append(card);
 
-  if (doc.scoreCard?.availability !== 'available' || !Array.isArray(doc.scoreCard.nsfPositions)) {
-    card.append(unavailable('NSF positions', artifactFor(doc, 'scorecard-nsf-positions')));
+  const scoreCard = doc.scoreCard || {};
+  if (!isAvailable(scoreCard)) {
+    const info = artifactInfo(doc, 'scorecard-nsf-positions');
+    card.append(unavailable('NSF positions', info.path, sourceReason(scoreCard)));
     return;
   }
-
-  card.append(table(doc.scoreCard.nsfPositions, [
-    { label: 'Symbol', key: 'symbol', sortValue: (row) => row.symbol },
-    { label: 'Signal (UTC)', key: 'signalTimeUtc', sortValue: (row) => row.signalTimeUtc,
-      render: (row) => dateTime(row.signalTimeUtc) },
-    { label: 'Reason', key: 'reason', sortValue: (row) => row.reason },
-    { label: 'Qty', key: 'quantity', numeric: true, sortValue: (row) => Number(row.quantity),
-      render: (row) => number(row.quantity) }
+  const sectionData = pick(scoreCard, 'nsfPositions', 'NsfPositions');
+  const reason = sourceReason(sectionData);
+  if (!isAvailable(sectionData)) {
+    const info = artifactInfo(doc, 'scorecard-nsf-positions');
+    card.append(unavailable('NSF positions', info.path, reason || info.reason));
+    return;
+  }
+  const rows = Array.isArray(sectionData.value ?? sectionData.Value)
+    ? (sectionData.value ?? sectionData.Value)
+    : [];
+  card.append(table(rows, [
+    { label: 'Symbol', key: 'symbol', sortValue: (row) => field(row, 'symbol', 'Symbol') },
+    { label: 'Signal (UTC)', key: 'signalTimeUtc', sortValue: (row) => field(row, 'signalTimeUtc', 'SignalTimeUtc'),
+      render: (row) => dateTime(field(row, 'signalTimeUtc', 'SignalTimeUtc')) },
+    { label: 'Reason', key: 'reason', sortValue: (row) => field(row, 'reason', 'Reason') },
+    { label: 'Qty', key: 'quantity', numeric: true, sortValue: (row) => Number(field(row, 'quantity', 'Quantity')),
+      render: (row) => number(field(row, 'quantity', 'Quantity')) }
   ], { pageSize: 25 }));
 }

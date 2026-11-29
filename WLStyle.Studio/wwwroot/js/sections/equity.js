@@ -1,4 +1,5 @@
-import { getCurve, artifactFor, isFixtureMode } from '../api.js';
+import { getCurve, isFixtureMode, artifactInfo } from '../api.js';
+import { isAvailable, pick, sourceReason } from '../format.js';
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable, drawdownPoints, equityPoints, lineChart } from '../charts.js';
 
@@ -7,8 +8,17 @@ export async function renderEquity(panel, doc, id) {
   const card = section('Equity and drawdown');
   panel.append(card);
 
-  if (doc.scoreCard?.availability !== 'available') {
-    card.append(unavailable('Equity and drawdown curve', artifactFor(doc, 'scorecard-equity-drawdown')));
+  const scoreCard = doc.scoreCard || {};
+  if (!isAvailable(scoreCard)) {
+    const info = artifactInfo(doc, 'scorecard-equity-drawdown');
+    card.append(unavailable('Equity and drawdown curve', info.path, sourceReason(scoreCard)));
+    return;
+  }
+  const curveSection = pick(scoreCard, 'equityAndDrawdownCurve', 'EquityAndDrawdownCurve');
+  const curveReason = sourceReason(curveSection);
+  if (!isAvailable(curveSection)) {
+    const info = artifactInfo(doc, 'scorecard-equity-drawdown');
+    card.append(unavailable('Equity and drawdown curve', info.path, curveReason || info.reason));
     return;
   }
 
@@ -17,12 +27,12 @@ export async function renderEquity(panel, doc, id) {
     curve = await getCurve(id);
   } catch {
     card.append(unavailable('Equity and drawdown curve', isFixtureMode()
-      ? artifactFor(doc, 'scorecard-equity-drawdown')
+      ? artifactInfo(doc, 'scorecard-equity-drawdown').path
       : `/api/results/${id}/curve`));
     return;
   }
   if (!Array.isArray(curve) || curve.length === 0) {
-    card.append(unavailable('Equity and drawdown curve has no rows', artifactFor(doc, 'scorecard-equity-drawdown')));
+    card.append(unavailable('Equity and drawdown curve has no rows', artifactInfo(doc, 'scorecard-equity-drawdown').path));
     return;
   }
   if (!chartAvailable()) {

@@ -1,6 +1,6 @@
 import { getResult, isFixtureMode, listResults, selectedResultId } from './api.js';
-import { metric } from './format.js';
-import { clear } from './ui.js';
+import { dateTime, pick } from './format.js';
+import { clear, sourceSpan } from './ui.js';
 import { renderMetrics } from './sections/metrics.js';
 import { renderEquity } from './sections/equity.js';
 import { renderTrades } from './sections/trades.js';
@@ -71,16 +71,17 @@ async function renderTab(tab) {
 function renderHeader(doc) {
   const header = document.getElementById('run-header');
   clear(header);
+  const run = doc.run || {};
+  const strategy = doc.strategy || {};
+  const config = doc.configuration || {};
   const title = document.createElement('h1');
-  title.textContent = doc.run?.id || 'Result';
+  title.textContent = pick(run, 'id', 'Id') || 'Result';
   header.append(title);
   const facts = [
-    ['Strategy', doc.strategy?.typeName],
-    ['Status', doc.run?.status],
-    ['Interval', `${doc.configuration?.startDate || '—'} → ${doc.configuration?.endDate || '—'}`],
-    ['Capital', doc.configuration?.startingCapital !== undefined
-      ? metric(doc.configuration.startingCapital, doc.configuration?.accountCurrency || 'USD') : '—'],
-    ['Schema', doc.schemaVersion]
+    ['Strategy', pick(strategy, 'name', 'Name')],
+    ['Status', pick(run, 'status', 'Status')],
+    ['Interval', `${dateTime(pick(config, 'startDate', 'StartDate'))} → ${dateTime(pick(config, 'endDate', 'EndDate'))}`],
+    ['Schema', pick(doc, 'schemaVersion', 'SchemaVersion')]
   ];
   for (const [label, value] of facts) {
     const item = document.createElement('div');
@@ -94,6 +95,16 @@ function renderHeader(doc) {
     item.append(name, data);
     header.append(item);
   }
+  const capital = document.createElement('div');
+  capital.className = 'kv';
+  const capitalLabel = document.createElement('span');
+  capitalLabel.className = 'kv-label';
+  capitalLabel.textContent = 'Starting capital:';
+  const capitalValue = document.createElement('span');
+  capitalValue.className = 'kv-value';
+  capitalValue.append(sourceSpan(pick(config, 'startingCapital', 'StartingCapital')));
+  capital.append(capitalLabel, capitalValue);
+  header.append(capital);
 }
 
 async function populateList(selected) {
@@ -107,6 +118,7 @@ async function populateList(selected) {
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = item.label;
+    button.title = item.label;
     button.setAttribute('aria-current', String(item.id === selected));
     button.addEventListener('click', () => choose(item.id));
     li.append(button);
