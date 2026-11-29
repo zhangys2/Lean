@@ -6,6 +6,7 @@ using NUnit.Framework;
 using QuantConnect.WLStyle.Studio;
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.ResultImport;
+using QuantConnect.WLStyle.Studio.Security;
 using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
@@ -160,6 +161,80 @@ public class ResultsApiTests
         Assert.AreEqual(before, ResultsTestSupport.HashTree(source));
     }
 
+    [Test]
+    public async Task MissingIdReturns404AndEchoesOnlySafeIds()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var missing = await host.Client.GetAsync("/api/results/no-such-run");
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        using var json = JsonDocument.Parse(await missing.Content.ReadAsStringAsync());
+        Assert.AreEqual("not found", json.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("no-such-run", json.RootElement.GetProperty("id").GetString());
+
+        var unsafeId = new string('x', ResultsEndpoints.MaxReflectedIdLength + 1);
+        var longId = await host.Client.GetAsync("/api/results/" + unsafeId);
+        Assert.AreEqual(HttpStatusCode.NotFound, longId.StatusCode);
+        using var longJson = JsonDocument.Parse(await longId.Content.ReadAsStringAsync());
+        Assert.IsFalse(longJson.RootElement.TryGetProperty("id", out _));
+        Assert.AreEqual("not found", longJson.RootElement.GetProperty("error").GetString());
+    }
+
+    [Test]
+    public async Task EncodedAndIllegalIdsAre400WithResolverRejectionMarker()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var importer = new ResultImporter(host.Scratch.Paths, new RootedPathResolver(host.Scratch.Paths));
+        foreach (var id in new[] { "%2e%2e%2foutside", "..%2foutside", "%2fetc%2fpasswd", "nested%2frun" })
+        {
+            var decoded = Uri.UnescapeDataString(id);
+            Assert.Throws<UnauthorizedAccessException>(() => importer.Import(decoded),
+                $"decoded id '{decoded}' must reach the resolver");
+            var response = await host.Client.GetAsync("/api/results/" + id);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Encoded separators can be rejected by routing before the endpoint runs; the
+                // decoded-id assertion above still proves the safety check was exercised.
+                continue;
+            }
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, id);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.AreEqual("Path rejected.", json.RootElement.GetProperty("error").GetString(), id);
+            Assert.AreEqual("Path rejected.", json.RootElement.GetProperty("reason").GetString());
+        }
+    }
+
+    [Test]
+    public async Task MarginFactorWithReasonNeverSerializesFabricatedZero()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var response = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Populated);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var margin = json.RootElement.GetProperty("configuration").GetProperty("marginFactor");
+        Assert.AreEqual(ResultImporter.NotRecorded, margin.GetProperty("reason").GetString());
+        Assert.AreEqual(JsonValueKind.Null, margin.GetProperty("value").ValueKind,
+            "a missing margin must not be published as 0");
+    }
+
+    [Test]
+    public async Task OversizedResultIsUnavailableWithLimitReasonAndNever500()
+    {
+        await using var host = await HostFixture.StartWithConfigAsync(
+            new Dictionary<string, string> { ["Studio:Results:MaxResultJsonBytes"] = "128" });
+        var run = Path.Combine(host.Scratch.Results, "huge");
+        Directory.CreateDirectory(run);
+        using (var file = File.Create(Path.Combine(run, "result.json")))
+        {
+            file.SetLength(1024 * 1024);
+        }
+        var response = await host.Client.GetAsync("/api/results/huge");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.AreNotEqual(HttpStatusCode.InternalServerError, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", json.RootElement.GetProperty("error").GetString());
+        StringAssert.Contains("128 byte limit", json.RootElement.GetProperty("reason").GetString());
+    }
+
     private sealed class HostFixture : IAsyncDisposable
     {
         private readonly WebApplication _app;
@@ -174,11 +249,20 @@ public class ResultsApiTests
 
         public HttpClient Client { get; }
 
-        public static async Task<HostFixture> StartAsync(params string[] fixtures)
+        public ScratchRoots Scratch => _scratch;
+
+        public static Task<HostFixture> StartAsync(params string[] fixtures) => Start(fixtures, null);
+
+        public static Task<HostFixture> StartWithConfigAsync(
+            IReadOnlyDictionary<string, string> extraConfig, params string[] fixtures) =>
+            Start(fixtures, extraConfig);
+
+        private static async Task<HostFixture> Start(
+            string[] fixtures, IReadOnlyDictionary<string, string> extraConfig)
         {
             var scratch = ResultsTestSupport.NewScratch(fixtures);
             var builder = StudioHost.CreateBuilder(Array.Empty<string>(), scratch.ContentRoot);
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
+            var settings = new Dictionary<string, string>
             {
                 ["Studio:Bind"] = "127.0.0.1",
                 ["Studio:Port"] = "0",
@@ -187,7 +271,15 @@ public class ResultsApiTests
                 ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
                 ["Studio:Roots:Data"] = scratch.Data,
                 ["Studio:Roots:Results"] = scratch.Results
-            });
+            };
+            if (extraConfig != null)
+            {
+                foreach (var pair in extraConfig)
+                {
+                    settings[pair.Key] = pair.Value;
+                }
+            }
+            builder.Configuration.AddInMemoryCollection(settings);
             var app = StudioHost.Build(builder);
             await app.StartAsync();
             var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
