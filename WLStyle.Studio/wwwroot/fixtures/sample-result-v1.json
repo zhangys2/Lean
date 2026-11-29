@@ -1,0 +1,219 @@
+{
+  "schemaVersion": 1,
+  "run": {
+    "id": "df5cebfd-6454-4103-b576-e6bc2d7c2243",
+    "startedUtc": "2026-11-29T12:12:19Z",
+    "completedUtc": "2026-11-29T12:12:20Z",
+    "status": "Completed"
+  },
+  "strategy": {
+    "name": "local",
+    "typeName": {
+      "value": null,
+      "reason": "not recorded by source"
+    },
+    "sourceRevision": {
+      "value": null,
+      "reason": "not recorded by source"
+    },
+    "parameters": {
+      "ema-fast": "10",
+      "ema-slow": "20"
+    }
+  },
+  "configuration": {
+    "dataset": {
+      "value": null,
+      "reason": "not recorded by source"
+    },
+    "symbols": {
+      "value": ["SPY"],
+      "reason": "derived from result events; not the configured universe"
+    },
+    "resolution": {
+      "value": null,
+      "reason": "not recorded by source"
+    },
+    "startDate": "2013-10-07T00:00:00Z",
+    "endDate": "2013-10-09T23:59:59Z",
+    "startingCapital": {
+      "value": "100000",
+      "reason": null
+    },
+    "accountCurrency": "USD",
+    "marginFactor": {
+      "value": null,
+      "reason": "not recorded by source"
+    }
+  },
+  "artifacts": [
+    {
+      "kind": "lean-summary",
+      "path": "df5cebfd-6454-4103-b576-e6bc2d7c2243-summary.json",
+      "pathKind": "result-folder-relative",
+      "availability": "available",
+      "reason": null,
+      "mediaType": null
+    },
+    {
+      "kind": "scorecard-closed-trades",
+      "path": "wl-scorecard/closed-trades.json",
+      "pathKind": "lean-object-store-key",
+      "availability": "unavailable",
+      "reason": "ObjectStore key is not exported as a file in the result folder.",
+      "mediaType": null
+    }
+  ],
+  "leanStatistics": {
+    "availability": "available",
+    "values": {
+      "Net Profit": {
+        "rawValue": "-0.003%",
+        "parsedValue": -0.003,
+        "unit": "percent"
+      },
+      "Sharpe Ratio": {
+        "rawValue": "-48.286",
+        "parsedValue": -48.286,
+        "unit": "ratio"
+      },
+      "Start Equity": {
+        "rawValue": "100000",
+        "parsedValue": 100000,
+        "unit": "currency"
+      },
+      "Total Fees": {
+        "rawValue": "$1.00",
+        "parsedValue": 1,
+        "unit": "currency"
+      },
+      "Lowest Capacity Asset": {
+        "rawValue": "SPY R735QTJ8XC9X",
+        "parsedValue": null,
+        "unit": null
+      }
+    }
+  },
+  "wlStatistics": {
+    "availability": "available",
+    "values": {
+      "WL_NetProfit": "-2.086462660",
+      "WL_NetProfitPct": "-0.00208646266",
+      "WL_APR": "-2.77979993096549",
+      "WL_MaxDrawdown": "-2.086462660",
+      "WL_MaxDrawdownPct": "-0.00208646266",
+      "WL_MaxDrawdownMagnitudePct": "0.00208646266",
+      "WL_RecoveryFactor": "-1",
+      "WL_ProfitFactor": "0",
+      "WL_GrossProfit": "0",
+      "WL_GrossLoss": "-2.08646266",
+      "WL_SortinoRatio": "-3.46410161513776",
+      "WL_WinRatePct": "0",
+      "WL_AvgProfitPct": "-1.4409370363985222140476245069",
+      "WL_AvgBarsHeld": "0",
+      "WL_ExposurePct": "0.2564102564102564102564102564",
+      "WL_TradeCount": "1",
+      "WL_WinningTradeCount": "0",
+      "WL_LosingTradeCount": "1",
+      "WL_BreakEvenTradeCount": "0",
+      "WL_NsfCount": "0"
+    }
+  },
+  "additionalStatistics": {
+    "WL_GateFirstTrade": "20131007",
+    "WL_GateMetric": "20131007",
+    "WL_GateWarmupObserved": "True",
+    "WL_OosSpike": "0"
+  },
+  "scoreCard": {
+    "availability": "unavailable",
+    "reason": "ScoreCard arrays and report values are not present in the result folder; their producer writes ObjectStore keys.",
+    "startingEquity": null,
+    "endingEquity": null,
+    "netProfit": null,
+    "netProfitPercent": null,
+    "aprPercent": null,
+    "maximumDrawdown": null,
+    "maximumDrawdownPercent": null,
+    "maximumDrawdownMagnitude": null,
+    "recoveryFactor": null,
+    "profitFactor": null,
+    "grossProfit": null,
+    "grossLoss": null,
+    "sharpeRatio": null,
+    "sortinoRatio": null,
+    "winRatePercent": null,
+    "averageProfitPercent": null,
+    "averageBarsHeld": null,
+    "exposurePercent": null,
+    "tradeCount": null,
+    "winningTradeCount": null,
+    "losingTradeCount": null,
+    "breakEvenTradeCount": null,
+    "nsfCount": null,
+    "equityAndDrawdownCurve": {
+      "availability": "unavailable",
+      "reason": "ScoreCard curve ObjectStore key is not exported.",
+      "value": null
+    },
+    "closedTrades": {
+      "availability": "unavailable",
+      "reason": "ScoreCard trade ObjectStore key is not exported.",
+      "value": null
+    },
+    "nsfPositions": {
+      "availability": "unavailable",
+      "reason": "ScoreCard NSF ObjectStore key is not exported.",
+      "value": null
+    }
+  },
+  "monthlyReturns": {
+    "availability": "unavailable",
+    "unit": "percentage points",
+    "values": []
+  },
+  "annualReturns": {
+    "availability": "unavailable",
+    "unit": "percentage points",
+    "values": []
+  },
+  "optimizer": {
+    "availability": "provisional",
+    "contractStatus": "provisional-pr-9",
+    "objectiveName": "Statistics.Net Profit",
+    "objectiveUnit": null,
+    "candidates": [
+      {
+        "rank": 1,
+        "status": "completed",
+        "parameters": {
+          "Period": "1"
+        },
+        "objectiveValue": -0.003,
+        "metrics": {}
+      }
+    ],
+    "walkForwardWindows": [
+      {
+        "index": 0,
+        "inSampleStart": "2013-10-07",
+        "inSampleEndExclusive": "2013-10-09",
+        "inSampleLeanEnd": "2013-10-08",
+        "outOfSampleStart": "2013-10-09",
+        "outOfSampleEndExclusive": "2013-10-10",
+        "outOfSampleLeanEnd": "2013-10-09",
+        "selectedParameters": {
+          "Period": "1"
+        },
+        "inSampleAnnualReturn": 0.0,
+        "outOfSampleAnnualReturn": 0.0,
+        "efficiencyRatio": null
+      }
+    ]
+  },
+  "priceChart": {
+    "availability": "unavailable",
+    "reason": "P5-F per-symbol bar, indicator, and marker artifact is not available in this result.",
+    "bars": []
+  }
+}
