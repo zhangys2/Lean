@@ -135,8 +135,8 @@ namespace QuantConnect.Tests.Algorithm
                 MaximizeObjective = true
             };
 
-            var okJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1.2\",\"Net Profit\":\"5%\",\"WL_OosSpike\":\"42\",\"Total Orders\":\"2\",\"OrderListHash\":\"abc\"}}";
-            var badObjectiveJson = "{\"Statistics\":{\"Sharpe Ratio\":\"not-a-number\",\"OrderListHash\":\"def\"}}";
+            var okJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1.2\",\"Net Profit\":\"5%\",\"WL_OosSpike\":\"42\",\"Total Orders\":\"2\",\"OrderListHash\":\"abc\"}}";
+            var badObjectiveJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"not-a-number\",\"OrderListHash\":\"def\"}}";
             var rows = new[]
             {
                 WLRunRow.FromBacktestResult("run-b", new ParameterSet(2, new Dictionary<string, string> { { "Period", "3" } }), null, options),
@@ -160,7 +160,7 @@ namespace QuantConnect.Tests.Algorithm
                 MaximizeObjective = true,
                 ParameterTieOrder = new[] { "alpha", "beta" }
             };
-            var json = "{\"Statistics\":{\"Net Profit\":\"1\",\"OrderListHash\":\"x\"}}";
+            var json = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Net Profit\":\"1\",\"OrderListHash\":\"x\"}}";
             var rows = new[]
             {
                 WLRunRow.FromBacktestResult("2", new ParameterSet(1, new Dictionary<string, string> { { "alpha", "2" }, { "beta", "1" } }), json, options),
@@ -186,7 +186,7 @@ namespace QuantConnect.Tests.Algorithm
                 var rows = new[]
                 {
                     WLRunRow.FromBacktestResult("r1", new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } }),
-                        "{\"Statistics\":{\"Sharpe Ratio\":\"2\",\"Total Orders\":\"1\",\"OrderListHash\":\"h1\"}}", options)
+                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"2\",\"Total Orders\":\"1\",\"OrderListHash\":\"h1\"}}", options)
                 };
                 WLOptimizationTable.Write(directory, options, rows);
 
@@ -220,7 +220,7 @@ namespace QuantConnect.Tests.Algorithm
                     WLRunRow.FromBacktestResult(
                         "r1",
                         new ParameterSet(1, new Dictionary<string, string>()),
-                        "{\"Statistics\":{\"Sharpe Ratio\":\"0.25\",\"Net Profit\":\"12%\",\"OrderListHash\":\"h\"}}",
+                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"0.25\",\"Net Profit\":\"12%\",\"OrderListHash\":\"h\"}}",
                         options)
                 };
 
@@ -245,7 +245,7 @@ namespace QuantConnect.Tests.Algorithm
                 ObjectiveColumn = "Statistics.Total Fees",
                 MetricColumns = new[] { "Statistics.Total Fees", "Statistics.Estimated Strategy Capacity" }
             };
-            var json = "{\"Statistics\":{\"Total Fees\":\"$1.00\",\"Estimated Strategy Capacity\":\"$-1.00\",\"OrderListHash\":\"h\"}}";
+            var json = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Total Fees\":\"$1.00\",\"Estimated Strategy Capacity\":\"$-1.00\",\"OrderListHash\":\"h\"}}";
 
             var row = WLRunRow.FromBacktestResult("r", new ParameterSet(1, new Dictionary<string, string>()), json, options);
 
@@ -256,7 +256,7 @@ namespace QuantConnect.Tests.Algorithm
             var negative = WLRunRow.FromBacktestResult(
                 "r2",
                 new ParameterSet(2, new Dictionary<string, string>()),
-                "{\"Statistics\":{\"Total Fees\":\"$-2.50\"}}",
+                "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Total Fees\":\"$-2.50\"}}",
                 options);
             Assert.AreEqual(-2.5m, negative.ObjectiveValue);
 
@@ -276,7 +276,7 @@ namespace QuantConnect.Tests.Algorithm
                 var parsed = WLRunRow.FromBacktestResult(
                     text,
                     new ParameterSet(3, new Dictionary<string, string>()),
-                    $"{{\"Statistics\":{{\"Total Fees\":\"{text}\"}}}}",
+                    $"{{\"State\":{{\"Status\":\"Completed\"}},\"Statistics\":{{\"Total Fees\":\"{text}\"}}}}",
                     options);
                 Assert.AreEqual(expected, parsed.ObjectiveValue, text);
             }
@@ -296,12 +296,12 @@ namespace QuantConnect.Tests.Algorithm
             var expensive = WLRunRow.FromBacktestResult(
                 "expensive",
                 new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
-                "{\"Statistics\":{\"Total Fees\":\"$10.00\"}}",
+                "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Total Fees\":\"$10.00\"}}",
                 options);
             var cheap = WLRunRow.FromBacktestResult(
                 "cheap",
                 new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
-                "{\"Statistics\":{\"Total Fees\":\"$2.00\"}}",
+                "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Total Fees\":\"$2.00\"}}",
                 options);
 
             var ranked = WLOptimizationTable.RankRows(options, new[] { cheap, expensive });
@@ -664,11 +664,11 @@ namespace QuantConnect.Tests.Algorithm
                     WLRunRow.FromBacktestResult(
                         "is-0",
                         new ParameterSet(1, new Dictionary<string, string> { { "Period", "2" } }),
-                        "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"is0\"}}",
+                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"is0\"}}",
                         new WLTableOptions())
                 };
                 var selected = new Dictionary<string, string> { { "Period", "2" } };
-                var oosJson = "{\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"oos0\"}}";
+                var oosJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"oos0\"}}";
 
                 Program.WriteWalkForwardWindowTable(directory, 0, isRows, selected, oosJson);
                 Program.WriteWalkForwardWindowTable(directory, 1, isRows, selected, oosJson);
@@ -710,7 +710,7 @@ namespace QuantConnect.Tests.Algorithm
                 var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
                 var parameterSet = new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } });
                 optimizer.RegisterCapturedParameterSet("fast-1", parameterSet);
-                const string json = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"h\"}}";
+                const string json = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"h\"}}";
 
                 optimizer.Emit(json, "fast-1");
                 optimizer.Emit(json, "fast-1");
@@ -749,12 +749,12 @@ namespace QuantConnect.Tests.Algorithm
                 var inSampleRows = new[]
                 {
                     WLRunRow.FromBacktestResult("is-low", new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
-                        "{\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"low\"}}", options),
+                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"0.5\",\"OrderListHash\":\"low\"}}", options),
                     WLRunRow.FromBacktestResult("is-high", new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
-                        "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"high\"}}", options)
+                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"high\"}}", options)
                 };
                 var selected = new Dictionary<string, string> { { "Period", "2" } };
-                var oosJson = "{\"Statistics\":{\"Sharpe Ratio\":\"5\",\"OrderListHash\":\"oos\"}}";
+                var oosJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"5\",\"OrderListHash\":\"oos\"}}";
 
                 Program.WriteWalkForwardWindowTable(directory, 0, inSampleRows, selected, oosJson);
 
@@ -969,8 +969,8 @@ namespace QuantConnect.Tests.Algorithm
                 MetricColumns = new[] { "Statistics.WL_OosSpike" }
             };
 
-            var isWinnerJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1.0\",\"WL_OosSpike\":\"0\",\"OrderListHash\":\"is\"}}";
-            var spikeJson = "{\"Statistics\":{\"Sharpe Ratio\":\"0.1\",\"WL_OosSpike\":\"9999\",\"OrderListHash\":\"oos\"}}";
+            var isWinnerJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1.0\",\"WL_OosSpike\":\"0\",\"OrderListHash\":\"is\"}}";
+            var spikeJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"0.1\",\"WL_OosSpike\":\"9999\",\"OrderListHash\":\"oos\"}}";
             var ranked = WLOptimizationTable.RankRows(options, new[]
             {
                 WLRunRow.FromBacktestResult("spike", new ParameterSet(2, new Dictionary<string, string> { { "Period", "3" } }), spikeJson, options),
@@ -1051,7 +1051,7 @@ namespace QuantConnect.Tests.Algorithm
             var row = WLRunRow.FromBacktestResult(
                 "native-child",
                 new ParameterSet(1, new Dictionary<string, string>()),
-                "{\"orders\":" + childOrders + "}",
+                "{\"State\":{\"Status\":\"Completed\"},\"orders\":" + childOrders + "}",
                 new WLTableOptions());
 
             Assert.AreEqual("56da1ff25fec42442c646798a6387a3a", row.OrderListHash);
@@ -1080,7 +1080,7 @@ namespace QuantConnect.Tests.Algorithm
         [Test]
         public void EmptyOrdersUseNativeEmptyHash()
         {
-            var json = "{\"orders\":{}}";
+            var json = "{\"State\":{\"Status\":\"Completed\"},\"orders\":{}}";
             var row = WLRunRow.FromBacktestResult(
                 "no-trades",
                 new ParameterSet(1, new Dictionary<string, string>()),
@@ -1094,8 +1094,8 @@ namespace QuantConnect.Tests.Algorithm
         [Test]
         public void EqualObjectiveWalkForwardRankingKeepsNativeWinner()
         {
-            var firstJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
-            var secondJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
+            var firstJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
+            var secondJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
             var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
             Assert.IsTrue(target.MoveAhead(firstJson));
             Assert.IsFalse(target.MoveAhead(secondJson), "an equal objective must not displace the first completed set");
@@ -1119,8 +1119,8 @@ namespace QuantConnect.Tests.Algorithm
         public void ConstraintRejectedRowDoesNotTakeRankOne()
         {
             var constraint = new Constraint("Statistics.Drawdown", ComparisonOperatorTypes.LessOrEqual, 0.10m);
-            var infeasibleJson = "{\"Statistics\":{\"Sharpe Ratio\":\"2\",\"Drawdown\":\"0.20\"}}";
-            var feasibleJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Drawdown\":\"0.05\"}}";
+            var infeasibleJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"2\",\"Drawdown\":\"0.20\"}}";
+            var feasibleJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Drawdown\":\"0.05\"}}";
             Assert.IsFalse(constraint.IsMet(infeasibleJson));
             Assert.IsTrue(constraint.IsMet(feasibleJson));
 
@@ -1156,7 +1156,7 @@ namespace QuantConnect.Tests.Algorithm
                 Config.Set("constraints", "[]");
                 Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":10,\"step\":1}]");
 
-                const string equalObjectiveJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"shared\"}}";
+                const string equalObjectiveJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"shared\"}}";
                 var mismatches = new List<string>();
                 for (var iteration = 0; iteration < 200; ++iteration)
                 {
@@ -1222,10 +1222,10 @@ namespace QuantConnect.Tests.Algorithm
                 new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), null, options);
             var rejected = WLRunRow.FromBacktestResult("rejected",
                 new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
-                "{\"Statistics\":{\"Sharpe Ratio\":\"5\",\"Total Orders\":\"0\"}}", options);
+                "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"5\",\"Total Orders\":\"0\"}}", options);
             var accepted = WLRunRow.FromBacktestResult("accepted",
                 new ParameterSet(3, new Dictionary<string, string> { { "Period", "3" } }),
-                "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Total Orders\":\"1\"}}", options);
+                "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"Total Orders\":\"1\"}}", options);
             try
             {
                 Assert.IsFalse(crashed.IsFeasible, "a failed child must not be treated as constraint-satisfying");
@@ -1277,8 +1277,8 @@ namespace QuantConnect.Tests.Algorithm
                 var options = WLTableConfig.ParseFromConfig();
                 Assert.IsTrue(options.TieByCompletionOrder, "standard tables must keep native completion order on ties");
 
-                var firstJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"first\"}}";
-                var secondJson = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"second\"}}";
+                var firstJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"first\"}}";
+                var secondJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"second\"}}";
                 var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
                 Assert.IsTrue(target.MoveAhead(firstJson));
                 Assert.IsFalse(target.MoveAhead(secondJson), "native keeps the first completion on an equal objective");
@@ -1320,7 +1320,11 @@ namespace QuantConnect.Tests.Algorithm
                     }
                 }
             };
-            return JsonConvert.SerializeObject(new { orders }, settings);
+            return JsonConvert.SerializeObject(new
+            {
+                State = new Dictionary<string, string> { ["Status"] = nameof(AlgorithmStatus.Completed) },
+                orders
+            }, settings);
         }
 
         private static void AssertNativeHashParity(Order order)
@@ -1335,6 +1339,147 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(native, row.OrderListHash);
         }
 
+        [Test]
+        public void RuntimeErrorResultIsFailedInfeasibleAndNeverRankOne()
+        {
+            const string runtimeErrorJson = "{\"State\":{\"Status\":\"RuntimeError\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}";
+            var options = new WLTableOptions { ObjectiveColumn = "Statistics.Sharpe Ratio", MaximizeObjective = true };
+            var row = WLRunRow.FromBacktestResult("runtime-error",
+                new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), runtimeErrorJson, options);
+
+            Assert.AreEqual("failed", row.ProcessStatus);
+            Assert.IsTrue(row.IsFailed);
+            Assert.IsFalse(row.IsFeasible);
+
+            var ranked = WLOptimizationTable.RankRows(options, new[] { row });
+            Assert.AreEqual(0, ranked[0].Rank,
+                "a RuntimeError child must never be rank 1, even when it is the only row");
+
+            // Finding: native selection has no state guard, so it would still keep this child.
+            // The table reports the failure instead of silently copying that native choice.
+            var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
+            Assert.IsTrue(target.MoveAhead(runtimeErrorJson),
+                "native Target.MoveAhead ignores State.Status and would pick the failed child");
+        }
+
+        [Test]
+        public void RuntimeErrorResultBesideCompletedRowNeverRankOne()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"wl-runtime-error-{Guid.NewGuid():N}");
+            var options = new WLTableOptions { ObjectiveColumn = "Statistics.Sharpe Ratio", MaximizeObjective = true };
+            const string errorJson = "{\"State\":{\"Status\":\"RuntimeError\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}";
+            const string goodJson = "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"1\"}}";
+            var error = WLRunRow.FromBacktestResult("runtime-error",
+                new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), errorJson, options);
+            var good = WLRunRow.FromBacktestResult("completed",
+                new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }), goodJson, options);
+            try
+            {
+                var ranked = WLOptimizationTable.RankRows(options, new[] { error, good });
+                Assert.AreEqual("completed", ranked[0].RunId);
+                Assert.AreEqual(1, ranked[0].Rank);
+                var failedRow = ranked.Single(row => row.RunId == "runtime-error");
+                Assert.AreEqual(2, failedRow.Rank, "a failed child must sort behind the accepted row");
+                Assert.IsTrue(failedRow.IsFailed);
+                Assert.IsFalse(failedRow.IsFeasible);
+
+                WLOptimizationTable.Write(directory, options, new[] { error, good });
+                var json = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                var rows = ((JArray)json["rows"]).ToDictionary(row => row["runId"].ToString(), row => row);
+                Assert.AreEqual(1, (int)rows["completed"]["rank"]);
+                Assert.AreEqual(2, (int)rows["runtime-error"]["rank"]);
+                Assert.IsTrue((bool)rows["runtime-error"]["failed"]);
+                Assert.IsFalse((bool)rows["runtime-error"]["feasible"]);
+                var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
+                StringAssert.Contains("2,runtime-error,failed,", csv);
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void NonZeroExitWithResultFileIsFailedInfeasibleAndNeverRankOne()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Unix)
+            {
+                Assert.Ignore("This regression uses a /bin/sh child to simulate a failed Lean exit.");
+            }
+
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousResults = Config.Get("results-destination-folder", string.Empty);
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var previousParameters = Config.Get("parameters", "[]");
+            var previousLean = Config.Get("lean-binaries-location", string.Empty);
+            var directory = Path.Combine(Path.GetTempPath(), $"wl-nonzero-exit-{Guid.NewGuid():N}");
+            try
+            {
+                Directory.CreateDirectory(directory);
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("results-destination-folder", directory);
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":2,\"step\":1}]");
+
+                var script = Path.Combine(directory, "failing-lean.sh");
+                File.WriteAllText(script,
+                    "#!/bin/sh\n" +
+                    "while [ $# -gt 0 ]; do\n" +
+                    "  case \"$1\" in\n" +
+                    "    --results-destination-folder) dir=\"$2\"; shift 2;;\n" +
+                    "    --algorithm-id) id=\"$2\"; shift 2;;\n" +
+                    "    *) shift;;\n" +
+                    "  esac\n" +
+                    "done\n" +
+                    "printf '%s' '{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}' > \"$dir/$id.json\"\n" +
+                    "exit 7\n");
+                File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                Config.Set("lean-binaries-location", script);
+
+                using var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
+                var backtestId = optimizer.StartChild(
+                    new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), "failed-exit");
+
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (optimizer.CapturedRunRows.Count == 0 && DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(20);
+                }
+
+                Assert.AreEqual(1, optimizer.CapturedRunRows.Count, "the exited child's result must be captured");
+                var row = optimizer.CapturedRunRows.Single();
+                Assert.AreEqual("failed", row.ProcessStatus);
+                Assert.IsTrue(row.IsFailed);
+                Assert.IsFalse(row.IsFeasible);
+                var ranked = WLOptimizationTable.RankRows(WLTableConfig.ParseFromConfig(), optimizer.CapturedRunRows);
+                Assert.AreEqual(0, ranked[0].Rank,
+                    "a child that exits nonzero must never be rank 1, even with a valid result file");
+
+                // The result file itself is well formed and native selection would keep it; the
+                // exit code is the only signal that distinguishes this child from a completion.
+                var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
+                Assert.IsTrue(target.MoveAhead(
+                    "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}"));
+                Assert.IsTrue(File.Exists(Path.Combine(directory, backtestId, $"{backtestId}.json")),
+                    "the failed child did write a valid-looking result file");
+            }
+            finally
+            {
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("results-destination-folder", previousResults);
+                Config.Set("optimization-criterion", previousCriterion);
+                Config.Set("parameters", previousParameters);
+                Config.Set("lean-binaries-location", previousLean);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
         private sealed class CaptureProbeOptimizer : ConsoleLeanOptimizer
         {
             public CaptureProbeOptimizer(OptimizationNodePacket packet) : base(packet)
@@ -1344,6 +1489,13 @@ namespace QuantConnect.Tests.Algorithm
             public void Emit(string jsonBacktestResult, string backtestId)
             {
                 NewResult(jsonBacktestResult, backtestId);
+            }
+
+            public string StartChild(ParameterSet parameterSet, string backtestName)
+            {
+                var backtestId = RunLean(parameterSet, backtestName);
+                RegisterRunning(backtestId, parameterSet);
+                return backtestId;
             }
 
             public void RegisterRunning(string backtestId, ParameterSet parameterSet)

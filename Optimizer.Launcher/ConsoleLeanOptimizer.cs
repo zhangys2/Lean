@@ -142,11 +142,13 @@ namespace QuantConnect.Optimizer.Launcher
                     return;
                 }
 
-                _processByBacktestId.TryRemove(backtestId, out process);
+                var exitedProcess = process;
+                _processByBacktestId.TryRemove(backtestId, out _);
+                var exitCode = exitedProcess.ExitCode;
                 var backtestResult = $"{backtestId}.json";
                 var resultJson = Path.Combine(_rootResultDirectory, backtestId, backtestResult);
-                NewResult(File.Exists(resultJson) ? File.ReadAllText(resultJson) : null, backtestId);
-                process.DisposeSafely();
+                RecordResult(File.Exists(resultJson) ? File.ReadAllText(resultJson) : null, backtestId, exitCode);
+                exitedProcess.DisposeSafely();
             };
 
             process.Start();
@@ -164,6 +166,13 @@ namespace QuantConnect.Optimizer.Launcher
 
         protected override void NewResult(string jsonBacktestResult, string backtestId)
         {
+            // Results pushed before a process exit have no exit code available; the status in the
+            // result document still guards them. The Exited handler supplies the real exit code.
+            RecordResult(jsonBacktestResult, backtestId, null);
+        }
+
+        internal void RecordResult(string jsonBacktestResult, string backtestId, int? exitCode)
+        {
             // LeanOptimizer.NewResult holds RunningParameterSetForBacktest while the strategy
             // consumes the result with Target.MoveAhead. Capture the row under that same lock so
             // completion-order tie breaks cannot disagree with the set the strategy kept.
@@ -176,7 +185,7 @@ namespace QuantConnect.Optimizer.Launcher
                             && _capturedParameterSets.TryRemove(backtestId, out var parameterSet)
                             && parameterSet != null)
                     {
-                        var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions);
+                        var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions, exitCode);
                         lock (_runRowsLock)
                         {
                             _runRows.Add(row);

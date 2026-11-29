@@ -150,11 +150,17 @@ namespace QuantConnect.Optimizer.Launcher
 
         public int Rank { get; set; }
 
+        /// <summary>
+        /// Builds a table row from a child result. A child is accepted only when its result status is
+        /// Completed and its process exited cleanly; any other status (including a missing status,
+        /// for example "RuntimeError") or nonzero exit code produces a failed, infeasible row.
+        /// </summary>
         public static WLRunRow FromBacktestResult(
             string runId,
             ParameterSet parameterSet,
             string jsonBacktestResult,
-            WLTableOptions options)
+            WLTableOptions options,
+            int? exitCode = null)
         {
             var parameters = ParseParameters(parameterSet);
             if (string.IsNullOrEmpty(jsonBacktestResult))
@@ -175,6 +181,24 @@ namespace QuantConnect.Optimizer.Launcher
                 parsed = JObject.Parse(jsonBacktestResult);
             }
             catch (JsonException)
+            {
+                return new WLRunRow
+                {
+                    RunId = runId,
+                    Parameters = parameters,
+                    ProcessStatus = "failed",
+                    IsFeasible = false,
+                    Metrics = new Dictionary<string, string>(StringComparer.Ordinal)
+                };
+            }
+
+            // BaseResultsHandler writes State.Status = "RuntimeError" on a failed child while still
+            // saving a valid result document. A nonzero exit is equally fatal, even with a result file.
+            var status = TryReadPath(parsed, "State.Status");
+            var cleanExit = !exitCode.HasValue || exitCode.Value == 0;
+            var completed = cleanExit
+                && string.Equals(status, nameof(AlgorithmStatus.Completed), StringComparison.OrdinalIgnoreCase);
+            if (!completed)
             {
                 return new WLRunRow
                 {
@@ -552,6 +576,14 @@ namespace QuantConnect.Optimizer.Launcher
             WLRunRow left,
             WLRunRow right)
         {
+            // A failed child always sorts behind every other row, even when both rows are
+            // constraint-infeasible, so it can never displace an accepted row from rank 1.
+            var failedCompare = left.IsFailed.CompareTo(right.IsFailed);
+            if (failedCompare != 0)
+            {
+                return failedCompare;
+            }
+
             var feasibleCompare = right.IsFeasible.CompareTo(left.IsFeasible);
             if (feasibleCompare != 0)
             {
