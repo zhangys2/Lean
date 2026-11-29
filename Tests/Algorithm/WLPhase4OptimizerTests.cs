@@ -1355,14 +1355,14 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(0, ranked[0].Rank,
                 "a RuntimeError child must never be rank 1, even when it is the only row");
 
-            // Finding: native selection has no state guard, so it would still keep this child.
-            // The table reports the failure instead of silently copying that native choice.
+            // Native selection and the table now agree: an explicit RuntimeError is never kept.
             var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
-            Assert.IsTrue(target.MoveAhead(runtimeErrorJson),
-                "native Target.MoveAhead ignores State.Status and would pick the failed child");
+            Assert.IsFalse(target.MoveAhead(runtimeErrorJson),
+                "native Target.MoveAhead must ignore an explicit RuntimeError result");
+            Assert.IsNull(target.Current);
 
-            // Pinned disagreement: the real standard-table path must publish an explicit warning
-            // naming State.Status and the exit code, while ranking is unchanged.
+            // The real standard-table path must agree as well: no native winner and no warning,
+            // while ranking is unchanged.
             var previousTable = Config.Get("wl-optimization-table", "false");
             var previousResults = Config.Get("results-destination-folder", string.Empty);
             var previousCriterion = Config.Get("optimization-criterion", string.Empty);
@@ -1385,23 +1385,21 @@ namespace QuantConnect.Tests.Algorithm
                 optimizer.RegisterCapturedParameterSet("runtime-error", parameterSet);
                 optimizer.RegisterRunning("runtime-error", parameterSet);
                 optimizer.Emit(runtimeErrorJson, "runtime-error");
-                Assert.AreEqual("1", optimizer.WinningPeriod, "native selection must keep the failed child");
+                Assert.IsNull(optimizer.WinningPeriod, "native selection must not keep the failed child");
 
                 optimizer.WriteOptimizationTableIfEnabled();
 
                 var published = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
-                var warning = published["nativeSelectionWarning"]?.Value<string>();
-                Assert.IsNotNull(warning, "JSON must warn that native selection picked a failed child");
-                StringAssert.Contains("State.Status=RuntimeError", warning);
-                StringAssert.Contains("exit=", warning);
+                Assert.IsNull(published["nativeSelectionWarning"]?.Value<string>(),
+                    "agreeing native/table selection must not emit a warning");
 
                 var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
                 StringAssert.Contains(",native_selection_warning", csv.Split('\n')[0]);
-                StringAssert.Contains("State.Status=RuntimeError", csv);
+                Assert.IsFalse(csv.Contains("native optimizer selected", StringComparison.Ordinal));
 
-                Assert.AreEqual(1,
+                Assert.AreEqual(0,
                     logHandler.Logs.Count(entry => entry.Message.Contains("native optimizer selected a failed child")),
-                    "exactly one warning line must be logged");
+                    "no warning line should be logged when native selection agrees");
             }
             finally
             {
@@ -1496,54 +1494,47 @@ namespace QuantConnect.Tests.Algorithm
                 Config.Set("lean-binaries-location", script);
 
                 using var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
-                var backtestId = optimizer.StartChild(
-                    new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), "failed-exit");
-
-                var deadline = DateTime.UtcNow.AddSeconds(15);
-                while (optimizer.CapturedRunRows.Count == 0 && DateTime.UtcNow < deadline)
-                {
-                    Thread.Sleep(20);
-                }
-
-                Assert.AreEqual(1, optimizer.CapturedRunRows.Count, "the exited child's result must be captured");
-                var row = optimizer.CapturedRunRows.Single();
-                Assert.AreEqual("failed", row.ProcessStatus);
-                Assert.IsTrue(row.IsFailed);
-                Assert.IsFalse(row.IsFeasible);
-                var ranked = WLOptimizationTable.RankRows(WLTableConfig.ParseFromConfig(), optimizer.CapturedRunRows);
-                Assert.AreEqual(0, ranked[0].Rank,
-                    "a child that exits nonzero must never be rank 1, even with a valid result file");
-
-                // The result file itself is well formed and native selection would keep it; the
-                // exit code is the only signal that distinguishes this child from a completion.
-                var target = new Target("Statistics.Sharpe Ratio", new Maximization(), null);
-                Assert.IsTrue(target.MoveAhead(
-                    "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}"));
-                Assert.IsTrue(File.Exists(Path.Combine(directory, backtestId, $"{backtestId}.json")),
-                    "the failed child did write a valid-looking result file");
-
-                // Native selection keeps that valid-looking result, so the published outputs must
-                // warn with both State.Status and the process exit code that made the row failed.
+                using var ended = new ManualResetEventSlim(false);
+                optimizer.Ended += (s, e) => ended.Set();
                 var previousLogHandler = Log.LogHandler;
                 var logHandler = new QueueLogHandler();
                 Log.LogHandler = logHandler;
                 try
                 {
-                    optimizer.SelectNatively(
-                        "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}",
-                        new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
-                        backtestId);
+                    var backtestId = optimizer.StartChild(
+                        new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }), "failed-exit");
+
+                    // Subscribe and wait once: the row capture and native selection both happen
+                    // before Ended, so no polling is needed (and no fast-exit race can hide it).
+                    Assert.IsTrue(ended.Wait(TimeSpan.FromSeconds(15)),
+                        "the child result must reach native selection");
+
+                    Assert.AreEqual(1, optimizer.CapturedRunRows.Count, "the exited child's result must be captured");
+                    var row = optimizer.CapturedRunRows.Single();
+                    Assert.AreEqual("failed", row.ProcessStatus);
+                    Assert.IsTrue(row.IsFailed);
+                    Assert.IsFalse(row.IsFeasible);
+                    var ranked = WLOptimizationTable.RankRows(WLTableConfig.ParseFromConfig(), optimizer.CapturedRunRows);
+                    Assert.AreEqual(0, ranked[0].Rank,
+                        "a child that exits nonzero must never be rank 1, even with a valid result file");
+
+                    // The result file looks completed; the process exit code is the only signal that
+                    // distinguishes this child from a completion. Native selection must reject it too.
+                    Assert.IsTrue(File.Exists(Path.Combine(directory, backtestId, $"{backtestId}.json")),
+                        "the failed child did write a valid-looking result file");
+                    Assert.IsNull(optimizer.WinningPeriod,
+                        "native selection must not keep the nonzero-exit child");
+
                     optimizer.WriteOptimizationTableIfEnabled();
 
                     var published = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
-                    var warning = published["nativeSelectionWarning"]?.Value<string>();
-                    Assert.IsNotNull(warning, "JSON must warn that native selection picked the nonzero-exit child");
-                    StringAssert.Contains("State.Status=Completed", warning);
-                    StringAssert.Contains("exit=7", warning);
+                    Assert.IsNull(published["nativeSelectionWarning"]?.Value<string>(),
+                        "agreeing native/table selection must not emit a warning");
 
                     var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
-                    StringAssert.Contains("exit=7", csv);
-                    Assert.AreEqual(1,
+                    StringAssert.Contains(",native_selection_warning", csv.Split('\n')[0]);
+                    Assert.IsFalse(csv.Contains("native optimizer selected", StringComparison.Ordinal));
+                    Assert.AreEqual(0,
                         logHandler.Logs.Count(entry => entry.Message.Contains("native optimizer selected a failed child")));
                 }
                 finally
@@ -1622,6 +1613,164 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void NativeWarningUsesRunIdWhenWinnerSharesParametersWithFailedSibling()
+        {
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousResults = Config.Get("results-destination-folder", string.Empty);
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var previousParameters = Config.Get("parameters", "[]");
+            var previousConstraints = Config.Get("constraints", "[]");
+            var previousLogHandler = Log.LogHandler;
+            var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-warning-runid-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("results-destination-folder", directory);
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":1,\"step\":1}]");
+                Config.Set("constraints", "[]");
+
+                var logHandler = new QueueLogHandler();
+                Log.LogHandler = logHandler;
+                var parameterSet = new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } });
+                using var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
+                optimizer.RegisterCapturedParameterSet("winner", parameterSet);
+                optimizer.RegisterRunning("winner", parameterSet);
+                optimizer.RegisterCapturedParameterSet("failed-sibling", parameterSet);
+                optimizer.RegisterRunning("failed-sibling", parameterSet);
+                optimizer.Emit(
+                    "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"5\"}}", "winner");
+                optimizer.Emit(
+                    "{\"State\":{\"Status\":\"RuntimeError\"},\"Statistics\":{\"Sharpe Ratio\":\"1\"}}", "failed-sibling");
+
+                Assert.AreEqual("winner", optimizer.Solution?.BacktestId);
+                optimizer.WriteOptimizationTableIfEnabled();
+
+                var published = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                var rows = ((JArray)published["rows"]).ToDictionary(row => row["runId"].ToString(), row => row);
+                Assert.IsTrue((bool)rows["failed-sibling"]["failed"], "the sibling is still a failed table row");
+                Assert.IsNull(published["nativeSelectionWarning"]?.Value<string>(),
+                    "a successful winner must not be blamed for a failed sibling with the same parameters");
+
+                var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
+                Assert.IsFalse(csv.Contains("native optimizer selected", StringComparison.Ordinal));
+                Assert.AreEqual(0,
+                    logHandler.Logs.Count(entry => entry.Message.Contains("native optimizer selected a failed child")));
+            }
+            finally
+            {
+                Log.LogHandler = previousLogHandler;
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("results-destination-folder", previousResults);
+                Config.Set("optimization-criterion", previousCriterion);
+                Config.Set("parameters", previousParameters);
+                Config.Set("constraints", previousConstraints);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void NativeWarningWithUncapturedWinnerRowDoesNotBlameSibling()
+        {
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousResults = Config.Get("results-destination-folder", string.Empty);
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var previousParameters = Config.Get("parameters", "[]");
+            var previousConstraints = Config.Get("constraints", "[]");
+            var previousLogHandler = Log.LogHandler;
+            var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-warning-missing-row-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("results-destination-folder", directory);
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":1,\"step\":1}]");
+                Config.Set("constraints", "[]");
+
+                var logHandler = new QueueLogHandler();
+                Log.LogHandler = logHandler;
+                var parameterSet = new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } });
+                using var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
+
+                // The winner has no captured row; the failed sibling has identical parameters.
+                optimizer.RegisterRunning("winner", parameterSet);
+                optimizer.Emit(
+                    "{\"State\":{\"Status\":\"Completed\"},\"Statistics\":{\"Sharpe Ratio\":\"5\"}}", "winner");
+                optimizer.RegisterCapturedParameterSet("failed-sibling", parameterSet);
+                optimizer.RegisterRunning("failed-sibling", parameterSet);
+                optimizer.Emit(
+                    "{\"State\":{\"Status\":\"RuntimeError\"},\"Statistics\":{\"Sharpe Ratio\":\"1\"}}", "failed-sibling");
+
+                Assert.AreEqual("winner", optimizer.Solution?.BacktestId);
+                Assert.AreEqual(1, optimizer.CapturedRunRows.Count, "only the failed sibling was captured");
+                optimizer.WriteOptimizationTableIfEnabled();
+
+                var published = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                Assert.IsNull(published["nativeSelectionWarning"]?.Value<string>(),
+                    "a known winner id with no captured row must not blame a sibling");
+
+                var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
+                Assert.IsFalse(csv.Contains("native optimizer selected", StringComparison.Ordinal));
+                Assert.AreEqual(0,
+                    logHandler.Logs.Count(entry => entry.Message.Contains("native optimizer selected a failed child")));
+            }
+            finally
+            {
+                Log.LogHandler = previousLogHandler;
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("results-destination-folder", previousResults);
+                Config.Set("optimization-criterion", previousCriterion);
+                Config.Set("parameters", previousParameters);
+                Config.Set("constraints", previousConstraints);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void NativeSelectionWarningSafetyNetStillReportsInjectedFailedRow()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), $"wl-warning-safety-net-{Guid.NewGuid():N}");
+            var options = new WLTableOptions { ObjectiveColumn = "Statistics.Sharpe Ratio", MaximizeObjective = true };
+            var failed = WLRunRow.FromBacktestResult("failed",
+                new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
+                "{\"State\":{\"Status\":\"RuntimeError\"},\"Statistics\":{\"Sharpe Ratio\":\"9\"}}",
+                options);
+            var previousLogHandler = Log.LogHandler;
+            var logHandler = new QueueLogHandler();
+            Log.LogHandler = logHandler;
+            try
+            {
+                // The warning stays as a safety net for any writer handed a failed native selection,
+                // even though the native optimizer no longer produces one.
+                WLOptimizationTable.Write(directory, options, new[] { failed }, failed.Parameters);
+
+                var published = JObject.Parse(File.ReadAllText(Path.Combine(directory, WLOptimizationTable.JsonFileName)));
+                var warning = published["nativeSelectionWarning"]?.Value<string>();
+                Assert.IsNotNull(warning);
+                StringAssert.Contains("State.Status=RuntimeError", warning);
+                var csv = File.ReadAllText(Path.Combine(directory, WLOptimizationTable.CsvFileName));
+                StringAssert.Contains("native optimizer selected a failed child", csv);
+                StringAssert.Contains("State.Status=RuntimeError", csv);
+                Assert.AreEqual(1,
+                    logHandler.Logs.Count(entry => entry.Message.Contains("native optimizer selected a failed child")));
+            }
+            finally
+            {
+                Log.LogHandler = previousLogHandler;
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
         public void WalkForwardSummaryReportsNativeSelectionWarning()
         {
             var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-wfo-summary-{Guid.NewGuid():N}");
@@ -1669,9 +1818,14 @@ namespace QuantConnect.Tests.Algorithm
 
             public string StartChild(ParameterSet parameterSet, string backtestName)
             {
-                var backtestId = RunLean(parameterSet, backtestName);
-                RegisterRunning(backtestId, parameterSet);
-                return backtestId;
+                // Production launches under this lock; do the same here so a fast Exited callback
+                // cannot consume the id before it is registered as running.
+                lock (RunningParameterSetForBacktest)
+                {
+                    var backtestId = RunLean(parameterSet, backtestName);
+                    RegisterRunning(backtestId, parameterSet);
+                    return backtestId;
+                }
             }
 
             public void RegisterRunning(string backtestId, ParameterSet parameterSet)
@@ -1679,11 +1833,7 @@ namespace QuantConnect.Tests.Algorithm
                 RunningParameterSetForBacktest[backtestId] = parameterSet;
             }
 
-            /// <summary>Pushes a result straight to the native strategy, which keeps it like a real child.</summary>
-            public void SelectNatively(string jsonBacktestResult, ParameterSet parameterSet, string backtestId)
-            {
-                Strategy.PushNewResults(new OptimizationResult(jsonBacktestResult, parameterSet, backtestId));
-            }
+            public OptimizationResult Solution => Strategy.Solution;
 
             public string WinningPeriod => Strategy.Solution?.ParameterSet?.Value.TryGetValue("Period", out var period) == true
                 ? period
