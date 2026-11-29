@@ -1,4 +1,6 @@
+using System.Reflection;
 using System.Security.Cryptography;
+using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Configuration;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
@@ -40,6 +42,69 @@ internal static class ResultsTestSupport
             Stage(roots.Results, fixture);
         }
         return roots;
+    }
+
+    /// <summary>
+    /// Sets an internal importer seam by name. Reflection is deliberate: the same test source then
+    /// also compiles against the pre-fix production code, where the missing seam makes the test
+    /// fail instead of hiding the proof behind a compile error.
+    /// </summary>
+    public static void SetImporterSeam(object importer, string name, object hook)
+    {
+        var property = importer.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        if (property == null)
+        {
+            Assert.Fail($"Required seam '{name}' is absent from this importer build.");
+        }
+        property.SetValue(importer, hook);
+    }
+
+    public static object CallInternalStatic(Type type, string name, Type[] signature, params object[] args)
+    {
+        var method = type.GetMethod(name,
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, null, signature, null);
+        if (method == null)
+        {
+            Assert.Fail($"Required internal method '{type.Name}.{name}' is absent from this build.");
+        }
+        return method.Invoke(null, args);
+    }
+
+    /// <summary>A stream that reports a small length but yields its full contents when read.</summary>
+    internal sealed class ShortLengthStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _reportedLength;
+
+        public ShortLengthStream(Stream inner, long reportedLength)
+        {
+            _inner = inner;
+            _reportedLength = reportedLength;
+        }
+
+        public override long Length => Math.Min(_reportedLength, _inner.Length);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+        public override void Flush()
+        {
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     public static Dictionary<string, string> HashTree(string directory)

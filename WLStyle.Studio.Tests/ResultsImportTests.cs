@@ -1,8 +1,10 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Api;
+using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
 using Contract = WLStyle.Studio.Contracts;
@@ -134,7 +136,7 @@ public class ResultsImportTests
         try
         {
             var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
-            Assert.Throws<ResultImportException>(() => importer.Import(ResultsTestSupport.Malformed));
+            Assert.Throws<ResultLimitException>(() => importer.Import(ResultsTestSupport.Malformed));
             Assert.AreEqual(before, ResultsTestSupport.HashTree(source));
         }
         finally
@@ -146,7 +148,8 @@ public class ResultsImportTests
     [Test]
     public void SampleContractFixtureKeepsUnavailableSections()
     {
-        // Read as JSON: SourceValue<decimal>.Value is non-nullable in v1 while the fixture writes null.
+        // The contract now types margin as SourceValue<decimal?>; read the sample as JSON because
+        // this fixture predates the nullable contract and still writes a literal null.
         using var document = JsonDocument.Parse(File.ReadAllText(ResultsTestSupport.SampleFixturePath));
         var root = document.RootElement;
 
@@ -469,8 +472,8 @@ public class ResultsImportTests
                 file.SetLength((1024 * 1024) + 1);
             }
             var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
-            var exception = Assert.Throws<ResultImportException>(() => importer.Import("probe"));
-            StringAssert.Contains("has no Lean result JSON", exception.Message);
+            var exception = Assert.Throws<ResultLimitException>(() => importer.Import("probe"));
+            StringAssert.Contains("1048576 byte limit", exception.Message);
         }
         finally
         {
@@ -510,7 +513,7 @@ public class ResultsImportTests
             File.WriteAllText(Path.Combine(run, "result.json"),
                 string.Concat(Enumerable.Repeat("{\"a\":", 70)) + "0" + new string('}', 70));
             var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
-            var exception = Assert.Throws<ResultImportException>(() => importer.Import("deep"));
+            var exception = Assert.Throws<ResultLimitException>(() => importer.Import("deep"));
             StringAssert.Contains("JSON depth limit of 64",
                 exception.Message + " | " + exception.InnerException?.Message);
         }
@@ -620,6 +623,336 @@ public class ResultsImportTests
             Assert.IsTrue(importer.TryImport(ResultsTestSupport.Populated, out _));
             Assert.IsFalse(importer.TryImport(ResultsTestSupport.Malformed, out _));
             Assert.AreEqual(before, ResultsTestSupport.HashTree(scratch.Results));
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    // ---- A2 fix round 3 regressions (each must fail on 11c9c58cc) ----
+
+    [Test]
+    public void AnotherRunsStorageIsNotAttributedToThisRun()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var run = Path.Combine(scratch.Results, ResultsTestSupport.Populated);
+            var otherRun = Path.Combine(scratch.Results, "other-run");
+            Directory.CreateDirectory(otherRun);
+            var realStorage = Path.Combine(run, "storage");
+            var movedStorage = Path.Combine(otherRun, "storage");
+            Directory.Move(realStorage, movedStorage);
+            Directory.CreateSymbolicLink(realStorage, movedStorage);
+
+            var summary = Path.Combine(run, "summary.json");
+            var node = JsonNode.Parse(File.ReadAllText(summary));
+            node["Statistics"]["WL_ProbeKey"] = "keep-me";
+            File.WriteAllText(summary, node.ToJsonString());
+
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.Availability);
+            Assert.AreEqual(ResultImporter.NotAttributable, document.ScoreCard.Reason);
+            Assert.IsNull(document.ScoreCard.StartingEquity);
+            Assert.IsNull(document.ScoreCard.EndingEquity);
+            Assert.IsNull(document.ScoreCard.NetProfit);
+            Assert.IsNull(document.ScoreCard.TradeCount);
+            Assert.IsNull(document.ScoreCard.NsfCount);
+            Assert.IsNull(document.ScoreCard.EquityAndDrawdownCurve.Value);
+            Assert.AreEqual("-2.086462660", document.WLStatistics.Values["WL_NetProfit"]);
+            Assert.AreEqual("keep-me", document.AdditionalStatistics["WL_ProbeKey"],
+                "summary statistics must survive an unavailable ScoreCard");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void RequiredArtifactNumberWithThousandsSeparatorRejectsSection()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var path = Path.Combine(scratch.Results, ResultsTestSupport.Populated,
+                "storage", "wl-scorecard", "nsf-positions.json");
+            var row = JsonNode.Parse(
+                "{\"Symbol\":\"SPY\",\"SignalTimeUtc\":\"2024-01-01T00:00:00Z\"," +
+                "\"Reason\":\"probe\",\"Quantity\":\"1,2\"}");
+            File.WriteAllText(path, new JsonArray(row).ToJsonString());
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.NsfPositions.Availability);
+            Assert.AreEqual("malformed artifact: nsf-positions.json row 0 field Quantity",
+                document.ScoreCard.NsfPositions.Reason);
+            Assert.IsNull(document.ScoreCard.NsfPositions.Value);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void PresentInvalidOptionalArtifactNumberRejectsSection()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var path = Path.Combine(scratch.Results, ResultsTestSupport.Populated,
+                "storage", "wl-scorecard", "equity-drawdown.json");
+            var rows = JsonNode.Parse(File.ReadAllText(path));
+            rows[0]["DrawdownPercent"] = "not-a-number";
+            File.WriteAllText(path, rows.ToJsonString());
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.EquityAndDrawdownCurve.Availability);
+            Assert.AreEqual("malformed artifact: equity-drawdown.json row 0 field DrawdownPercent",
+                document.ScoreCard.EquityAndDrawdownCurve.Reason);
+            Assert.IsNull(document.ScoreCard.EquityAndDrawdownCurve.Value);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ValidArtifactRowFollowedByBadRowRejectsWholeSection()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var path = Path.Combine(scratch.Results, ResultsTestSupport.Populated,
+                "storage", "wl-scorecard", "equity-drawdown.json");
+            var node = JsonNode.Parse(File.ReadAllText(path));
+            var good = node[0].DeepClone();
+            var bad = node[0].DeepClone();
+            bad["Drawdown"] = "1,2";
+            var rows = new JsonArray(good, bad);
+            File.WriteAllText(path, rows.ToJsonString());
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.EquityAndDrawdownCurve.Availability);
+            Assert.AreEqual("malformed artifact: equity-drawdown.json row 1 field Drawdown",
+                document.ScoreCard.EquityAndDrawdownCurve.Reason);
+            Assert.IsNull(document.ScoreCard.EquityAndDrawdownCurve.Value,
+                "one bad row must not publish an abbreviated curve");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ResultsRootThroughDirectoryAliasImportsAndStillRejectsOutside()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var aliasParent = Path.Combine(scratch.Parent, "alias-parent");
+            Directory.CreateDirectory(aliasParent);
+            var alias = Path.Combine(aliasParent, "results-alias");
+            Directory.CreateSymbolicLink(alias, scratch.Results);
+            var aliased = new StudioRootPaths(scratch.Lean, scratch.Strategy, scratch.Data, alias);
+            var resolver = new RootedPathResolver(aliased);
+            var importer = new ResultImporter(aliased, resolver);
+
+            var document = importer.Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("available", document.ScoreCard.Availability);
+            Assert.AreEqual(1, importer.List().Count);
+
+            var outside = Path.Combine(scratch.Parent, "outside-result.json");
+            File.Copy(Path.Combine(scratch.Results, ResultsTestSupport.Populated, "result.json"), outside);
+            File.Delete(Path.Combine(scratch.Results, ResultsTestSupport.Populated, "result.json"));
+            File.CreateSymbolicLink(
+                Path.Combine(scratch.Results, ResultsTestSupport.Populated, "result.json"), outside);
+            Assert.Throws<UnauthorizedAccessException>(() => importer.Import(ResultsTestSupport.Populated));
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ResultJsonCannotGrowPastTheByteBudgetDuringRead()
+    {
+        var scratch = ResultsTestSupport.NewScratch();
+        try
+        {
+            var run = Path.Combine(scratch.Results, "growing");
+            Directory.CreateDirectory(run);
+            File.WriteAllText(Path.Combine(run, "result.json"),
+                new string(' ', 400) + "{\"state\":{\"Status\":\"Completed\"}}");
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string> { ["Studio:Results:MaxResultJsonBytes"] = "128" }).Build();
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths), configuration);
+            ResultsTestSupport.SetImporterSeam(importer, "ReadStreamTransform",
+                (Func<Stream, Stream>)(stream => new ResultsTestSupport.ShortLengthStream(stream, 8)));
+
+            var exception = Assert.Throws<ResultLimitException>(() => importer.Import("growing"));
+            StringAssert.Contains("128 byte limit", exception.Message);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void OnlyCandidateOverProbeCapReportsTheLimitNotNoResult()
+    {
+        var scratch = ResultsTestSupport.NewScratch();
+        try
+        {
+            var run = Path.Combine(scratch.Results, "probe-valid");
+            Directory.CreateDirectory(run);
+            File.WriteAllText(Path.Combine(run, "candidate.json"),
+                "{\"State\":{}}" + new string(' ', (1024 * 1024) + 1));
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var exception = Assert.Throws<ResultLimitException>(() => importer.Import("probe-valid"));
+            StringAssert.Contains("1048576 byte limit", exception.Message);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void OpenedHandleContainmentIsVerifiedIndependentlyOfTheRequestedName()
+    {
+        var scratch = ResultsTestSupport.NewScratch();
+        try
+        {
+            var inside = Path.Combine(scratch.Results, "inside.json");
+            var outside = Path.Combine(scratch.Parent, "outside.json");
+            File.WriteAllText(inside, "{}");
+            File.WriteAllText(outside, "{}");
+            using var outsideStream = new FileStream(outside, FileMode.Open, FileAccess.Read);
+            var access = typeof(ResultImporter).Assembly.GetType(
+                "QuantConnect.WLStyle.Studio.ResultImport.ResultFileAccess");
+            var invocation = Assert.Throws<TargetInvocationException>(() =>
+                ResultsTestSupport.CallInternalStatic(
+                    access, "VerifyOpenedHandle",
+                    new[] { typeof(FileStream), typeof(string), typeof(string) },
+                    outsideStream, inside, scratch.Results));
+            Assert.IsInstanceOf<UnauthorizedAccessException>(invocation.InnerException);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void MixedCaseStateAndStatusNormalizeWhileRawValueSurvives()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var path = Path.Combine(scratch.Results, ResultsTestSupport.Populated, "summary.json");
+            var node = JsonNode.Parse(File.ReadAllText(path)).AsObject();
+            var state = ((JsonObject)node["State"].DeepClone());
+            state["Status"] = "cOmPlEtEd";
+            var renamedState = new JsonObject();
+            foreach (var property in state)
+            {
+                renamedState[property.Key == "Status" ? "status" : property.Key] = property.Value?.DeepClone();
+            }
+            var renamed = new JsonObject();
+            foreach (var property in node)
+            {
+                renamed[property.Key == "State" ? "STATE" : property.Key] = property.Value?.DeepClone();
+            }
+            renamed["STATE"] = renamedState;
+            File.WriteAllText(path, renamed.ToJsonString());
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("Completed", document.Run.Status);
+            Assert.AreEqual("cOmPlEtEd", document.AdditionalStatistics["state.status (raw)"]);
+            Assert.IsNull(document.Strategy.SourceRevision.Value);
+            Assert.AreEqual(ResultImporter.NotRecorded, document.Strategy.SourceRevision.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void EncodedAndDotIdsAreRejectedByA1ResolverItself()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var resolver = new RootedPathResolver(scratch.Paths);
+            foreach (var decoded in new[] { "../outside", "/etc/passwd", "..\\outside", "." })
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => resolver.Resolve("Results", decoded), decoded);
+            }
+            var importer = new ResultImporter(scratch.Paths, resolver);
+            Assert.AreEqual(new[] { ResultsTestSupport.Populated },
+                importer.List().Select(entry => entry.Id).ToArray(),
+                "list must enumerate the canonical root without resolving '.'");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void InRootRunAliasIsSkippedByListAndRejectedByDirectLookup()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            Directory.CreateSymbolicLink(
+                Path.Combine(scratch.Results, "alias"),
+                Path.Combine(scratch.Results, ResultsTestSupport.Populated));
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            Assert.AreEqual(new[] { ResultsTestSupport.Populated },
+                importer.List().Select(entry => entry.Id).ToArray());
+            Assert.Throws<UnauthorizedAccessException>(() => importer.Import("alias"));
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void SymlinkedScoreCardArtifactLeavesItsSectionUnavailable()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var run = Path.Combine(scratch.Results, ResultsTestSupport.Populated);
+            var other = Path.Combine(scratch.Results, "other");
+            Directory.CreateDirectory(other);
+            var fileName = "equity-drawdown.json";
+            var borrowed = Path.Combine(other, "borrowed.json");
+            var target = Path.Combine(run, "storage", "wl-scorecard", fileName);
+            File.Copy(target, borrowed);
+            File.Delete(target);
+            File.CreateSymbolicLink(target, borrowed);
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.EquityAndDrawdownCurve.Availability);
+            Assert.IsNull(document.ScoreCard.EquityAndDrawdownCurve.Value);
+            Assert.AreEqual("available", document.ScoreCard.ClosedTrades.Availability,
+                "only the aliased section is rejected; the run's own artifacts remain usable");
         }
         finally
         {

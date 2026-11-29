@@ -31,18 +31,26 @@ internal static class ResultFileAccess
         });
         try
         {
-            var resolved = ResolveOpenedPath(stream.SafeFileHandle.DangerousGetHandle(), path);
-            if (!IsInside(root, resolved))
-            {
-                throw new UnauthorizedAccessException("The opened file resolves outside its configured root.");
-            }
-
+            VerifyOpenedHandle(stream, path, root);
             return stream;
         }
         catch
         {
             stream.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Checks the descriptor that was actually opened, not the requested name. Kept as a seam so
+    /// the containment guarantee can be tested independently of the importer's name-based checks.
+    /// </summary>
+    internal static void VerifyOpenedHandle(FileStream stream, string requestedPath, string root)
+    {
+        var resolved = ResolveOpenedPath(stream.SafeFileHandle.DangerousGetHandle(), requestedPath);
+        if (!IsInside(root, resolved))
+        {
+            throw new UnauthorizedAccessException("The opened file resolves outside its configured root.");
         }
     }
 
