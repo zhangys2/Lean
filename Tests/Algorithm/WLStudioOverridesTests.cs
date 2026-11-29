@@ -16,18 +16,20 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using NUnit.Framework;
 using QuantConnect.Algorithm.CSharp.WLStyle;
 using QuantConnect.Algorithm.WLStyle;
-using QuantConnect.Brokerages;
 using QuantConnect.Configuration;
+using QuantConnect.Data.UniverseSelection;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
-using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
+using QuantConnect.Tests.Engine.DataFeeds;
 
 namespace QuantConnect.Tests.Algorithm
 {
@@ -36,9 +38,10 @@ namespace QuantConnect.Tests.Algorithm
     public class WLStudioOverridesTests
     {
         private const string ProbeName = "QuantConnect.Tests.Algorithm.WLStudioOverridesTests+StudioOverrideProbe";
+        private const string StudioStrategy = nameof(StudioSmaCrossWLStyle);
 
         // The 13 Phase 1-3 WLStyle*RegressionAlgorithm pins. The full regression gate
-        // recomputes each hash; this test pins the declared values so a silent re-pin fails.
+        // recomputes every hash; this test pins the declared values so a silent re-pin fails.
         private static readonly Dictionary<string, string> PinnedHashes = new()
         {
             ["WLStyleFillForwardRegressionAlgorithm"] = "1c66a41541c7397e1e019825d8cffbae",
@@ -59,14 +62,20 @@ namespace QuantConnect.Tests.Algorithm
         [Test]
         public void NoOverridesLeaveEngineSettingsUntouched()
         {
-            var control = new StudioOverrideProbe();
-            var probe = new StudioOverrideProbe();
+            var control = AddSpy(new StudioOverrideProbe());
+            var probe = AddSpy(new StudioOverrideProbe());
             probe.SetParameters(new Dictionary<string, string>());
+            var feeBefore = probe.Spy.FeeModel.GetType();
+            var slippageBefore = probe.Spy.SlippageModel.GetType();
+            var leverageBefore = probe.Spy.BuyingPowerModel.GetLeverage(probe.Spy);
 
-            var before = (control.StartDate, control.EndDate, control.Portfolio.Cash);
             probe.Apply();
 
-            Assert.AreEqual(before, (probe.StartDate, probe.EndDate, probe.Portfolio.Cash));
+            Assert.AreEqual((control.StartDate, control.EndDate, control.Portfolio.Cash),
+                (probe.StartDate, probe.EndDate, probe.Portfolio.Cash));
+            Assert.AreEqual(feeBefore, probe.Spy.FeeModel.GetType());
+            Assert.AreEqual(slippageBefore, probe.Spy.SlippageModel.GetType());
+            Assert.AreEqual(leverageBefore, probe.Spy.BuyingPowerModel.GetLeverage(probe.Spy));
             Assert.IsEmpty(probe.Symbols);
             Assert.IsNull(probe.Start);
             Assert.IsNull(probe.End);
@@ -86,50 +95,53 @@ namespace QuantConnect.Tests.Algorithm
                 var type = typeof(SmaCrossWLStyle).Assembly.GetType(
                     "QuantConnect.Algorithm.CSharp." + pair.Key, throwOnError: true);
                 var definition = (IRegressionAlgorithmDefinition)Activator.CreateInstance(type);
-                Assert.AreEqual(
-                    pair.Value,
-                    definition.ExpectedStatistics["OrderListHash"],
-                    $"pin for {pair.Key} was changed");
+                Assert.AreEqual(pair.Value, definition.ExpectedStatistics["OrderListHash"], $"pin for {pair.Key}");
             }
         }
 
         [Test]
-        public void PresentKeysAreReadThroughGetParameter()
+        public void PresentKeysAreReadThroughGetParameterInAnyCulture()
         {
-            var probe = new StudioOverrideProbe();
-            probe.SetParameters(new Dictionary<string, string>
+            var original = CultureInfo.CurrentCulture;
+            try
             {
-                [WLStrategyBase.StudioSymbolsKey] = "QQQ, IWM",
-                [WLStrategyBase.StudioStartDateKey] = "2013-10-08",
-                [WLStrategyBase.StudioEndDateKey] = "2013-10-10",
-                [WLStrategyBase.StudioCashKey] = "250000.50",
-                [WLStrategyBase.StudioMarginFactorKey] = "2.5",
-                [WLStrategyBase.StudioSizerKey] = "PercentEquity",
-                [WLStrategyBase.StudioSizerAmountKey] = "3.5",
-                [WLStrategyBase.StudioCommissionKey] = "1.25",
-                [WLStrategyBase.StudioSlippageKey] = "0.002"
-            });
+                CultureInfo.CurrentCulture = new CultureInfo("fr-FR");
+                var probe = AddSpy(new StudioOverrideProbe());
+                probe.SetParameters(new Dictionary<string, string>
+                {
+                    [WLStrategyBase.StudioStartDateKey] = "2013-10-08",
+                    [WLStrategyBase.StudioEndDateKey] = "2013-10-10",
+                    [WLStrategyBase.StudioCashKey] = "250000.50",
+                    [WLStrategyBase.StudioMarginFactorKey] = "2.5",
+                    [WLStrategyBase.StudioCommissionKey] = "1.25",
+                    [WLStrategyBase.StudioSlippageKey] = "0.002"
+                });
 
-            probe.Apply();
+                probe.Apply();
 
-            CollectionAssert.AreEqual(new[] { "QQQ", "IWM" }, probe.Symbols);
-            Assert.AreEqual(new DateTime(2013, 10, 8), probe.Start);
-            Assert.AreEqual(new DateTime(2013, 10, 10), probe.End);
-            Assert.AreEqual(250000.50m, probe.Cash);
-            Assert.AreEqual(2.5m, probe.MarginFactor);
-            Assert.AreEqual(WLSizeMode.PercentEquity, probe.Rule.Mode);
-            Assert.AreEqual(3.5m, probe.Rule.Amount);
-            Assert.AreEqual(1.25m, probe.Commission);
-            Assert.AreEqual(0.002m, probe.Slippage);
-            Assert.AreEqual(probe.Start, probe.StartDate);
-            Assert.AreEqual(probe.End.Value.Date, probe.EndDate.Date);
-            Assert.AreEqual(probe.Cash, probe.Portfolio.Cash);
+                Assert.IsEmpty(probe.Symbols);
+                Assert.AreEqual(new DateTime(2013, 10, 8), probe.Start);
+                Assert.AreEqual(new DateTime(2013, 10, 10), probe.End);
+                Assert.AreEqual(250000.50m, probe.Cash);
+                Assert.AreEqual(2.5m, probe.MarginFactor);
+                Assert.IsNull(probe.Rule);
+                Assert.AreEqual(1.25m, probe.Commission);
+                Assert.AreEqual(0.002m, probe.Slippage);
+                Assert.AreEqual(probe.Start, probe.StartDate);
+                Assert.AreEqual(probe.End.Value.Date, probe.EndDate.Date);
+                Assert.AreEqual(probe.Cash, probe.Portfolio.Cash);
+                Assert.AreEqual(2.5m, probe.Spy.BuyingPowerModel.GetLeverage(probe.Spy));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
         }
 
         [TestCaseSource(nameof(InvalidValues))]
         public void InvalidValuesFailFast(string key, string value, string secondKey, string secondValue)
         {
-            var probe = new StudioOverrideProbe();
+            var probe = AddSpy(new StudioOverrideProbe());
             var parameters = new Dictionary<string, string> { [key] = value };
             if (secondKey != null)
             {
@@ -138,7 +150,8 @@ namespace QuantConnect.Tests.Algorithm
             probe.SetParameters(parameters);
 
             var exception = Assert.Catch<ArgumentException>(() => probe.Apply());
-            var expectedKey = key == WLStrategyBase.StudioSizerAmountKey && secondKey == null
+            var expectedKey = secondKey == null
+                && key == WLStrategyBase.StudioSizerAmountKey
                 ? WLStrategyBase.StudioSizerKey
                 : key;
             StringAssert.Contains(expectedKey, exception.Message);
@@ -149,211 +162,374 @@ namespace QuantConnect.Tests.Algorithm
             yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "SPY,,QQQ", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "SPY QQQ", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "SPY,spy", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, ".", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "..", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "A..B", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, "SPY/QQQ", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSymbolsKey, null, null, null);
             yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "2024-13-01", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "1899-12-31", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "2999-01-01", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, null, null, null);
             yield return new TestCaseData(WLStrategyBase.StudioEndDateKey, "yesterday", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioEndDateKey, null, null, null);
             yield return new TestCaseData(WLStrategyBase.StudioCashKey, "0", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioCashKey, "-100", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioCashKey, "not-a-number", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioCashKey, "1,5", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioCashKey, null, null, null);
             yield return new TestCaseData(WLStrategyBase.StudioMarginFactorKey, "0.5", null, null);
-            yield return new TestCaseData(WLStrategyBase.StudioSizerKey, "Bogus", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioSizerKey, "Bogus", WLStrategyBase.StudioSizerAmountKey, "2");
+            yield return new TestCaseData(WLStrategyBase.StudioSizerKey, "1", WLStrategyBase.StudioSizerAmountKey, "2");
+            yield return new TestCaseData(WLStrategyBase.StudioSizerKey, "FixedValue, PercentEquity", WLStrategyBase.StudioSizerAmountKey, "2");
+            yield return new TestCaseData(WLStrategyBase.StudioSizerKey, "FixedValue", WLStrategyBase.StudioSizerAmountKey, "-1");
             yield return new TestCaseData(WLStrategyBase.StudioSizerAmountKey, "-1", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioCommissionKey, "-1", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioSlippageKey, "1.5", null, null);
             yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "2013-10-10", WLStrategyBase.StudioEndDateKey, "2013-10-08");
-            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "", null, null);
+            yield return new TestCaseData(WLStrategyBase.StudioStartDateKey, "2013-10-10", WLStrategyBase.StudioEndDateKey, "2013-10-10");
         }
 
         [Test]
-        public void SymbolOverrideSwapsTheTradedSymbolAndOrderListHash()
+        public void ExistingStrategyRejectsUnhonouredSymbolOverride()
         {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var swapped = RunProbe(new Dictionary<string, string>
+            var results = Run(nameof(SmaCrossWLStyle), new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioSymbolsKey] = "QQQ"
+            }, AlgorithmStatus.Running);
+
+            var log = Log(results);
+            StringAssert.Contains("does not honour parameter 'wl-symbols'", log);
+            StringAssert.Contains(nameof(SmaCrossWLStyle), log);
+        }
+
+        [Test]
+        public void OptInStrategySubscribesAndFillsOverriddenSymbols()
+        {
+            var baseline = RunStudio(new Dictionary<string, string>());
+            var results = RunStudio(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioSymbolsKey] = "QQQ,IWM"
             });
+            var instance = (StudioSmaCrossWLStyle)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
 
+            CollectionAssert.AreEquivalent(
+                new[] { "QQQ", "IWM" },
+                instance.SubscribedSymbols.Select(symbol => symbol.Value).ToList());
+            Assert.IsFalse(instance.SubscribedSymbols.Any(symbol => symbol.Value == "SPY"));
+            Assert.AreEqual(new DateTime(2013, 10, 7), instance.EffectiveStart);
+            Assert.AreEqual(new DateTime(2013, 10, 11).AddDays(1).AddTicks(-1), instance.EffectiveEnd);
+            Assert.AreEqual(100000m, instance.InitialCash);
+
+            var log = RunLog(StudioStrategy);
+            StringAssert.Contains("Time: 10/09/2013 20:00:00", log);
+            StringAssert.Contains("Status: Filled Quantity: 1 FillQuantity: 1 FillPrice: $71.89769", log);
+            StringAssert.Contains("Symbol: QQQ", log);
+            Assert.IsFalse(log.Contains("Symbol: SPY"), "the default symbol must not be subscribed");
             Assert.AreNotEqual(
                 baseline.Results.FinalStatistics["OrderListHash"],
-                swapped.Results.FinalStatistics["OrderListHash"]);
-            StringAssert.Contains(
-                "symbol=QQQ",
-                string.Join(Environment.NewLine, swapped.Logs),
-                "the override symbol must be the one the strategy trades");
+                results.Results.FinalStatistics["OrderListHash"]);
         }
 
         [Test]
-        public void StartDateOverrideChangesTheExecutionWindow()
+        public void SizerAmountChangesFilledQuantityWithModeFixed()
         {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var overridden = RunProbe(new Dictionary<string, string>
+            var one = RunStudio(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioSizerKey] = "Quantity",
+                [WLStrategyBase.StudioSizerAmountKey] = "1"
+            });
+            var oneQuantity = ParseFillQuantity(RunLog(StudioStrategy));
+            var two = RunStudio(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioSizerKey] = "Quantity",
+                [WLStrategyBase.StudioSizerAmountKey] = "2"
+            });
+            var twoQuantity = ParseFillQuantity(RunLog(StudioStrategy));
+
+            Assert.AreEqual(1m, oneQuantity);
+            Assert.AreEqual(2m, twoQuantity);
+            Assert.AreNotEqual(
+                one.Results.FinalStatistics["OrderListHash"],
+                two.Results.FinalStatistics["OrderListHash"]);
+        }
+
+        [Test]
+        public void AllFourDocumentedSizerModesChangeQuantity()
+        {
+            var quantities = new List<decimal>();
+            foreach (var mode in new[] { "Quantity", "FixedValue", "PercentEquity", "MaxRiskPercent" })
+            {
+                var amount = mode == "Quantity" ? "2" : mode == "FixedValue" ? "10000" : "2";
+                var results = RunStudio(new Dictionary<string, string>
+                {
+                    [WLStrategyBase.StudioSizerKey] = mode,
+                    [WLStrategyBase.StudioSizerAmountKey] = amount
+                });
+                var instance = (StudioSmaCrossWLStyle)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+                Assert.AreEqual(amount, instance.EffectiveRule.Amount.ToString(CultureInfo.InvariantCulture));
+                quantities.Add(ParseFillQuantity(RunLog(StudioStrategy)));
+            }
+
+            Assert.AreEqual(4, quantities.Distinct().Count(), "each documented mode must size differently");
+        }
+
+        [Test]
+        public void StartDateOverrideShortensWindowAndHasNoEarlierFill()
+        {
+            var baseline = RunStudio(new Dictionary<string, string>());
+            var results = RunStudio(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioStartDateKey] = "2013-10-09"
             });
+            var instance = (StudioSmaCrossWLStyle)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
 
+            Assert.AreEqual(new DateTime(2013, 10, 9), instance.EffectiveStart);
+            Assert.IsFalse(RunLog(StudioStrategy).Contains("Time: 10/08/2013"), "no fill before the overridden start");
             Assert.AreNotEqual(
                 baseline.Results.FinalStatistics["OrderListHash"],
-                overridden.Results.FinalStatistics["OrderListHash"]);
-            StringAssert.Contains(
-                "2013-10-09",
-                string.Join(Environment.NewLine, overridden.Logs),
-                "the overridden start date must reach the strategy");
+                results.Results.FinalStatistics["OrderListHash"]);
         }
 
         [Test]
-        public void EndDateOverrideChangesTheExecutionWindow()
+        public void EndDateOverrideRemovesHeldOutBars()
         {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var overridden = RunProbe(new Dictionary<string, string>
+            var baseline = RunStudio(new Dictionary<string, string>());
+            var results = RunStudio(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioEndDateKey] = "2013-10-08"
             });
+            var instance = (StudioSmaCrossWLStyle)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
 
+            Assert.AreEqual(new DateTime(2013, 10, 8).AddDays(1).AddTicks(-1), instance.EffectiveEnd);
+            Assert.IsFalse(RunLog(StudioStrategy).Contains("Status: Filled"), "the shortened window cannot fill an order");
             Assert.AreNotEqual(
                 baseline.Results.FinalStatistics["OrderListHash"],
-                overridden.Results.FinalStatistics["OrderListHash"]);
+                results.Results.FinalStatistics["OrderListHash"]);
         }
 
         [Test]
-        public void CashOverrideChangesStartingEquityAndOrderListHash()
+        public void EngineOutOfSampleCutoffRemainsAuthoritative()
         {
-            var sizer = new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioSizerKey] = "PercentEquity",
-                [WLStrategyBase.StudioSizerAmountKey] = "1"
-            };
-            var baseline = RunProbe(sizer);
-            var parameters = new Dictionary<string, string>(sizer)
-            {
-                [WLStrategyBase.StudioCashKey] = "200000"
-            };
-            var overridden = RunProbe(parameters);
+            var cap = new Dictionary<string, string> { ["out-of-sample-max-end-date"] = "20131008" };
+            var capped = RunStudio(new Dictionary<string, string>(), extraConfig: cap);
+            Assert.IsFalse(RunLog(StudioStrategy).Contains("10/10/2013"), "capped run must not consume held-out bars");
 
-            StringAssert.Contains("200000", overridden.Results.FinalStatistics["Start Equity"]);
-            Assert.AreNotEqual(
-                baseline.Results.FinalStatistics["OrderListHash"],
-                overridden.Results.FinalStatistics["OrderListHash"]);
+            var rejected = RunStudio(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioEndDateKey] = "2013-10-11"
+            }, AlgorithmStatus.Running, cap);
+            var log = Log(rejected) + RunLog(StudioStrategy);
+            StringAssert.Contains(WLStrategyBase.StudioEndDateKey, log);
+            StringAssert.Contains("2013-10-08", log);
+            StringAssert.Contains("setting end date to 20131008", log);
         }
 
         [Test]
-        public void MarginFactorOverrideChangesLeverageAndFillsAnOtherwiseRejectedOrder()
+        public void JsonNullParameterFailsFastAtJobLevel()
         {
-            var sizer = new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioSizerKey] = "FixedValue",
-                [WLStrategyBase.StudioSizerAmountKey] = "150000"
-            };
-            var unlevered = RunProbe(new Dictionary<string, string>(sizer)
-            {
-                [WLStrategyBase.StudioMarginFactorKey] = "1"
-            });
-            var levered = RunProbe(new Dictionary<string, string>(sizer)
-            {
-                [WLStrategyBase.StudioMarginFactorKey] = "2"
-            });
+            Config.Reset();
+            var results = AlgorithmRunner.RunLocalBacktest(
+                StudioStrategy,
+                new Dictionary<string, string>(),
+                Language.CSharp,
+                AlgorithmStatus.Running,
+                returnLogs: true,
+                customConfigurations: new Dictionary<string, string>
+                {
+                    ["parameters"] = "{\"wl-cash\": null}"
+                });
 
-            var unleveredLog = string.Join(Environment.NewLine, unlevered.Logs);
-            var leveredLog = string.Join(Environment.NewLine, levered.Logs);
-            StringAssert.Contains("qty=0", unleveredLog);
-            StringAssert.Contains("leverage=2", leveredLog);
-            StringAssert.Contains("qty=", leveredLog);
-            Assert.IsFalse(leveredLog.Contains("qty=0"), "leverage 2 should let the 1.5x order fill");
+            StringAssert.Contains("Parameter 'wl-cash' is present but has no value", Log(results));
         }
 
         [Test]
-        public void SizerOverrideChangesQuantityAndOrderListHash()
+        public void CommissionIsChargedInAccountCurrency()
         {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var overridden = RunProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioSizerKey] = "FixedValue",
-                [WLStrategyBase.StudioSizerAmountKey] = "10000"
-            });
-
-            Assert.AreNotEqual(
-                baseline.Results.FinalStatistics["OrderListHash"],
-                overridden.Results.FinalStatistics["OrderListHash"]);
-            StringAssert.Contains(
-                "WL-PROBE symbol=SPY",
-                string.Join(Environment.NewLine, overridden.Logs));
-        }
-
-        [Test]
-        public void CommissionOverrideChangesFees()
-        {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var overridden = RunProbe(new Dictionary<string, string>
+            var probe = new StudioOverrideProbe();
+            probe.SetAccountCurrency("CAD", 100000m);
+            AddSpy(probe);
+            probe.SetParameters(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioCommissionKey] = "1.25"
             });
 
-            Assert.AreEqual(
-                "$1.25",
-                overridden.Results.FinalStatistics["Total Fees"],
-                "the flat per-order fee must replace the brokerage fee model");
-            Assert.AreNotEqual(
-                baseline.Results.FinalStatistics["Total Fees"],
-                overridden.Results.FinalStatistics["Total Fees"]);
-            StringAssert.Contains(
-                "fee=ConstantFeeModel",
-                string.Join(Environment.NewLine, overridden.Logs));
+            probe.Apply();
+
+            var fee = probe.Spy.FeeModel.GetOrderFee(
+                new OrderFeeParameters(probe.Spy, new MarketOrder(probe.Spy.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount);
+            Assert.AreEqual("CAD", fee.Currency);
         }
 
         [Test]
-        public void SlippageOverrideChangesFillPriceAndEndEquity()
+        public void SlippageChangesTheExactFillPrice()
         {
-            var baseline = RunProbe(new Dictionary<string, string>());
-            var overridden = RunProbe(new Dictionary<string, string>
+            RunStudio(new Dictionary<string, string>());
+            var baseline = ParseFillPrice(RunLog(StudioStrategy));
+            RunStudio(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioSlippageKey] = "0.01"
             });
+            var slipped = ParseFillPrice(RunLog(StudioStrategy));
 
-            Assert.AreNotEqual(
-                baseline.Results.FinalStatistics["End Equity"],
-                overridden.Results.FinalStatistics["End Equity"]);
-            StringAssert.Contains(
-                "slippage=ConstantSlippageModel",
-                string.Join(Environment.NewLine, overridden.Logs));
+            Assert.AreEqual(
+                (double)(baseline * 1.01m),
+                (double)slipped,
+                0.0001,
+                "1% constant slippage must move the fill price exactly");
         }
 
         [Test]
-        public void MarginFactorRejectsCashAccountFactorAboveOne()
+        public void MarginFactorRejectsUnsupportedBuyingPowerModel()
         {
-            var probe = new StudioOverrideProbe();
-            probe.SetBrokerageModel(QuantConnect.Brokerages.BrokerageName.Default, AccountType.Cash);
+            var probe = AddSpy(new StudioOverrideProbe());
+            probe.Spy.SetBuyingPowerModel(new PatternDayTradingMarginModel(1m, 1m));
             probe.SetParameters(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioMarginFactorKey] = "2"
             });
 
             var exception = Assert.Throws<InvalidOperationException>(() => probe.Apply());
-            StringAssert.Contains(WLStrategyBase.StudioMarginFactorKey, exception.Message);
+            StringAssert.Contains("no-op", exception.Message);
         }
 
-        private static AlgorithmRunnerResults RunProbe(Dictionary<string, string> parameters)
+        [Test]
+        public void MarginFactorRejectsContradictoryAdmissionFactor()
+        {
+            var probe = new AdmissionProbe();
+            AddSpy(probe);
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioMarginFactorKey] = "2"
+            });
+
+            var exception = Assert.Throws<InvalidOperationException>(() => probe.Apply());
+            StringAssert.Contains("contradicts", exception.Message);
+        }
+
+        [Test]
+        public void LiveModeRejectsStudioKeysButNotTheirAbsence()
+        {
+            var withKey = AddSpy(new StudioOverrideProbe());
+            withKey.SetLiveMode(true);
+            withKey.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioCashKey] = "1000"
+            });
+            var exception = Assert.Throws<InvalidOperationException>(() => withKey.Apply());
+            StringAssert.Contains("backtest-only", exception.Message);
+            StringAssert.Contains(WLStrategyBase.StudioCashKey, exception.Message);
+
+            var withoutKeys = AddSpy(new StudioOverrideProbe());
+            withoutKeys.SetLiveMode(true);
+            withoutKeys.SetParameters(new Dictionary<string, string>());
+            Assert.DoesNotThrow(() => withoutKeys.Apply());
+        }
+
+        [Test]
+        public void LateSecuritiesReceiveStudioModels()
+        {
+            var probe = AddSpy(new StudioOverrideProbe());
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioCommissionKey] = "1.25"
+            });
+            probe.Apply();
+
+            var late = AddSpy(new StudioOverrideProbe(), "AAPL").Spy;
+            probe.OnSecuritiesChanged(SecurityChanges.Create(
+                new[] { late }, Array.Empty<Security>(), Array.Empty<Security>(), Array.Empty<Security>()));
+
+            var fee = late.FeeModel.GetOrderFee(
+                new OrderFeeParameters(late, new MarketOrder(late.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount);
+            Assert.AreEqual(probe.AccountCurrency, fee.Currency);
+        }
+
+        private static StudioOverrideProbe AddSpy(StudioOverrideProbe probe, string ticker = "SPY")
+        {
+            probe.AddEquity(ticker, Resolution.Daily);
+            probe.RememberSpy(ticker);
+            return probe;
+        }
+
+        private static AlgorithmRunnerResults RunStudio(
+            Dictionary<string, string> parameters,
+            AlgorithmStatus status = AlgorithmStatus.Completed,
+            Dictionary<string, string> extraConfig = null)
+        {
+            return Run(StudioStrategy, new Dictionary<string, string>(parameters), status, extraConfig);
+        }
+
+        private static AlgorithmRunnerResults Run(
+            string algorithm,
+            Dictionary<string, string> parameters,
+            AlgorithmStatus status = AlgorithmStatus.Completed,
+            Dictionary<string, string> extraConfig = null,
+            string location = null)
         {
             Config.Reset();
+            var config = new Dictionary<string, string>
+            {
+                ["parameters"] = JsonConvert.SerializeObject(parameters ?? new Dictionary<string, string>())
+            };
+            if (extraConfig != null)
+            {
+                foreach (var pair in extraConfig)
+                {
+                    config[pair.Key] = pair.Value;
+                }
+            }
+
             return AlgorithmRunner.RunLocalBacktest(
-                ProbeName,
+                algorithm,
                 new Dictionary<string, string>(),
                 Language.CSharp,
-                AlgorithmStatus.Completed,
+                status,
                 returnLogs: true,
-                algorithmLocation: "QuantConnect.Tests.dll",
-                customConfigurations: new Dictionary<string, string>
-                {
-                    ["parameters"] = JsonConvert.SerializeObject(parameters)
-                });
+                algorithmLocation: location,
+                customConfigurations: config);
         }
 
-        /// <summary>
-        /// Minimal WLStyle strategy that consumes the exposed overrides. It is defined in
-        /// the test assembly and launched through AlgorithmRunner with algorithmLocation.
-        /// </summary>
-        public sealed class StudioOverrideProbe : WLStrategyBase
-        {
-            private Symbol _traded;
+        private static string Log(AlgorithmRunnerResults results) => string.Join(Environment.NewLine, results.Logs);
 
-            public void Apply() => ApplyWLStudioOverrides();
+        private static string RunLog(string algorithm) => File.ReadAllText(Path.Combine(
+            TestContext.CurrentContext.TestDirectory, "regression", algorithm + ".csharp.log"));
+
+        private static decimal ParseFillQuantity(string log)
+        {
+            var match = Regex.Match(log, @"Status: Filled Quantity: -?\d+ FillQuantity: (-?\d+) FillPrice:");
+            Assert.IsTrue(match.Success, "no filled order in the log: " + log);
+            return decimal.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+        }
+
+        private static decimal ParseFillPrice(string log)
+        {
+            var match = Regex.Match(log, @"Status: Filled Quantity: -?\d+ FillQuantity: -?\d+ FillPrice: \$([\d.]+)");
+            Assert.IsTrue(match.Success, "no filled order in the log: " + log);
+            return decimal.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+        }
+
+        public class StudioOverrideProbe : WLStrategyBase
+        {
+            public StudioOverrideProbe()
+            {
+                SubscriptionManager.SetDataManager(new DataManagerStub(this));
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+            }
+
+            public void Apply() => ApplyStudioOverrides();
+            public void RememberSpy(string ticker) => Spy = Securities.Values.Single(s => s.Symbol.Value == ticker);
+            public Security Spy { get; private set; }
 
             public IReadOnlyList<string> Symbols => WLStudioSymbols;
             public DateTime? Start => WLStudioStartDate;
@@ -363,74 +539,11 @@ namespace QuantConnect.Tests.Algorithm
             public WLSizeRule Rule => WLStudioSizeRule;
             public decimal? Commission => WLStudioCommission;
             public decimal? Slippage => WLStudioSlippage;
+        }
 
-            public override void Initialize()
-            {
-                SetBrokerageModel(QuantConnect.Brokerages.BrokerageName.Default, AccountType.Margin);
-                // Apply before subscriptions so overridden dates and cash are used by AddEquity.
-                ApplyWLStudioOverrides();
-                if (!WLStudioStartDate.HasValue)
-                {
-                    SetStartDate(2013, 10, 7);
-                }
-                if (!WLStudioEndDate.HasValue)
-                {
-                    SetEndDate(2013, 10, 11);
-                }
-                if (!WLStudioCash.HasValue)
-                {
-                    SetCash(100000m);
-                }
-
-                var tickers = WLStudioSymbols.Count > 0
-                    ? WLStudioSymbols
-                    : new[] { "SPY" };
-                foreach (var ticker in tickers)
-                {
-                    var security = AddEquity(ticker, Resolution.Daily, leverage: 1m);
-                    _traded ??= security.Symbol;
-                }
-            }
-
-            protected override void Initialize(BarHistory bars)
-            {
-            }
-
-            protected override void Execute(BarHistory bars, int idx)
-            {
-                if (bars.Symbol != _traded || idx != 1)
-                {
-                    return;
-                }
-
-                var basis = (decimal)bars.Close[idx];
-                var raw = WLStudioSizeRule == null
-                    ? 1m
-                    : WLPositionSizing.Calculate(
-                        WLStudioSizeRule,
-                        new WLSizeContext(WLTradeSide.Long, Portfolio.TotalPortfolioValue, Portfolio.Cash, basis));
-                var quantity = WLPositionSizing.Constrain(raw, 1m, null, null, null);
-                if (quantity <= 0m)
-                {
-                    return;
-                }
-
-                PlaceTrade(bars, TransactionType.Buy, OrderType.Market, quantity, signalName: "studio override probe");
-            }
-
-            public override void OnEndOfAlgorithm()
-            {
-                var security = Securities[_traded];
-                Log(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "WL-PROBE symbol={0} qty={1} leverage={2} fee={3} slippage={4}",
-                    _traded.Value,
-                    Portfolio[_traded].Quantity,
-                    security.Leverage,
-                    security.FeeModel.GetType().Name,
-                    security.SlippageModel.GetType().Name));
-                base.OnEndOfAlgorithm();
-            }
+        private sealed class AdmissionProbe : StudioOverrideProbe
+        {
+            protected override decimal? WLStudioAdmissionMarginFactor => 1m;
         }
     }
 }
