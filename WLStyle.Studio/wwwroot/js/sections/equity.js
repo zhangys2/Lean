@@ -1,4 +1,4 @@
-import { getCurve, isFixtureMode, artifactInfo } from '../api.js';
+import { loadAllCurve, artifactInfo } from '../api.js';
 import { isAvailable, pick, sourceReason } from '../format.js';
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable, drawdownPoints, equityPoints, lineChart } from '../charts.js';
@@ -24,11 +24,13 @@ export async function renderEquity(panel, doc, id) {
 
   let curve;
   try {
-    curve = await getCurve(id);
-  } catch {
-    card.append(unavailable('Equity and drawdown curve', isFixtureMode()
-      ? artifactInfo(doc, 'scorecard-equity-drawdown').path
-      : `/api/results/${id}/curve`));
+    curve = await loadAllCurve(id);
+  } catch (error) {
+    const endpoint = `/api/results/${id}/curve`;
+    const detail = error.status === 404
+      ? `${endpoint} returned 404; no curve artifact is available for this result.`
+      : error.message;
+    card.append(unavailable('Equity and drawdown curve', artifactInfo(doc, 'scorecard-equity-drawdown').path, detail));
     return;
   }
   if (!Array.isArray(curve) || curve.length === 0) {

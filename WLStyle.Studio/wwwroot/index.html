@@ -49,6 +49,16 @@
     </section>
   </main>
 
+  <div id="login-overlay" class="login-overlay" hidden>
+    <form id="login-form" class="login-card">
+      <h2>Sign in to this Studio instance</h2>
+      <p id="login-message" class="login-message"></p>
+      <label for="login-credential">Credential</label>
+      <input id="login-credential" name="credential" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+
   <script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>

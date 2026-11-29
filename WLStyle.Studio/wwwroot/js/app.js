@@ -1,4 +1,4 @@
-import { getResult, isFixtureMode, listResults, selectedResultId } from './api.js';
+import { getResult, isFixtureMode, listResults, login, selectedResultId } from './api.js';
 import { dateTime, pick } from './format.js';
 import { clear, sourceSpan } from './ui.js';
 import { renderMetrics } from './sections/metrics.js';
@@ -39,6 +39,11 @@ function setUrl(id, tab) {
   window.history.replaceState(null, '', url);
 }
 
+function shortLabel(label, maximum = 28) {
+  const value = String(label || '');
+  return value.length > maximum ? `${value.slice(0, maximum - 1)}…` : value;
+}
+
 function activate(tab, { render = true } = {}) {
   for (const name of tabNames) {
     const selected = name === tab;
@@ -58,7 +63,7 @@ async function renderTab(tab) {
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
     else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
     else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
-    else if (tab === 'nsf') renderNsf(panels.get(tab), doc);
+    else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') renderOptimizer(panels.get(tab), doc);
     else if (tab === 'chart') renderChart(panels.get(tab), doc);
@@ -117,7 +122,7 @@ async function populateList(selected) {
     const li = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = item.label;
+    button.textContent = shortLabel(item.label);
     button.title = item.label;
     button.setAttribute('aria-current', String(item.id === selected));
     button.addEventListener('click', () => choose(item.id));
@@ -174,5 +179,31 @@ for (const [name, button] of tabs) {
 document.getElementById('result-select').addEventListener('change', (event) => choose(event.target.value));
 document.getElementById('refresh').addEventListener('click', () => choose(state.id, { refresh: true }));
 window.addEventListener('hashchange', () => activate(activeTab()));
+
+const loginOverlay = document.getElementById('login-overlay');
+const loginForm = document.getElementById('login-form');
+const loginMessage = document.getElementById('login-message');
+const credentialInput = document.getElementById('login-credential');
+
+window.addEventListener('studio:auth-required', () => {
+  loginMessage.textContent = 'This instance requires a credential. The credential is never stored in the browser.';
+  loginOverlay.hidden = false;
+  credentialInput.focus();
+});
+
+loginForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const credential = credentialInput.value;
+  loginMessage.textContent = 'Signing in…';
+  try {
+    await login(credential);
+    credentialInput.value = '';
+    loginOverlay.hidden = true;
+    await choose(state.id, { refresh: true });
+  } catch (error) {
+    credentialInput.value = '';
+    loginMessage.textContent = error.message;
+  }
+});
 
 choose(selectedResultId());

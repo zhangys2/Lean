@@ -149,3 +149,74 @@ export function table(rows, columns, { pageSize = 25, sortable = true } = {}) {
   root.append(wrap, controls);
   return root;
 }
+
+// Server paging: fetchPage(offset, limit) -> Promise<{ rows, total }>.
+// The total comes from the X-Total-Count header (handled in api.js).
+export async function pagedTable(fetchPage, columns, { pageSize = 25 } = {}) {
+  const wrap = document.createElement('div');
+  wrap.className = 'table-scroll';
+  const el = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const column of columns) {
+    const th = document.createElement('th');
+    th.textContent = column.label;
+    headRow.append(th);
+  }
+  head.append(headRow);
+  el.append(head);
+  const body = document.createElement('tbody');
+  el.append(body);
+  wrap.append(el);
+
+  const controls = document.createElement('div');
+  controls.className = 'pager';
+  const previous = document.createElement('button');
+  previous.type = 'button';
+  previous.textContent = 'Previous';
+  const info = document.createElement('span');
+  const next = document.createElement('button');
+  next.type = 'button';
+  next.textContent = 'Next';
+  controls.append(previous, info, next);
+
+  let offset = 0;
+  let total = 0;
+  let rows = [];
+
+  function render() {
+    body.replaceChildren();
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      for (const column of columns) {
+        const value = column.render ? column.render(row) : (row[column.key] ?? '—');
+        tr.append(cell('td', value, column.numeric ? 'num' : ''));
+      }
+      body.append(tr);
+    }
+    info.textContent = `${total} row${total === 1 ? '' : 's'} · ${offset + 1}–${offset + rows.length}`;
+    previous.disabled = offset === 0;
+    next.disabled = offset + rows.length >= total;
+  }
+
+  async function load() {
+    const page = await fetchPage(offset, pageSize);
+    rows = page.rows || [];
+    total = Number.isFinite(page.total) ? page.total : rows.length;
+    render();
+  }
+
+  previous.addEventListener('click', () => {
+    offset = Math.max(0, offset - pageSize);
+    load().catch(() => { info.textContent = 'Could not load the previous page.'; });
+  });
+  next.addEventListener('click', () => {
+    offset += rows.length || pageSize;
+    load().catch(() => { info.textContent = 'Could not load the next page.'; });
+  });
+
+  await load();
+  const root = document.createDocumentFragment();
+  root.append(wrap, controls);
+  return root;
+}

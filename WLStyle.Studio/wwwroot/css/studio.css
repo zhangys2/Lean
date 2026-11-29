@@ -67,6 +67,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 }
 .sidebar h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 10px; }
 .result-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.result-list li { min-width: 0; overflow: hidden; }
 .result-list button {
   display: block;
   width: 100%;
@@ -110,9 +111,10 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .card h3 { font-size: 12px; color: var(--muted); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: 0.06em; }
 
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: 4px 7px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+th, td { padding: 4px 7px; border-bottom: 1px solid var(--line); text-align: right; }
+td { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 th:first-child, td:first-child { text-align: left; }
-th { color: var(--muted); font-weight: 550; position: sticky; top: 0; background: var(--panel); }
+th { color: var(--muted); font-weight: 550; position: sticky; top: 0; background: var(--panel); white-space: nowrap; }
 th.sortable { cursor: pointer; }
 th.sortable:hover { color: var(--accent); }
 td.num { font-family: var(--mono); }
@@ -149,6 +151,35 @@ dl h3 { grid-column: 1 / -1; }
   margin-bottom: 12px;
   overflow-wrap: anywhere;
 }
+
+.login-overlay {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 10;
+}
+.login-overlay[hidden] { display: none; }
+.login-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 20px;
+  width: min(360px, calc(100vw - 24px));
+  display: grid;
+  gap: 8px;
+}
+.login-card h2 { margin: 0; font-size: 15px; }
+.login-card input {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 6px;
+}
+.login-message { color: var(--muted); margin: 0; min-height: 1.2em; }
 
 @media (max-width: 760px) {
   .shell { grid-template-columns: 1fr; }
