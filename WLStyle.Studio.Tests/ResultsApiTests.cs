@@ -7,7 +7,6 @@ using QuantConnect.WLStyle.Studio;
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
-using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
 
