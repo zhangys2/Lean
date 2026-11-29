@@ -300,3 +300,48 @@ pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
 `89116a398c2d4a5c9ad345784daed23c`, and a first SPY entry of 465 shares from
 the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
 prints the session date (2010-01-29), not the Friday bar's end timestamp.
+
+## Studio run-setting overrides (P5-G)
+
+`WLStrategyBase` can read optional run settings from Lean parameters, the same
+`GetParameter` path that optimizer parameters use. A key that is absent is not
+read as a default: no call is made, no model is replaced, and a strategy without
+overrides keeps its Phase 1–4 behavior and pinned hashes. A key that is present
+but malformed throws immediately (with the key name in the message); there is no
+silent fallback to the hard-coded value.
+
+Engine-level settings are applied from one lifecycle call site,
+`WLStrategyBase.PostInitialize()`, which runs after the strategy's `Initialize()`
+and before Lean locks the algorithm. A strategy that creates subscriptions in
+`Initialize()` can call `ApplyWLStudioOverrides()` first so its `AddEquity` calls
+see the overridden start date and cash. Strategy-level values are exposed as
+protected properties for strategies that opt in; they do not rewrite a
+strategy's hard-coded universe.
+
+| Key | Value | Effect |
+| --- | --- | --- |
+| `wl-symbols` | comma-separated equity tickers, e.g. `QQQ,IWM` | Ordered list exposed as `WLStudioSymbols`; a strategy may subscribe/trade those names instead of its defaults. Empty items, duplicates and unsupported ticker characters are rejected. |
+| `wl-start` | ISO `yyyy-MM-dd` | Sets the backtest start date. Must parse exactly and be earlier than the end date. |
+| `wl-end` | ISO `yyyy-MM-dd` | Sets the backtest end date (Lean extends it to the last tick of that day). |
+| `wl-cash` | positive decimal | Sets starting cash in the account currency, replacing the strategy/job cash. |
+| `wl-margin-factor` | decimal at least 1 | Sets equity leverage on securities that exist when applied. Above 1 requires a margin account, matching `WLPortfolioRules`. |
+| `wl-sizer` | `Quantity`, `FixedValue`, `PercentEquity` or `MaxRiskPercent` (case-insensitive) | Selects a Phase 4 `WLSizeMode`. Must be paired with `wl-sizer-amount`. |
+| `wl-sizer-amount` | non-negative decimal | The `WLSizeRule.Amount` paired with `wl-sizer`. Alone it is an error. |
+| `wl-commission` | non-negative decimal | Flat fee per order in account currency, implemented with Lean's `ConstantFeeModel`. |
+| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction with Lean's `ConstantSlippageModel`; `0.001` means 0.1%. |
+
+`wl-sizer` and `wl-sizer-amount` are exposed as the protected `WLStudioSizeRule`
+(`WLSizeRule`), to be fed to `WLPositionSizing.Calculate` and `Constrain` as in
+the Phase 4 sizing example. Commission and slippage are native Lean models, not
+new Phase 4 models: Phase 4 does not define its own fee or slippage policy, so
+these keys set the security models directly and affect fills and reported fees.
+They are applied to securities present at `PostInitialize`; securities added
+later by a universe keep their brokerage models.
+
+Each key has a regression that changes execution (a symbol swap changes the
+`OrderListHash`, a date change shortens the window, cash and sizer changes alter
+quantity, leverage admits an otherwise rejected order, and fee/slippage changes
+alter fees or fill prices). The 13 Phase 1–3 `WLStyle*RegressionAlgorithm`
+`OrderListHash` pins are unchanged when no key is set. The P5-B runner's form-to-
+parameter wiring and its run manifest are separate deferred work; this adapter
+only defines the parameter contract.
