@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
@@ -228,6 +229,9 @@ public class StudioHostTests
         var unauthenticated = await host.Client.GetAsync("/api/probe");
         Assert.AreEqual(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
 
+        var forged = await host.LoginAsync(csrfBefore, host.Credential, "http://forged-origin.example", csrfBefore);
+        Assert.AreEqual(HttpStatusCode.Forbidden, forged.StatusCode);
+
         var login = await host.LoginAsync(csrfBefore, host.Credential, host.Origin, csrfBefore);
         Assert.AreEqual(HttpStatusCode.NoContent, login.StatusCode,
             "login: " + await login.Content.ReadAsStringAsync());
@@ -268,6 +272,173 @@ public class StudioHostTests
         {
             var response = await host.Client.GetAsync(path);
             Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode, path);
+        }
+    }
+
+    [Test]
+    public async Task RawMalformedRequestTargetsFailClosedInBothModes()
+    {
+        var malformed = new[]
+        {
+            "//api/probe", "/%2fapi/probe", "/%2Fapi/probe",
+            "/api//probe", "/./api/probe", "\\api\\probe"
+        };
+        foreach (var remote in new[] { false, true })
+        {
+            await using var host = await HostFixture.StartAsync(remote);
+            foreach (var target in malformed)
+            {
+                Assert.AreEqual(HttpStatusCode.BadRequest, await SendRawAsync(host, target),
+                    $"remote={remote} target={target}");
+            }
+            if (remote)
+            {
+                Assert.AreEqual(HttpStatusCode.Unauthorized, await SendRawAsync(host, "/%61pi/probe"),
+                    "a raw encoded letter must still reach the decoded /api gate");
+            }
+        }
+    }
+
+    [Test]
+    public async Task CsrfCookieIsHexAndRawValueMatchesTheHeader()
+    {
+        await using var host = await HostFixture.StartAsync(remote: false);
+        using var freshClient = new HttpClient { BaseAddress = new Uri(host.BaseUrl) };
+        var response = await freshClient.GetAsync("/api/health");
+        var raw = Cookies.Value(response, StudioSecurityMiddleware.CsrfCookie)
+            .Split(';')[0].Split('=', 2)[1];
+        Assert.AreEqual(64, raw.Length);
+        Assert.IsTrue(raw.All(Uri.IsHexDigit), "studio-csrf must be hex");
+        Assert.AreEqual(raw, Uri.UnescapeDataString(raw), "document.cookie needs no decoding");
+
+        var csrf = Uri.UnescapeDataString(raw);
+        var mutate = await host.MutateAsync(HttpMethod.Post, csrf, host.Origin, null);
+        Assert.AreEqual(HttpStatusCode.OK, mutate.StatusCode);
+    }
+
+    [Test]
+    public async Task ConcurrentFailedLoginsAreThrottled()
+    {
+        await using var host = await HostFixture.StartAsync(remote: true);
+        var csrf = await host.CsrfAsync();
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 20)
+            .Select(_ => host.LoginAsync(csrf, "wrong-concurrent", host.Origin, csrf)));
+        Assert.AreEqual(5, attempts.Count(response => response.StatusCode == HttpStatusCode.Unauthorized));
+        Assert.AreEqual(15, attempts.Count(response => response.StatusCode == HttpStatusCode.TooManyRequests));
+    }
+
+    [Test]
+    public void CredentialPathInsideResultsIsRejected()
+    {
+        var roots = TestRoots.New("inside-root");
+        var previousHook = StudioBinding.AllowLoopbackInRemoteMode;
+        StudioBinding.AllowLoopbackInRemoteMode = true;
+        try
+        {
+            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
+            {
+                ["Studio:RemoteAccessEnabled"] = "true",
+                ["Studio:RemoteBind"] = "127.0.0.1",
+                ["Studio:Port"] = "0",
+                ["Studio:CredentialPath"] = Path.Combine(roots.Results, "credential"),
+                ["Studio:Roots:LeanCheckout"] = roots.Lean,
+                ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
+                ["Studio:Roots:Data"] = roots.Data,
+                ["Studio:Roots:Results"] = roots.Results
+            });
+            Assert.Throws<InvalidOperationException>(() => StudioHost.Build(builder));
+        }
+        finally
+        {
+            StudioBinding.AllowLoopbackInRemoteMode = previousHook;
+            roots.Delete();
+        }
+    }
+
+    [Test]
+    public async Task DefaultCredentialPathUsesTheConfiguredXdgConfigHome()
+    {
+        var roots = TestRoots.New("xdg");
+        var xdg = Path.Combine(roots.Parent, "xdg-config");
+        Directory.CreateDirectory(xdg);
+        var previousXdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        var previousHook = StudioBinding.AllowLoopbackInRemoteMode;
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", xdg);
+        StudioBinding.AllowLoopbackInRemoteMode = true;
+        try
+        {
+            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
+            {
+                ["Studio:RemoteAccessEnabled"] = "true",
+                ["Studio:RemoteBind"] = "127.0.0.1",
+                ["Studio:Port"] = "0",
+                ["Studio:Roots:LeanCheckout"] = roots.Lean,
+                ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
+                ["Studio:Roots:Data"] = roots.Data,
+                ["Studio:Roots:Results"] = roots.Results
+            });
+            var app = StudioHost.Build(builder);
+            await using (app)
+            {
+                var store = app.Services.GetRequiredService<RemoteCredentialStore>();
+                Assert.AreEqual(Path.Combine(xdg, "wlstyle-studio", "credential"), store.CredentialPath);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", previousXdg);
+            StudioBinding.AllowLoopbackInRemoteMode = previousHook;
+            roots.Delete();
+        }
+    }
+
+    [Test]
+    public async Task SymlinkFanOutUsesOneTotalHopBudget()
+    {
+        var scratch = TestRoots.New("fanout");
+        try
+        {
+            var root = scratch.Results;
+            File.WriteAllText(Path.Combine(root, "leaf.txt"), "leaf");
+            var previous = Path.Combine(root, "leaf.txt");
+            for (var index = 1; index <= 18; index++)
+            {
+                var link = Path.Combine(root, "L" + index.ToString(CultureInfo.InvariantCulture));
+                File.CreateSymbolicLink(link, previous + "/" + previous);
+                previous = link;
+            }
+            var resolver = new RootedPathResolver(scratch.Paths);
+            Assert.Throws<UnauthorizedAccessException>(() => resolver.Resolve("Results", "L18"));
+        }
+        finally
+        {
+            scratch.Delete();
+        }
+        await Task.CompletedTask;
+    }
+
+    [Test]
+    public void SymlinkTargetIsWalkedBeforeFollowingDotDot()
+    {
+        var scratch = TestRoots.New("dotdot");
+        try
+        {
+            var root = scratch.Results;
+            Directory.CreateDirectory(Path.Combine(root, "inner"));
+            var outside = Path.Combine(Directory.GetParent(root)!.FullName, "outside");
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Path.Combine(outside, "secret.txt"), "secret");
+            Directory.CreateSymbolicLink(Path.Combine(root, "inner-link"), Path.Combine(root, "inner"));
+            File.CreateSymbolicLink(Path.Combine(root, "tricky"), "inner-link/../../outside/secret.txt");
+
+            var resolver = new RootedPathResolver(scratch.Paths);
+            Assert.Throws<UnauthorizedAccessException>(() => resolver.Resolve("Results", "tricky"));
+        }
+        finally
+        {
+            scratch.Delete();
         }
     }
 
@@ -381,6 +552,30 @@ public class StudioHostTests
             {
                 File.SetUnixFileMode(host.CredentialPath, expected);
             }
+
+            try
+            {
+                File.SetUnixFileMode(host.CredentialPath, UnixFileMode.UserRead);
+                var readOnly = new RemoteCredentialStore(host.CredentialPath);
+                Assert.AreEqual(host.Credential, readOnly.Credential, "0400 must be accepted");
+            }
+            finally
+            {
+                File.SetUnixFileMode(host.CredentialPath, expected);
+            }
+
+            var looseDirectory = Path.Combine(Path.GetDirectoryName(host.CredentialPath)!, "loose");
+            Directory.CreateDirectory(looseDirectory);
+            File.SetUnixFileMode(looseDirectory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupWrite);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                new RemoteCredentialStore(Path.Combine(looseDirectory, "credential")));
+
+            var linkedDirectory = Path.Combine(Path.GetDirectoryName(host.CredentialPath)!, "linked");
+            Directory.CreateSymbolicLink(linkedDirectory, looseDirectory);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                new RemoteCredentialStore(Path.Combine(linkedDirectory, "credential")));
         }
 
         var reloaded = new RemoteCredentialStore(host.CredentialPath);
@@ -399,6 +594,12 @@ public class StudioHostTests
 
         store.ExpireAllSessionsForTest();
         Assert.IsFalse(store.ValidateSession(tokens[^1]), "expired session must be rejected");
+        Assert.AreEqual(0, store.SessionOrderCountForTest(), "expired sessions must be pruned on access");
+
+        var fresh = Enumerable.Range(0, 9).Select(_ => store.IssueSession()).ToArray();
+        Assert.IsFalse(store.ValidateSession(fresh[0]), "the oldest fresh session is evicted above the cap");
+        Assert.IsTrue(store.ValidateSession(fresh[^1]));
+        Assert.AreEqual(8, store.SessionOrderCountForTest());
     }
 
     private static string StudioProjectRoot()
@@ -433,7 +634,12 @@ public class StudioHostTests
             {
                 Directory.CreateDirectory(path);
             }
-            Directory.CreateDirectory(Path.Combine(parent, "state"));
+            var stateDirectory = Directory.CreateDirectory(Path.Combine(parent, "state"));
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(stateDirectory.FullName,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
             return roots;
         }
 
@@ -471,6 +677,7 @@ public class StudioHostTests
         public string CredentialPath { get; }
         public string CredentialDirectory => Path.GetDirectoryName(CredentialPath)!;
         public string Origin { get; }
+        public int Port => new Uri(BaseUrl).Port;
         public RemoteCredentialStore Credentials { get; }
         public string Credential => Credentials.Credential;
 
@@ -479,48 +686,57 @@ public class StudioHostTests
             var roots = TestRoots.New(remote ? "remote" : "local");
             var previousHook = StudioBinding.AllowLoopbackInRemoteMode;
             StudioBinding.AllowLoopbackInRemoteMode = remote;
-            var credentialPath = Path.Combine(roots.Parent, "state", "credential");
-            var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
-            var settings = new Dictionary<string, string>
+            try
             {
-                ["Studio:Bind"] = "127.0.0.1",
-                ["Studio:Port"] = port.ToString(CultureInfo.InvariantCulture),
-                ["Studio:RemoteAccessEnabled"] = remote ? "true" : "false",
-                ["Studio:RemoteBind"] = remote ? "127.0.0.1" : string.Empty,
-                ["Studio:CredentialPath"] = credentialPath,
-                ["Studio:Roots:LeanCheckout"] = roots.Lean,
-                ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
-                ["Studio:Roots:Data"] = roots.Data,
-                ["Studio:Roots:Results"] = roots.Results
-            };
-            if (!useDefaultOrigins)
-            {
-                settings["Studio:AllowedOrigins:0"] = "http://localhost";
+                var credentialPath = Path.Combine(roots.Parent, "state", "credential");
+                var probe = new TcpListener(IPAddress.Loopback, 0);
+                probe.Start();
+                var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                probe.Stop();
+                var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
+                var settings = new Dictionary<string, string>
+                {
+                    ["Studio:Bind"] = "127.0.0.1",
+                    ["Studio:Port"] = port.ToString(CultureInfo.InvariantCulture),
+                    ["Studio:RemoteAccessEnabled"] = remote ? "true" : "false",
+                    ["Studio:RemoteBind"] = remote ? "127.0.0.1" : string.Empty,
+                    ["Studio:CredentialPath"] = credentialPath,
+                    ["Studio:Roots:LeanCheckout"] = roots.Lean,
+                    ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
+                    ["Studio:Roots:Data"] = roots.Data,
+                    ["Studio:Roots:Results"] = roots.Results
+                };
+                if (!useDefaultOrigins)
+                {
+                    settings["Studio:AllowedOrigins:0"] = "http://localhost";
+                }
+                builder.Configuration.AddInMemoryCollection(settings);
+                var logs = new CapturingLoggerProvider();
+                builder.Logging.ClearProviders();
+                builder.Logging.AddProvider(logs);
+                var app = StudioHost.Build(builder, a =>
+                {
+                    a.MapGet("/api/probe", () => Results.Ok(new { ok = true }));
+                    a.MapMethods("/api/probe-mutate", new[] { "POST", "PUT", "DELETE" },
+                        () => Results.Ok(new { ok = true }));
+                });
+                await app.StartAsync();
+                var baseUrl = app.Urls.First();
+                var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
+                var origin = useDefaultOrigins
+                    ? new Uri(baseUrl).GetLeftPart(UriPartial.Authority)
+                    : "http://localhost";
+                return new HostFixture(app, client, roots, logs, credentialPath, origin, previousHook)
+                {
+                    BaseUrl = baseUrl
+                };
             }
-            builder.Configuration.AddInMemoryCollection(settings);
-            var logs = new CapturingLoggerProvider();
-            builder.Logging.ClearProviders();
-            builder.Logging.AddProvider(logs);
-            var app = StudioHost.Build(builder, a =>
+            catch
             {
-                a.MapGet("/api/probe", () => Results.Ok(new { ok = true }));
-                a.MapMethods("/api/probe-mutate", new[] { "POST", "PUT", "DELETE" },
-                    () => Results.Ok(new { ok = true }));
-            });
-            await app.StartAsync();
-            var baseUrl = app.Urls.First();
-            var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
-            var origin = useDefaultOrigins
-                ? new Uri(baseUrl).GetLeftPart(UriPartial.Authority)
-                : "http://localhost";
-            return new HostFixture(app, client, roots, logs, credentialPath, origin, previousHook)
-            {
-                BaseUrl = baseUrl
-            };
+                StudioBinding.AllowLoopbackInRemoteMode = previousHook;
+                roots.Delete();
+                throw;
+            }
         }
 
         public async Task<string> CsrfAsync(string path = "/")
@@ -578,6 +794,33 @@ public class StudioHostTests
             await _app.DisposeAsync();
             StudioBinding.AllowLoopbackInRemoteMode = _previousRemoteHook;
             _roots.Delete();
+        }
+    }
+
+    /// <summary>
+    /// Sends the exact request target bytes so HttpClient cannot unescape %61 before the wire.
+    /// </summary>
+    private static async Task<HttpStatusCode> SendRawAsync(HostFixture host, string target)
+    {
+        try
+        {
+            using var socket = new TcpClient();
+            await socket.ConnectAsync(IPAddress.Loopback, host.Port);
+            using var stream = socket.GetStream();
+            var request = Encoding.ASCII.GetBytes(
+                $"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{host.Port}\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(request);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            var statusLine = await reader.ReadLineAsync();
+            if (string.IsNullOrEmpty(statusLine) || statusLine.Split(' ').Length < 2)
+            {
+                return 0;
+            }
+            return (HttpStatusCode)int.Parse(statusLine.Split(' ')[1], CultureInfo.InvariantCulture);
+        }
+        catch (IOException)
+        {
+            return 0;
         }
     }
 
