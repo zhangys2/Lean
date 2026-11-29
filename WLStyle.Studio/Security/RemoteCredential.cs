@@ -46,7 +46,7 @@ public sealed class RemoteCredentialStore
         return CryptographicOperations.FixedTimeEquals(offered, _secret);
     }
 
-    public string NewCsrfToken() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+    public string NewCsrfToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
     public string IssueSession()
     {
@@ -74,6 +74,7 @@ public sealed class RemoteCredentialStore
 
         lock (_gate)
         {
+            PruneSessions();
             if (!_sessions.TryGetValue(token, out var expires))
             {
                 return false;
@@ -84,6 +85,15 @@ public sealed class RemoteCredentialStore
                 return false;
             }
             return true;
+        }
+    }
+
+    /// <summary>Test-only helper; not reachable from configuration.</summary>
+    internal int SessionOrderCountForTest()
+    {
+        lock (_gate)
+        {
+            return _sessionOrder.Count;
         }
     }
 
@@ -106,6 +116,10 @@ public sealed class RemoteCredentialStore
         {
             _sessions.Remove(expired);
         }
+        while (_sessionOrder.Count > 0 && !_sessions.ContainsKey(_sessionOrder.Peek()))
+        {
+            _sessionOrder.Dequeue();
+        }
     }
 
     private byte[] LoadOrCreate()
@@ -122,9 +136,9 @@ public sealed class RemoteCredentialStore
             {
                 var mode = File.GetUnixFileMode(CredentialPath);
                 var allowed = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-                if ((mode & ~allowed) != 0 || (mode & allowed) != allowed)
+                if ((mode & ~allowed) != 0 || (mode & UnixFileMode.UserRead) == 0)
                 {
-                    throw new UnauthorizedAccessException("The Studio credential file must be mode 0600.");
+                    throw new UnauthorizedAccessException("The Studio credential file must be mode 0400 or 0600.");
                 }
             }
 
@@ -145,6 +159,26 @@ public sealed class RemoteCredentialStore
         }
 
         var directory = Path.GetDirectoryName(CredentialPath)!;
+        if (Directory.Exists(directory))
+        {
+            if (new DirectoryInfo(directory).LinkTarget != null)
+            {
+                throw new UnauthorizedAccessException("The Studio credential directory must not be a symlink.");
+            }
+            if (!OperatingSystem.IsWindows())
+            {
+                var existingMode = File.GetUnixFileMode(directory);
+                var writableByOthers = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+                if ((existingMode & writableByOthers) != 0)
+                {
+                    throw new UnauthorizedAccessException(
+                        "The Studio credential directory must not be group- or world-writable.");
+                }
+                File.SetUnixFileMode(directory,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             Directory.CreateDirectory(directory,

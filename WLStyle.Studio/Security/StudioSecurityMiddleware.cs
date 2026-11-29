@@ -45,6 +45,14 @@ public sealed class StudioSecurityMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
+        var rawTarget = context.Features.Get<IHttpRequestFeature>()?.RawTarget ?? string.Empty;
+        if (IsRejectedRawPath(rawTarget) || IsRejectedRawPath(context.Request.Path.Value))
+        {
+            await Results.Json(new { error = "invalid request path" }, statusCode: 400)
+                .ExecuteAsync(context);
+            return;
+        }
+
         var path = context.Request.Path.Value ?? string.Empty;
         var isApi = context.Request.Path.StartsWithSegments(
             new PathString("/api"), StringComparison.OrdinalIgnoreCase);
@@ -99,7 +107,7 @@ public sealed class StudioSecurityMiddleware
             return;
         }
 
-        if (TooManyFailures())
+        if (!TryBeginLoginAttempt())
         {
             _logger.LogInformation("Studio login throttled");
             await Results.Json(new { error = "too many failed logins" }, statusCode: 429)
@@ -128,14 +136,12 @@ public sealed class StudioSecurityMiddleware
         }
         catch (JsonException)
         {
-            RecordFailure();
             await Results.Json(new { error = "invalid login body" }, statusCode: 400).ExecuteAsync(context);
             return;
         }
 
         if (!_credentials.Verify(offered))
         {
-            RecordFailure();
             // Log the outcome only, never the supplied credential.
             _logger.LogInformation("Studio login rejected");
             await Results.Json(new { error = "invalid credential" }, statusCode: 401).ExecuteAsync(context);
@@ -157,7 +163,8 @@ public sealed class StudioSecurityMiddleware
         context.Response.StatusCode = StatusCodes.Status204NoContent;
     }
 
-    private bool TooManyFailures()
+    /// <summary>Reserves one login attempt under the lock before the body is read.</summary>
+    private bool TryBeginLoginAttempt()
     {
         lock (_failureGate)
         {
@@ -166,16 +173,30 @@ public sealed class StudioSecurityMiddleware
                 _failureWindowStart = DateTime.UtcNow;
                 _failedLogins = 0;
             }
-            return _failedLogins >= MaxFailedLogins;
+            if (_failedLogins >= MaxFailedLogins)
+            {
+                return false;
+            }
+            _failedLogins++;
+            return true;
         }
     }
 
-    private void RecordFailure()
+    private static bool IsRejectedRawPath(string target)
     {
-        lock (_failureGate)
+        if (string.IsNullOrEmpty(target))
         {
-            _failedLogins++;
+            return false;
         }
+        var path = target.Split('?', 2)[0];
+        if (path.Contains("//", StringComparison.Ordinal)
+            || path.Contains('\\')
+            || path.Contains("%2f", StringComparison.OrdinalIgnoreCase)
+            || path.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return path.Split('/').Any(segment => segment is "." or "..");
     }
 
     private void ResetFailures()
@@ -198,7 +219,7 @@ public sealed class StudioSecurityMiddleware
 
     private void RotateCsrf(HttpContext context)
     {
-        var token = _credentials?.NewCsrfToken() ?? Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var token = _credentials?.NewCsrfToken() ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         context.Response.Cookies.Append(CsrfCookie, token, new CookieOptions
         {
             HttpOnly = false,

@@ -64,37 +64,52 @@ public sealed class RootedPathResolver
     /// </summary>
     internal static string Canonicalize(string path)
     {
-        return Canonicalize(path, 0);
+        var hops = 0;
+        return Canonicalize(path, ref hops);
     }
 
-    private static string Canonicalize(string path, int hops)
+    /// <summary>
+    /// Walks segments one at a time. Link targets are resolved relative to the link's parent
+    /// before any later '..' is applied, and one shared counter bounds the total hop count.
+    /// </summary>
+    private static string Canonicalize(string path, ref int hops)
     {
-        var full = Path.GetFullPath(path);
-        var rootLength = Path.GetPathRoot(full)?.Length ?? 0;
-        var current = rootLength == 0 ? full : full[..rootLength];
-        var rest = rootLength == 0 ? full : full[rootLength..];
+        var full = Path.IsPathRooted(path) ? path : Path.Combine(Directory.GetCurrentDirectory(), path);
+        var root = Path.GetPathRoot(full) ?? string.Empty;
+        var current = root;
 
-        foreach (var segment in rest.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        foreach (var segment in full[root.Length..].Split(
+                     Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
+            if (segment == ".")
+            {
+                continue;
+            }
+            if (segment == "..")
+            {
+                current = Path.GetDirectoryName(current) ?? root;
+                continue;
+            }
+
             var candidate = Path.Combine(current, segment);
             // LinkTarget is lstat-based: it is populated for dangling links and loops too.
             var linkTarget = new FileInfo(candidate).LinkTarget ?? new DirectoryInfo(candidate).LinkTarget;
             if (linkTarget != null)
             {
-                if (hops >= MaxLinkHops)
+                if (++hops > MaxLinkHops)
                 {
                     throw new UnauthorizedAccessException("Too many symlink hops while resolving a Studio path.");
                 }
                 var target = Path.IsPathRooted(linkTarget)
                     ? linkTarget
                     : Path.Combine(Path.GetDirectoryName(candidate)!, linkTarget);
-                current = Canonicalize(target, hops + 1);
+                current = Canonicalize(target, ref hops);
             }
             else
             {
                 current = candidate;
             }
         }
-        return Path.GetFullPath(current);
+        return current;
     }
 }

@@ -95,8 +95,8 @@ public static class StudioHost
             configured = Path.Combine(configHome, "wlstyle-studio", "credential");
         }
 
-        var full = Path.GetFullPath(configured);
-        if (roots.All.Any(root => IsUnder(root, full)))
+        var full = RootedPathResolver.Canonicalize(Path.GetFullPath(configured));
+        if (roots.All.Any(root => full == root || IsUnder(root, full)))
         {
             throw new InvalidOperationException("The Studio credential must be outside all configured roots.");
         }
