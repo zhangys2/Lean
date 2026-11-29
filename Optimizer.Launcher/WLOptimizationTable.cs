@@ -23,6 +23,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using QuantConnect;
 using QuantConnect.Configuration;
+using QuantConnect.Logging;
 using QuantConnect.Optimizer.Objectives;
 using QuantConnect.Optimizer.Parameters;
 
@@ -142,7 +143,9 @@ namespace QuantConnect.Optimizer.Launcher
 
             var metrics = ExtractMetrics(parsed, options?.MetricColumns);
             var objective = TryParseMetric(parsed, options?.ObjectiveColumn);
-            var hash = TryReadStatistic(parsed, "OrderListHash");
+            // Lean appends OrderListHash to the final result packet after the result JSON was stored,
+            // so real child files usually lack it. Recompute the native hash from the saved orders.
+            var hash = TryReadStatistic(parsed, "OrderListHash") ?? TryComputeOrderHash(jsonBacktestResult);
 
             return new WLRunRow
             {
@@ -260,6 +263,83 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             return text;
+        }
+
+        /// <summary>
+        /// Recomputes the hash Messaging.Messaging adds to the final packet from the orders saved in
+        /// the child result. Decimal scale is preserved by reading numbers as decimals; the WL
+        /// adapter's SubmittedLocalTime is re-serialized with the derived property's native name.
+        /// </summary>
+        private static string TryComputeOrderHash(string jsonBacktestResult)
+        {
+            try
+            {
+                JObject parsed;
+                using (var reader = new JsonTextReader(new StringReader(jsonBacktestResult))
+                {
+                    FloatParseHandling = FloatParseHandling.Decimal
+                })
+                {
+                    parsed = JObject.Load(reader);
+                }
+
+                if (!parsed.TryGetValue("orders", StringComparison.OrdinalIgnoreCase, out var ordersToken)
+                        || ordersToken is not JObject orders
+                        || orders.Count == 0)
+                {
+                    return null;
+                }
+
+                var joinedOrders = string.Join(",", orders.Properties()
+                    .OrderBy(property => int.Parse(property.Name, CultureInfo.InvariantCulture))
+                    .Select(property => SerializeOrderForHash(property.Value as JObject)));
+                return string.IsNullOrEmpty(joinedOrders) ? null : joinedOrders.ToMD5();
+            }
+            catch (Exception exception)
+            {
+                Log.Debug($"WLRunRow.TryComputeOrderHash(): {exception.Message}");
+                return null;
+            }
+        }
+
+        private static string SerializeOrderForHash(JObject source)
+        {
+            JObject order;
+            using (var reader = new JsonTextReader(new StringReader(source.ToString(Formatting.None)))
+            {
+                FloatParseHandling = FloatParseHandling.Decimal
+            })
+            {
+                order = JObject.Load(reader);
+            }
+
+            foreach (var field in new[] { "price", "limitPrice", "stopPrice", "trailingAmount", "triggerPrice" })
+            {
+                if (order[field] is JValue value && value.Value is decimal amount)
+                {
+                    order[field] = amount.SmartRounding();
+                }
+            }
+
+            var price = order["price"]?.Value<decimal?>();
+            var quantity = order["quantity"]?.Value<decimal?>();
+            if (price.HasValue && quantity.HasValue)
+            {
+                order["value"] = price.Value.SmartRounding() * quantity.Value.Normalize();
+            }
+
+            if (order["properties"] is JObject properties && properties["submittedLocalTime"] != null)
+            {
+                var renamed = new JObject();
+                foreach (var property in properties.Properties())
+                {
+                    renamed[property.Name == "submittedLocalTime" ? "SubmittedLocalTime" : property.Name] = property.Value;
+                }
+
+                order["properties"] = renamed;
+            }
+
+            return order.ToString(Formatting.None);
         }
 
         private static string TryReadStatistic(JObject parsed, string statisticName)

@@ -756,6 +756,7 @@ namespace QuantConnect.Tests.Algorithm
                 Config.Set("wl-walk-forward-out-of-sample-days", "1");
                 Config.Set("wl-walk-forward-stride-days", "1");
                 Config.Set("wl-walk-forward-mode", "sliding");
+                Config.Set("wl-optimization-table", "true");
                 Config.Set("optimization-strategy", "QuantConnect.Optimizer.Strategies.GridSearchOptimizationStrategy");
                 Config.Set("optimization-strategy-settings",
                     "{\"$type\":\"QuantConnect.Optimizer.Strategies.StepBaseOptimizationStrategySettings, QuantConnect.Optimizer\",\"default-segment-amount\":10}");
@@ -777,6 +778,31 @@ namespace QuantConnect.Tests.Algorithm
                 Assert.AreEqual("2013-10-09", windows[0]["outOfSample"]["start"].ToString());
                 Assert.AreEqual("2013-10-10", windows[0]["outOfSample"]["endExclusive"].ToString());
                 Assert.IsNotNull(windows[0]["outOfSampleAnnualReturn"]);
+
+                // Real-child hash proof: training rows must carry the hash Messaging.Messaging
+                // appended to the native child packet, not a value invented by the table writer.
+                for (var windowIndex = 0; windowIndex < windows.Count; ++windowIndex)
+                {
+                    var table = JObject.Parse(File.ReadAllText(Path.Combine(
+                        resultsDirectory, $"wl-window-{windowIndex:00}", "wl-optimization-table.json")));
+                    var rows = (JArray)table["rows"];
+                    Assert.GreaterOrEqual(rows.Count, 2, $"window {windowIndex} row count");
+                    foreach (var row in rows)
+                    {
+                        var runId = row["runId"].ToString();
+                        var emitted = row["orderListHash"]?.ToString();
+                        Assert.IsFalse(string.IsNullOrEmpty(emitted), $"window {windowIndex} row {runId} has no order hash");
+                        if (runId.StartsWith("oos-", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        var native = ReadNativeOrderHash(Path.Combine(resultsDirectory, runId, "log.txt"));
+                        Assert.IsFalse(string.IsNullOrEmpty(native), $"window {windowIndex} child {runId} has no native hash");
+                        Assert.AreEqual(native, emitted, $"window {windowIndex} row {runId} hash differs from the native child hash");
+                    }
+                }
+
                 Assert.IsEmpty(Config.Get("wl-active-wf-start"));
                 Assert.IsEmpty(Config.Get("wl-active-wf-end"));
             }
@@ -867,6 +893,21 @@ namespace QuantConnect.Tests.Algorithm
                 Console.SetError(originalError);
                 Log.LogHandler = originalLogHandler;
             }
+        }
+
+        private static string ReadNativeOrderHash(string childLogPath)
+        {
+            const string marker = "STATISTICS:: OrderListHash ";
+            foreach (var line in File.ReadLines(childLogPath))
+            {
+                var index = line.IndexOf(marker, StringComparison.Ordinal);
+                if (index >= 0)
+                {
+                    return line[(index + marker.Length)..].Trim();
+                }
+            }
+
+            return null;
         }
 
         private static WLWalkForwardGateChildResult ProvenGateChild(DateTime start, DateTime endExclusive, string firstTradeDate)
