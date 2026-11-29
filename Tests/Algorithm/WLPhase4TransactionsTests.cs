@@ -711,6 +711,78 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         /// <summary>Drives signal, dispatch, and fill admission without the brokerage scan.</summary>
+        [Test]
+        public void FilledPriorMarketEntryKeepsTheExecutionBarEntryCapBeforeSameSliceMoo()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxEntriesPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m, Tag: "prior-market"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+
+            // Opening scan: this slice's market entry fills before OnData submits its MOO.
+            var executionSlice = new DateTime(2013, 10, 7, 9, 32, 0);
+            var filled = algorithm.TicketFor("prior-market");
+            Assert.IsNotNull(filled);
+            var order = Order.CreateOrder(filled.SubmitRequest);
+            var fill = new OrderEvent(order.Id, order.Symbol, algorithm.UtcTime, OrderStatus.Filled,
+                OrderDirection.Buy, 100m, 1m, OrderFee.Zero);
+            Assert.IsTrue(((IBacktestFillAdmission)algorithm).AdmitFill(order, fill));
+            algorithm.OnOrderEvent(fill);
+            Assert.AreEqual(WLIntentStatus.Filled, algorithm.Intent(1).Status);
+
+            algorithm.SetSignals((ibm, new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.MarketOnOpen, 1m, Tag: "later-moo")));
+            algorithm.OnBars(
+                ReservationProbe.Bar(spy, executionSlice, 100m),
+                ReservationProbe.Bar(ibm, executionSlice, 100m));
+
+            Assert.IsNull(algorithm.TicketFor("later-moo"), "the same-slice MOO must not reuse the entry slot");
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, algorithm.Intent(2).AdmissionReason);
+            Assert.AreEqual(1, algorithm.OrdersCount);
+        }
+
+        [Test]
+        public void InvalidTicketInOneDispatchDoesNotRewindTheEntryCap()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxEntriesPerBar: 3));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            var aapl = algorithm.AddSymbol("AAPL");
+            var msft = algorithm.AddSymbol("MSFT");
+            algorithm.Processor.RejectsOrder = requests => requests.Any(request => request.Tag == "invalid-middle");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 40m, Tag: "entry-first")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 30m, Tag: "invalid-middle")),
+                (aapl, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 20m, Tag: "entry-third")),
+                (msft, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 10m, Tag: "entry-last")));
+            var signalBars = new[] { spy, ibm, aapl, msft }
+                .Select(symbol => ReservationProbe.Bar(symbol, new DateTime(2013, 10, 7, 9, 31, 0), 100m)).ToArray();
+            var executionBars = new[] { spy, ibm, aapl, msft }
+                .Select(symbol => ReservationProbe.Bar(symbol, new DateTime(2013, 10, 7, 9, 32, 0), 100m)).ToArray();
+            algorithm.OnBars(signalBars);
+            algorithm.OpeningBars(executionBars);
+
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.BrokerVeto, algorithm.Intent(2).Status);
+            Assert.AreEqual(WLAdmissionReason.BrokerVeto, algorithm.Intent(2).AdmissionReason);
+            Assert.IsNotNull(algorithm.TicketFor("entry-third"));
+            Assert.AreEqual(WLAdmissionReason.MaxEntries, algorithm.Intent(4).AdmissionReason,
+                "the Invalid ticket must not rewind the dispatch-bar cap");
+            Assert.IsNull(algorithm.TicketFor("entry-last"));
+        }
+
         private sealed class ReservationProbe : WLStrategyBase
         {
             private WLTradeIntent? _next;
@@ -752,6 +824,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public void SetSignals(params (Symbol Symbol, WLTradeIntent Intent)[] signals)
             {
+                _next = null;
                 _signals.Clear();
                 _signals.AddRange(signals);
                 _queued = false;

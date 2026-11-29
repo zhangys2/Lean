@@ -119,6 +119,9 @@ namespace QuantConnect.Algorithm.WLStyle
         private WLTransactionOptions _wlOptions;
         private long _wlNextIntentId = 1;
         private long _wlSliceId;
+        // The bar whose execution admissions share one MaxEntriesPerBar bucket. Distinct from
+        // _wlSliceId, which remains the signal slice used by the T3 emitted-signal rule.
+        private long _wlExecutionSliceId;
         private bool _wlTransactionsEnabled;
         private bool _wlWithinSignalSlice;
         private readonly List<WLQueuedIntent> _wlQueued = new();
@@ -391,6 +394,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         partial void DispatchWLTransactions(Slice slice, ref bool needsOpeningScan)
         {
+            _wlExecutionSliceId = slice.Time.Ticks;
             FlushDeferredCancels();
             if (!_wlTransactionsEnabled)
             {
@@ -482,6 +486,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         partial void ExpireWLOrdersBeforeUserCode(Slice slice)
         {
+            _wlExecutionSliceId = slice.Time.Ticks;
             FlushDeferredCancels();
             _wlWithinSignalSlice = _wlTransactionsEnabled;
             if (!_wlTransactionsEnabled)
@@ -502,6 +507,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         partial void CloseWLSignals(Slice slice)
         {
+            _wlExecutionSliceId = slice.Time.Ticks;
             FlushDeferredCancels();
             if (!_wlTransactionsEnabled)
             {
@@ -1483,7 +1489,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 Portfolio.TotalPortfolioValue,
                 filled,
                 holdings,
-                executionSliceId ?? (intent.SliceId == 0 ? _wlSliceId : intent.SliceId),
+                executionSliceId ?? (phase == WLAdmissionPhase.Execution
+                    ? _wlExecutionSliceId
+                    : (intent.SliceId == 0 ? _wlSliceId : intent.SliceId)),
                 phase);
         }
 
