@@ -79,6 +79,7 @@ namespace QuantConnect.Algorithm.WLStyle
         decimal? BracketStopLimit = null,
         decimal Weight = 0m,
         string Tag = "",
+        /// <summary>First dispatch slice id (bar EndTime ticks) at or after which the intent may be submitted; 0 disables deferral. Unsupported for MOO/MOC.</summary>
         long DeferredSliceId = 0);
 
     /// <summary>Marks WL transaction orders for fill admission and brokerage guards.</summary>
@@ -128,8 +129,10 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly List<WLQueuedIntent> _wlFrozen = new();
         private readonly Dictionary<long, WLQueuedIntent> _wlIntents = new();
         private readonly Dictionary<int, long> _wlOrderToIntent = new();
-        private readonly Dictionary<Symbol, decimal> _wlExitReserved = new();
-        private readonly HashSet<long> _wlExitReleased = new();
+        // Active exit reservations only: the row is removed on a terminal release, so a
+        // repeated or late event for an id already gone is a no-op. Booked cumulative fills
+        // are kept on the row so a duplicate partial event cannot consume quantity twice.
+        private readonly Dictionary<long, WLExitReservation> _wlExitLedger = new();
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime, int BarsSeen, int ExpiryBars)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
         private readonly HashSet<Symbol> _wlFillWrapped = new();
@@ -175,6 +178,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 throw new ArgumentException("Exits cannot use market-on-open or market-on-close.", nameof(intent));
             }
 
+            if (intent.DeferredSliceId != 0
+                && intent.OrderType is OrderType.MarketOnOpen or OrderType.MarketOnClose)
+            {
+                throw new ArgumentException(
+                    "DeferredSliceId is not supported for market-on-open or market-on-close orders.", nameof(intent));
+            }
+
             if (intent.Side == WLIntentSide.Entry
                 && intent.OrderType is OrderType.MarketOnOpen or OrderType.MarketOnClose
                 && intent.BasisPrice == WLBasisPrice.NextRealOpen)
@@ -201,7 +211,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 intent,
                 EmissionIndex: _wlQueued.Count,
                 bars.DateTimes[bars.Count - 1],
-                DeferredUntilSliceId: intent.DeferredSliceId);
+                RequestedDeferralSliceId: intent.DeferredSliceId);
             _wlQueued.Add(queued);
             _wlIntents[id] = queued with { Status = WLIntentStatus.Queued };
             return new WLIntentId(id);
@@ -337,6 +347,14 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
+                // Check the caller's deferral before promotion sizes or reserves anything.
+                // The clock is this dispatch bar's slice id, inclusive: a gap with no data
+                // at the target id simply waits for the first later eligible bar.
+                if (intent.RequestedDeferralSliceId > 0 && slice.Time.Ticks < intent.RequestedDeferralSliceId)
+                {
+                    continue;
+                }
+
                 var security = Securities[intent.Symbol];
                 var nextOpenFill = intent.Planned.OrderType == OrderType.Market
                     && intent.Planned.BasisPrice == WLBasisPrice.NextRealOpen;
@@ -347,7 +365,6 @@ namespace QuantConnect.Algorithm.WLStyle
                     // The stale signal is replaced by this real bar. Its start stays strictly
                     // before its EndTime so a next-open wrapper is eligible on this very bar.
                     SignalBarEnd = nextOpenFill ? bar.Time : bar.EndTime,
-                    DeferredUntilSliceId = 0,
                     SizeAtDispatch = false,
                     PromotedFromFillForward = true,
                     FrozenEquity = intent.FrozenEquity ?? Portfolio.TotalPortfolioValue
@@ -434,7 +451,9 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                if (intent.DeferredUntilSliceId > intent.SliceId && intent.DeferredUntilSliceId > _wlSliceId)
+                // Inclusive boundary on the dispatch clock (this bar's slice id). The signal
+                // close is not the clock: a deferral to the opening slice may dispatch there.
+                if (intent.RequestedDeferralSliceId > 0 && slice.Time.Ticks < intent.RequestedDeferralSliceId)
                 {
                     continue;
                 }
@@ -448,29 +467,39 @@ namespace QuantConnect.Algorithm.WLStyle
             due.Sort(CompareIntents);
             foreach (var intent in due)
             {
+                // A submission callback can cancel a later intent in this sorted batch while
+                // the earlier ticket is being created. Work from the live snapshot: a stale
+                // frozen/queued copy must not resurrect a canceled intent or its reservation.
+                if (!_wlIntents.TryGetValue(intent.Id, out var live)
+                    || live.Status != WLIntentStatus.Queued || live.SliceId != intent.SliceId)
+                {
+                    continue;
+                }
+
+                var current = live;
                 // Promoted fill-forward intents were never admitted at a signal freeze. Admit
                 // them here, in the same sorted batch as every other due intent. A signal slot
                 // is taken only after submission succeeds, so a rejected winner leaves it free.
-                if (intent.PromotedFromFillForward && intent.Planned.Side == WLIntentSide.Entry)
+                if (current.PromotedFromFillForward && current.Planned.Side == WLIntentSide.Entry)
                 {
-                    if (!SignalSlotAvailable(intent.SliceId))
+                    if (!SignalSlotAvailable(current.SliceId))
                     {
-                        MarkIntent(intent with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
+                        MarkIntent(current with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
                         continue;
                     }
 
                     var promotedDecision = _wlAdmission.Evaluate(BuildAdmissionContext(
-                        intent,
-                        Securities[intent.Symbol],
-                        intent.SizedQuantity,
-                        intent.Exposure,
-                        intent.EstimatedFee,
+                        current,
+                        Securities[current.Symbol],
+                        current.SizedQuantity,
+                        current.Exposure,
+                        current.EstimatedFee,
                         WLAdmissionPhase.Execution,
                         WLAdmissionGate.Entry,
                         slice.Time.Ticks));
                     if (!promotedDecision.Admitted)
                     {
-                        MarkIntent(intent with
+                        MarkIntent(current with
                         {
                             Status = promotedDecision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid
                         }, promotedDecision.Reason);
@@ -478,11 +507,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                 }
 
-                if (TrySubmitIntent(intent, slice, out var submittedScan))
+                if (TrySubmitIntent(current, slice, out var submittedScan))
                 {
-                    if (intent.PromotedFromFillForward && intent.Planned.Side == WLIntentSide.Entry)
+                    if (current.PromotedFromFillForward && current.Planned.Side == WLIntentSide.Entry)
                     {
-                        TakeSignalSlot(intent.SliceId);
+                        TakeSignalSlot(current.SliceId);
                     }
 
                     needsOpeningScan |= submittedScan;
@@ -572,6 +601,8 @@ namespace QuantConnect.Algorithm.WLStyle
                     {
                         // No live reservation for this intent.
                     }
+
+                    ConsumeExitFill(intentId, orderEvent.OrderId, orderEvent.FillQuantity);
                 }
 
                 if (protective)
@@ -618,14 +649,23 @@ namespace QuantConnect.Algorithm.WLStyle
 
             if (orderEvent.Status == OrderStatus.Canceled)
             {
-                if (intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto or WLIntentStatus.Invalid or WLIntentStatus.Expired)
+                var terminalDisposition = intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto
+                    or WLIntentStatus.Invalid or WLIntentStatus.Expired;
+                if (!terminalDisposition)
+                {
+                    _wlAdmission.Evaluate(BuildAdmissionContext(intent, Securities[intent.Symbol], intent.SizedQuantity,
+                        0m, 0m, WLAdmissionPhase.Execution, WLAdmissionGate.Canceled));
+                }
+
+                // Expiry records its disposition before Lean drains the cancel request. The
+                // later Canceled acknowledgment still has to release the live remainder;
+                // ReleaseExitReservation is a no-op once the row is gone.
+                ReleaseExitReservation(intent);
+                if (terminalDisposition)
                 {
                     return;
                 }
 
-                _wlAdmission.Evaluate(BuildAdmissionContext(intent, Securities[intent.Symbol], intent.SizedQuantity,
-                    0m, 0m, WLAdmissionPhase.Execution, WLAdmissionGate.Canceled));
-                ReleaseExitReservation(intent);
                 _wlIntents[intentId] = intent with { Status = WLIntentStatus.Canceled, OrderId = orderEvent.OrderId };
                 return;
             }
@@ -905,7 +945,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     return false;
                 }
 
-                ReserveExitQuantity(item.Symbol, quantity);
+                ReserveExitQuantity(item, quantity);
             }
 
             var sizedSecurity = Securities[item.Symbol];
@@ -934,12 +974,15 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                if (intent.Status != WLIntentStatus.Queued || intent.SliceId != _wlSliceId)
+                // _wlFrozen is a snapshot; a callback can cancel the session order before
+                // this iteration. Always submit the live, still-queued copy.
+                if (!_wlIntents.TryGetValue(intent.Id, out var live)
+                    || live.Status != WLIntentStatus.Queued || live.SliceId != _wlSliceId)
                 {
                     continue;
                 }
 
-                TrySubmitIntent(intent, slice, out _);
+                TrySubmitIntent(live, slice, out _);
             }
         }
 
@@ -954,6 +997,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
 
                 intent = resized;
+                // Sizing can run user callbacks (fees, fill model). A cancel from one of them
+                // must not be overwritten by the resized snapshot.
+                if (!_wlIntents.TryGetValue(intent.Id, out var current) || current.Status != WLIntentStatus.Queued)
+                {
+                    return false;
+                }
+
                 _wlIntents[intent.Id] = intent;
                 for (var index = 0; index < _wlFrozen.Count; index++)
                 {
@@ -1053,6 +1103,9 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
 
                     _wlAdmission.Release(intent.Id);
+                    // A processor can report a filled ticket without a fill callback; the
+                    // shared terminal release keeps an exit row from surviving that path.
+                    ReleaseExitReservation(intent);
                 }
 
                 var filledIntent = intent with { Status = WLIntentStatus.Filled, OrderId = ticket.OrderId };
@@ -1584,42 +1637,81 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
-        private void ReleaseExitReservation(WLQueuedIntent intent)
+        /// <summary>One active exit reservation: the still-reserved remainder and cumulative booked fills.</summary>
+        private sealed record WLExitReservation(Symbol Symbol, decimal Remaining, decimal Booked);
+
+        private decimal ExitReserved(Symbol symbol)
         {
-            // A working exit can be released by its order event and again by CancelWLIntent,
-            // or by the Invalid ticket branch and its brokerage event. A per-intent marker
-            // keeps the second call from subtracting the quantity from a sibling exit.
-            if (intent.Planned.Side != WLIntentSide.Exit || !_wlExitReleased.Add(intent.Id))
+            var reserved = 0m;
+            foreach (var row in _wlExitLedger.Values)
+            {
+                if (row.Symbol == symbol)
+                {
+                    reserved += row.Remaining;
+                }
+            }
+
+            return reserved;
+        }
+
+        private void ReserveExitQuantity(WLQueuedIntent intent, decimal quantity)
+        {
+            var existing = _wlExitLedger.GetValueOrDefault(intent.Id);
+            _wlExitLedger[intent.Id] = new WLExitReservation(
+                intent.Symbol,
+                (existing?.Remaining ?? 0m) + quantity,
+                existing?.Booked ?? 0m);
+        }
+
+        /// <summary>
+        /// Consumes the newly booked part of a partial fill. The cumulative ticket fill
+        /// quantity is the identity: a repeated event for the same total consumes nothing.
+        /// </summary>
+        private void ConsumeExitFill(long intentId, int orderId, decimal eventFillQuantity)
+        {
+            if (!_wlExitLedger.TryGetValue(intentId, out var row))
             {
                 return;
             }
 
-            if (_wlExitReserved.TryGetValue(intent.Symbol, out var reserved))
+            var ticket = Transactions.GetOrderTicket(orderId);
+            // The engine updates ticket.QuantityFilled before it calls OnOrderEvent. Tests
+            // that drive the callback directly may not have ticket state, so they supply
+            // the cumulative fill through the event instead.
+            var cumulative = ticket != null && ticket.QuantityFilled != 0m
+                ? Math.Abs(ticket.QuantityFilled)
+                : Math.Abs(eventFillQuantity);
+            var newlyBooked = Math.Max(0m, cumulative - row.Booked);
+            if (newlyBooked <= 0m)
             {
-                reserved = Math.Max(0m, reserved - intent.SizedQuantity);
-                if (reserved == 0m)
-                {
-                    _wlExitReserved.Remove(intent.Symbol);
-                }
-                else
-                {
-                    _wlExitReserved[intent.Symbol] = reserved;
-                }
+                return;
+            }
+
+            var remaining = row.Remaining - Math.Min(newlyBooked, row.Remaining);
+            if (remaining <= 0m)
+            {
+                _wlExitLedger.Remove(intentId);
+            }
+            else
+            {
+                _wlExitLedger[intentId] = row with { Remaining = remaining, Booked = cumulative };
             }
         }
 
-        private void ReserveExitQuantity(Symbol symbol, decimal quantity)
+        /// <summary>The single idempotent terminal release: removes the row and its remainder.</summary>
+        private void ReleaseExitReservation(WLQueuedIntent intent)
         {
-            _wlExitReserved[symbol] = _wlExitReserved.GetValueOrDefault(symbol) + quantity;
+            _wlExitLedger.Remove(intent.Id);
         }
 
         private decimal ClipExitQuantity(Symbol symbol, TransactionType side, decimal quantity)
         {
             var holding = Portfolio[symbol].Quantity;
+            var reserved = ExitReserved(symbol);
             var available = side switch
             {
-                TransactionType.Sell => Math.Max(0m, holding - _wlExitReserved.GetValueOrDefault(symbol)),
-                TransactionType.Cover => Math.Max(0m, Math.Abs(holding) - _wlExitReserved.GetValueOrDefault(symbol)),
+                TransactionType.Sell => Math.Max(0m, holding - reserved),
+                TransactionType.Cover => Math.Max(0m, Math.Abs(holding) - reserved),
                 _ => 0m
             };
             return Math.Min(quantity, available);
@@ -1739,7 +1831,7 @@ namespace QuantConnect.Algorithm.WLStyle
             decimal? FrozenEquity = null,
             DateTime SignalUtc = default,
             long SliceId = 0,
-            long DeferredUntilSliceId = 0,
+            long RequestedDeferralSliceId = 0,
             int? OrderId = null,
             WLAdmissionReason? AdmissionReason = null,
             bool HadExecutablePrice = false,

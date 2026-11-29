@@ -18,13 +18,16 @@ using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 using QuantConnect;
+using QuantConnect.Algorithm;
 using QuantConnect.Algorithm.CSharp.WLStyle;
+using QuantConnect.Brokerages.Backtesting;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
+using QuantConnect.Orders.Fills;
 using QuantConnect.Securities;
 using QuantConnect.Tests.Common.Securities;
 using QuantConnect.Tests.Engine.DataFeeds;
@@ -840,9 +843,9 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
             var spy = algorithm.Symbol;
             algorithm.Portfolio[spy].SetHoldings(100m, 20m);
-            // BacktestingBrokerage publishes Canceled synchronously from ticket.Cancel, while
-            // CancelWLIntent still holds the pre-cancel snapshot. Reproduce that call order.
-            algorithm.EmitCanceledEventOnTicketCancel();
+            // Forced inline delivery: CancelWLIntent still holds its pre-cancel snapshot when
+            // the event arrives (the real engine's ordering is covered by the expiry test).
+            algorithm.EmitCanceledEventInlineOnTicketCancel();
             algorithm.SetSignals(
                 (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
                     Weight: 10m, Tag: "cancel-this-exit")),
@@ -946,14 +949,15 @@ namespace QuantConnect.Tests.Algorithm
         {
             var algorithm = new ReservationProbe();
             algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
-            var signalEnd = new DateTime(2013, 10, 7, 9, 32, 0);
+            // The clock is the dispatch slice id (the bar's EndTime). The 09:32 bar's
+            // dispatch is 09:33; targeting 09:34 skips it and allows the 09:33 bar's dispatch.
+            var target = new DateTime(2013, 10, 7, 9, 34, 0).Ticks;
             algorithm.SetNextIntent(new WLTradeIntent(
                 WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
-                Tag: "deferred", DeferredSliceId: signalEnd.AddMinutes(1).Ticks));
+                Tag: "deferred", DeferredSliceId: target));
             algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
             Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(1).Status);
 
-            // The first dispatch is on 09:32's bar; the deferral targets the following slice.
             algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
             Assert.IsNull(algorithm.TicketFor("deferred"), "the deferred order must skip this dispatch");
             algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
@@ -962,6 +966,312 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Opening(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
             Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
             Assert.IsNotNull(algorithm.TicketFor("deferred"));
+        }
+
+        [Test]
+        public void ExpiredExitReleasesQuantityOnTheLaterCancelAcknowledgment()
+        {
+            // Real engine run: expiry publishes CancelPending immediately and drains the
+            // Canceled event only after the algorithm's OnData for that slice.
+            AlgorithmRunner.RunLocalBacktest(
+                typeof(FU2ExitExpiryAlgorithm).FullName,
+                new Dictionary<string, string>(),
+                Language.CSharp,
+                AlgorithmStatus.Completed,
+                algorithmLocation: "QuantConnect.Tests.dll");
+            var algorithm = (FU2ExitExpiryAlgorithm)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.FirstExit.Status);
+            Assert.IsTrue(algorithm.ReplacementSubmitted,
+                "the expired exit must return its quantity before the replacement is sized");
+            Assert.AreEqual(-10m, algorithm.ReplacementTicket.Quantity);
+        }
+
+        [Test]
+        public void PartialExitConsumesBookedQuantityOnceAndDuplicateTerminalIsNoOp()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "partial-exit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            var ticket = algorithm.TicketFor("partial-exit");
+            Assert.IsNotNull(ticket);
+            var order = Order.CreateOrder(ticket!.SubmitRequest);
+            ticket.SetOrder(order);
+            var partial = new OrderEvent(
+                order.Id, spy, algorithm.UtcTime, OrderStatus.PartiallyFilled,
+                OrderDirection.Sell, 100m, 4m, OrderFee.Zero);
+            // The engine updates the ticket before calling OnOrderEvent.
+            ticket.AddOrderEvent(partial);
+            algorithm.OnOrderEvent(partial);
+            algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "after-partial"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(2).Status,
+                "a 4-of-10 partial leaves 10 shares available, not 6");
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(-10m, algorithm.TicketFor("after-partial")!.Quantity);
+
+            // A repeated partial event with the same cumulative fill consumes nothing.
+            ticket.AddOrderEvent(partial);
+            algorithm.OnOrderEvent(partial);
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+            var canceled = new OrderEvent(
+                order.Id, spy, algorithm.UtcTime, OrderStatus.Canceled,
+                OrderDirection.Sell, 0m, 0m, OrderFee.Zero);
+            algorithm.OnOrderEvent(canceled);
+            algorithm.OnOrderEvent(canceled);
+
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "after-cancel"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 35, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 36, 0), 100m);
+            Assert.AreEqual(-6m, algorithm.TicketFor("after-cancel")!.Quantity,
+                "duplicate terminal deliveries must not consume the sibling exit's 10 shares");
+        }
+
+        [Test]
+        public void CancelDuringDispatchSkipsStaleNextOpenExitAndItsUnreservedId()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                // BrokerageTransactionHandler can publish Invalid before the submit returns,
+                // and a strategy callback can cancel a later queued exit inline here.
+                algorithm.OnOrderEvent(new OrderEvent(
+                    ticket.OrderId, ticket.Symbol, algorithm.UtcTime, OrderStatus.Invalid,
+                    OrderDirection.Sell, 0m, 0m, OrderFee.Zero));
+                algorithm.Cancel(new WLIntentId(2));
+            });
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Weight: 10m, Tag: "first-next-open")),
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Weight: 1m, Tag: "cancel-during-dispatch")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.IsNull(algorithm.TicketFor("cancel-during-dispatch"),
+                "a cancel during dispatch must not submit its stale queued snapshot");
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(2).Status);
+
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 20m,
+                Tag: "replacement"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(-10m, algorithm.TicketFor("replacement")!.Quantity,
+                "the canceled zero-reserve id must not hold a stale reservation");
+        }
+
+        [Test]
+        public void FillForwardDeferralSurvivesPromotionAndSkipsTheGapAtTheTarget()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            var target = new DateTime(2013, 10, 7, 9, 34, 0).Ticks;
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                Tag: "ff-deferred", DeferredSliceId: target));
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(0, algorithm.OrdersCount);
+
+            // First real bar dispatches at slice 09:33, before the requested 09:34.
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.IsNull(algorithm.TicketFor("ff-deferred"));
+            // No real data at the target id: the fill-forward bar adds no eligible dispatch.
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.IsNull(algorithm.TicketFor("ff-deferred"));
+
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.IsNotNull(algorithm.TicketFor("ff-deferred"));
+        }
+
+        [Test]
+        public void DeferredSessionOrderIsRejectedExplicitly()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.MarketOnOpen, 1m,
+                BasisPrice: WLBasisPrice.SignalClose, Tag: "moo-deferred", DeferredSliceId: 123));
+            var error = Assert.Throws<ArgumentException>(() => algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m));
+            Assert.IsNotNull(error);
+            StringAssert.Contains("DeferredSliceId is not supported", error!.Message);
+        }
+
+        [Test]
+        public void ScanBypassKeepsMarkedProtectiveOrdersAndTheDeadTriggerTailStaysRemoved()
+        {
+            var utc = new DateTime(2013, 10, 7, 14, 35, 0, DateTimeKind.Utc);
+            var local = utc.ConvertFromUtc(TimeZones.NewYork);
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            algorithm.SetDateTime(utc);
+            var spy = algorithm.Symbol;
+            algorithm.Securities[spy].SetMarketPrice(
+                new TradeBar(local.AddMinutes(-1), spy, 100m, 100m, 100m, 100m, 1000, TimeSpan.FromMinutes(1)));
+            algorithm.Portfolio[spy].SetHoldings(100m, 10m);
+
+            // The removed IsWorking tail could only fire with no new data after the trigger,
+            // even when the parent completed at this time step. That fill must stay off.
+            var trigger = utc.AddMinutes(-2);
+            algorithm.Securities[spy].SetMarketPrice(
+                new TradeBar(trigger.ConvertFromUtc(TimeZones.NewYork).AddMinutes(-1), spy, 100m, 100m, 100m, 100m, 1000, TimeSpan.FromMinutes(1)));
+            var processor = new FakeOrderProcessor { TransactionManager = algorithm.Transactions };
+            algorithm.Transactions.SetOrderProcessor(processor);
+            var parentRequest = new SubmitOrderRequest(
+                OrderType.Market, SecurityType.Equity, spy, 10m, 0m, 0m, 0m, 0m, false, utc, "parent", new OrderProperties());
+            algorithm.Transactions.SetOrderId(parentRequest);
+            var parentTicket = processor.Process(parentRequest);
+            var parent = Order.CreateOrder(parentRequest);
+            parent.Status = OrderStatus.Filled;
+            parent.LastFillTime = utc;
+            processor.AddOrder(parent);
+            parentTicket.SetOrder(parent);
+            parentTicket.AddOrderEvent(new OrderEvent(
+                parent.Id, spy, utc, OrderStatus.Filled, OrderDirection.Buy, 100m, 10m, OrderFee.Zero));
+
+            var child = new StopMarketOrder(spy, -10m, 90m, trigger)
+            {
+                Id = parent.Id + 1,
+                Status = OrderStatus.Submitted,
+                Properties = new WLOrderProperties(99, trigger, utc, false, protectiveChild: true, parentOrderId: parent.Id),
+                Contingency = new OrderContingency(1, 1, new[]
+                {
+                    new ContingencyLink(1, ContingencyType.OneTriggersOther, ContingencyRole.Child, true, trigger)
+                })
+            };
+            var provider = new AlgorithmSecurityProvider(algorithm);
+            Assert.IsFalse(BacktestingBrokerage.IsWorking(child, utc, provider, algorithm),
+                "no new data since the trigger means no same-slice fill, even when the parent just filled");
+
+            // The earlier scan bypass is broader and must be preserved for marked children
+            // with a parent id but no native Child link.
+            algorithm.Securities[spy].SetFillModel(new FullFillModel());
+            using var brokerage = new BacktestingBrokerage(algorithm);
+            var fills = new List<OrderEvent>();
+            brokerage.OrdersStatusChanged += (_, events) => fills.AddRange(events.Where(e => e.Status.IsFill()));
+            var markedRequest = new SubmitOrderRequest(
+                OrderType.Limit, SecurityType.Equity, spy, 1m, 0m, 0m, 101m, 0m, false, utc, "marked",
+                new WLOrderProperties(42, utc, utc, false, protectiveChild: true, parentOrderId: 99));
+            algorithm.Transactions.SetOrderId(markedRequest);
+            var markedTicket = processor.Process(markedRequest);
+            var marked = Order.CreateOrder(markedRequest);
+            processor.AddOrder(marked);
+            markedTicket.SetOrder(marked);
+            Assert.IsTrue(brokerage.PlaceOrder(marked));
+            // A fresh bar after the order time is required by the fill model's stale-data guard.
+            algorithm.Securities[spy].SetMarketPrice(
+                new TradeBar(local, spy, 100m, 100m, 100m, 100m, 1000, TimeSpan.FromMinutes(1)));
+            brokerage.Scan();
+            Assert.AreEqual(1, fills.Count, "a marked protective child keeps its same-UTC scan eligibility");
+        }
+
+        private sealed class FullFillModel : FillModel
+        {
+            public override Fill Fill(FillModelParameters parameters)
+            {
+                var fill = new OrderEvent(
+                    parameters.Order,
+                    parameters.Security.LocalTime.ConvertToUtc(parameters.Security.Exchange.TimeZone),
+                    OrderFee.Zero)
+                {
+                    Status = OrderStatus.Filled,
+                    FillPrice = parameters.Security.Price,
+                    FillQuantity = parameters.Order.Quantity
+                };
+                return new Fill(fill);
+            }
+        }
+
+        private sealed class AlgorithmSecurityProvider : ISecurityProvider
+        {
+            private readonly QCAlgorithm _algorithm;
+
+            public AlgorithmSecurityProvider(QCAlgorithm algorithm)
+            {
+                _algorithm = algorithm;
+            }
+
+            public Security GetSecurity(Symbol symbol)
+            {
+                _algorithm.Securities.TryGetValue(symbol, out var security);
+                return security;
+            }
+        }
+
+        /// <summary>Engine-backed path: expiry acknowledgment drains after the algorithm's OnData.</summary>
+        public class FU2ExitExpiryAlgorithm : WLStrategyBase
+        {
+            private bool _holdingsSet;
+
+            public override void Initialize()
+            {
+                SetStartDate(2013, 10, 7);
+                SetEndDate(2013, 10, 7);
+                SetCash(100000);
+                AddEquity("SPY", Resolution.Minute);
+                EnableWLTransactions(new WLTransactionOptions(
+                    new WLPortfolioRules(StartingCapital: 100000m, MarginFactor: 1m)));
+            }
+
+            public WLIntentState FirstExit => GetWLIntent(new WLIntentId(1));
+            public bool ReplacementSubmitted { get; private set; }
+
+            public override void OnOrderEvent(OrderEvent orderEvent)
+            {
+                base.OnOrderEvent(orderEvent);
+                var ticket = Transactions.GetOrderTicket(orderEvent.OrderId);
+                if (ticket?.SubmitRequest?.Tag == "replacement-exit" && orderEvent.Status == OrderStatus.Submitted)
+                {
+                    ReplacementSubmitted = true;
+                }
+            }
+
+            public OrderTicket ReplacementTicket => Transactions.GetOrderTickets()
+                .First(ticket => ticket.SubmitRequest?.Tag == "replacement-exit");
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+                if (!_holdingsSet)
+                {
+                    Portfolio[bars.Symbol].SetHoldings(100m, 10m);
+                    _holdingsSet = true;
+                }
+
+                if (idx == 1)
+                {
+                    QueueWLTrade(bars, new WLTradeIntent(
+                        WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                        LimitPrice: 1000m, Tag: "first-exit"));
+                }
+                else if (idx == 4)
+                {
+                    QueueWLTrade(bars, new WLTradeIntent(
+                        WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                        LimitPrice: 1000m, Tag: "replacement-exit"));
+                }
+            }
         }
 
         private sealed class ReservationProbe : WLStrategyBase
@@ -1021,12 +1331,23 @@ namespace QuantConnect.Tests.Algorithm
                 return CancelWLIntent(id);
             }
 
-            public void EmitCanceledEventOnTicketCancel()
+            /// <summary>
+            /// Forced inline Canceled delivery, not engine evidence: the real handler emits
+            /// CancelPending on ticket.Cancel and drains Canceled after OnData. Other tests
+            /// cover that order with a real engine run.
+            /// </summary>
+            public void EmitCanceledEventInlineOnTicketCancel()
             {
-                var processor = new CancelEventProcessor(_processor);
+                var processor = new HookOrderProcessor(_processor);
                 processor.Canceled = ticket => OnOrderEvent(new OrderEvent(
                     ticket.OrderId, ticket.Symbol, UtcTime, OrderStatus.Canceled,
                     OrderDirection.Sell, 0m, 0m, OrderFee.Zero));
+                Transactions.SetOrderProcessor(processor);
+            }
+
+            public void EmitEventOnSubmit(Action<OrderTicket> submitted)
+            {
+                var processor = new HookOrderProcessor(_processor) { Submitted = submitted };
                 Transactions.SetOrderProcessor(processor);
             }
 
@@ -1127,14 +1448,15 @@ namespace QuantConnect.Tests.Algorithm
             }
         }
 
-        /// <summary>Delivers a brokerage-style Canceled event from inside ticket.Cancel.</summary>
-        private sealed class CancelEventProcessor : IOrderProcessor
+        /// <summary>Forces callback delivery from inside the fake order processor.</summary>
+        private sealed class HookOrderProcessor : IOrderProcessor
         {
             private readonly IOrderProcessor _inner;
 
+            public Action<OrderTicket>? Submitted { get; set; }
             public Action<OrderTicket>? Canceled { get; set; }
 
-            public CancelEventProcessor(IOrderProcessor inner)
+            public HookOrderProcessor(IOrderProcessor inner)
             {
                 _inner = inner;
             }
@@ -1160,7 +1482,11 @@ namespace QuantConnect.Tests.Algorithm
             public OrderTicket Process(OrderRequest request)
             {
                 var ticket = _inner.Process(request);
-                if (request.OrderRequestType == OrderRequestType.Cancel)
+                if (request.OrderRequestType == OrderRequestType.Submit)
+                {
+                    Submitted?.Invoke(ticket);
+                }
+                else if (request.OrderRequestType == OrderRequestType.Cancel)
                 {
                     Canceled?.Invoke(ticket);
                 }
