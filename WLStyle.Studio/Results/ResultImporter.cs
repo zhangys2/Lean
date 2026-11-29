@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.Security;
 using Contract = WLStyle.Studio.Contracts;
@@ -7,11 +8,25 @@ using Contract = WLStyle.Studio.Contracts;
 namespace QuantConnect.WLStyle.Studio.ResultImport;
 
 /// <summary>Raised when a result folder cannot be normalized. Never contains a request-supplied absolute path.</summary>
-public sealed class ResultImportException : Exception
+public class ResultImportException : Exception
 {
     public ResultImportException(string message, Exception inner = null) : base(message, inner)
     {
     }
+}
+
+/// <summary>One required artifact row field is missing, unparsable, or out of range.</summary>
+internal sealed class ArtifactRowException : Exception
+{
+    public ArtifactRowException(int row, string field, Exception inner = null)
+        : base($"row {row} field {field}", inner)
+    {
+        Row = row;
+        Field = field;
+    }
+
+    public int Row { get; }
+    public string Field { get; }
 }
 
 /// <summary>One row of GET /api/results.</summary>
@@ -25,7 +40,7 @@ public sealed record ResultListEntry(
 
 /// <summary>
 /// Read-only normalizer for a completed Lean output folder beneath the configured results root.
-/// Every path is resolved through A1's RootedPathResolver; no source file is ever written.
+/// Every file is opened before its real path is checked; no source file is ever written.
 /// </summary>
 public sealed class ResultImporter
 {
@@ -33,6 +48,24 @@ public sealed class ResultImporter
     public const string NotAttributable = "object-store artifact not attributable to this run";
     public const string NotPersisted = "object-store artifact not persisted";
     public const string ProvisionalOptimizer = "provisional-pr-9";
+    /// <summary>Key used in additionalStatistics when the source status casing was normalized.</summary>
+    public const string StatusRawKey = "state.status (raw)";
+
+    private static readonly Dictionary<string, string> CanonicalStatuses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Completed"] = "Completed",
+        ["Running"] = "Running",
+        ["Stopped"] = "Stopped",
+        ["NotStarted"] = "NotStarted",
+        ["Preparing"] = "Preparing",
+        ["Canceled"] = "Canceled",
+        ["Failed"] = "Failed",
+        ["Deleted"] = "Deleted",
+        ["Error"] = "Error"
+    };
+
+    private static string NormalizeStatus(string status) =>
+        CanonicalStatuses.TryGetValue(status, out var canonical) ? canonical : status;
 
     private static readonly HashSet<string> DocumentedWlKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -44,22 +77,54 @@ public sealed class ResultImporter
     };
 
     private readonly RootedPathResolver _resolver;
+    private readonly string _resultsRoot;
+    private readonly ResultImportOptions _options;
+
+    /// <summary>
+    /// Test seams. They are only set by the regression suite to simulate a race (a file deleted
+    /// between enumeration and open, or a file growing after its length was checked).
+    /// </summary>
+    internal Func<Stream, Stream> ReadStreamTransform { get; set; }
+    internal Action FilesEnumeratedHook { get; set; }
 
     public ResultImporter(StudioRootPaths roots, RootedPathResolver resolver)
+        : this(roots, resolver, new ResultImportOptions())
+    {
+    }
+
+    public ResultImporter(StudioRootPaths roots, RootedPathResolver resolver, IConfiguration configuration)
+        : this(roots, resolver, ResultImportOptions.From(configuration))
+    {
+    }
+
+    internal ResultImporter(StudioRootPaths roots, RootedPathResolver resolver, ResultImportOptions options)
     {
         ArgumentNullException.ThrowIfNull(roots);
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        // Same canonical identity A1 pins in RootedPathResolver's constructor: the opened-handle
+        // comparison must use the real root, not a configured directory alias.
+        _resultsRoot = RootedPathResolver.Canonicalize(roots.Results);
+        _options = options ?? new ResultImportOptions();
     }
 
     /// <summary>Lists result-folder ids. Unparseable folders are listed with status "unavailable".</summary>
     public IReadOnlyList<ResultListEntry> List()
     {
-        var root = _resolver.Resolve(StudioRootPaths.NameOfResults, ".");
+        // A1's hardened resolver rejects "." and excludes the root itself, so enumerate the
+        // canonical root directly and resolve each child folder name through A1 instead.
         var entries = new List<ResultListEntry>();
-        foreach (var directory in Directory.EnumerateDirectories(root).OrderBy(path => path, StringComparer.Ordinal))
+        foreach (var directory in ResultFileAccess.EnumerateDirectories(_resultsRoot))
         {
             var id = Path.GetFileName(directory);
             if (string.IsNullOrEmpty(id) || id.StartsWith(".", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            try
+            {
+                _resolver.Resolve(StudioRootPaths.NameOfResults, id);
+            }
+            catch (UnauthorizedAccessException)
             {
                 continue;
             }
@@ -109,14 +174,41 @@ public sealed class ResultImporter
             throw new UnauthorizedAccessException("A result id must be a single folder name beneath the results root.");
         }
 
+        // Check the *configured* run path before A1 canonicalizes it: A1 follows an in-root alias
+        // to its target, after which the name no longer looks like a link. List skips those aliases,
+        // so direct lookup must skip them too.
+        var configuredRun = Path.Combine(_resultsRoot, id);
+        if (ResultFileAccess.IsLink(configuredRun))
+        {
+            throw new UnauthorizedAccessException("A symlinked result folder is not an importable run.");
+        }
+
         // Resolve through A1's resolver; this rejects traversal, absolute paths and symlink escapes.
         var runDirectory = _resolver.Resolve(StudioRootPaths.NameOfResults, id);
         if (!Directory.Exists(runDirectory))
         {
-            throw new ResultImportException($"Result folder '{id}' does not exist.");
+            throw new ResultNotFoundException($"Result folder '{id}' does not exist.");
         }
 
-        var files = Directory.GetFiles(runDirectory, "*.json", SearchOption.TopDirectoryOnly);
+        // Enumeration skips symlinked entries, but an explicitly named result artifact must be
+        // rejected rather than silently ignored in favour of another file. Check the configured
+        // path as well as the canonical one before A1 follows the link.
+        foreach (var name in new[] { "result.json", "summary.json" })
+        {
+            var configuredNamed = Path.Combine(configuredRun, name);
+            var named = Path.Combine(runDirectory, name);
+            if (File.Exists(configuredNamed) && ResultFileAccess.IsLink(configuredNamed))
+            {
+                throw new UnauthorizedAccessException("A symlinked result artifact is not importable.");
+            }
+            if (File.Exists(named) && ResultFileAccess.IsLink(named))
+            {
+                throw new UnauthorizedAccessException("A symlinked result artifact is not importable.");
+            }
+        }
+
+        var files = ResultFileAccess.EnumerateFiles(runDirectory, "*.json").ToArray();
+        FilesEnumeratedHook?.Invoke();
         var summaryPath = FindSummaryPath(files);
         var resultPath = FindResultPath(id, files, summaryPath);
         if (summaryPath == null && resultPath == null)
@@ -124,8 +216,12 @@ public sealed class ResultImporter
             throw new ResultImportException($"Result folder '{id}' has no Lean result JSON.");
         }
 
-        using var summary = summaryPath == null ? null : LoadJson(id, summaryPath);
-        using var result = resultPath == null ? null : LoadJson(id, resultPath);
+        using var summary = summaryPath == null
+            ? null
+            : LoadJson(id, summaryPath, _options.MaxResultJsonBytes, "result JSON");
+        using var result = resultPath == null
+            ? null
+            : LoadJson(id, resultPath, _options.MaxResultJsonBytes, "result JSON");
         var primary = summary != null ? summary.RootElement : result.RootElement;
 
         var state = GetObject(primary, "state");
@@ -133,11 +229,12 @@ public sealed class ResultImporter
         var statistics = GetObject(primary, "statistics");
         var runtime = GetObject(primary, "runtimeStatistics");
 
+        var rawStatus = GetString(GetProperty(state, "Status")) ?? string.Empty;
         var run = new Contract.RunIdentity(
             id,
             ParseTimestamp(GetProperty(state, "StartTime")),
             ParseTimestamp(GetProperty(state, "EndTime")),
-            GetString(GetProperty(state, "Status")) ?? string.Empty);
+            NormalizeStatus(rawStatus));
 
         var parameters = ReadStringMap(GetObject(configuration, "parameters"));
         var strategy = new Contract.StrategyIdentity(
@@ -158,10 +255,19 @@ public sealed class ResultImporter
             ParseTimestamp(GetProperty(configuration, "EndDate")),
             new Contract.SourceValue<string>(GetString(GetProperty(statistics, "Start Equity")), null),
             GetString(GetProperty(configuration, "AccountCurrency")) ?? string.Empty,
-            new Contract.SourceValue<decimal>(default, NotRecorded));
+            new Contract.SourceValue<decimal?>(null, NotRecorded));
 
         var leanStatistics = ReadLeanStatistics(statistics);
         var wl = ReadWlStatistics(statistics, runtime, out var additionalStatistics);
+        // Rule 7: normalize the status enum's casing for consumers, but never lose the producer's
+        // original spelling. Characterize the raw value only when normalization changed it.
+        var normalizedStatus = NormalizeStatus(rawStatus);
+        if (!string.IsNullOrEmpty(rawStatus)
+            && !string.Equals(rawStatus, normalizedStatus, StringComparison.Ordinal))
+        {
+            additionalStatistics[StatusRawKey] = rawStatus;
+        }
+        var additional = new VerbatimMetricDictionary<string>(additionalStatistics);
         var scoreCard = ReadScoreCard(id, runDirectory, statistics, runtime, out var scoreCardArtifacts);
         var artifacts = BuildArtifacts(id, runDirectory, summaryPath, resultPath, scoreCardArtifacts);
 
@@ -173,7 +279,7 @@ public sealed class ResultImporter
             artifacts,
             leanStatistics,
             wl,
-            additionalStatistics,
+            additional,
             scoreCard,
             new Contract.ReturnSeriesSection("unavailable", "percent", Array.Empty<Contract.ReturnPoint>()),
             new Contract.ReturnSeriesSection("unavailable", "percent", Array.Empty<Contract.ReturnPoint>()),
@@ -209,16 +315,20 @@ public sealed class ResultImporter
                 : null;
             if (baseName != null)
             {
+                var configuredExpected = Path.Combine(_resultsRoot, id, baseName + ".json");
                 var expected = _resolver.Resolve(StudioRootPaths.NameOfResults, $"{id}/{baseName}.json");
-                if (File.Exists(expected))
+                if (File.Exists(configuredExpected) && !ResultFileAccess.IsLink(configuredExpected)
+                                                    && !ResultFileAccess.IsLink(expected))
                 {
                     return expected;
                 }
             }
         }
         // Fixture folders may contain parameter metadata alongside the result; pick the JSON
-        // that actually looks like a Lean result rather than the first file by name.
-        return files.FirstOrDefault(path =>
+        // that actually looks like a Lean result rather than the first file by name. Oversized
+        // or deeply nested candidates are skipped rather than read into memory.
+        ResultLimitException probeLimit = null;
+        var selected = files.FirstOrDefault(path =>
         {
             var name = Path.GetFileName(path);
             if (name.Equals("summary.json", StringComparison.OrdinalIgnoreCase)
@@ -232,38 +342,79 @@ public sealed class ResultImporter
             }
             try
             {
-                using var candidate = JsonDocument.Parse(File.ReadAllText(path));
+                using var candidate = LoadJson(
+                    id, path, _options.MaxCandidateProbeBytes, "candidate probe");
                 return GetProperty(candidate.RootElement, "State").ValueKind == JsonValueKind.Object
                        || GetProperty(candidate.RootElement, "statistics").ValueKind == JsonValueKind.Object
                        || GetProperty(candidate.RootElement, "Statistics").ValueKind == JsonValueKind.Object;
             }
-            catch (JsonException)
+            catch (ResultLimitException limit)
+            {
+                probeLimit = limit;
+                return false;
+            }
+            catch (ResultImportException)
             {
                 return false;
             }
         });
+        if (selected == null && probeLimit != null)
+        {
+            // The only candidate was rejected by the probe ceiling: report the limit, not a
+            // misleading "no Lean result JSON".
+            throw new ResultLimitException(probeLimit.Message, probeLimit);
+        }
+        return selected;
     }
 
-    private static JsonDocument LoadJson(string id, string path)
+    private JsonDocument LoadJson(string id, string path, long byteLimit, string label, string root = null)
     {
+        var limitMessage = $"{label} exceeds the {byteLimit} byte limit for result '{id}'.";
         try
         {
-            return JsonDocument.Parse(File.ReadAllText(path));
+            using var stream = ResultFileAccess.OpenRead(path, root ?? _resultsRoot);
+            var source = ReadStreamTransform?.Invoke(stream) ?? stream;
+            try
+            {
+                if (source.Length > byteLimit)
+                {
+                    throw new ResultLimitException(limitMessage);
+                }
+
+                // The wrapper, not the pre-check, is the enforcement point: the parser can never
+                // consume more than the budget even if the file grows after the length check.
+                using var bounded = new BoundedReadStream(source, byteLimit, limitMessage);
+                return JsonDocument.Parse(bounded, new JsonDocumentOptions { MaxDepth = _options.MaxJsonDepth });
+            }
+            finally
+            {
+                if (!ReferenceEquals(source, stream))
+                {
+                    source.Dispose();
+                }
+            }
+        }
+        catch (JsonException exception) when (exception.Message.Contains("depth", StringComparison.OrdinalIgnoreCase)
+                                               || exception.Message.Contains("exceed", StringComparison.OrdinalIgnoreCase)
+                                               || exception.Message.Contains("maximum", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ResultLimitException(
+                $"{label} exceeds the JSON depth limit of {_options.MaxJsonDepth} for result '{id}'.", exception);
         }
         catch (JsonException exception)
         {
-            throw new ResultImportException($"Malformed JSON in result '{id}' artifact '{Path.GetFileName(path)}'.", exception);
+            throw new ResultImportException(
+                $"Malformed JSON in result '{id}' artifact '{Path.GetFileName(path)}'.", exception);
         }
     }
 
     private IReadOnlyList<string> DeriveSymbols(string id, string runDirectory, JsonDocument result)
     {
         var symbols = new HashSet<string>(StringComparer.Ordinal);
-        var orderEventsPath = Directory.GetFiles(runDirectory, "*-order-events.json", SearchOption.TopDirectoryOnly)
-            .OrderBy(path => path, StringComparer.Ordinal).FirstOrDefault();
+        var orderEventsPath = ResultFileAccess.EnumerateFiles(runDirectory, "*-order-events.json").FirstOrDefault();
         if (orderEventsPath != null)
         {
-            using var document = LoadJson(id, orderEventsPath);
+            using var document = LoadJson(id, orderEventsPath, _options.MaxResultJsonBytes, "order-events JSON");
             if (document.RootElement.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in document.RootElement.EnumerateArray())
@@ -303,9 +454,9 @@ public sealed class ResultImporter
         return symbols.OrderBy(symbol => symbol, StringComparer.Ordinal).ToArray();
     }
 
-    private static Contract.MetricSection ReadLeanStatistics(JsonElement statistics)
+    private Contract.MetricSection ReadLeanStatistics(JsonElement statistics)
     {
-        var values = new Dictionary<string, Contract.LeanMetricValue>(StringComparer.OrdinalIgnoreCase);
+        var values = new Dictionary<string, Contract.LeanMetricValue>(StringComparer.Ordinal);
         if (statistics.ValueKind == JsonValueKind.Object)
         {
             foreach (var property in statistics.EnumerateObject())
@@ -336,16 +487,18 @@ public sealed class ResultImporter
                 values[property.Name] = new Contract.LeanMetricValue(raw, parsed, unit);
             }
         }
+
+        var metrics = new VerbatimMetricDictionary<Contract.LeanMetricValue>(values);
         return new Contract.MetricSection(
-            values.Count == 0 ? "unavailable" : "available", values);
+            metrics.Count == 0 ? "unavailable" : "available", metrics);
     }
 
     private static Contract.RawMetricSection ReadWlStatistics(
         JsonElement statistics, JsonElement runtimeStatistics,
-        out IReadOnlyDictionary<string, string> additionalStatistics)
+        out Dictionary<string, string> additionalStatistics)
     {
-        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var extras = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var extras = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var source in new[] { statistics, runtimeStatistics })
         {
             if (source.ValueKind != JsonValueKind.Object)
@@ -370,7 +523,8 @@ public sealed class ResultImporter
             }
         }
         additionalStatistics = extras;
-        return new Contract.RawMetricSection(values.Count == 0 ? "unavailable" : "available", values);
+        var metrics = new VerbatimMetricDictionary<string>(values);
+        return new Contract.RawMetricSection(metrics.Count == 0 ? "unavailable" : "available", metrics);
     }
 
     private Contract.ScoreCardSection ReadScoreCard(
@@ -378,25 +532,57 @@ public sealed class ResultImporter
         out IReadOnlyList<Contract.ArtifactReference> artifacts)
     {
         var artifactList = new List<Contract.ArtifactReference>();
-        var storage = _resolver.Resolve(StudioRootPaths.NameOfResults, $"{id}/storage/wl-scorecard");
-        var hasRunStorage = Directory.Exists(_resolver.Resolve(StudioRootPaths.NameOfResults, $"{id}/storage"));
+        // Authoritative storage is this run's own <run>/storage/wl-scorecard. Build it from the
+        // canonical results root and check links BEFORE A1 would canonicalize them away: a run
+        // whose storage aliases another run must not inherit that run's rows or scalars.
+        var runStorage = Path.Combine(_resultsRoot, id, "storage");
+        var storage = Path.Combine(runStorage, "wl-scorecard");
+        var hasRunStorage = Directory.Exists(runStorage) && !ResultFileAccess.IsLink(runStorage)
+                            && (!Directory.Exists(storage) || !ResultFileAccess.IsLink(storage));
         var missingReason = hasRunStorage ? NotPersisted : NotAttributable;
+        Contract.ArtifactSection<IReadOnlyList<Contract.EquityPoint>> curve;
+        Contract.ArtifactSection<IReadOnlyList<Contract.ClosedTrade>> trades;
+        Contract.ArtifactSection<IReadOnlyList<Contract.NsfPosition>> nsf;
+        if (!hasRunStorage)
+        {
+            // Never open anything below an aliased storage root: the rows would belong to the run
+            // being pointed at, not to this run. Reuse the normal section construction below so
+            // all scalars stay null while summary-derived statistics remain independent.
+            void Unavailable(string fileName, string kind)
+            {
+                artifactList.Add(new Contract.ArtifactReference(
+                    kind, "wl-scorecard/" + fileName, "object-store-key", "unavailable",
+                    NotAttributable, "application/json"));
+            }
+            Unavailable("equity-drawdown.json", "scorecard-equity-drawdown");
+            Unavailable("closed-trades.json", "scorecard-closed-trades");
+            Unavailable("nsf-positions.json", "scorecard-nsf-positions");
+            curve = new Contract.ArtifactSection<IReadOnlyList<Contract.EquityPoint>>("unavailable", NotAttributable, null);
+            trades = new Contract.ArtifactSection<IReadOnlyList<Contract.ClosedTrade>>("unavailable", NotAttributable, null);
+            nsf = new Contract.ArtifactSection<IReadOnlyList<Contract.NsfPosition>>("unavailable", NotAttributable, null);
+        }
+        else
+        {
+            curve = ReadArtifact(
+                id, storage, "equity-drawdown.json", "scorecard-equity-drawdown", missingReason,
+                ParseEquityPoint, artifactList);
+            trades = ReadArtifact(
+                id, storage, "closed-trades.json", "scorecard-closed-trades", missingReason,
+                ParseClosedTrade, artifactList);
+            nsf = ReadArtifact(
+                id, storage, "nsf-positions.json", "scorecard-nsf-positions", missingReason,
+                ParseNsfPosition, artifactList);
+        }
 
-        var curve = ReadArtifact<Contract.EquityPoint>(
-            id, storage, "equity-drawdown.json", "scorecard-equity-drawdown", missingReason, ParseEquityPoint, artifactList);
-        var trades = ReadArtifact<Contract.ClosedTrade>(
-            id, storage, "closed-trades.json", "scorecard-closed-trades", missingReason, ParseClosedTrade, artifactList);
-        var nsf = ReadArtifact<Contract.NsfPosition>(
-            id, storage, "nsf-positions.json", "scorecard-nsf-positions", missingReason, ParseNsfPosition, artifactList);
-
-        var any = curve.Availability == "available" || trades.Availability == "available" || nsf.Availability == "available";
-        decimal? GetWl(string key) => ParseDecimal(RawText(GetProperty(statistics, key)));
+        var any = curve.Availability == "available" || trades.Availability == "available"
+                  || nsf.Availability == "available";
+        decimal? GetWl(string key) => any ? ParseDecimal(RawText(GetProperty(statistics, key))) : null;
 
         var section = new Contract.ScoreCardSection(
             any ? "available" : "unavailable",
             any ? null : missingReason,
-            ParseDecimal(RawText(GetProperty(statistics, "Start Equity"))),
-            ParseDecimal(RawText(GetProperty(statistics, "End Equity"))),
+            any ? ParseDecimal(RawText(GetProperty(statistics, "Start Equity"))) : null,
+            any ? ParseDecimal(RawText(GetProperty(statistics, "End Equity"))) : null,
             GetWl("WL_NetProfit"),
             GetWl("WL_NetProfitPct"),
             GetWl("WL_APR"),
@@ -413,11 +599,11 @@ public sealed class ResultImporter
             GetWl("WL_AvgProfitPct"),
             GetWl("WL_AvgBarsHeld"),
             GetWl("WL_ExposurePct"),
-            ParseInt(GetWl("WL_TradeCount")),
-            ParseInt(GetWl("WL_WinningTradeCount")),
-            ParseInt(GetWl("WL_LosingTradeCount")),
-            ParseInt(GetWl("WL_BreakEvenTradeCount")),
-            ParseInt(GetWl("WL_NsfCount")),
+            any ? ParseInt(GetWl("WL_TradeCount")) : null,
+            any ? ParseInt(GetWl("WL_WinningTradeCount")) : null,
+            any ? ParseInt(GetWl("WL_LosingTradeCount")) : null,
+            any ? ParseInt(GetWl("WL_BreakEvenTradeCount")) : null,
+            any ? ParseInt(GetWl("WL_NsfCount")) : null,
             curve, trades, nsf);
 
         artifacts = artifactList;
@@ -426,32 +612,60 @@ public sealed class ResultImporter
 
     private Contract.ArtifactSection<IReadOnlyList<T>> ReadArtifact<T>(
         string id, string storageDirectory, string fileName, string kind, string missingReason,
-        Func<JsonElement, T> parse, List<Contract.ArtifactReference> artifacts)
+        Func<JsonElement, int, T> parse, List<Contract.ArtifactReference> artifacts)
     {
         var key = "wl-scorecard/" + fileName;
-        var physical = _resolver.Resolve(StudioRootPaths.NameOfResults,
-            $"{id}/storage/wl-scorecard/{fileName}");
-        if (!File.Exists(physical))
+        var physical = Path.Combine(storageDirectory, fileName);
+        if (!File.Exists(physical) || ResultFileAccess.IsLink(physical))
         {
             artifacts.Add(new Contract.ArtifactReference(
                 kind, key, "object-store-key", "unavailable", missingReason, "application/json"));
             return new Contract.ArtifactSection<IReadOnlyList<T>>("unavailable", missingReason, null);
         }
+
         try
         {
-            using var document = LoadJson(id, physical);
+            // Contain the opened descriptor inside this run's scorecard directory, not the whole
+            // results root. The handle resolves the real target even if the name was swapped.
+            using var document = LoadJson(
+                id, physical, _options.MaxArtifactBytes, "scorecard artifact", storageDirectory);
             if (document.RootElement.ValueKind != JsonValueKind.Array)
             {
-                throw new ResultImportException($"Malformed JSON in result '{id}' artifact '{fileName}'.");
+                throw new ArtifactRowException(-1, "root");
             }
-            var rows = document.RootElement.EnumerateArray().Select(parse).ToArray();
+
+            var rows = new List<T>();
+            var index = 0;
+            foreach (var row in document.RootElement.EnumerateArray())
+            {
+                if (index >= _options.MaxRows)
+                {
+                    throw new ResultLimitException(
+                        $"scorecard artifact '{fileName}' exceeds the {_options.MaxRows} row limit for result '{id}'.");
+                }
+                rows.Add(parse(row, index));
+                index++;
+            }
+
             artifacts.Add(new Contract.ArtifactReference(
                 kind, $"storage/wl-scorecard/{fileName}", "result-relative", "available", null, "application/json"));
             return new Contract.ArtifactSection<IReadOnlyList<T>>("available", null, rows);
         }
-        catch (JsonException exception)
+        catch (Exception exception) when (exception is ArtifactRowException or ResultImportException
+                                          or JsonException or UnauthorizedAccessException or IOException)
         {
-            throw new ResultImportException($"Malformed JSON in result '{id}' artifact '{fileName}'.", exception);
+            var reason = exception switch
+            {
+                ArtifactRowException row => $"malformed artifact: {fileName} row {row.Row} field {row.Field}",
+                // Every ResultImportException message is importer-owned and safe. Framework I/O
+                // and JSON messages are not: keep their details server-side instead of echoing.
+                ResultImportException safe => safe.Message,
+                UnauthorizedAccessException => NotAttributable,
+                _ => $"malformed artifact: {fileName}"
+            };
+            artifacts.Add(new Contract.ArtifactReference(
+                kind, key, "object-store-key", "unavailable", reason, "application/json"));
+            return new Contract.ArtifactSection<IReadOnlyList<T>>("unavailable", reason, null);
         }
     }
 
@@ -499,35 +713,34 @@ public sealed class ResultImporter
         {
             yield return ("result-json", resultPath, "application/json");
         }
-        foreach (var path in Directory.GetFiles(runDirectory, "*-order-events.json", SearchOption.TopDirectoryOnly)
-                     .OrderBy(path => path, StringComparer.Ordinal))
+        foreach (var path in ResultFileAccess.EnumerateFiles(runDirectory, "*-order-events.json"))
         {
             yield return ("order-events", path, "application/json");
         }
-        foreach (var path in Directory.GetFiles(runDirectory, "log.txt", SearchOption.TopDirectoryOnly))
+        foreach (var path in ResultFileAccess.EnumerateFiles(runDirectory, "log.txt"))
         {
             yield return ("log", path, "text/plain");
         }
     }
 
-    private static Contract.EquityPoint ParseEquityPoint(JsonElement row) => new(
-        ParseUtc(GetProperty(row, "TimeUtc")),
-        ParseDecimal(RawText(GetProperty(row, "Equity"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "Drawdown"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "DrawdownPercent"))));
+    private static Contract.EquityPoint ParseEquityPoint(JsonElement row, int index) => new(
+        ParseRequiredUtc(row, "TimeUtc", index),
+        ParseRequiredDecimal(row, "Equity", index),
+        ParseRequiredDecimal(row, "Drawdown", index),
+        ParseOptionalDecimal(row, "DrawdownPercent", index));
 
-    private static Contract.ClosedTrade ParseClosedTrade(JsonElement row) => new(
-        GetString(GetProperty(row, "Symbol")) ?? string.Empty,
-        ParseUtc(GetProperty(row, "EntryTimeUtc")),
-        ParseUtc(GetProperty(row, "ExitTimeUtc")),
-        ParseDecimal(RawText(GetProperty(row, "Quantity"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "EntryPrice"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "ExitPrice"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "Fees"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "EntryBasis"))) ?? 0m,
-        ParseDecimal(RawText(GetProperty(row, "NetProfit"))) ?? 0m,
-        ParseInt(ParseDecimal(RawText(GetProperty(row, "BarsHeld")))) ?? 0,
-        ParseDecimal(RawText(GetProperty(row, "ReturnPercent"))),
+    private static Contract.ClosedTrade ParseClosedTrade(JsonElement row, int index) => new(
+        ParseRequiredString(row, "Symbol", index),
+        ParseRequiredUtc(row, "EntryTimeUtc", index),
+        ParseRequiredUtc(row, "ExitTimeUtc", index),
+        ParseRequiredDecimal(row, "Quantity", index),
+        ParseRequiredDecimal(row, "EntryPrice", index),
+        ParseRequiredDecimal(row, "ExitPrice", index),
+        ParseRequiredDecimal(row, "Fees", index),
+        ParseRequiredDecimal(row, "EntryBasis", index),
+        ParseRequiredDecimal(row, "NetProfit", index),
+        ParseRequiredInt(row, "BarsHeld", index),
+        ParseOptionalDecimal(row, "ReturnPercent", index),
         ReadDirection(row));
 
     /// <summary>
@@ -542,15 +755,65 @@ public sealed class ResultImporter
             : new Contract.SourceValue<string>(value, null);
     }
 
-    private static Contract.NsfPosition ParseNsfPosition(JsonElement row) => new(
-        GetString(GetProperty(row, "Symbol")) ?? string.Empty,
-        ParseUtc(GetProperty(row, "SignalTimeUtc")),
-        GetString(GetProperty(row, "Reason")) ?? string.Empty,
-        ParseDecimal(RawText(GetProperty(row, "Quantity"))) ?? 0m);
+    private static Contract.NsfPosition ParseNsfPosition(JsonElement row, int index) => new(
+        ParseRequiredString(row, "Symbol", index),
+        ParseRequiredUtc(row, "SignalTimeUtc", index),
+        ParseRequiredString(row, "Reason", index),
+        ParseRequiredDecimal(row, "Quantity", index));
 
-    private static DateTime ParseUtc(JsonElement element)
+    private static JsonElement Required(JsonElement row, string field, int index)
     {
-        return ParseTimestamp(element)?.UtcDateTime ?? default;
+        var value = GetProperty(row, field);
+        if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            throw new ArtifactRowException(index, field);
+        }
+        return value;
+    }
+
+    private static string ParseRequiredString(JsonElement row, string field, int index)
+    {
+        var value = GetString(Required(row, field, index));
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArtifactRowException(index, field);
+        }
+        return value;
+    }
+
+    private static decimal ParseRequiredDecimal(JsonElement row, string field, int index)
+    {
+        return ParseArtifactDecimal(RawText(Required(row, field, index)))
+               ?? throw new ArtifactRowException(index, field);
+    }
+
+    private static decimal? ParseOptionalDecimal(JsonElement row, string field, int index)
+    {
+        var value = GetProperty(row, field);
+        if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return null;
+        }
+        // Present but invalid is not the same as absent: reject the whole section.
+        return ParseArtifactDecimal(RawText(value))
+               ?? throw new ArtifactRowException(index, field);
+    }
+
+    private static int ParseRequiredInt(JsonElement row, string field, int index)
+    {
+        var value = ParseArtifactDecimal(RawText(Required(row, field, index)));
+        if (!value.HasValue || value.Value != decimal.Truncate(value.Value)
+                            || value.Value < int.MinValue || value.Value > int.MaxValue)
+        {
+            throw new ArtifactRowException(index, field);
+        }
+        return (int)value.Value;
+    }
+
+    private static DateTime ParseRequiredUtc(JsonElement row, string field, int index)
+    {
+        return ParseTimestamp(Required(row, field, index))?.UtcDateTime
+               ?? throw new ArtifactRowException(index, field);
     }
 
     private static DateTimeOffset? ParseTimestamp(JsonElement element)
@@ -563,6 +826,17 @@ public sealed class ResultImporter
     private static decimal? ParseDecimal(string text)
     {
         return decimal.TryParse(text?.Replace(",", string.Empty, StringComparison.Ordinal),
+            NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign | NumberStyles.AllowExponent,
+            CultureInfo.InvariantCulture, out var value) ? value : null;
+    }
+
+    /// <summary>
+    /// Artifact numbers are strict invariant-culture scalars: no grouping separators and no comma
+    /// stripping. A malformed supplied value is never turned into a fabricated number or null.
+    /// </summary>
+    private static decimal? ParseArtifactDecimal(string text)
+    {
+        return decimal.TryParse(text,
             NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign | NumberStyles.AllowExponent,
             CultureInfo.InvariantCulture, out var value) ? value : null;
     }
@@ -581,7 +855,7 @@ public sealed class ResultImporter
 
     private static IReadOnlyDictionary<string, string> ReadStringMap(JsonElement element)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
         if (element.ValueKind == JsonValueKind.Object)
         {
             foreach (var property in element.EnumerateObject())
@@ -589,7 +863,7 @@ public sealed class ResultImporter
                 result[property.Name] = RawText(property.Value) ?? string.Empty;
             }
         }
-        return result;
+        return new VerbatimMetricDictionary<string>(result);
     }
 
     private static JsonElement GetObject(JsonElement parent, string name) =>
@@ -601,13 +875,16 @@ public sealed class ResultImporter
         {
             return default;
         }
-        foreach (var property in parent.EnumerateObject())
+        // An exact spelling wins; a case-insensitive match is used only when unambiguous.
+        if (parent.TryGetProperty(name, out var exact))
         {
-            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
-            {
-                return property.Value;
-            }
+            return exact;
         }
-        return default;
+        var matches = parent.EnumerateObject()
+            .Where(property => string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+            .Select(property => property.Value)
+            .Take(2)
+            .ToArray();
+        return matches.Length == 1 ? matches[0] : default;
     }
 }

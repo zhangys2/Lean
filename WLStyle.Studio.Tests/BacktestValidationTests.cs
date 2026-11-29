@@ -1,7 +1,6 @@
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.Security;
-using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
 

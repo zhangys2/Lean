@@ -3,7 +3,6 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
-using CollectionAssert = NUnit.Framework.Legacy.CollectionAssert;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
 

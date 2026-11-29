@@ -1,0 +1,88 @@
+// Presentation-only formatting. Contract values and units are never rescaled here.
+
+const CURRENCY_CODES = /^[A-Z]{3}$/;
+
+// Lean result JSON casing varies; fixture/API payloads may use either form.
+export function pick(object, camel, pascal) {
+  if (!object || typeof object !== 'object') return undefined;
+  if (object[camel] !== undefined) return object[camel];
+  return object[pascal];
+}
+
+export function field(row, camel, pascal = camel.charAt(0).toUpperCase() + camel.slice(1)) {
+  return pick(row, camel, pascal);
+}
+
+export function unwrap(source) {
+  return {
+    value: pick(source, 'value', 'Value') ?? null,
+    reason: pick(source, 'reason', 'Reason') ?? null
+  };
+}
+
+export function sectionValue(section) {
+  if (!section) return null;
+  return pick(section, 'value', 'Value') ?? null;
+}
+
+export function sourceReason(section) {
+  return pick(section, 'reason', 'Reason') || '';
+}
+
+export function isAvailable(section) {
+  const value = pick(section, 'availability', 'Availability');
+  return typeof value === 'string' && value.toLowerCase() === 'available';
+}
+
+export function text(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  return String(value);
+}
+
+export function number(value, maximumFractionDigits = 6) {
+  if (value === null || value === undefined) return '—';
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return '—';
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits }).format(n);
+}
+
+export function metric(value, unit) {
+  if (value === null || value === undefined) return '—';
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const label = typeof unit === 'string' ? unit : '';
+  if (label === 'percent' || label === 'percentage points' || label.endsWith('Pct')) return `${number(n, 4)}%`;
+  if (CURRENCY_CODES.test(label)) {
+    try {
+      return new Intl.NumberFormat(undefined, { style: 'currency', currency: label }).format(n);
+    } catch {
+      return `${number(n, 4)} ${label}`;
+    }
+  }
+  return number(n, label === 'ratio' ? 6 : 4);
+}
+
+export function date(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toISOString().slice(0, 10);
+}
+
+export function dateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+export function utcSeconds(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : Math.floor(d.getTime() / 1000);
+}
+
+export function cell(tagName, value, className = '') {
+  const element = document.createElement(tagName);
+  if (value instanceof Node) element.append(value);
+  else element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}

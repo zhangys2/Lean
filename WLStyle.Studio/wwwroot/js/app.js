@@ -1,0 +1,209 @@
+import { getResult, isFixtureMode, listResults, login, selectedResultId } from './api.js';
+import { dateTime, pick } from './format.js';
+import { clear, sourceSpan } from './ui.js';
+import { renderMetrics } from './sections/metrics.js';
+import { renderEquity } from './sections/equity.js';
+import { renderTrades } from './sections/trades.js';
+import { renderNsf } from './sections/nsf.js';
+import { renderReturns } from './sections/returns.js';
+import { renderOptimizer } from './sections/optimizer.js';
+import { renderChart } from './sections/chart.js';
+
+const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
+const state = { id: '', doc: null, rendered: new Set() };
+const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
+const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
+
+function showError(message) {
+  const box = document.getElementById('error');
+  box.hidden = false;
+  box.textContent = message;
+}
+
+function clearError() {
+  const box = document.getElementById('error');
+  box.hidden = true;
+  box.textContent = '';
+}
+
+function activeTab() {
+  const fromHash = window.location.hash.replace('#', '');
+  return tabNames.includes(fromHash) ? fromHash : 'metrics';
+}
+
+function setUrl(id, tab) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set('result', id);
+  else url.searchParams.delete('result');
+  url.hash = tab;
+  window.history.replaceState(null, '', url);
+}
+
+function shortLabel(label, maximum = 28) {
+  const value = String(label || '');
+  return value.length > maximum ? `${value.slice(0, maximum - 1)}…` : value;
+}
+
+function activate(tab, { render = true } = {}) {
+  for (const name of tabNames) {
+    const selected = name === tab;
+    tabs.get(name).setAttribute('aria-selected', String(selected));
+    panels.get(name).hidden = !selected;
+  }
+  setUrl(state.id, tab);
+  if (render) renderTab(tab);
+}
+
+async function renderTab(tab) {
+  const doc = state.doc;
+  if (!doc) return;
+  const key = `${state.id}:${tab}`;
+  if (state.rendered.has(key)) return;
+  try {
+    if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
+    else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
+    else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
+    else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
+    else if (tab === 'returns') renderReturns(panels.get(tab), doc);
+    else if (tab === 'optimizer') renderOptimizer(panels.get(tab), doc);
+    else if (tab === 'chart') renderChart(panels.get(tab), doc);
+    state.rendered.add(key);
+  } catch (error) {
+    showError(`Could not render ${tab}: ${error.message}`);
+  }
+}
+
+function renderHeader(doc) {
+  const header = document.getElementById('run-header');
+  clear(header);
+  const run = doc.run || {};
+  const strategy = doc.strategy || {};
+  const config = doc.configuration || {};
+  const title = document.createElement('h1');
+  title.textContent = pick(run, 'id', 'Id') || 'Result';
+  header.append(title);
+  const facts = [
+    ['Strategy', pick(strategy, 'name', 'Name')],
+    ['Status', pick(run, 'status', 'Status')],
+    ['Interval', `${dateTime(pick(config, 'startDate', 'StartDate'))} → ${dateTime(pick(config, 'endDate', 'EndDate'))}`],
+    ['Schema', pick(doc, 'schemaVersion', 'SchemaVersion')]
+  ];
+  for (const [label, value] of facts) {
+    const item = document.createElement('div');
+    item.className = 'kv';
+    const name = document.createElement('span');
+    name.className = 'kv-label';
+    name.textContent = `${label}:`;
+    const data = document.createElement('span');
+    data.className = 'kv-value';
+    data.textContent = value === undefined || value === null || value === '' ? '—' : String(value);
+    item.append(name, data);
+    header.append(item);
+  }
+  const capital = document.createElement('div');
+  capital.className = 'kv';
+  const capitalLabel = document.createElement('span');
+  capitalLabel.className = 'kv-label';
+  capitalLabel.textContent = 'Starting capital:';
+  const capitalValue = document.createElement('span');
+  capitalValue.className = 'kv-value';
+  capitalValue.append(sourceSpan(pick(config, 'startingCapital', 'StartingCapital')));
+  capital.append(capitalLabel, capitalValue);
+  header.append(capital);
+}
+
+async function populateList(selected) {
+  const list = document.getElementById('result-list');
+  const select = document.getElementById('result-select');
+  clear(list);
+  select.replaceChildren();
+  const results = await listResults();
+  for (const item of results) {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = shortLabel(item.label);
+    button.title = item.label;
+    button.setAttribute('aria-current', String(item.id === selected));
+    button.addEventListener('click', () => choose(item.id));
+    li.append(button);
+    list.append(li);
+    const option = document.createElement('option');
+    option.value = item.id;
+    option.textContent = item.label;
+    select.append(option);
+  }
+  select.value = selected;
+  if (!results.length) {
+    const empty = document.createElement('li');
+    empty.textContent = 'No results available.';
+    list.append(empty);
+  }
+}
+
+async function choose(id, { refresh = false } = {}) {
+  clearError();
+  document.getElementById('result-status').textContent = refresh ? 'Refreshing…' : 'Loading…';
+  try {
+    const doc = await getResult(id);
+    state.doc = doc;
+    state.id = id || doc.run?.id || '';
+    state.rendered = new Set();
+    for (const panel of panels.values()) clear(panel);
+    renderHeader(doc);
+    await populateList(state.id);
+    document.getElementById('result-status').textContent = isFixtureMode()
+      ? 'Fixture mode — reading fixtures/sample-result-v1.json'
+      : `Loaded ${state.id}`;
+    activate(activeTab());
+  } catch (error) {
+    showError(`Could not load result: ${error.message}`);
+    document.getElementById('result-status').textContent = 'Load failed';
+  }
+}
+
+for (const [name, button] of tabs) {
+  button.addEventListener('click', () => activate(name));
+  button.addEventListener('keydown', (event) => {
+    const index = tabNames.indexOf(name);
+    let next = index;
+    if (event.key === 'ArrowRight') next = (index + 1) % tabNames.length;
+    else if (event.key === 'ArrowLeft') next = (index - 1 + tabNames.length) % tabNames.length;
+    else return;
+    event.preventDefault();
+    tabs.get(tabNames[next]).focus();
+    activate(tabNames[next]);
+  });
+}
+
+document.getElementById('result-select').addEventListener('change', (event) => choose(event.target.value));
+document.getElementById('refresh').addEventListener('click', () => choose(state.id, { refresh: true }));
+window.addEventListener('hashchange', () => activate(activeTab()));
+
+const loginOverlay = document.getElementById('login-overlay');
+const loginForm = document.getElementById('login-form');
+const loginMessage = document.getElementById('login-message');
+const credentialInput = document.getElementById('login-credential');
+
+window.addEventListener('studio:auth-required', () => {
+  loginMessage.textContent = 'This instance requires a credential. The credential is never stored in the browser.';
+  loginOverlay.hidden = false;
+  credentialInput.focus();
+});
+
+loginForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const credential = credentialInput.value;
+  loginMessage.textContent = 'Signing in…';
+  try {
+    await login(credential);
+    credentialInput.value = '';
+    loginOverlay.hidden = true;
+    await choose(state.id, { refresh: true });
+  } catch (error) {
+    credentialInput.value = '';
+    loginMessage.textContent = error.message;
+  }
+});
+
+choose(selectedResultId());
