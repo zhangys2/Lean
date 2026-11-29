@@ -19,11 +19,11 @@
         <label>Strategy
           <select id="strategy" name="strategy" required></select>
         </label>
-        <label>Symbols (comma separated)
-          <input id="symbols" name="symbols" value="SPY" required autocomplete="off">
+        <label>Symbols (comma separated, fixed by strategy)
+          <input id="symbols" name="symbols" value="SPY" required readonly>
         </label>
-        <label>Resolution
-          <select id="resolution" name="resolution">
+        <label>Resolution (fixed by strategy)
+          <select id="resolution" name="resolution" disabled>
             <option value="Minute" selected>Minute</option>
             <option value="Second">Second</option>
             <option value="Hour">Hour</option>
@@ -31,31 +31,31 @@
             <option value="Tick">Tick</option>
           </select>
         </label>
-        <label>Start date
-          <input id="startDate" name="startDate" type="date" value="2013-10-07" required>
+        <label>Start date (fixed by strategy)
+          <input id="startDate" name="startDate" type="date" value="2013-10-07" required readonly>
         </label>
-        <label>End date
-          <input id="endDate" name="endDate" type="date" value="2013-10-07" required>
+        <label>End date (fixed by strategy)
+          <input id="endDate" name="endDate" type="date" value="2013-10-07" required readonly>
         </label>
-        <label>Starting capital
-          <input id="startingCapital" name="startingCapital" type="number" min="1" step="1" value="100000" required>
+        <label>Starting capital (fixed by strategy)
+          <input id="startingCapital" name="startingCapital" type="number" min="1" step="1" value="100000" required readonly>
         </label>
-        <label>Margin factor
-          <input id="marginFactor" name="marginFactor" type="number" min="0.01" max="1" step="0.01" value="1" required>
+        <label>Margin factor (fixed by strategy)
+          <input id="marginFactor" name="marginFactor" type="number" min="0.01" max="1" step="0.01" value="1" required readonly>
         </label>
-        <label>Position sizer
-          <select id="sizer" name="sizer">
+        <label>Position sizer (fixed by strategy)
+          <select id="sizer" name="sizer" disabled>
             <option value="Quantity" selected>Quantity</option>
             <option value="FixedValue">Fixed value</option>
             <option value="PercentEquity">Percent of equity</option>
             <option value="MaxRiskPercent">Max risk percent</option>
           </select>
         </label>
-        <label>Commission / share
-          <input id="commissionPerShare" name="commissionPerShare" type="number" min="0" step="0.01" value="0">
+        <label>Commission / share (fixed by strategy)
+          <input id="commissionPerShare" name="commissionPerShare" type="number" min="0" step="0.01" value="0" readonly>
         </label>
-        <label>Slippage %
-          <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="0.01" value="0">
+        <label>Slippage % (fixed by strategy)
+          <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="0.01" value="0" readonly>
         </label>
 
         <fieldset id="parameters">
@@ -79,7 +79,7 @@
       <h3>Progress</h3>
       <ol id="events" class="events"></ol>
       <details>
-        <summary>Bounded log excerpt</summary>
+        <summary>Raw logs (on disk only, not served)</summary>
         <pre id="excerpt">(none)</pre>
       </details>
     </section>

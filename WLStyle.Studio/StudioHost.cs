@@ -1,4 +1,5 @@
 using QuantConnect.WLStyle.Studio.Api;
+using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
@@ -32,6 +33,7 @@ public static class StudioHost
         builder.Services.AddSingleton(new RootedPathResolver(roots));
         builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
         builder.Services.AddSingleton<ResultImporter>();
+        builder.Services.AddBacktests();
 
         var app = builder.Build();
         app.UseStudioSecurity();

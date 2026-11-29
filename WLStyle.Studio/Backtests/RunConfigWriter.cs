@@ -6,9 +6,8 @@ using QuantConnect.WLStyle.Studio.Security;
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
 /// <summary>
-/// Writes one private config per run. The checked-in Launcher/config.json is only read as a base:
-/// it is never edited. All paths in the written config are server-side absolute paths resolved
-/// from configured roots, never request-supplied values.
+/// Builds an audited minimal local-backtesting config from an allowlist. Launcher/config.json is
+/// never cloned: environment overrides, brokerage keys and credentials cannot affect a run.
 /// </summary>
 public sealed class RunConfigWriter
 {
@@ -23,33 +22,31 @@ public sealed class RunConfigWriter
         _options = options;
     }
 
-    public string Write(string runDirectory, string strategyTypeName, BacktestSettings settings)
+    public string Write(string runDirectory, string fullyQualifiedType, BacktestSettings settings)
     {
-        var basePath = _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _options.LauncherConfig);
-        var documentOptions = new JsonDocumentOptions
+        var config = new JsonObject
         {
-            CommentHandling = JsonCommentHandling.Skip,
-            AllowTrailingCommas = true
+            ["environment"] = "backtesting",
+            ["live-mode"] = false,
+            ["algorithm-type-name"] = fullyQualifiedType,
+            ["algorithm-language"] = "CSharp",
+            ["algorithm-location"] = _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _options.AlgorithmAssembly),
+            ["data-folder"] = Path.GetFullPath(_roots.Data) + Path.DirectorySeparatorChar,
+            ["results-destination-folder"] = runDirectory,
+            ["object-store-root"] = Path.Combine(runDirectory, "storage"),
+            ["log-handler"] = "QuantConnect.Logging.CompositeLogHandler",
+            ["object-store"] = "QuantConnect.Lean.Engine.Storage.LocalObjectStore",
+            ["job-queue-handler"] = "QuantConnect.Queues.JobQueue",
+            ["setup-handler"] = "QuantConnect.Lean.Engine.Setup.BacktestingSetupHandler",
+            ["result-handler"] = "QuantConnect.Lean.Engine.Results.BacktestingResultHandler",
+            ["data-feed-handler"] = "QuantConnect.Lean.Engine.DataFeeds.FileSystemDataFeed",
+            ["data-provider"] = "QuantConnect.Lean.Engine.DataFeeds.DefaultDataProvider",
+            ["data-aggregator"] = "QuantConnect.Lean.Engine.DataFeeds.AggregationManager",
+            ["map-file-provider"] = "QuantConnect.Data.Auxiliary.LocalDiskMapFileProvider",
+            ["factor-file-provider"] = "QuantConnect.Data.Auxiliary.LocalDiskFactorFileProvider",
+            ["debugging"] = false,
+            ["show-missing-data-logs"] = false
         };
-        var node = JsonNode.Parse(File.ReadAllText(basePath), nodeOptions: null, documentOptions)
-                   ?? throw new InvalidDataException("The base Launcher config is empty.");
-        if (node is not JsonObject config)
-        {
-            throw new InvalidDataException("The base Launcher config must be a JSON object.");
-        }
-
-        var shortName = strategyTypeName[(strategyTypeName.LastIndexOf('.') + 1)..];
-        config["environment"] = "backtesting";
-        config["algorithm-type-name"] = shortName;
-        config["algorithm-language"] = "CSharp";
-        config["algorithm-location"] = _resolver.Resolve(
-            StudioRootPaths.NameOfLeanCheckout, _options.AlgorithmAssembly);
-        config["data-folder"] = Path.GetFullPath(_roots.Data) + Path.DirectorySeparatorChar;
-        config["results-destination-folder"] = runDirectory;
-        config["object-store-root"] = Path.Combine(runDirectory, "storage");
-        config["log-handler"] = "QuantConnect.Logging.CompositeLogHandler";
-        config["object-store"] = "QuantConnect.Lean.Engine.Storage.LocalObjectStore";
-        config["job-queue-handler"] = "QuantConnect.Queues.JobQueue";
 
         var parameters = new JsonObject();
         foreach (var (name, value) in (settings.Parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
@@ -59,9 +56,8 @@ public sealed class RunConfigWriter
         }
         config["parameters"] = parameters;
 
-        var configDirectory = Path.Combine(runDirectory, "config");
-        Directory.CreateDirectory(configDirectory);
-        var configPath = Path.Combine(configDirectory, "lean.json");
+        var configPath = Path.Combine(runDirectory, "config", "lean.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
         using (var stream = new FileStream(configPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(config, new JsonSerializerOptions { WriteIndented = true });

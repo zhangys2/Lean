@@ -1,165 +1,196 @@
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Configuration;
 using QuantConnect.WLStyle.Studio.Backtests;
-using QuantConnect.WLStyle.Studio.Configuration;
-using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Api;
 
-/// <summary>Backtest start/status/cancel/event endpoints. Mutating routes are covered by the A1
-/// origin + CSRF middleware; every path is resolved through the A1 RootedPathResolver.</summary>
+/// <summary>Backtest start/status/cancel/event endpoints. Browser payloads contain allowlisted codes only.</summary>
 public static class BacktestsEndpoints
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private const int ReplayLimit = 50;
 
     public static IEndpointRouteBuilder MapBacktestsEndpoints(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapPost("/api/backtests", async (
-            HttpContext context, StudioRootPaths roots, RootedPathResolver resolver,
-            IConfiguration configuration) =>
+            HttpContext context, RunCoordinator coordinator) =>
         {
             BacktestSettings settings;
             try
             {
                 settings = await JsonSerializer.DeserializeAsync<BacktestSettings>(
-                    context.Request.Body, Json, context.RequestAborted)
-                           ?? new BacktestSettings();
+                    context.Request.Body, Json, context.RequestAborted) ?? new BacktestSettings();
             }
             catch (JsonException)
             {
                 return Results.BadRequest(new { errors = new[] { new ValidationError("request", "Malformed JSON.") } });
             }
 
-            var options = BacktestRunOptions.Load(configuration);
-            var catalog = new StrategyCatalog(roots, resolver, options);
-            var errors = BacktestValidation.Validate(settings, catalog, resolver);
+            var descriptor = coordinator.Catalog.Find(settings.Strategy);
+            var errors = BacktestValidation.Validate(settings, descriptor, coordinator.Resolver);
             if (errors.Count != 0)
             {
                 return Results.BadRequest(new { errors });
             }
-
             try
             {
-                var manifest = RunCoordinatorRegistry.For(roots, resolver, options).Start(settings);
-                return Results.Json(new
-                {
-                    id = manifest.Id,
-                    status = manifest.Status,
-                    resultUrl = manifest.ResultUrl
-                }, Json, statusCode: StatusCodes.Status202Accepted);
+                var manifest = coordinator.Start(settings);
+                return Results.Json(new { id = manifest.Id, status = manifest.Status, resultUrl = manifest.ResultUrl },
+                    Json, statusCode: StatusCodes.Status202Accepted);
             }
-            catch (InvalidOperationException exception)
+            catch (InvalidOperationException)
             {
-                return Results.Conflict(new { error = exception.Message });
+                return Results.Conflict(new { error = "another-run-active" });
             }
-            catch (ArgumentException exception)
+            catch (ArgumentException)
             {
-                return Results.BadRequest(new { errors = new[] { new ValidationError("request", exception.Message) } });
+                return Results.BadRequest(new { errors = new[] { new ValidationError("request", "settings-rejected") } });
             }
-            catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+            catch (Exception)
             {
-                return Results.Json(new { error = "Run could not be created." },
-                    statusCode: StatusCodes.Status403Forbidden);
+                return Results.Json(new { error = "run-not-created" }, statusCode: StatusCodes.Status500InternalServerError);
             }
         });
 
-        endpoints.MapGet("/api/runs", (
-            StudioRootPaths roots, RootedPathResolver resolver, IConfiguration configuration) =>
-            Results.Json(RunCoordinatorRegistry.For(roots, resolver,
-                BacktestRunOptions.Load(configuration)).List(), Json));
+        endpoints.MapGet("/api/runs", (RunCoordinator coordinator) => Results.Json(coordinator.List(), Json));
 
-        endpoints.MapGet("/api/runs/{id}", (
-            string id, StudioRootPaths roots, RootedPathResolver resolver, IConfiguration configuration) =>
+        endpoints.MapGet("/api/runs/{id}", (string id, RunCoordinator coordinator) =>
         {
             try
             {
-                var manifest = RunCoordinatorRegistry.For(roots, resolver,
-                    BacktestRunOptions.Load(configuration)).Get(id);
+                var manifest = coordinator.Get(id);
                 return manifest == null
-                    ? Results.NotFound(new { error = "Unknown run.", id })
+                    ? Results.NotFound(new { error = "unknown-run" })
                     : Results.Json(manifest, Json);
             }
             catch (UnauthorizedAccessException)
             {
-                return Results.Json(new { error = "Path rejected." }, statusCode: StatusCodes.Status403Forbidden);
+                return Results.Json(new { error = "path-rejected" }, statusCode: StatusCodes.Status403Forbidden);
             }
         });
 
-        endpoints.MapPost("/api/runs/{id}/cancel", (
-            string id, StudioRootPaths roots, RootedPathResolver resolver, IConfiguration configuration) =>
+        endpoints.MapPost("/api/runs/{id}/cancel", (string id, RunCoordinator coordinator) =>
         {
-            var coordinator = RunCoordinatorRegistry.For(roots, resolver, BacktestRunOptions.Load(configuration));
             try
             {
-                if (!coordinator.Cancel(id))
+                var outcome = coordinator.Cancel(id);
+                if (outcome == CancelOutcome.NotFound)
                 {
-                    return Results.NotFound(new { error = "Unknown run.", id });
+                    return Results.NotFound(new { error = "unknown-run" });
                 }
-                var manifest = coordinator.Get(id);
-                return Results.Json(new
+                if (outcome == CancelOutcome.AlreadyTerminal)
                 {
-                    id,
-                    status = manifest?.Status ?? RunStatus.Cancelled,
-                    accepted = true
-                }, Json, statusCode: StatusCodes.Status202Accepted);
+                    return Results.Json(new
+                    {
+                        error = "already-terminal",
+                        status = coordinator.Get(id)?.Status ?? RunStatus.Completed
+                    }, Json, statusCode: StatusCodes.Status409Conflict);
+                }
+                return Results.Json(new { accepted = true, status = RunStatus.Cancelled },
+                    Json, statusCode: StatusCodes.Status202Accepted);
             }
             catch (UnauthorizedAccessException)
             {
-                return Results.Json(new { error = "Path rejected." }, statusCode: StatusCodes.Status403Forbidden);
+                return Results.Json(new { error = "path-rejected" }, statusCode: StatusCodes.Status403Forbidden);
             }
         });
 
         endpoints.MapGet("/api/runs/{id}/events", async (
-            string id, HttpContext context, StudioRootPaths roots, RootedPathResolver resolver,
-            IConfiguration configuration) =>
+            string id, HttpContext context, RunCoordinator coordinator) =>
         {
-            var coordinator = RunCoordinatorRegistry.For(roots, resolver, BacktestRunOptions.Load(configuration));
+            RunManifest manifest;
+            try
+            {
+                manifest = coordinator.Get(id);
+                if (manifest == null)
+                {
+                    return Results.NotFound(new { error = "unknown-run" });
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Json(new { error = "path-rejected" }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
             context.Response.ContentType = "text/event-stream";
             context.Response.Headers.CacheControl = "no-cache";
             context.Response.Headers["X-Accel-Buffering"] = "no";
             await using var writer = new StreamWriter(context.Response.Body, new UTF8Encoding(false)) { AutoFlush = false };
-            var index = 0;
-            var heartbeat = 0;
-            while (!context.RequestAborted.IsCancellationRequested)
+            var lastId = 0L;
+            if (long.TryParse(context.Request.Headers["Last-Event-ID"].ToString(), out var supplied))
             {
-                IReadOnlyList<RunEvent> events;
-                try
+                lastId = supplied;
+            }
+            var events = coordinator.Events(id);
+            var replay = lastId > 0
+                ? events.Where(item => item.Sequence > lastId).ToArray()
+                : events.TakeLast(ReplayLimit).ToArray();
+            if (lastId > 0 && replay.Length == 0 && events.Count > 0 && events[^1].Sequence < lastId)
+            {
+                replay = events.TakeLast(ReplayLimit).ToArray();
+            }
+            var terminal = false;
+            foreach (var item in replay)
+            {
+                await WriteEventAsync(writer, item).ConfigureAwait(false);
+                lastId = item.Sequence;
+                if (RunStatus.IsTerminal(item.Phase))
                 {
-                    events = coordinator.Events(id);
+                    terminal = true;
                 }
-                catch (UnauthorizedAccessException)
+            }
+            if (!terminal && RunStatus.IsTerminal(manifest.Status))
+            {
+                // A reconnect after completion receives one explicit terminal frame and closes.
+                var code = manifest.Status == RunStatus.Completed
+                    ? "run-completed"
+                    : "run-" + (string.IsNullOrEmpty(manifest.FailureCode) ? "unknown-error" : manifest.FailureCode);
+                await WriteEventAsync(writer, new RunEvent(lastId + 1,
+                    manifest.CompletedUtc ?? DateTimeOffset.UtcNow, manifest.Status, "info", code,
+                    new Dictionary<string, long>())).ConfigureAwait(false);
+                terminal = true;
+            }
+            await writer.FlushAsync(context.RequestAborted).ConfigureAwait(false);
+            while (!terminal && !context.RequestAborted.IsCancellationRequested)
+            {
+                var fresh = coordinator.Events(id).Where(item => item.Sequence > lastId).ToArray();
+                foreach (var item in fresh)
+                {
+                    await WriteEventAsync(writer, item).ConfigureAwait(false);
+                    lastId = item.Sequence;
+                    if (RunStatus.IsTerminal(item.Phase))
+                    {
+                        terminal = true;
+                    }
+                }
+                await writer.FlushAsync(context.RequestAborted).ConfigureAwait(false);
+                if (terminal)
                 {
                     break;
                 }
-                foreach (var item in events.Skip(index))
-                {
-                    await writer.WriteAsync("data: ");
-                    await writer.WriteAsync(JsonSerializer.Serialize(item, Json));
-                    await writer.WriteAsync("\n\n");
-                    index++;
-                }
-                if (events.Count < index)
-                {
-                    index = events.Count;
-                }
-                if (++heartbeat % 20 == 0)
-                {
-                    await writer.WriteAsync(": heartbeat\n\n");
-                }
-                await writer.FlushAsync(context.RequestAborted);
                 try
                 {
-                    await Task.Delay(300, context.RequestAborted);
+                    await Task.Delay(250, context.RequestAborted).ConfigureAwait(false);
                 }
                 catch (TaskCanceledException)
                 {
                     break;
                 }
             }
+            return Results.Empty;
         });
 
         return endpoints;
+    }
+
+    private static async Task WriteEventAsync(StreamWriter writer, RunEvent item)
+    {
+        await writer.WriteAsync("id: ").ConfigureAwait(false);
+        await writer.WriteAsync(item.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
+        await writer.WriteAsync("\nevent: ").ConfigureAwait(false);
+        await writer.WriteAsync(RunStatus.IsTerminal(item.Phase) ? "terminal" : "phase").ConfigureAwait(false);
+        await writer.WriteAsync("\ndata: ").ConfigureAwait(false);
+        await writer.WriteAsync(JsonSerializer.Serialize(item, Json)).ConfigureAwait(false);
+        await writer.WriteAsync("\n\n").ConfigureAwait(false);
     }
 }

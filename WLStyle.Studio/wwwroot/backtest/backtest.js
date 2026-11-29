@@ -1,11 +1,14 @@
 // Studio backtest module. Plain ES module: no build step, no framework.
-// All state comes from the versioned API; the browser never reads local files.
+// The browser sees only allowlisted structured event codes, never raw child output.
 
 const $ = (id) => document.getElementById(id);
 const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
-let currentId = null;
-let source = null;
+const maxEvents = 50;
 let strategies = [];
+let generation = 0;
+let currentId = null;
+let controller = null;
+let source = null;
 
 function csrf() {
   const match = document.cookie.split('; ').find((row) => row.startsWith('studio-csrf='));
@@ -19,26 +22,26 @@ async function api(path, options = {}) {
     headers['Origin'] = location.origin;
     headers['Content-Type'] = 'application/json';
   }
-  const response = await fetch(path, { ...options, headers, credentials: 'same-origin' });
-  let body = null;
+  const response = await fetch(path, { ...options, headers, credentials: 'same-origin', signal: controller?.signal });
   const text = await response.text();
-  try { body = text ? JSON.parse(text) : null; } catch { body = { error: text }; }
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { error: 'invalid-response' }; }
   if (!response.ok) {
     const detail = body?.errors?.map((error) => `${error.field}: ${error.message}`).join('; ')
-      || body?.error || `${response.status} ${response.statusText}`;
+      || body?.error || 'request-' + response.status;
     throw new Error(detail);
   }
   return body;
 }
 
 async function loadStrategies() {
-  const select = $('strategy');
   try {
     strategies = await api('/api/strategies');
   } catch (error) {
-    $('form-error').textContent = `Strategy catalog unavailable: ${error.message}`;
+    $('form-error').textContent = 'catalog-unavailable: ' + error.message;
     return;
   }
+  const select = $('strategy');
   select.replaceChildren();
   for (const strategy of strategies) {
     const option = document.createElement('option');
@@ -46,40 +49,58 @@ async function loadStrategies() {
     option.textContent = `${strategy.displayName} — ${strategy.typeName}`;
     select.append(option);
   }
-  renderParameters();
+  renderSettings();
 }
 
-function renderParameters() {
-  const holder = $('parameters');
-  holder.querySelectorAll('.parameter').forEach((node) => node.remove());
+function renderSettings() {
   const strategy = strategies.find((item) => item.typeName === $('strategy').value);
   const note = $('parameter-note');
-  if (!strategy || strategy.parameters.length === 0) {
-    note.textContent = 'This strategy declares no AddParameter values.';
-    note.className = 'muted';
+  if (!strategy) return;
+  const fields = {
+    'wl-symbols': 'symbols', 'wl-resolution': 'resolution', 'wl-start': 'startDate',
+    'wl-end': 'endDate', 'wl-cash': 'startingCapital', 'wl-margin-factor': 'marginFactor',
+    'wl-sizer': 'sizer', 'wl-commission': 'commissionPerShare', 'wl-slippage': 'slippagePercent'
+  };
+  for (const capability of strategy.capabilities || []) {
+    const element = $(fields[capability.key]);
+    if (!element) continue;
+    if (capability.fixedValue != null) element.value = capability.fixedValue;
+    element.readOnly = true;
+    if (element.tagName === 'SELECT') element.disabled = true;
+  }
+
+  const holder = $('parameters');
+  holder.querySelectorAll('.parameter').forEach((node) => node.remove());
+  if (!strategy.parametersApplicable) {
+    note.textContent = 'Declared defaults only — parameter ranges unavailable until P4 export metadata is valid.';
+    note.className = '';
+    for (const parameter of strategy.parameters || []) {
+      const row = document.createElement('label');
+      row.className = 'parameter';
+      row.append(document.createTextNode(parameter.name));
+      const value = document.createElement('input');
+      value.type = 'text';
+      value.value = parameter.defaultValue ?? '';
+      value.readOnly = true;
+      row.append(value);
+      holder.append(row);
+    }
     return;
   }
-  note.textContent = strategy.metadataAvailability === 'available'
-    ? 'Ranges from the validated P4 export metadata.'
-    : `Declared defaults only — ${strategy.metadataAvailability}${strategy.metadataReason ? ': ' + strategy.metadataReason : ''}.`;
-  note.className = strategy.metadataAvailability === 'available' ? 'muted' : '';
-  for (const parameter of strategy.parameters) {
+  note.textContent = 'Ranges from validated P4 export metadata.';
+  note.className = 'muted';
+  for (const parameter of strategy.parameters || []) {
     const row = document.createElement('label');
     row.className = 'parameter';
     row.append(document.createTextNode(parameter.name));
     const input = document.createElement('input');
     input.dataset.parameter = parameter.name;
-    input.type = 'number';
+    input.type = 'text';
     input.value = parameter.defaultValue ?? '';
     input.step = parameter.step ?? 'any';
     if (parameter.min != null) input.min = parameter.min;
     if (parameter.max != null) input.max = parameter.max;
     row.append(input);
-    if (parameter.availability !== 'available') {
-      const hint = document.createElement('small');
-      hint.textContent = `metadata unavailable: ${parameter.reason || 'declared default only'}`;
-      row.append(hint);
-    }
     holder.append(row);
   }
 }
@@ -120,36 +141,32 @@ function appendEvent(event) {
   item.dataset.level = event.level || 'info';
   const time = document.createElement('time');
   time.textContent = new Date(event.atUtc).toISOString().slice(11, 19);
-  item.append(time, document.createTextNode(`${event.phase}: ${event.message}`));
+  item.append(time, document.createTextNode(`${event.phase}: ${event.code}`));
   list.append(item);
+  while (list.children.length > maxEvents) list.firstElementChild.remove();
   list.scrollTop = list.scrollHeight;
-  if (event.level === 'log') {
-    const lines = $('excerpt').textContent === '(none)' ? [] : $('excerpt').textContent.split('\n');
-    lines.push(event.message);
-    $('excerpt').textContent = lines.slice(-40).join('\n');
-  }
 }
 
 function renderManifest(manifest) {
   $('run-id').textContent = `Run ${manifest.id} — ${manifest.status} (${manifest.phase})`;
   const summary = $('run-summary');
   summary.replaceChildren();
-  for (const [key, value] of Object.entries({
+  const rows = {
     strategy: manifest.strategy,
-    symbols: (manifest.symbols || []).join(', '),
-    resolution: manifest.resolution,
-    dates: `${manifest.startDate} → ${manifest.endDate}`,
-    capital: manifest.startingCapital,
-    margin: manifest.marginFactor,
-    sizer: manifest.sizer,
-    'source revision': manifest.sourceRevision,
-    'source hash': manifest.sourceHash,
-    'failure reason': manifest.failureReason || '—'
-  })) {
+    'requested symbols': (manifest.requested?.symbols || []).join(', '),
+    'effective symbols': manifest.effective?.symbols,
+    'requested dates': `${manifest.requested?.start} → ${manifest.requested?.end}`,
+    'effective dates': `${manifest.effective?.start} → ${manifest.effective?.end}`,
+    'requested capital': manifest.requested?.cash,
+    'effective capital': manifest.effective?.cash,
+    'failure code': manifest.failureCode || 'none',
+    'source hash': manifest.buildDigest
+  };
+  for (const [key, value] of Object.entries(rows)) {
     const dt = document.createElement('dt');
     dt.textContent = key;
     const dd = document.createElement('dd');
-    dd.textContent = String(value ?? '');
+    dd.textContent = String(value ?? 'unknown');
     summary.append(dt, dd);
   }
   $('cancel').disabled = terminal.has(manifest.status);
@@ -161,61 +178,114 @@ function renderManifest(manifest) {
   }
 }
 
-async function poll(id) {
+async function poll(id, mine) {
+  let manifest;
   try {
-    const manifest = await api(`/api/runs/${id}`);
-    renderManifest(manifest);
-    if (!terminal.has(manifest.status)) {
-      setTimeout(() => poll(id), 600);
-    } else if (source) {
-      source.close();
-      source = null;
-    }
+    manifest = await api(`/api/runs/${id}`);
   } catch (error) {
-    $('form-error').textContent = error.message;
+    if (mine === generation) $('form-error').textContent = error.message;
+    return;
+  }
+  if (mine !== generation) return; // stale poll from a previous run
+  renderManifest(manifest);
+  if (!terminal.has(manifest.status) && mine === generation) {
+    setTimeout(() => poll(id, mine), 600);
+  } else if (source) {
+    source.close();
+    source = null;
   }
 }
 
 function watch(id) {
+  const mine = ++generation;
+  if (controller) controller.abort();
+  controller = new AbortController();
   if (source) source.close();
+  resetPanel();
+  currentId = id;
   source = new EventSource(`/api/runs/${id}/events`);
-  source.onmessage = (message) => {
+  const onEvent = (message) => {
+    if (mine !== generation) return;
     try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
   };
-  poll(id);
+  source.onmessage = onEvent;
+  source.addEventListener('phase', onEvent);
+  source.addEventListener('terminal', (message) => {
+    if (mine !== generation) return;
+    try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
+    if (source) { source.close(); source = null; }
+  });
+  poll(id, mine);
 }
 
 $('run-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   $('form-error').textContent = '';
-  resetPanel();
+  if (controller) controller.abort();
+  controller = new AbortController();
+  const mine = ++generation;
   $('start').disabled = true;
   try {
     const result = await api('/api/backtests', { method: 'POST', body: JSON.stringify(payload()) });
-    currentId = result.id;
-    $('run-id').textContent = `Run ${result.id} — ${result.status}`;
-    watch(result.id);
+    if (mine !== generation) return;
+    watchFromResult(result.id, mine);
   } catch (error) {
-    $('form-error').textContent = error.message;
+    if (mine === generation) $('form-error').textContent = error.message;
   } finally {
     $('start').disabled = false;
   }
 });
 
+function watchFromResult(id, mine) {
+  if (source) source.close();
+  resetPanel();
+  currentId = id;
+  source = new EventSource(`/api/runs/${id}/events`);
+  const onEvent = (message) => {
+    if (mine !== generation) return;
+    try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
+  };
+  source.onmessage = onEvent;
+  source.addEventListener('phase', onEvent);
+  source.addEventListener('terminal', (message) => {
+    if (mine !== generation) return;
+    try { appendEvent(JSON.parse(message.data)); } catch { /* ignore malformed frame */ }
+    if (source) { source.close(); source = null; }
+  });
+  poll(id, mine);
+}
+
 $('cancel').addEventListener('click', async () => {
+  const mine = generation;
   if (!currentId) return;
   try {
     await api(`/api/runs/${currentId}/cancel`, { method: 'POST', body: '{}' });
-    await poll(currentId);
+    if (mine === generation) await poll(currentId, mine);
   } catch (error) {
-    $('form-error').textContent = error.message;
+    if (mine === generation) $('form-error').textContent = error.message;
   }
 });
 
-$('strategy').addEventListener('change', renderParameters);
-loadStrategies();
-const initialRun = new URLSearchParams(location.search).get('run');
+$('strategy').addEventListener('change', renderSettings);
+const ready = loadStrategies();
+const query = new URLSearchParams(location.search);
+const initialRun = query.get('run');
 if (initialRun) {
   currentId = initialRun;
   watch(initialRun);
+}
+// Local headless smoke hooks: drive the real form/cancel handlers without a browser automation dep.
+if (query.get('smoke') === 'start') {
+  await ready;
+  const wanted = query.get('strategy');
+  if (wanted && [...$('strategy').options].some(option => option.value === wanted)) {
+    $('strategy').value = wanted;
+    renderSettings();
+  }
+  $('run-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+}
+if (query.get('smoke') === 'cancel') {
+  const button = $('cancel');
+  button.disabled = false;
+  button.click();
 }
