@@ -1,56 +1,80 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace QuantConnect.WLStyle.Studio.Security;
 
 /// <summary>
 /// Origin restriction, CSRF and the opt-in single-user session gate. The credential is read only
-/// from a login request body and is never logged or placed in browser storage.
+/// from a small login body after the origin/CSRF checks, and is never logged or stored in a browser.
 /// </summary>
 public sealed class StudioSecurityMiddleware
 {
     public const string CsrfCookie = "studio-csrf";
     public const string SessionCookie = "studio-session";
     public const string CsrfHeader = "X-CSRF-Token";
+    private const int MaxLoginBodyBytes = 1024;
+    private const int MaxFailedLogins = 5;
+    private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(1);
 
     private readonly RequestDelegate _next;
     private readonly Configuration.StudioOptions _options;
     private readonly RemoteCredentialStore _credentials;
     private readonly IReadOnlyList<string> _allowedOrigins;
     private readonly ILogger<StudioSecurityMiddleware> _logger;
+    private readonly object _failureGate = new();
+    private int _failedLogins;
+    private DateTime _failureWindowStart = DateTime.UtcNow;
 
     public StudioSecurityMiddleware(
         RequestDelegate next,
         Configuration.StudioOptions options,
-        RemoteCredentialStore credentials,
-        ILogger<StudioSecurityMiddleware> logger)
+        Configuration.StudioBindInfo bind,
+        ILogger<StudioSecurityMiddleware> logger,
+        IServiceProvider services)
     {
         _next = next;
         _options = options;
-        _credentials = credentials;
+        _credentials = services.GetService<RemoteCredentialStore>();
         _logger = logger;
         _allowedOrigins = options.AllowedOrigins.Length == 0
-            ? StudioBinding.DefaultOrigins(options.Port)
+            ? StudioBinding.DefaultOrigins(bind.Address, bind.Port, options.RemoteAccessEnabled)
             : options.AllowedOrigins;
     }
 
     public async Task InvokeAsync(HttpContext context)
     {
+        var rawTarget = context.Features.Get<IHttpRequestFeature>()?.RawTarget ?? string.Empty;
+        if (IsRejectedRawPath(rawTarget) || IsRejectedRawPath(context.Request.Path.Value))
+        {
+            await Results.Json(new { error = "invalid request path" }, statusCode: 400)
+                .ExecuteAsync(context);
+            return;
+        }
+
         var path = context.Request.Path.Value ?? string.Empty;
+        var isApi = context.Request.Path.StartsWithSegments(
+            new PathString("/api"), StringComparison.OrdinalIgnoreCase);
+        var isHealth = HttpMethods.IsGet(context.Request.Method)
+            && string.Equals(path, "/api/health", StringComparison.OrdinalIgnoreCase);
+        var isLogin = HttpMethods.IsPost(context.Request.Method)
+            && string.Equals(path, "/api/auth/login", StringComparison.OrdinalIgnoreCase);
+
         if (HttpMethods.IsGet(context.Request.Method))
         {
             EnsureCsrfCookie(context);
         }
 
-        if (path == "/api/auth/login" && HttpMethods.IsPost(context.Request.Method))
+        if (isLogin)
         {
             await HandleLoginAsync(context);
             return;
         }
 
-        if (_options.RemoteAccessEnabled && path.StartsWith("/api/", StringComparison.Ordinal)
-            && path != "/api/health")
+        if (_options.RemoteAccessEnabled && isApi && !isHealth)
         {
-            if (!_credentials.ValidateSession(context.Request.Cookies[SessionCookie]))
+            if (_credentials == null || !_credentials.ValidateSession(context.Request.Cookies[SessionCookie]))
             {
                 await Results.Json(new { error = "authentication required" }, statusCode: 401)
                     .ExecuteAsync(context);
@@ -63,27 +87,44 @@ public sealed class StudioSecurityMiddleware
             await Results.Json(new { error = "origin not allowed" }, statusCode: 403).ExecuteAsync(context);
             return;
         }
-
         if (IsMutating(context.Request.Method) && !IsCsrfValid(context))
         {
             await Results.Json(new { error = "invalid CSRF token" }, statusCode: 403).ExecuteAsync(context);
             return;
         }
 
-        _logger.LogInformation("Studio request {Method} {Path}", context.Request.Method, path);
         await _next(context);
     }
 
     private async Task HandleLoginAsync(HttpContext context)
     {
-        var origin = context.Request.Headers["Origin"].ToString();
-        _logger.LogInformation("Studio login attempt from allowed origin: {Origin}", origin);
-
-        if (!IsOriginAllowed(context) || !IsCsrfValid(context))
+        if (_credentials == null || !IsOriginAllowed(context) || !IsCsrfValid(context))
         {
+            // No untrusted header text is logged.
+            _logger.LogInformation("Studio login rejected before credential check");
             await Results.Json(new { error = "origin or CSRF check failed" }, statusCode: 403)
                 .ExecuteAsync(context);
             return;
+        }
+
+        if (!TryBeginLoginAttempt())
+        {
+            _logger.LogInformation("Studio login throttled");
+            await Results.Json(new { error = "too many failed logins" }, statusCode: 429)
+                .ExecuteAsync(context);
+            return;
+        }
+
+        if (context.Request.ContentLength > MaxLoginBodyBytes)
+        {
+            await Results.Json(new { error = "login body too large" }, statusCode: 413)
+                .ExecuteAsync(context);
+            return;
+        }
+        var limit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (limit != null && !limit.IsReadOnly)
+        {
+            limit.MaxRequestBodySize = MaxLoginBodyBytes;
         }
 
         string offered;
@@ -102,11 +143,12 @@ public sealed class StudioSecurityMiddleware
         if (!_credentials.Verify(offered))
         {
             // Log the outcome only, never the supplied credential.
-            _logger.LogWarning("Studio login rejected");
+            _logger.LogInformation("Studio login rejected");
             await Results.Json(new { error = "invalid credential" }, statusCode: 401).ExecuteAsync(context);
             return;
         }
 
+        ResetFailures();
         var session = _credentials.IssueSession();
         context.Response.Cookies.Append(SessionCookie, session, new CookieOptions
         {
@@ -116,8 +158,54 @@ public sealed class StudioSecurityMiddleware
             IsEssential = true,
             Path = "/"
         });
+        RotateCsrf(context);
         _logger.LogInformation("Studio login accepted");
         context.Response.StatusCode = StatusCodes.Status204NoContent;
+    }
+
+    /// <summary>Reserves one login attempt under the lock before the body is read.</summary>
+    private bool TryBeginLoginAttempt()
+    {
+        lock (_failureGate)
+        {
+            if (DateTime.UtcNow - _failureWindowStart > FailureWindow)
+            {
+                _failureWindowStart = DateTime.UtcNow;
+                _failedLogins = 0;
+            }
+            if (_failedLogins >= MaxFailedLogins)
+            {
+                return false;
+            }
+            _failedLogins++;
+            return true;
+        }
+    }
+
+    private static bool IsRejectedRawPath(string target)
+    {
+        if (string.IsNullOrEmpty(target))
+        {
+            return false;
+        }
+        var path = target.Split('?', 2)[0];
+        if (path.Contains("//", StringComparison.Ordinal)
+            || path.Contains('\\')
+            || path.Contains("%2f", StringComparison.OrdinalIgnoreCase)
+            || path.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return path.Split('/').Any(segment => segment is "." or "..");
+    }
+
+    private void ResetFailures()
+    {
+        lock (_failureGate)
+        {
+            _failedLogins = 0;
+            _failureWindowStart = DateTime.UtcNow;
+        }
     }
 
     private void EnsureCsrfCookie(HttpContext context)
@@ -126,8 +214,13 @@ public sealed class StudioSecurityMiddleware
         {
             return;
         }
+        RotateCsrf(context);
+    }
 
-        context.Response.Cookies.Append(CsrfCookie, _credentials.NewCsrfToken(), new CookieOptions
+    private void RotateCsrf(HttpContext context)
+    {
+        var token = _credentials?.NewCsrfToken() ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        context.Response.Cookies.Append(CsrfCookie, token, new CookieOptions
         {
             HttpOnly = false,
             SameSite = SameSiteMode.Strict,
@@ -149,8 +242,7 @@ public sealed class StudioSecurityMiddleware
     {
         var cookie = context.Request.Cookies[CsrfCookie];
         var header = context.Request.Headers[CsrfHeader].ToString();
-        return !string.IsNullOrEmpty(cookie)
-            && string.Equals(cookie, header, StringComparison.Ordinal);
+        return !string.IsNullOrEmpty(cookie) && string.Equals(cookie, header, StringComparison.Ordinal);
     }
 
     private static bool IsMutating(string method)

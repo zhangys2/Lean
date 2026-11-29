@@ -17,55 +17,99 @@ public static class StudioHost
         });
     }
 
-    public static WebApplication Build(WebApplicationBuilder builder)
+    public static WebApplication Build(WebApplicationBuilder builder, Action<WebApplication> configure = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        RejectAlternateBindSources(builder);
+
         var options = builder.Configuration.GetSection(StudioOptions.SectionName).Get<StudioOptions>()
             ?? new StudioOptions();
-        var bind = StudioBinding.Resolve(options);
+        var endpoint = StudioBinding.Resolve(options);
+        var bind = new StudioBindInfo(endpoint.Address, endpoint.Port);
         var roots = ResolveRoots(options.Roots);
-        var credentialPath = Path.Combine(roots.Results, ".studio", "credential");
+        var credentialPath = ResolveCredentialPath(options.CredentialPath, roots);
 
-        builder.WebHost.UseUrls($"http://{bind}:{options.Port}");
+        builder.WebHost.ConfigureKestrel(kestrel => kestrel.Listen(bind.Address, bind.Port));
         builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton(bind);
         builder.Services.AddSingleton(roots);
         builder.Services.AddSingleton(new RootedPathResolver(roots));
-        builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
+        if (options.RemoteAccessEnabled)
+        {
+            builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
+        }
         builder.Services.AddSingleton<ResultImporter>();
 
         var app = builder.Build();
         app.UseStudioSecurity();
         app.UseDefaultFiles();
         app.UseStaticFiles();
-        app.MapGet("/api/health", () => Results.Json(new
-        {
-            status = "ok",
-            remote = options.RemoteAccessEnabled,
-            bind
-        }));
+        app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
+        configure?.Invoke(app);
         return app;
+    }
+
+    private static void RejectAlternateBindSources(WebApplicationBuilder builder)
+    {
+        var kestrelEndpoints = builder.Configuration.GetSection("Kestrel:Endpoints");
+        if (kestrelEndpoints.GetChildren().Any()
+            || !string.IsNullOrWhiteSpace(kestrelEndpoints.Value))
+        {
+            throw new InvalidOperationException(
+                "Studio does not allow Kestrel:Endpoints configuration; bind only through Studio options.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(builder.Configuration["urls"]))
+        {
+            throw new InvalidOperationException(
+                "Studio does not allow ASPNETCORE_URLS, --urls or urls configuration.");
+        }
     }
 
     private static StudioRootPaths ResolveRoots(StudioRootOptions options)
     {
-        var paths = new[]
-        {
-            options.LeanCheckout, options.StrategyWorkspace, options.Data, options.Results
-        };
-        foreach (var path in paths)
+        foreach (var path in new[]
+                 {
+                     options.LeanCheckout, options.StrategyWorkspace, options.Data, options.Results
+                 })
         {
             if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || !Directory.Exists(path))
             {
-                throw new InvalidOperationException(
-                    "Every Studio root must be an existing absolute directory.");
+                throw new InvalidOperationException("Every Studio root must be an existing absolute directory.");
             }
         }
-
         return new StudioRootPaths(
             Path.GetFullPath(options.LeanCheckout),
             Path.GetFullPath(options.StrategyWorkspace),
             Path.GetFullPath(options.Data),
             Path.GetFullPath(options.Results));
+    }
+
+    private static string ResolveCredentialPath(string configured, StudioRootPaths roots)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+        {
+            var configHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+            if (string.IsNullOrWhiteSpace(configHome))
+            {
+                configHome = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
+            }
+            configured = Path.Combine(configHome, "wlstyle-studio", "credential");
+        }
+
+        var full = RootedPathResolver.Canonicalize(Path.GetFullPath(configured));
+        if (roots.All.Any(root => full == root || IsUnder(root, full)))
+        {
+            throw new InvalidOperationException("The Studio credential must be outside all configured roots.");
+        }
+        return full;
+    }
+
+    private static bool IsUnder(string root, string path)
+    {
+        var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.Ordinal);
     }
 }

@@ -1,4 +1,9 @@
+using System.Net;
+
 namespace QuantConnect.WLStyle.Studio.Configuration;
+
+/// <summary>The validated listen endpoint shared with the security middleware.</summary>
+public sealed record StudioBindInfo(IPAddress Address, int Port);
 
 /// <summary>Startup configuration for the Studio host. Remote access is opt-in.</summary>
 public sealed class StudioOptions
@@ -8,7 +13,7 @@ public sealed class StudioOptions
     /// <summary>Local bind used unless remote access is explicitly enabled.</summary>
     public string Bind { get; init; } = "127.0.0.1";
 
-    /// <summary>Optional Tailscale address used only when <see cref="RemoteAccessEnabled"/> is true.</summary>
+    /// <summary>Optional Tailscale IP address used only when <see cref="RemoteAccessEnabled"/> is true.</summary>
     public string RemoteBind { get; init; } = string.Empty;
 
     public bool RemoteAccessEnabled { get; init; }
@@ -17,6 +22,9 @@ public sealed class StudioOptions
 
     /// <summary>Allowed browser origins for mutating requests.</summary>
     public string[] AllowedOrigins { get; init; } = Array.Empty<string>();
+
+    /// <summary>Explicit credential location outside the four content roots.</summary>
+    public string CredentialPath { get; init; } = string.Empty;
 
     public StudioRootOptions Roots { get; init; } = new();
 }
@@ -53,10 +61,12 @@ public sealed class StudioRootPaths
 
     public string Get(string rootName) => rootName switch
     {
-        nameof(LeanCheckout) => LeanCheckout,
-        nameof(StrategyWorkspace) => StrategyWorkspace,
-        nameof(Data) => Data,
-        nameof(Results) => Results,
+        NameOfLeanCheckout => LeanCheckout,
+        NameOfStrategyWorkspace => StrategyWorkspace,
+        NameOfData => Data,
+        NameOfResults => Results,
         _ => throw new ArgumentException($"Unknown Studio root '{rootName}'.", nameof(rootName))
     };
+
+    public IEnumerable<string> All => new[] { LeanCheckout, StrategyWorkspace, Data, Results };
 }
