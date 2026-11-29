@@ -239,9 +239,11 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             var runner = runChild ?? ((start, endExclusive) => RunIsolatedChild(leanLocation, algorithmArguments, start, endExclusive));
+            var requestedRanges = new List<(DateTime Start, DateTime End)>();
             var observedRanges = new List<(DateTime Start, DateTime End)>();
             foreach (var window in plan.Take(2))
             {
+                requestedRanges.Add((window.InSampleStart, window.InSampleEndExclusive));
                 var result = runner(window.InSampleStart, window.InSampleEndExclusive);
                 if (result == null || !string.IsNullOrEmpty(result.FailureReason))
                 {
@@ -261,6 +263,7 @@ namespace QuantConnect.Optimizer.Launcher
             }
 
             var firstWindow = plan[0];
+            requestedRanges.Add((firstWindow.OutOfSampleStart, firstWindow.OutOfSampleEndExclusive));
             var oosResult = runner(firstWindow.OutOfSampleStart, firstWindow.OutOfSampleEndExclusive);
             if (oosResult == null || !string.IsNullOrEmpty(oosResult.FailureReason))
             {
@@ -278,14 +281,16 @@ namespace QuantConnect.Optimizer.Launcher
 
             observedRanges.Add((oosResult.StartDate.Value.Date, oosResult.EndDate.Value.Date));
             // Each child already proved its own requested range, in-window first trade and warmup.
-            // Distinctness is about the windows, not the metric or fill dates: expanding windows share
-            // an IS start, and sliding with stride == in-sample length shares the IS/OOS boundary.
-            if (observedRanges.Distinct().Count() < observedRanges.Count)
+            // Repeated ranges are legitimate: with stride == in-sample length, window 1's IS range is
+            // window 0's OOS range. Prove distinctness against the distinct *requested* windows instead
+            // of requiring all three children to occupy different ranges.
+            var distinctRequested = requestedRanges.Distinct().Count();
+            if (distinctRequested < 2 || observedRanges.Distinct().Count() != distinctRequested)
             {
                 return new WLWalkForwardFeasibilityResult
                 {
                     Passed = false,
-                    Reason = "Walk-forward in-sample and out-of-sample children did not demonstrate distinct observed date windows."
+                    Reason = "Walk-forward children did not demonstrate the distinct requested date windows."
                 };
             }
 

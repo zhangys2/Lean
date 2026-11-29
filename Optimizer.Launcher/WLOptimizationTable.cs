@@ -105,6 +105,12 @@ namespace QuantConnect.Optimizer.Launcher
         /// </summary>
         public decimal? ObjectiveValue { get; init; }
 
+        /// <summary>
+        /// Objective parsed with Lean's own <see cref="Extensions.ToNormalizedDecimal"/> semantics so
+        /// ranking agrees with the optimizer's winner. Displayed objective stays in the spec's units.
+        /// </summary>
+        internal decimal? RankValue { get; init; }
+
         public int Rank { get; set; }
 
         public static WLRunRow FromBacktestResult(
@@ -143,6 +149,21 @@ namespace QuantConnect.Optimizer.Launcher
 
             var metrics = ExtractMetrics(parsed, options?.MetricColumns);
             var objective = TryParseMetric(parsed, options?.ObjectiveColumn);
+            var objectiveText = TryReadPath(parsed, options?.ObjectiveColumn);
+            decimal? rankValue = null;
+            if (objective.HasValue && !string.IsNullOrWhiteSpace(objectiveText))
+            {
+                try
+                {
+                    rankValue = objectiveText.ToNormalizedDecimal();
+                }
+                catch (Exception exception)
+                {
+                    Log.Debug($"WLRunRow.FromBacktestResult(): objective rank parse failed: {exception.Message}");
+                    rankValue = objective;
+                }
+            }
+
             // Lean appends OrderListHash to the final result packet after the result JSON was stored,
             // so real child files usually lack it. Recompute the native hash from the saved orders.
             var hash = TryReadStatistic(parsed, "OrderListHash") ?? TryComputeOrderHash(jsonBacktestResult);
@@ -154,7 +175,8 @@ namespace QuantConnect.Optimizer.Launcher
                 ProcessStatus = "completed",
                 OrderListHash = hash,
                 Metrics = metrics,
-                ObjectiveValue = objective
+                ObjectiveValue = objective,
+                RankValue = rankValue
             };
         }
 
@@ -454,7 +476,9 @@ namespace QuantConnect.Optimizer.Launcher
             WLRunRow left,
             WLRunRow right)
         {
-            var objectiveCompare = CompareObjective(options, left.ObjectiveValue, right.ObjectiveValue);
+            var objectiveCompare = CompareObjective(options,
+                left.RankValue ?? left.ObjectiveValue,
+                right.RankValue ?? right.ObjectiveValue);
             if (objectiveCompare != 0)
             {
                 return objectiveCompare;

@@ -37,6 +37,7 @@ namespace QuantConnect.Optimizer.Launcher
         private readonly string _rootResultDirectory;
         private readonly string _extraLeanArguments;
         private readonly ConcurrentDictionary<string, Process> _processByBacktestId;
+        private readonly ConcurrentDictionary<string, ParameterSet> _capturedParameterSets = new();
         private readonly bool _captureOptimizationTable;
         private readonly WLTableOptions _tableOptions;
         private readonly List<WLRunRow> _runRows = new();
@@ -130,6 +131,8 @@ namespace QuantConnect.Optimizer.Launcher
                 EnableRaisingEvents = true
             };
             _processByBacktestId[backtestId] = process;
+            // Registered before Start() so a child that exits immediately is still captured exactly once.
+            RegisterCapturedParameterSet(backtestId, parameterSet);
 
             process.Exited += (sender, args) =>
             {
@@ -151,19 +154,34 @@ namespace QuantConnect.Optimizer.Launcher
             return backtestId;
         }
 
+        internal void RegisterCapturedParameterSet(string backtestId, ParameterSet parameterSet)
+        {
+            if (_captureOptimizationTable && !string.IsNullOrEmpty(backtestId) && parameterSet != null)
+            {
+                _capturedParameterSets[backtestId] = parameterSet;
+            }
+        }
+
         protected override void NewResult(string jsonBacktestResult, string backtestId)
         {
-            if (_captureOptimizationTable
-                && RunningParameterSetForBacktest.TryGetValue(backtestId, out var parameterSet))
+            try
             {
-                var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions);
-                lock (_runRowsLock)
+                if (_captureOptimizationTable
+                        && _capturedParameterSets.TryRemove(backtestId, out var parameterSet)
+                        && parameterSet != null)
                 {
-                    _runRows.Add(row);
+                    var row = WLRunRow.FromBacktestResult(backtestId, parameterSet, jsonBacktestResult, _tableOptions);
+                    lock (_runRowsLock)
+                    {
+                        _runRows.Add(row);
+                    }
                 }
             }
-
-            base.NewResult(jsonBacktestResult, backtestId);
+            finally
+            {
+                // A table-parse failure must not drop the optimizer's result.
+                base.NewResult(jsonBacktestResult, backtestId);
+            }
         }
 
         /// <summary>

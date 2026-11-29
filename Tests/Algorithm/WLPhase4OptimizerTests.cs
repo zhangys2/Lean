@@ -21,6 +21,7 @@ using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
+using QuantConnect;
 using QuantConnect.Algorithm.CSharp.WLStyle;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Configuration;
@@ -275,6 +276,36 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CurrencyObjectiveRankingMatchesOptimizerSelection()
+        {
+            // ToNormalizedDecimal consumes '$' as a digit, so raw currency text produces large
+            // wrapped values; for minimization $10.00 sorts below $2.00 and Lean selects it.
+            // The table must rank that same row first while displaying the native currency amount.
+            var options = new WLTableOptions
+            {
+                ObjectiveColumn = "Statistics.Total Fees",
+                MaximizeObjective = false
+            };
+            var expensive = WLRunRow.FromBacktestResult(
+                "expensive",
+                new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } }),
+                "{\"Statistics\":{\"Total Fees\":\"$10.00\"}}",
+                options);
+            var cheap = WLRunRow.FromBacktestResult(
+                "cheap",
+                new ParameterSet(2, new Dictionary<string, string> { { "Period", "2" } }),
+                "{\"Statistics\":{\"Total Fees\":\"$2.00\"}}",
+                options);
+
+            var ranked = WLOptimizationTable.RankRows(options, new[] { cheap, expensive });
+
+            Assert.AreEqual("expensive", ranked[0].RunId);
+            Assert.Less(ranked[0].RankValue.Value, ranked[1].RankValue.Value);
+            Assert.AreEqual("$10.00".ToNormalizedDecimal(), ranked[0].RankValue);
+            Assert.AreEqual(10m, ranked[0].ObjectiveValue);
+        }
+
+        [Test]
         public void WalkForwardRejectsUnknownMode()
         {
             var previousMode = Config.Get("wl-walk-forward-mode", "sliding");
@@ -509,6 +540,28 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsTrue(passed.Passed, passed.Reason);
         }
 
+        [Test]
+        public void FeasibilityGateAcceptsEqualLengthSlidingWindowsWithCoincidentRanges()
+        {
+            var options = new WLWalkForwardOptions
+            {
+                Start = new DateTime(2024, 1, 1),
+                EndExclusive = new DateTime(2024, 3, 1),
+                InSampleDays = 10,
+                OutOfSampleDays = 10,
+                StrideDays = 10
+            };
+            var plan = WLWalkForward.Plan(options);
+            Assert.GreaterOrEqual(plan.Count, 2);
+            Assert.AreEqual(plan[0].OutOfSampleStart, plan[1].InSampleStart);
+            Assert.AreEqual(plan[0].OutOfSampleEndExclusive, plan[1].InSampleEndExclusive);
+
+            var leanLocation = typeof(WLWalkForward).Assembly.Location;
+            var passed = WLWalkForward.TryFeasibilityGateCore(leanLocation, string.Empty, options,
+                (start, endExclusive) => ProvenGateChild(start, endExclusive, start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture)));
+            Assert.IsTrue(passed.Passed, passed.Reason);
+        }
+
         [TestCase("en-GB")]
         [TestCase("de-DE")]
         public void WalkForwardDatesReadFromJsonWithoutCultureRoundTrip(string cultureName)
@@ -624,6 +677,47 @@ namespace QuantConnect.Tests.Algorithm
             finally
             {
                 Config.Set("wl-optimization-table", previous);
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void FastExitingChildResultIsCapturedExactlyOnce()
+        {
+            var previousTable = Config.Get("wl-optimization-table", "false");
+            var previousResults = Config.Get("results-destination-folder", string.Empty);
+            var previousParameters = Config.Get("parameters", "[]");
+            var previousConstraints = Config.Get("constraints", "[]");
+            var previousCriterion = Config.Get("optimization-criterion", string.Empty);
+            var directory = Path.Combine(TestContext.CurrentContext.TestDirectory, $"wl-fast-child-{Guid.NewGuid():N}");
+            try
+            {
+                Config.Set("wl-optimization-table", "true");
+                Config.Set("results-destination-folder", directory);
+                Config.Set("parameters", "[{\"name\":\"Period\",\"min\":1,\"max\":1,\"step\":1}]");
+                Config.Set("constraints", "[]");
+                Config.Set("optimization-criterion", "{\"target\":\"Statistics.Sharpe Ratio\",\"extremum\":\"max\"}");
+                var optimizer = new CaptureProbeOptimizer(Program.BuildOptimizationPacket());
+                var parameterSet = new ParameterSet(1, new Dictionary<string, string> { { "Period", "1" } });
+                optimizer.RegisterCapturedParameterSet("fast-1", parameterSet);
+                const string json = "{\"Statistics\":{\"Sharpe Ratio\":\"1\",\"OrderListHash\":\"h\"}}";
+
+                optimizer.Emit(json, "fast-1");
+                optimizer.Emit(json, "fast-1");
+
+                Assert.AreEqual(1, optimizer.CapturedRunRows.Count);
+                Assert.AreEqual("fast-1", optimizer.CapturedRunRows.Single().RunId);
+            }
+            finally
+            {
+                Config.Set("wl-optimization-table", previousTable);
+                Config.Set("results-destination-folder", previousResults);
+                Config.Set("parameters", previousParameters);
+                Config.Set("constraints", previousConstraints);
+                Config.Set("optimization-criterion", previousCriterion);
                 if (Directory.Exists(directory))
                 {
                     Directory.Delete(directory, recursive: true);
@@ -920,6 +1014,18 @@ namespace QuantConnect.Tests.Algorithm
                 StartDate = start,
                 EndDate = endExclusive.AddDays(-1)
             };
+        }
+
+        private sealed class CaptureProbeOptimizer : ConsoleLeanOptimizer
+        {
+            public CaptureProbeOptimizer(OptimizationNodePacket packet) : base(packet)
+            {
+            }
+
+            public void Emit(string jsonBacktestResult, string backtestId)
+            {
+                NewResult(jsonBacktestResult, backtestId);
+            }
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase
