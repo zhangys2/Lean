@@ -149,7 +149,7 @@ public class OptimizerApiTests
                 ["Studio:Roots:Data"] = scratch.Data,
                 ["Studio:Roots:Results"] = scratch.Results
             });
-            var app = StudioHost.Build(builder, built => built.MapOptimizationsEndpoints());
+            var app = StudioHost.Build(builder);
             await app.StartAsync();
             var client = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
             return new HostFixture(app, client);

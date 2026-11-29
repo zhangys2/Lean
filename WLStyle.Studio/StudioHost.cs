@@ -49,6 +49,7 @@ public static class StudioHost
         app.UseStaticFiles();
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
+        app.MapOptimizationsEndpoints();
         configure?.Invoke(app);
         return app;
     }
