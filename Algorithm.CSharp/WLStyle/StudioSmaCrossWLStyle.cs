@@ -42,18 +42,29 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         public DateTime EffectiveEnd => EndDate;
         public decimal EffectiveCash => Portfolio.Cash;
         public decimal InitialCash { get; private set; }
+        public DateTime ConfiguredStart { get; private set; }
+        public DateTime ConfiguredEnd { get; private set; }
         public WLSizeRule EffectiveRule => _sizeRule;
 
         public override void Initialize()
         {
-            // Effective values are visible before subscriptions are created.
-            var start = WLStartDateOrDefault(new DateTime(2013, 10, 7));
-            var end = WLEndDateOrDefault(new DateTime(2013, 10, 11));
-            var cash = WLCashOrDefault(100000m);
-            SetStartDate(start);
-            SetEndDate(end);
-            SetCash(cash);
-            InitialCash = cash;
+            // Strategy defaults only. Overrides are applied once by the base after engine
+            // setup, so job period and cash are honoured first.
+            ConfiguredStart = WLStudioStartDate ?? new DateTime(2013, 10, 7);
+            ConfiguredEnd = WLStudioEndDate ?? new DateTime(2013, 10, 11);
+            InitialCash = WLStudioCash ?? 100000m;
+            if (!WLStudioStartDate.HasValue)
+            {
+                SetStartDate(ConfiguredStart);
+            }
+            if (!WLStudioEndDate.HasValue)
+            {
+                SetEndDate(ConfiguredEnd);
+            }
+            if (!WLStudioCash.HasValue)
+            {
+                SetCash(InitialCash);
+            }
 
             _sizeRule = WLSizeRuleOrDefault(new WLSizeRule(WLSizeMode.Quantity, 1m));
 
@@ -67,7 +78,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                     continue;
                 }
 
-                var security = AddEquity(ticker, Resolution.Daily);
+                var security = AddEquity(ticker, Resolution.Minute);
                 _traded ??= security.Symbol;
             }
 
@@ -89,10 +100,8 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
                 return;
             }
 
-            // A deterministic first entry keeps the small local-data smoke window useful;
-            // later signals follow the original SMA crossover.
-            var bullish = idx == 1 || _fast[bars.Symbol].CrossesOver(_slow[bars.Symbol], idx);
-            var bearish = idx > 1 && _fast[bars.Symbol].CrossesUnder(_slow[bars.Symbol], idx);
+            var bullish = _fast[bars.Symbol].CrossesOver(_slow[bars.Symbol], idx);
+            var bearish = _fast[bars.Symbol].CrossesUnder(_slow[bars.Symbol], idx);
             if (!bullish && !bearish)
             {
                 return;

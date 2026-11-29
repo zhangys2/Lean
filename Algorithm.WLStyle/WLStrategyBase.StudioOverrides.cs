@@ -17,7 +17,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
+using Newtonsoft.Json;
+using QuantConnect.Configuration;
 using QuantConnect.Data.UniverseSelection;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Slippage;
@@ -91,10 +94,21 @@ namespace QuantConnect.Algorithm.WLStyle
             ["MaxRiskPercent"] = WLSizeMode.MaxRiskPercent
         };
 
+        private readonly HashSet<Security> _configuredSecurities = new();
         private StudioOverrideValues _studioOverrides;
         private bool _symbolsResolved;
         private bool _sizerResolved;
         private bool _modelsApplied;
+
+        /// <summary>
+        /// Earliest available hook: parameters are in config before Lean creates the algorithm,
+        /// so unsupported strategy-level keys can be rejected before derived Initialize runs.
+        /// Values themselves are still resolved later through GetParameter.
+        /// </summary>
+        protected WLStrategyBase()
+        {
+            RejectUnsupportedKeysFromConfig();
+        }
 
         /// <summary>Declares the strategy-level keys this strategy consumes. Default: none.</summary>
         protected virtual WLStudioCapabilities StudioCapabilities => WLStudioCapabilities.None;
@@ -207,15 +221,20 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 SetEndDate(values.EndDate.Value);
             }
-            if (values.Cash.HasValue && Portfolio.Cash != values.Cash.Value)
+            var accountCash = Portfolio.CashBook[AccountCurrency].Amount;
+            if (values.Cash.HasValue && accountCash != values.Cash.Value)
             {
                 SetCash(values.Cash.Value);
+            }
+            if (values.MarginFactor.HasValue)
+            {
+                AlignP4Admission(values.MarginFactor.Value);
             }
             if (values.MarginFactor.HasValue
                 || values.Commission.HasValue
                 || values.Slippage.HasValue)
             {
-                ApplySecuritySettings(Securities.Values);
+                ApplySecuritySettings(Securities.Values, initial: true);
             }
         }
 
@@ -231,7 +250,8 @@ namespace QuantConnect.Algorithm.WLStyle
             var values = StudioOverrides;
             if (values.MarginFactor.HasValue || values.Commission.HasValue || values.Slippage.HasValue)
             {
-                ApplySecuritySettings(changes.AddedSecurities);
+                // Duplicate notifications of already configured securities are harmless no-ops.
+                ApplySecuritySettings(changes.AddedSecurities, initial: false);
             }
         }
 
@@ -243,8 +263,15 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            // EndDate here is already job-period-adjusted and out-of-sample capped by the engine.
+            // These are already job-period adjusted; the end is also out-of-sample capped.
+            var jobStart = StartDate.Date;
             var allowedEnd = EndDate.Date;
+            if (values.StartDate.HasValue && values.StartDate.Value < jobStart)
+            {
+                throw new ArgumentException(
+                    $"'{StudioStartDateKey}' value {values.StartDate.Value:yyyy-MM-dd} is before "
+                    + $"the job's lower bound {jobStart:yyyy-MM-dd}.");
+            }
             if (values.EndDate.HasValue && values.EndDate.Value > allowedEnd)
             {
                 throw new ArgumentException(
@@ -258,7 +285,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     + $"the engine's allowed end date {allowedEnd:yyyy-MM-dd}.");
             }
 
-            var effectiveStart = values.StartDate ?? StartDate.Date;
+            var effectiveStart = values.StartDate ?? jobStart;
             var effectiveEnd = values.EndDate ?? allowedEnd;
             if (effectiveStart >= effectiveEnd)
             {
@@ -271,50 +298,88 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
-        private void ApplySecuritySettings(IEnumerable<Security> securities)
+        private void AlignP4Admission(decimal factor)
+        {
+            if (factor > 1m && BrokerageModel.AccountType != AccountType.Margin)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' above 1 requires a margin account.");
+            }
+
+            if (_wlTransactionsEnabled && _wlOptions != null)
+            {
+                var rules = _wlOptions.PortfolioRules with { MarginFactor = factor };
+                rules.Validate();
+                _wlOptions = _wlOptions with { PortfolioRules = rules };
+                _wlAdmission = new WLPortfolioAdmission(rules);
+            }
+
+            var declared = WLStudioAdmissionMarginFactor;
+            if (declared.HasValue && declared.Value != factor)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's Phase 4 "
+                    + $"admission margin factor ({declared.Value}).");
+            }
+
+            // A separately owned WLPortfolioAdmission cannot be rewritten from here; reject
+            // the disagreement instead of letting Lean buying power and P4 admission diverge.
+            foreach (var field in GetType().GetFields(
+                         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (field.FieldType != typeof(WLPortfolioAdmission))
+                {
+                    continue;
+                }
+                if (field.GetValue(this) is WLPortfolioAdmission admission
+                    && admission.Rules.MarginFactor is decimal standalone
+                    && standalone != factor)
+                {
+                    throw new InvalidOperationException(
+                        $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's standalone "
+                        + $"WLPortfolioAdmission margin factor ({standalone}).");
+                }
+            }
+        }
+
+        private void ApplySecuritySettings(IEnumerable<Security> securities, bool initial)
         {
             var values = StudioOverrides;
             var targets = new List<Security>();
             foreach (var security in securities)
             {
-                if (security.Type == SecurityType.Equity)
+                if (security.Type == SecurityType.Equity && _configuredSecurities.Add(security))
                 {
                     targets.Add(security);
                 }
             }
 
+            if (initial && values.MarginFactor.HasValue && targets.Count == 0
+                && Securities.Values.All(security => security.Type != SecurityType.Equity))
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' has no equity security to apply to.");
+            }
+
             if (values.MarginFactor.HasValue)
             {
                 var factor = values.MarginFactor.Value;
-                if (factor > 1m && BrokerageModel.AccountType != AccountType.Margin)
-                {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' above 1 requires a margin account.");
-                }
-                var declared = WLStudioAdmissionMarginFactor;
-                if (declared.HasValue && declared.Value != factor)
-                {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's Phase 4 "
-                        + $"admission margin factor ({declared.Value}).");
-                }
-                if (targets.Count == 0)
-                {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' has no equity security to apply to.");
-                }
-
-                var changed = false;
                 foreach (var security in targets)
                 {
                     var before = security.BuyingPowerModel.GetLeverage(security);
+                    if (LeverageMatches(before, factor))
+                    {
+                        // Already applied (for example on a duplicate universe notification).
+                        continue;
+                    }
+
                     security.SetLeverage(factor);
-                    changed |= security.BuyingPowerModel.GetLeverage(security) != before;
-                }
-                if (!changed)
-                {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' is a no-op with the current buying-power model.");
+                    if (!LeverageMatches(security.BuyingPowerModel.GetLeverage(security), factor))
+                    {
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' ({factor}) is not supported by the buying-power model "
+                            + $"of {security.Symbol}.");
+                    }
                 }
             }
 
@@ -331,6 +396,9 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             _modelsApplied = true;
         }
+
+        private static bool LeverageMatches(decimal actual, decimal requested) =>
+            Math.Abs(actual - requested) <= 1e-10m;
 
         private StudioOverrideValues StudioOverrides => _studioOverrides ??= ParseStudioOverrides();
 
@@ -380,6 +448,53 @@ namespace QuantConnect.Algorithm.WLStyle
             var slippage = ParseDecimal(StudioSlippageKey, decimal.Zero, maximum: 1m);
             return new StudioOverrideValues(
                 symbols, startDate, endDate, cash, marginFactor, sizeRule, commission, slippage);
+        }
+
+        private void RejectUnsupportedKeysFromConfig()
+        {
+            string json;
+            try
+            {
+                json = Config.Get("parameters");
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return;
+            }
+
+            Dictionary<string, string> parameters;
+            try
+            {
+                parameters = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+            if (parameters == null)
+            {
+                return;
+            }
+
+            var capability = StudioCapabilities;
+            if (parameters.ContainsKey(StudioSymbolsKey) && !capability.HonorsSymbols)
+            {
+                throw new InvalidOperationException(
+                    $"Strategy {GetType().FullName} does not honour parameter '{StudioSymbolsKey}' "
+                    + "and cannot be initialized. Declare WLStudioCapabilities.HonorsSymbols or remove the parameter.");
+            }
+            if ((parameters.ContainsKey(StudioSizerKey) || parameters.ContainsKey(StudioSizerAmountKey))
+                && !capability.HonorsSizer)
+            {
+                throw new InvalidOperationException(
+                    $"Strategy {GetType().FullName} does not honour parameter "
+                    + $"{(parameters.ContainsKey(StudioSizerKey) ? StudioSizerKey : StudioSizerAmountKey)} "
+                    + "and cannot be initialized. Declare WLStudioCapabilities.HonorsSizer or remove the parameter.");
+            }
         }
 
         private void EnsureBacktestOnly()
