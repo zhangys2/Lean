@@ -94,7 +94,8 @@ public class HistoryDeleteTests
         {
             var refused = await host.Client.SendAsync(host.Mutate(
                 HttpMethod.Delete, "/api/history/guarded", csrf, confirmToken: token));
-            Assert.AreEqual(HttpStatusCode.BadRequest, refused.StatusCode);
+            Assert.IsTrue(refused.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Conflict,
+                "a symlink either changes the inventory or fails path validation; no deletion occurs");
             Assert.IsTrue(Directory.Exists(run));
             Assert.IsTrue(File.Exists(link));
             Assert.AreEqual("keep me", File.ReadAllText(Path.Combine(outside, "secret.txt")));

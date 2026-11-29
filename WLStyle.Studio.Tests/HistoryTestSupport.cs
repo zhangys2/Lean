@@ -1,13 +1,15 @@
-using System.Net;
 using System.Globalization;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio;
 using QuantConnect.WLStyle.Studio.Configuration;
@@ -27,10 +29,17 @@ internal sealed record HistoryRunSpec(
     string Capital = "100000",
     IReadOnlyDictionary<string, string> Parameters = null,
     IReadOnlyDictionary<string, string> Statistics = null,
-    IReadOnlyList<HistoryCurveSpec> Curve = null);
+    IReadOnlyList<HistoryCurveSpec> Curve = null,
+    string ManifestStatus = null,
+    string AccountCurrency = "USD",
+    IReadOnlyList<HistoryTradeSpec> Trades = null);
 
 internal sealed record HistoryCurveSpec(
     string TimeUtc, decimal Equity, decimal Drawdown, decimal? DrawdownPercent = null);
+
+internal sealed record HistoryTradeSpec(
+    string Symbol, string Entry, string Exit, decimal Quantity,
+    decimal NetProfit, decimal Fees, int BarsHeld = 1, decimal? ReturnPercent = null);
 
 internal static class HistoryTestSupport
 {
@@ -64,7 +73,7 @@ internal static class HistoryTestSupport
             {
                 ["Name"] = spec.Strategy, ["Parameters"] = parameters,
                 ["StartDate"] = spec.ConfigStart, ["EndDate"] = spec.ConfigEnd,
-                ["AccountCurrency"] = "USD"
+                ["AccountCurrency"] = spec.AccountCurrency
             },
             ["Statistics"] = statistics,
             ["RuntimeStatistics"] = new Dictionary<string, object>(StringComparer.Ordinal),
@@ -74,6 +83,11 @@ internal static class HistoryTestSupport
             }
         };
         File.WriteAllText(Path.Combine(run, "result.json"), Serialize(result));
+        if (spec.ManifestStatus != null)
+        {
+            File.WriteAllText(Path.Combine(run, ".run-owned"),
+                "{\"status\":\"" + spec.ManifestStatus + "\"}");
+        }
 
         if (spec.Curve != null)
         {
@@ -87,7 +101,16 @@ internal static class HistoryTestSupport
                 ["DrawdownPercent"] = point.DrawdownPercent
             }).ToArray();
             File.WriteAllText(Path.Combine(storage, "equity-drawdown.json"), Serialize(points));
-            File.WriteAllText(Path.Combine(storage, "closed-trades.json"), "[]");
+            var trades = spec.Trades?.Select(trade => new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["Symbol"] = trade.Symbol, ["EntryTimeUtc"] = trade.Entry,
+                ["ExitTimeUtc"] = trade.Exit, ["Quantity"] = trade.Quantity,
+                ["EntryPrice"] = 1m, ["ExitPrice"] = 1m, ["Fees"] = trade.Fees,
+                ["EntryBasis"] = 1m, ["NetProfit"] = trade.NetProfit,
+                ["BarsHeld"] = trade.BarsHeld, ["ReturnPercent"] = trade.ReturnPercent,
+                ["Direction"] = "Long"
+            }).ToArray() ?? Array.Empty<object>();
+            File.WriteAllText(Path.Combine(storage, "closed-trades.json"), Serialize(trades));
             File.WriteAllText(Path.Combine(storage, "nsf-positions.json"), "[]");
         }
         return run;
@@ -96,13 +119,7 @@ internal static class HistoryTestSupport
     public static Dictionary<string, string> HashTree(ScratchRoots scratch) =>
         ResultsTestSupport.HashTree(scratch.Results);
 
-    public static JsonElement Parse(string body)
-    {
-        var document = JsonDocument.Parse(body);
-        // Callers only read the returned element; the document is kept alive by JsonElement's
-        // internal reference for the lifetime of this process's test body.
-        return document.RootElement.Clone();
-    }
+    public static JsonElement Parse(string body) => JsonDocument.Parse(body).RootElement.Clone();
 
     public static JsonElement Get(this JsonElement element, string name)
     {
@@ -113,15 +130,28 @@ internal static class HistoryTestSupport
     public static string[] Strings(this JsonElement array) =>
         array.EnumerateArray().Select(item => item.GetString()).ToArray();
 
+    /// <summary>Reflective seams keep new behavioural tests compilable against the reviewed commit.</summary>
+    public static void SetSeam(Type type, string name, object value)
+    {
+        var property = type.GetProperty(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.IsNotNull(property, $"Seam {type.Name}.{name} is absent.");
+        property.SetValue(null, value);
+    }
+
+    public static T GetSeam<T>(Type type, string name)
+    {
+        var property = type.GetProperty(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.IsNotNull(property, $"Seam {type.Name}.{name} is absent.");
+        return (T)property.GetValue(null);
+    }
+
     private static string Serialize(object value) =>
         JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = false });
 
-    /// <summary>Real Kestrel host on an OS-assigned port, same config pattern as the A2 API tests.</summary>
+    /// <summary>Real Kestrel host on an OS-assigned port, with the origin gate pointed at it.</summary>
     internal sealed class Host : IAsyncDisposable
     {
         private readonly WebApplication _app;
-        private readonly bool _ownsScratch;
-        private CookieContainer _cookies = new();
 
         private Host(WebApplication app, HttpClient client, ScratchRoots scratch, bool ownsScratch)
         {
@@ -132,27 +162,24 @@ internal static class HistoryTestSupport
             BaseUrl = app.Urls.First();
         }
 
+        private readonly bool _ownsScratch;
+        private CookieContainer _cookies = new();
+
         public HttpClient Client { get; }
         public ScratchRoots Scratch { get; }
         public string BaseUrl { get; }
-        public string Origin => new Uri(BaseUrl).GetLeftPart(UriPartial.Authority);
+        /// <summary>A1's local-mode default origin for port 0; deterministic with an OS-assigned port.</summary>
+        public string Origin => "http://localhost:0";
 
         public static async Task<Host> StartAsync(ScratchRoots scratch = null, string contentRoot = null)
         {
             var owns = scratch == null;
             scratch ??= NewScratch();
-            var builder = StudioHost.CreateBuilder(
-                Array.Empty<string>(), contentRoot ?? scratch.ContentRoot);
-            // A1 derives allowed origins from the configured port, so reserve a real free port
-            // instead of port 0 (which would make every mutating request fail the origin gate).
-            var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
+            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), contentRoot ?? scratch.ContentRoot);
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
             {
                 ["Studio:Bind"] = "127.0.0.1",
-                ["Studio:Port"] = port.ToString(CultureInfo.InvariantCulture),
+                ["Studio:Port"] = "0",
                 ["Studio:RemoteAccessEnabled"] = "false",
                 ["Studio:Roots:LeanCheckout"] = scratch.Lean,
                 ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
@@ -161,6 +188,8 @@ internal static class HistoryTestSupport
             });
             var app = StudioHost.Build(builder);
             await app.StartAsync();
+            // Port 0 is OS-assigned. A1's default local origins include http://localhost:0,
+            // which tests send explicitly, so no port reservation race is needed.
             var handler = new HttpClientHandler { CookieContainer = new CookieContainer(), UseCookies = true };
             var client = new HttpClient(handler) { BaseAddress = new Uri(app.Urls.First()) };
             var host = new Host(app, client, scratch, owns);
@@ -173,7 +202,8 @@ internal static class HistoryTestSupport
         {
             var port = new Uri(BaseUrl).Port;
             using var socket = new TcpClient();
-            await socket.ConnectAsync(IPAddress.Loopback, port);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await socket.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
             using var stream = socket.GetStream();
             var body = "{}";
             var request = new StringBuilder()
@@ -187,11 +217,19 @@ internal static class HistoryTestSupport
                 .Append("Connection: close\r\n\r\n")
                 .Append(body).ToString();
             var bytes = Encoding.ASCII.GetBytes(request);
-            await stream.WriteAsync(bytes);
-            var header = new byte[512];
-            var read = await stream.ReadAsync(header);
-            var line = Encoding.ASCII.GetString(header, 0, read).Split("\r\n")[0];
-            var parts = line.Split(' ', 3);
+            await stream.WriteAsync(bytes, timeout.Token);
+            var line = new StringBuilder();
+            var one = new byte[1];
+            while (!line.ToString().Contains("\r\n", StringComparison.Ordinal))
+            {
+                var read = await stream.ReadAsync(one, timeout.Token);
+                if (read == 0 || line.Length > 512)
+                {
+                    break;
+                }
+                line.Append((char)one[0]);
+            }
+            var parts = line.ToString().Split(' ', 3);
             return (HttpStatusCode)int.Parse(parts[1], CultureInfo.InvariantCulture);
         }
 

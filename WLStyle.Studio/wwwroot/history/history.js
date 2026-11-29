@@ -1,7 +1,8 @@
-// Minimal ES module for /history/. It shares the main UI's CSS and frozen auth/CSRF interface,
-// but owns no files outside wwwroot/history/.
+// Minimal ES module for /history/. Shares the main UI's CSS and frozen auth/CSRF interface.
+// All deletion confirmations travel in X-Confirm-Token; never in a URL.
 
 const $ = (id) => document.getElementById(id);
+const state = { offset: 0, limit: 100, total: 0, compareOffset: 0, busy: false };
 
 function csrfToken() {
   const found = document.cookie.split('; ')
@@ -23,16 +24,14 @@ async function request(url, method = 'GET', body = null) {
   if (body !== null) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && method !== 'HEAD') headers['X-CSRF-Token'] = csrfToken();
   const response = await fetch(url, {
-    method,
-    credentials: 'same-origin',
-    headers,
+    method, credentials: 'same-origin', headers,
     body: body === null ? undefined : JSON.stringify(body)
   });
   const text = await response.text();
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
   if (!response.ok) throw new ApiError(response.status, payload);
-  return payload;
+  return { data: payload, headers: response.headers };
 }
 
 function showError(error) {
@@ -62,7 +61,8 @@ function el(tag, attrs = {}, text = null) {
 }
 
 function textCell(value, className = '') {
-  return el('td', className ? { class: className } : {}, value === null || value === undefined ? '—' : String(value));
+  return el('td', className ? { class: className } : {},
+    value === null || value === undefined || value === '' ? '—' : String(value));
 }
 
 function row(values, className = '') {
@@ -74,9 +74,9 @@ function row(values, className = '') {
 function table(headers, rows) {
   const wrap = el('div', { class: 'table-scroll' });
   const t = el('table');
-  const thead = el('thead');
   const headRow = el('tr');
   headers.forEach((name) => headRow.appendChild(el('th', {}, name)));
+  const thead = el('thead');
   thead.appendChild(headRow);
   t.appendChild(thead);
   const tbody = el('tbody');
@@ -90,7 +90,7 @@ function warningsBlock(title, warnings) {
   const section = el('section');
   section.appendChild(el('h3', {}, `${title} (${warnings.length})`));
   if (!warnings.length) section.appendChild(el('p', { class: 'ok' }, 'No warnings.'));
-  for (const warning of warnings) section.appendChild(el('p', { class: 'warning' }, warning));
+  warnings.forEach((warning) => section.appendChild(el('p', { class: 'warning' }, warning)));
   return section;
 }
 
@@ -104,62 +104,93 @@ function selectedIds() {
   return picked;
 }
 
+function filterQuery() {
+  const query = new URLSearchParams();
+  const fields = {
+    strategy: 'filter-strategy', from: 'filter-from', to: 'filter-to',
+    status: 'filter-status', parameter: 'filter-parameter',
+    sourceHash: 'filter-source-hash', sort: 'filter-sort'
+  };
+  for (const [key, id] of Object.entries(fields)) {
+    const value = $(id)?.value?.trim();
+    if (value) query.set(key, value);
+  }
+  query.set('offset', String(state.offset));
+  query.set('limit', String(state.limit));
+  return query;
+}
+
 async function renderList() {
   clearError();
-  const query = new URLSearchParams();
-  const strategy = $('filter-strategy').value.trim();
-  const from = $('filter-from').value;
-  const to = $('filter-to').value;
-  const status = $('filter-status').value.trim();
-  if (strategy) query.set('strategy', strategy);
-  if (from) query.set('from', from);
-  if (to) query.set('to', to);
-  if (status) query.set('status', status);
-  query.set('sort', $('filter-sort').value);
-
-  const runs = await request('/api/history?' + query.toString());
+  const { data, headers } = await request('/api/history?' + filterQuery().toString());
+  state.total = Number(headers.get('X-Total-Count') || data.length);
   const body = $('run-table').querySelector('tbody');
   body.replaceChildren();
-  for (const run of runs) {
-    const id = run.id;
+  for (const run of data) {
     const tr = el('tr');
-    const a = el('input', { type: 'radio', name: 'run-a', value: id });
-    const b = el('input', { type: 'radio', name: 'run-b', value: id });
+    const a = el('input', { type: 'radio', name: 'run-a', value: run.id });
+    const b = el('input', { type: 'radio', name: 'run-b', value: run.id });
     a.addEventListener('change', selectedIds);
     b.addEventListener('change', selectedIds);
     tr.appendChild(el('td', {}, '')).appendChild(a);
     tr.appendChild(el('td', {}, '')).appendChild(b);
-    tr.appendChild(textCell(id));
+    tr.appendChild(textCell(run.id));
     tr.appendChild(textCell(run.strategy));
     tr.appendChild(textCell(run.status));
     tr.appendChild(textCell(run.startedUtc || run.completedUtc));
     tr.appendChild(textCell(Object.keys(run.parameters || {}).length));
     tr.appendChild(textCell(run.resultHash ? run.resultHash.slice(0, 12) + '…' : null));
-    tr.appendChild(textCell(run.sourceHash ? run.sourceHash.slice(0, 12) + '…' : `unavailable (${run.sourceHashReason || 'not recorded'})`, 'muted'));
-    const del = el('button', { type: 'button', title: 'Two-step delete with confirmation token' }, 'Delete');
+    tr.appendChild(textCell(run.sourceHash ? run.sourceHash.slice(0, 12) + '…'
+      : `unavailable (${run.sourceHashReason || 'not recorded'})`, 'muted'));
+    const del = el('button', { type: 'button', class: 'delete-run' }, 'Delete');
     del.addEventListener('click', async () => {
+      if (state.busy) return;
+      state.busy = true;
+      del.disabled = true;
       try {
         clearError();
-        if (!confirm(`Delete run ${id}? This removes its folder from the results root.`)) return;
-        const issued = await request(`/api/history/${encodeURIComponent(id)}/delete-token`, 'POST', {});
-        const ok = confirm(`Confirm deletion of ${id} with token ${issued.token.slice(0, 16)}…?`);
-        if (!ok) return;
-        await request(`/api/history/${encodeURIComponent(id)}?token=${encodeURIComponent(issued.token)}`, 'DELETE');
+        if (!confirm(`Delete run ${run.id}? This moves its folder to Studio trash.`)) return;
+        const issued = await request(`/api/history/${encodeURIComponent(run.id)}/delete-token`, 'POST', {});
+        if (!confirm(`Confirm deletion of ${run.id}?`)) return;
+        // Token travels only in the header. It is never placed in the URL or a dialog.
+        await requestWithToken(`/api/history/${encodeURIComponent(run.id)}`, issued.data.token);
         await renderList();
       } catch (error) { showError(error); }
+      finally { state.busy = false; del.disabled = false; }
     });
     tr.appendChild(el('td', {}, '')).appendChild(del);
     body.appendChild(tr);
   }
-  $('list-status').textContent = `${runs.length} imported run(s). Immutability check: sources are never written by list, compare or a refused delete.`;
+  $('list-status').textContent = `${state.total} imported run(s); showing ${data.length} at offset ${state.offset}. ` +
+    'List, compare and refused deletes never write source files.';
+  $('page-previous').disabled = state.offset === 0;
+  $('page-next').disabled = state.offset + data.length >= state.total;
   selectedIds();
+}
+
+async function requestWithToken(url, token) {
+  const response = await fetch(url, {
+    method: 'DELETE', credentials: 'same-origin',
+    headers: { 'X-CSRF-Token': csrfToken(), 'X-Confirm-Token': token }
+  });
+  const text = await response.text();
+  let payload = null;
+  try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
+  if (!response.ok) throw new ApiError(response.status, payload);
+  return { data: payload, headers: response.headers };
 }
 
 async function renderCompare() {
   clearError();
   const { a, b } = selectedIds();
   if (!a || !b || a === b) return;
-  const data = await request(`/api/history/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+  const query = new URLSearchParams({
+    a, b, offset: String(state.compareOffset),
+    limit: $('compare-limit').value || '1000'
+  });
+  if ($('compare-from').value) query.set('from', $('compare-from').value);
+  if ($('compare-to').value) query.set('to', $('compare-to').value);
+  const { data } = await request('/api/history/compare?' + query.toString());
   const host = $('comparison');
   host.replaceChildren();
 
@@ -172,18 +203,23 @@ async function renderCompare() {
       entry.runId, entry.section, entry.availability, entry.reason,
       entry.sampleCount, entry.firstUtc, entry.lastUtc
     ]))));
+  coverage.appendChild(el('p', {}, `Exact join: ${data.coverage.curveCommonCount} common, ` +
+    `${data.coverage.curveOnlyInA} only in A, ${data.coverage.curveOnlyInB} only in B, ` +
+    `${data.coverage.curveAmbiguousTimes} ambiguous. Comparable: ${data.coverage.curvesComparable}.`));
   coverage.appendChild(warningsBlock('Coverage warnings', data.coverage.warnings));
   host.appendChild(coverage);
 
-  host.appendChild(warningsBlock('Comparison warnings', data.warnings || []));
+  const warnings = (data.warnings || []).slice();
+  if (data.warningsTruncated || data.metricsTruncated) warnings.push('OUTPUT_TRUNCATED: some rows or warnings were omitted; request a narrower comparison.');
+  host.appendChild(warningsBlock('Comparison warnings', warnings));
 
   const metrics = el('section');
-  metrics.appendChild(el('h3', {}, `Metrics (${data.metrics.length})`));
+  metrics.appendChild(el('h3', {}, `Metrics (${data.metrics.length}${data.metricsTruncated ? '+ truncated' : ''})`));
   metrics.appendChild(table(
-    ['Key', `A (${a})`, 'Unit A', `B (${b})`, 'Unit B', 'Delta', 'Comparable', 'Warnings'],
+    ['Key', `A (${a})`, 'Unit A', `B (${b})`, 'Unit B', 'Delta', 'Comparable', 'Reason', 'Warnings'],
     data.metrics.map((m) => row([
       `${m.source}:${m.key}`, m.aValue, m.aUnit || 'unspecified', m.bValue,
-      m.bUnit || 'unspecified', m.delta, m.comparable ? 'yes' : 'no',
+      m.bUnit || 'unspecified', m.delta, m.comparable ? 'yes' : 'no', m.reason,
       m.warnings.join('; ')
     ], m.comparable ? '' : 'warning'))));
   host.appendChild(metrics);
@@ -203,30 +239,46 @@ async function renderCompare() {
 
   const curves = el('section');
   curves.appendChild(el('h3', {}, `Equity / drawdown aligned by time — ${data.curves.comparable ? 'comparable' : 'coverage differs'}`));
-  curves.appendChild(table(['Time (UTC)', `A equity (${a})`, `B equity (${b})`, `A drawdown`, `B drawdown`, 'Gap'],
+  curves.appendChild(el('p', { class: data.curves.truncated ? 'warning' : 'muted' },
+    `Showing ${data.curves.points.length} of ${data.curves.totalPoints} aligned points at offset ${data.curves.offset}${data.curves.truncated ? ' (truncated)' : ''}.`));
+  curves.appendChild(table(
+    ['Time (UTC)', `A equity (${a})`, `B equity (${b})`, 'A drawdown', 'B drawdown', 'Currency', 'Gap'],
     data.curves.points.map((p) => row([
       p.timeUtc, p.a ? p.a.equity : null, p.b ? p.b.equity : null,
-      p.a ? p.a.drawdown : null, p.b ? p.b.drawdown : null, p.gap
+      p.a ? p.a.drawdown : null, p.b ? p.b.drawdown : null,
+      `${p.a?.currency || 'unknown'} / ${p.b?.currency || 'unknown'}`, p.gap
     ], p.gap === 'none' ? '' : 'gap'))));
   curves.appendChild(warningsBlock('Curve warnings', data.curves.warnings));
   host.appendChild(curves);
 
   const trades = el('section');
-  trades.appendChild(el('h3', {}, 'Trade coverage'));
+  trades.appendChild(el('h3', {}, 'Trade coverage (keyed sets)'));
   trades.appendChild(table(['Run', 'Availability', 'Reason', 'Rows'],
-    data.trades.runs.map((t) => row([t.runId, t.availability, t.reason, t.count]))));
-  trades.appendChild(el('p', {}, `Common keys: ${data.trades.commonKeys}; only in A: ${data.trades.onlyInA}; only in B: ${data.trades.onlyInB}.`));
+    data.trades.runs.map((t) => row([t.runId, t.availability, t.reason, t.count ?? 'unavailable']))));
+  trades.appendChild(el('p', {}, data.trades.comparable
+    ? `Common ${data.trades.commonKeys}; only in A ${data.trades.onlyInA}; only in B ${data.trades.onlyInB}; differing fields ${data.trades.differingFields}; ambiguous ${data.trades.ambiguousMatches}.`
+    : 'Trade differences unavailable (one or both artifacts missing, or key budget exceeded).'));
   host.appendChild(trades);
 }
 
 $('filters').addEventListener('submit', async (event) => {
   event.preventDefault();
+  state.offset = 0;
   try { await renderList(); } catch (error) { showError(error); }
 });
 $('refresh').addEventListener('click', async () => {
   try { await renderList(); } catch (error) { showError(error); }
 });
+$('page-previous').addEventListener('click', async () => {
+  state.offset = Math.max(0, state.offset - state.limit);
+  try { await renderList(); } catch (error) { showError(error); }
+});
+$('page-next').addEventListener('click', async () => {
+  state.offset += state.limit;
+  try { await renderList(); } catch (error) { showError(error); }
+});
 $('compare').addEventListener('click', async () => {
+  state.compareOffset = 0;
   try { await renderCompare(); } catch (error) { showError(error); }
 });
 $('login-form').addEventListener('submit', async (event) => {
@@ -242,3 +294,6 @@ $('login-form').addEventListener('submit', async (event) => {
 });
 
 renderList().catch(showError);
+
+// Small deterministic hook for the local headless smoke harness; no mutation on load.
+window.__historySmoke = { selectedIds, renderList, renderCompare, state };

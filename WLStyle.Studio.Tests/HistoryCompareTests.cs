@@ -20,12 +20,12 @@ public class HistoryCompareTests
         Stage(host.Scratch, new HistoryRunSpec("with-units", Statistics: new Dictionary<string, string>
         {
             ["WL_NetProfitPct"] = "5%", ["WL_NetProfit"] = "$1,000",
-            ["Total Fees"] = "$2.00", ["WL_SharpeRatio"] = "1.5"
+            ["Total Fees"] = "$2.00", ["WL_WinRatePct"] = "10%"
         }, Curve: SharedCurve));
         Stage(host.Scratch, new HistoryRunSpec("bare-numbers", Statistics: new Dictionary<string, string>
         {
             ["WL_NetProfitPct"] = "5", ["WL_NetProfit"] = "1000",
-            ["Total Fees"] = "2.00", ["WL_SharpeRatio"] = "1.5"
+            ["Total Fees"] = "2.00", ["WL_WinRatePct"] = "10%"
         }, Curve: SharedCurve));
 
         var response = await host.Client.GetAsync("/api/history/compare?a=with-units&b=bare-numbers");
@@ -49,9 +49,10 @@ public class HistoryCompareTests
         Assert.IsTrue(currency.Get("warnings").Strings().Any(w => w.Contains("UNIT_MISMATCH")));
         Assert.IsTrue(currency.Get("delta").ValueKind == JsonValueKind.Null);
 
-        var same = metrics["wl:WL_SharpeRatio"];
+        var same = metrics["wl:WL_WinRatePct"];
         Assert.IsTrue(same.Get("comparable").GetBoolean());
         Assert.AreEqual(0m, same.Get("delta").GetDecimal());
+        Assert.AreEqual("percentage points", same.Get("deltaUnit").GetString());
         Assert.IsTrue(data.Get("warnings").Strings().Any(w => w.Contains("UNIT_MISMATCH")));
     }
 
@@ -101,10 +102,11 @@ public class HistoryCompareTests
         Assert.AreEqual(3, gaps.Length, "each isolated missing run is its own explicit gap");
         Assert.AreEqual(2, gaps.Count(gap => gap.Get("side").GetString() == "missing-in-b"));
         Assert.AreEqual(1, gaps.Count(gap => gap.Get("side").GetString() == "missing-in-a"));
-        Assert.IsTrue(curves.Get("warnings").Strings().Any(w => w.Contains("MISSING_SAMPLES")));
         Assert.IsFalse(curves.Get("comparable").GetBoolean());
 
         var coverageWarnings = data.Get("coverage").Get("warnings").Strings();
+        Assert.IsTrue(coverageWarnings.Any(w => w.Contains("MISSING_SAMPLES")),
+            string.Join(" | ", coverageWarnings));
         Assert.IsTrue(coverageWarnings.Any(w => w.Contains("COVERAGE_MISMATCH")),
             string.Join(" | ", coverageWarnings));
         Assert.IsTrue(coverageWarnings.Any(w => w.Contains("TIME_RANGE_MISMATCH")));
@@ -122,8 +124,12 @@ public class HistoryCompareTests
         Assert.Less(Array.IndexOf(names, "coverage"), Array.IndexOf(names, "curves"),
             "coverage must be serialized before the aligned curve data");
         var data = Parse(body);
-        Assert.IsEmpty(data.Get("curves").Get("points").EnumerateArray());
+        var oneSided = data.Get("curves").Get("points").EnumerateArray().ToArray();
+        Assert.AreEqual(2, oneSided.Length, "the available side is shown, the other is not invented");
+        Assert.IsTrue(oneSided.All(point => point.Get("gap").GetString() == "missing-in-b"
+                                            && point.Get("b").ValueKind == JsonValueKind.Null));
         Assert.IsFalse(data.Get("coverage").Get("curvesComparable").GetBoolean());
+        Assert.IsTrue(data.Get("warnings").Strings().Any(w => w.Contains("ONE_SIDED_SERIES")));
         Assert.IsTrue(data.Get("warnings").Strings().Any(w => w.Contains("CURVE_UNAVAILABLE_IN_B")));
         Assert.IsTrue(data.Get("coverage").Get("runs").EnumerateArray()
             .Any(entry => entry.Get("runId").GetString() == "no-curve"

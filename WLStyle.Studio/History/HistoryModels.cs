@@ -30,10 +30,13 @@ public sealed record MetricComparison(
     string? BUnit,
     decimal? BNumber,
     decimal? Delta,
+    string? DeltaUnit,
     bool Comparable,
-    IReadOnlyList<string> Warnings);
+    string? Reason,
+    IReadOnlyList<string> Warnings,
+    string? ACurrency = null,
+    string? BCurrency = null);
 
-/// <summary>A raw parameter value; strings stay verbatim as required by the importer.</summary>
 public sealed record ParameterDifference(string Key, string? A, string? B, string Status);
 
 /// <summary>Effective configuration values that the importer can actually attribute to a run.</summary>
@@ -59,28 +62,42 @@ public sealed record CompareCoverage(
     bool CurvesComparable,
     bool ParametersComparable,
     bool ConfigurationComparable,
+    int CurveCommonCount,
+    int CurveOnlyInA,
+    int CurveOnlyInB,
+    int CurveAmbiguousTimes,
     IReadOnlyList<string> Warnings);
 
-public sealed record CurveValue(decimal Equity, decimal Drawdown, decimal? DrawdownPercent);
+public sealed record CurveValue(
+    decimal Equity, decimal Drawdown, decimal? DrawdownPercent, string? Currency);
 
-/// <summary>Gap is "none", "missing-in-a" or "missing-in-b"; a missing side is always null.</summary>
+/// <summary>Gap is "none", "missing-in-a", "missing-in-b" or "other-unavailable"; a missing
+/// side is always null and never zero-filled.</summary>
 public sealed record CurvePoint(DateTime TimeUtc, CurveValue? A, CurveValue? B, string Gap);
 
 public sealed record CurveGapSegment(string Side, DateTime StartUtc, DateTime EndUtc, int MissingSamples);
 
 public sealed record CurveComparison(
     bool Comparable,
+    int TotalPoints,
+    int Offset,
+    int Limit,
+    bool Truncated,
+    int AmbiguousTimes,
     IReadOnlyList<string> Warnings,
     IReadOnlyList<CurveGapSegment> Gaps,
     IReadOnlyList<CurvePoint> Points);
 
-public sealed record TradeCoverage(string RunId, string Availability, string? Reason, int Count);
+public sealed record TradeCoverage(string RunId, string Availability, string? Reason, int? Count);
 
 public sealed record TradeComparison(
     IReadOnlyList<TradeCoverage> Runs,
-    int CommonKeys,
-    int OnlyInA,
-    int OnlyInB,
+    int? CommonKeys,
+    int? OnlyInA,
+    int? OnlyInB,
+    int? DifferingFields,
+    int? AmbiguousMatches,
+    bool Truncated,
     bool Comparable);
 
 public sealed record HistoryCompareResponse(
@@ -88,18 +105,19 @@ public sealed record HistoryCompareResponse(
     string B,
     CompareCoverage Coverage,
     IReadOnlyList<MetricComparison> Metrics,
+    bool MetricsTruncated,
     IReadOnlyList<ParameterDifference> Parameters,
     IReadOnlyList<ConfigurationDifference> Configuration,
     CurveComparison Curves,
     TradeComparison Trades,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    bool WarningsTruncated);
 
 public sealed record DeleteTokenResponse(
     string Id, string Token, DateTimeOffset ExpiresUtc, string Warning);
 
 public sealed record DeleteResult(string Id, bool Deleted);
 
-/// <summary>Names of the configuration fields surfaced in a comparison diff.</summary>
 public static class HistoryFieldNames
 {
     public static readonly string[] ConfigurationFields =

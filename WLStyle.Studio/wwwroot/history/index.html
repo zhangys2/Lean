@@ -24,6 +24,8 @@
         <label>From <input id="filter-from" type="date"></label>
         <label>To <input id="filter-to" type="date"></label>
         <label>Status <input id="filter-status" type="search" placeholder="Completed, Failed…"></label>
+        <label>Parameter <input id="filter-parameter" type="search" placeholder="name=value"></label>
+        <label>Source hash <input id="filter-source-hash" type="search" placeholder="hex prefix; unavailable for imports"></label>
         <label>Sort
           <select id="filter-sort">
             <option value="date-desc">Date (newest)</option>
@@ -45,6 +47,10 @@
           <tbody></tbody>
         </table>
       </div>
+      <div class="compare-actions">
+        <button id="page-previous" type="button" disabled>Previous page</button>
+        <button id="page-next" type="button" disabled>Next page</button>
+      </div>
       <p id="list-status" class="status" role="status"></p>
     </section>
 
@@ -52,6 +58,9 @@
       <h2>Comparison</h2>
       <div class="compare-actions">
         <button id="compare" type="button" disabled>Compare selected runs</button>
+        <label>Window from <input id="compare-from" type="date"></label>
+        <label>Window to <input id="compare-to" type="date"></label>
+        <label>Points <input id="compare-limit" type="number" min="1" max="5000" value="1000"></label>
         <span id="compare-selection" class="status"></span>
       </div>
       <div id="error" class="error" hidden></div>

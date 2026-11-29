@@ -8,16 +8,18 @@ using Contract = WLStyle.Studio.Contracts;
 namespace QuantConnect.WLStyle.Studio.History;
 
 /// <summary>
-/// Computes an immutable identity for the result artifact that A2 actually imported. This is an
-/// artifact hash, not a strategy source revision: imported runs have no recorded source hash, and
-/// that absence is reported separately rather than being silently replaced by this value.
+/// Immutable identity of one imported result artifact. This is an artifact hash, not a strategy
+/// source revision: imported runs have no recorded source hash, and that absence is reported
+/// separately rather than being silently replaced by this value.
 /// </summary>
 public static class HistoryArtifactHash
 {
     public const string NotRecorded = "not recorded by source";
     public const string ArtifactUnavailable = "result artifact hash unavailable";
 
-    public static string Compute(StudioRootPaths roots, string id, Contract.StudioResultDocument document)
+    public static string Compute(
+        StudioRootPaths roots, string id, Contract.StudioResultDocument document,
+        long byteLimit = ResultImportOptions.DefaultMaxResultJsonBytes)
     {
         var artifact = document.Artifacts.FirstOrDefault(item => item.Kind == "result-json")
                        ?? document.Artifacts.FirstOrDefault(item => item.Kind == "result-summary");
@@ -35,20 +37,22 @@ public static class HistoryArtifactHash
             return null;
         }
 
-        var configured = Path.Combine(roots.Results, id, name);
         var canonicalRoot = RootedPathResolver.Canonicalize(roots.Results);
-        var canonical = Path.Combine(canonicalRoot, id, name);
-        if (ResultFileAccess.IsLink(configured) || ResultFileAccess.IsLink(canonical))
+        return ComputeFileHash(Path.Combine(canonicalRoot, id, name), canonicalRoot, byteLimit);
+    }
+
+    public static string ComputeFileHash(string path, string canonicalRoot, long byteLimit)
+    {
+        if (ResultFileAccess.IsLink(path))
         {
             return null;
         }
-
         try
         {
-            using var stream = ResultFileAccess.OpenRead(canonical, canonicalRoot);
+            using var stream = ResultFileAccess.OpenRead(path, canonicalRoot);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var buffer = new byte[16 * 1024];
-            var remaining = ResultImportOptions.DefaultMaxResultJsonBytes;
+            var remaining = byteLimit;
             while (remaining > 0)
             {
                 var wanted = (int)Math.Min(buffer.Length, remaining);

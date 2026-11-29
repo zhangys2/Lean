@@ -80,11 +80,18 @@ public class HistoryListTests
             before = await first.Client.GetStringAsync("/api/history");
         }
         // A fresh host instance (no persisted index, no shared in-memory state) sees the same list.
-        await using (var second = await Host.StartAsync(scratch))
+        try
         {
-            Assert.AreEqual(before, await second.Client.GetStringAsync("/api/history"));
+            await using (var second = await Host.StartAsync(scratch))
+            {
+                Assert.AreEqual(before, await second.Client.GetStringAsync("/api/history"));
+            }
+            CollectionAssert.AreEqual(hashesBefore, HashTree(scratch));
         }
-        CollectionAssert.AreEqual(hashesBefore, HashTree(scratch));
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
     }
 
     [Test]

@@ -1,153 +1,89 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Contract = WLStyle.Studio.Contracts;
 using Importer = QuantConnect.WLStyle.Studio.ResultImport.ResultImporter;
 
 namespace QuantConnect.WLStyle.Studio.History;
 
 /// <summary>
-/// Compares two imported documents without changing either one. Units are kept verbatim; a
-/// mismatch produces a warning and no numeric delta. Curve points are joined only at timestamps
-/// that actually exist in a source; gaps are reported, never interpolated or zero-filled.
+/// Compares two imported documents without changing either one. Units are strict: a delta is
+/// produced only for equal, established numeric units with the same currency identity. Curve
+/// points are joined only at real source timestamps; gaps are reported, never interpolated.
+/// Coverage is derived from that same exact join and is serialized before the curve data.
 /// </summary>
 public sealed class HistoryComparer
 {
-    public HistoryCompareResponse Compare(Contract.StudioResultDocument a, Contract.StudioResultDocument b)
+    private static readonly Regex PercentPattern = new(@"^-?[0-9]+(\.[0-9]+)?%$", RegexOptions.Compiled);
+    private static readonly Regex CurrencyPattern =
+        new(@"^-?\$([0-9]+|[1-9][0-9]{0,2}(,[0-9]{3})+)(\.[0-9]+)?$", RegexOptions.Compiled);
+    private static readonly Regex PlainPattern = new(@"^-?[0-9]+(\.[0-9]+)?$", RegexOptions.Compiled);
+
+    public HistoryCompareResponse Compare(
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b,
+        int pointOffset = 0, int pointLimit = HistoryBounds.DefaultComparePoints,
+        DateTime? windowStartUtc = null, DateTime? windowEndUtc = null)
     {
         var warnings = new List<string>();
-
-        var metrics = CompareMetrics(a, b, warnings);
+        var metrics = CompareMetrics(a, b, warnings, out var metricsTruncated);
         var parameters = CompareParameters(a, b, warnings);
         var configuration = CompareConfiguration(a, b, warnings);
-        var coverage = BuildCoverage(a, b, warnings);
-        var curves = CompareCurves(a, b, coverage, warnings);
-        var trades = CompareTrades(a, b);
+        var alignment = AlignCurves(a, b);
+        var coverage = BuildCoverage(a, b, alignment);
+        var curves = PageCurves(alignment, pointOffset, pointLimit, windowStartUtc, windowEndUtc,
+            out var curveTruncated);
+        var trades = CompareTrades(a, b, out var tradeTruncated);
 
         var all = new List<string>(coverage.Warnings);
         all.AddRange(warnings);
+        all.AddRange(curves.Warnings);
+        var truncatedWarnings = all.Count > HistoryBounds.MaxWarnings;
         return new HistoryCompareResponse(
-            a.Run.Id, b.Run.Id, coverage, metrics, parameters, configuration,
-            curves, trades, all);
+            a.Run.Id, b.Run.Id, coverage, metrics, metricsTruncated, parameters, configuration,
+            curves with { Truncated = curves.Truncated || curveTruncated },
+            trades with { Truncated = trades.Truncated || tradeTruncated },
+            truncatedWarnings ? all.Take(HistoryBounds.MaxWarnings).ToArray() : all,
+            truncatedWarnings);
     }
 
-    private static CompareCoverage BuildCoverage(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings)
-    {
-        var entries = new List<CoverageEntry>();
-        foreach (var document in new[] { a, b })
-        {
-            var curve = document.ScoreCard.EquityAndDrawdownCurve;
-            var curvePoints = curve.Value ?? Array.Empty<Contract.EquityPoint>();
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "equityAndDrawdownCurve", curve.Availability, curve.Reason,
-                curvePoints.Count,
-                curvePoints.Count == 0 ? null : curvePoints.Min(point => point.TimeUtc),
-                curvePoints.Count == 0 ? null : curvePoints.Max(point => point.TimeUtc)));
+    // ---- metrics ---------------------------------------------------------------------------
 
-            var trades = document.ScoreCard.ClosedTrades;
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "closedTrades", trades.Availability, trades.Reason,
-                trades.Value?.Count ?? 0, null, null));
-
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "leanStatistics", document.LeanStatistics.Availability, null,
-                document.LeanStatistics.Values.Count, null, null));
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "wlStatistics", document.WLStatistics.Availability, null,
-                document.WLStatistics.Values.Count, null, null));
-
-            var hasParameters = document.Strategy.Parameters.Count > 0;
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "parameters", hasParameters ? "available" : "unavailable",
-                hasParameters ? null : Importer.NotRecorded,
-                document.Strategy.Parameters.Count, null, null));
-
-            var config = CountEffectiveConfiguration(document);
-            entries.Add(new CoverageEntry(
-                document.Run.Id, "configuration", config == 0 ? "unavailable" : "partial",
-                config == 0 ? Importer.NotRecorded : null, config, null, null));
-        }
-
-        var parametersComparable = a.Strategy.Parameters.Count > 0 && b.Strategy.Parameters.Count > 0;
-        if (!parametersComparable)
-        {
-            warnings.Add("PARAMETERS_UNAVAILABLE: at least one run has no recorded parameters; "
-                         + "the diff shows the absence and does not invent defaults.");
-        }
-        var configurationComparable = CountEffectiveConfiguration(a) > 0
-                                      && CountEffectiveConfiguration(b) > 0;
-        if (!configurationComparable)
-        {
-            warnings.Add("CONFIGURATION_UNAVAILABLE: recorded configuration is incomplete in at "
-                         + "least one run; unavailable fields keep their source reason.");
-        }
-
-        var coverageWarnings = new List<string>();
-        var aCurve = entries.First(entry => entry.RunId == a.Run.Id && entry.Section == "equityAndDrawdownCurve");
-        var bCurve = entries.First(entry => entry.RunId == b.Run.Id && entry.Section == "equityAndDrawdownCurve");
-        if (aCurve.Availability != "available")
-        {
-            coverageWarnings.Add($"CURVE_UNAVAILABLE_IN_A: {aCurve.Reason ?? "no equity curve artifact"}");
-        }
-        if (bCurve.Availability != "available")
-        {
-            coverageWarnings.Add($"CURVE_UNAVAILABLE_IN_B: {bCurve.Reason ?? "no equity curve artifact"}");
-        }
-        if (aCurve.Availability == "available" && bCurve.Availability == "available")
-        {
-            if (aCurve.SampleCount != bCurve.SampleCount)
-            {
-                coverageWarnings.Add($"COVERAGE_MISMATCH: equity curves have {aCurve.SampleCount} and "
-                                     + $"{bCurve.SampleCount} samples; the difference is visible before comparison.");
-            }
-            if (aCurve.FirstUtc != bCurve.FirstUtc || aCurve.LastUtc != bCurve.LastUtc)
-            {
-                coverageWarnings.Add($"TIME_RANGE_MISMATCH: {FormatTime(aCurve.FirstUtc)}–{FormatTime(aCurve.LastUtc)} "
-                                     + $"versus {FormatTime(bCurve.FirstUtc)}–{FormatTime(bCurve.LastUtc)}.");
-            }
-        }
-
-        var preliminaryCurves = aCurve.Availability == "available"
-                                && bCurve.Availability == "available"
-                                && aCurve.SampleCount > 0 && bCurve.SampleCount > 0;
-        return new CompareCoverage(
-            entries, preliminaryCurves, parametersComparable, configurationComparable, coverageWarnings);
-    }
-
-    private static int CountEffectiveConfiguration(Contract.StudioResultDocument document)
-    {
-        var count = 0;
-        if (document.Configuration.Dataset.Value != null) count++;
-        if (document.Configuration.Symbols.Value?.Count > 0) count++;
-        if (document.Configuration.Resolution.Value != null) count++;
-        if (document.Configuration.StartDate.HasValue) count++;
-        if (document.Configuration.EndDate.HasValue) count++;
-        if (document.Configuration.StartingCapital.Value != null) count++;
-        if (!string.IsNullOrEmpty(document.Configuration.AccountCurrency)) count++;
-        if (document.Configuration.MarginFactor.Value.HasValue) count++;
-        return count;
-    }
+    private sealed record MetricFact(string Raw, decimal? Number, string Unit, string Source, string Currency);
 
     private static IReadOnlyList<MetricComparison> CompareMetrics(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings)
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b,
+        List<string> warnings, out bool truncated)
     {
         var left = FlattenMetrics(a);
         var right = FlattenMetrics(b);
+        var keys = left.Keys.Concat(right.Keys).Distinct(StringComparer.Ordinal)
+            .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        var totalKeys = keys.Length;
+        truncated = totalKeys > HistoryBounds.MaxMetricRows;
+        keys = keys.Take(HistoryBounds.MaxMetricRows).ToArray();
+        if (truncated)
+        {
+            warnings.Add($"METRICS_TRUNCATED: showing {HistoryBounds.MaxMetricRows} of {totalKeys} keys.");
+        }
+
         var rows = new List<MetricComparison>();
-        foreach (var key in left.Keys.Concat(right.Keys).Distinct(StringComparer.Ordinal)
-                     .OrderBy(key => key, StringComparer.Ordinal))
+        foreach (var key in keys)
         {
             var hasA = left.TryGetValue(key, out var factA);
             var hasB = right.TryGetValue(key, out var factB);
             var rowWarnings = new List<string>();
             decimal? delta = null;
+            string deltaUnit = null;
+            string reason = null;
             var comparable = false;
 
             if (!hasA)
             {
+                reason = "missing-in-a";
                 rowWarnings.Add($"MISSING_IN_A: metric '{key}' has no source value in run {a.Run.Id}.");
             }
             else if (!hasB)
             {
+                reason = "missing-in-b";
                 rowWarnings.Add($"MISSING_IN_B: metric '{key}' has no source value in run {b.Run.Id}.");
             }
             else
@@ -156,105 +92,142 @@ public sealed class HistoryComparer
                 var unitB = NormalizeUnit(factB.Unit);
                 if (!string.Equals(unitA, unitB, StringComparison.Ordinal))
                 {
+                    reason = "unit-mismatch";
                     rowWarnings.Add($"UNIT_MISMATCH: metric '{key}' is {unitA} in run {a.Run.Id} and "
                                     + $"{unitB} in run {b.Run.Id}; values were not converted or compared.");
                 }
-                else if (factA.Number.HasValue && factB.Number.HasValue)
+                else if (string.Equals(unitA, "currency", StringComparison.Ordinal)
+                         && !string.Equals(factA.Currency, factB.Currency, StringComparison.Ordinal))
                 {
-                    delta = factB.Number.Value - factA.Number.Value;
-                    comparable = true;
+                    reason = string.IsNullOrEmpty(factA.Currency) || string.IsNullOrEmpty(factB.Currency)
+                        ? "currency-unknown" : "currency-mismatch";
+                    rowWarnings.Add($"CURRENCY_MISMATCH: metric '{key}' is "
+                                    + $"{factA.Currency ?? "unknown"} in run {a.Run.Id} and "
+                                    + $"{factB.Currency ?? "unknown"} in run {b.Run.Id}; no delta was computed.");
                 }
-                else if (string.Equals(factA.Raw, factB.Raw, StringComparison.Ordinal))
+                else if (!factA.Number.HasValue || !factB.Number.HasValue)
                 {
-                    comparable = true;
+                    reason = "value-not-numeric";
+                    rowWarnings.Add($"VALUE_NOT_NUMERIC: metric '{key}' has no strictly parsed numeric value.");
+                }
+                else if (string.Equals(unitA, "unspecified", StringComparison.Ordinal))
+                {
+                    reason = "unit-unspecified";
+                    rowWarnings.Add($"UNIT_UNSPECIFIED: metric '{key}' has no recorded unit; no delta was computed.");
                 }
                 else
                 {
-                    rowWarnings.Add($"VALUE_NOT_NUMERIC: metric '{key}' has no comparable numeric value; "
-                                    + "raw values are shown without a delta.");
+                    try
+                    {
+                        delta = factB.Number.Value - factA.Number.Value;
+                        deltaUnit = string.Equals(unitA, "percent", StringComparison.Ordinal)
+                            ? "percentage points" : unitA;
+                        comparable = true;
+                        reason = "compared";
+                    }
+                    catch (OverflowException)
+                    {
+                        reason = "overflow";
+                        rowWarnings.Add($"OVERFLOW: metric '{key}' cannot be subtracted in decimal range; delta is null.");
+                    }
                 }
             }
-
             warnings.AddRange(rowWarnings);
             rows.Add(new MetricComparison(
                 key,
                 hasA ? factA.Source : hasB ? factB.Source : "unknown",
-                hasA ? factA.Raw : null,
-                hasA ? factA.Unit : null,
-                hasA ? factA.Number : null,
-                hasB ? factB.Raw : null,
-                hasB ? factB.Unit : null,
-                hasB ? factB.Number : null,
-                delta, comparable, rowWarnings));
+                hasA ? factA.Raw : null, hasA ? factA.Unit : null, hasA ? factA.Number : null,
+                hasB ? factB.Raw : null, hasB ? factB.Unit : null, hasB ? factB.Number : null,
+                delta, deltaUnit, comparable, reason, rowWarnings,
+                hasA ? factA.Currency : null, hasB ? factB.Currency : null));
         }
         return rows;
     }
 
-    private sealed record MetricFact(string Raw, decimal? Number, string Unit, string Source);
-
     private static Dictionary<string, MetricFact> FlattenMetrics(Contract.StudioResultDocument document)
     {
+        var currency = string.IsNullOrEmpty(document.Configuration.AccountCurrency)
+            ? null : document.Configuration.AccountCurrency;
         var facts = new Dictionary<string, MetricFact>(StringComparer.Ordinal);
         foreach (var pair in document.LeanStatistics.Values)
         {
+            var raw = pair.Value.RawValue;
+            var unit = pair.Value.Unit;
             facts["lean:" + pair.Key] = new MetricFact(
-                pair.Value.RawValue, pair.Value.ParsedValue, pair.Value.Unit, "lean");
+                raw, ParseStrict(raw, unit), unit, "lean",
+                string.Equals(unit, "currency", StringComparison.Ordinal) ? currency : null);
         }
         foreach (var pair in document.WLStatistics.Values)
         {
+            var unit = InferUnit(pair.Value);
             facts["wl:" + pair.Key] = new MetricFact(
-                pair.Value, ParseNumber(pair.Value), InferUnit(pair.Value), "wl");
+                pair.Value, ParseStrict(pair.Value, unit), unit, "wl",
+                string.Equals(unit, "currency", StringComparison.Ordinal) ? currency : null);
         }
         foreach (var pair in document.AdditionalStatistics)
         {
+            var unit = InferUnit(pair.Value);
             facts["additional:" + pair.Key] = new MetricFact(
-                pair.Value, ParseNumber(pair.Value), InferUnit(pair.Value), "additional");
+                pair.Value, ParseStrict(pair.Value, unit), unit, "additional",
+                string.Equals(unit, "currency", StringComparison.Ordinal) ? currency : null);
         }
         return facts;
     }
 
-    /// <summary>
-    /// Units are derived only from the source text's own markers. A bare number keeps an
-    /// unspecified unit; it is never promoted to percent or currency because a sibling run uses
-    /// that unit. This is what makes a percent-versus-bare-number mismatch detectable.
-    /// </summary>
+    /// <summary>Units come only from source markers; a bare number stays unspecified.</summary>
     private static string InferUnit(string raw)
     {
         var text = raw?.Trim() ?? string.Empty;
-        if (text.EndsWith('%'))
+        if (PercentPattern.IsMatch(text))
         {
             return "percent";
         }
-        var unsigned = text.StartsWith('-') || text.StartsWith('+') ? text[1..] : text;
-        return unsigned.StartsWith('$') ? "currency" : null;
+        if (CurrencyPattern.IsMatch(text))
+        {
+            return "currency";
+        }
+        return null;
     }
 
-    private static decimal? ParseNumber(string raw)
+    private static decimal? ParseStrict(string raw, string unit)
     {
-        var text = (raw ?? string.Empty).Trim();
-        if (text.EndsWith('%'))
+        var text = raw?.Trim() ?? string.Empty;
+        if (string.Equals(unit, "percent", StringComparison.Ordinal))
         {
-            text = text[..^1].Trim();
+            var match = PercentPattern.Match(text);
+            return match.Success && decimal.TryParse(text[..^1], NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out var percent) ? percent : null;
         }
-        var unsigned = text.StartsWith('-') || text.StartsWith('+') ? text[1..] : text;
-        if (unsigned.StartsWith('$'))
+        if (string.Equals(unit, "currency", StringComparison.Ordinal))
         {
-            text = text[..1] + unsigned[1..].Replace(",", string.Empty, StringComparison.Ordinal);
+            if (!CurrencyPattern.IsMatch(text))
+            {
+                return null;
+            }
+            var unsigned = text.TrimStart('-');
+            var number = unsigned[1..].Replace(",", string.Empty, StringComparison.Ordinal);
+            return decimal.TryParse(text.StartsWith('-') ? "-" + number : number,
+                NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out var money) ? money : null;
         }
-        return decimal.TryParse(text, NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign,
-                   CultureInfo.InvariantCulture, out var value)
-            ? value
+        return PlainPattern.IsMatch(text)
+               && decimal.TryParse(text, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                   CultureInfo.InvariantCulture, out var plain)
+            ? plain
             : null;
     }
 
     private static string NormalizeUnit(string unit) => string.IsNullOrEmpty(unit) ? "unspecified" : unit;
+
+    // ---- parameters and configuration -------------------------------------------------------
 
     private static IReadOnlyList<ParameterDifference> CompareParameters(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings)
     {
         var rows = new List<ParameterDifference>();
         foreach (var key in a.Strategy.Parameters.Keys.Concat(b.Strategy.Parameters.Keys)
-                     .Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal))
+                     .Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal)
+                     .Take(HistoryBounds.MaxMetricRows))
         {
             var hasA = a.Strategy.Parameters.TryGetValue(key, out var valueA);
             var hasB = b.Strategy.Parameters.TryGetValue(key, out var valueB);
@@ -269,6 +242,8 @@ public sealed class HistoryComparer
         }
         return rows;
     }
+
+    private sealed record ConfigFact(string Value, string Reason);
 
     private static IReadOnlyList<ConfigurationDifference> CompareConfiguration(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings)
@@ -295,7 +270,7 @@ public sealed class HistoryComparer
             else if (factB?.Value == null)
             {
                 status = "unavailable-in-b";
-                reason = factB?.Reason ?? Importer.NotRecorded;
+                reason = factB.Reason ?? Importer.NotRecorded;
             }
             else if (string.Equals(factA.Value, factB.Value, StringComparison.Ordinal))
             {
@@ -307,13 +282,10 @@ public sealed class HistoryComparer
                 warnings.Add($"CONFIGURATION_CHANGED: '{field}' differs between run {a.Run.Id} "
                              + $"and run {b.Run.Id}; neither source file was modified.");
             }
-            rows.Add(new ConfigurationDifference(
-                field, factA?.Value, factB?.Value, status, reason));
+            rows.Add(new ConfigurationDifference(field, factA?.Value, factB?.Value, status, reason));
         }
         return rows;
     }
-
-    private sealed record ConfigFact(string Value, string Reason);
 
     private static Dictionary<string, ConfigFact> FlattenConfiguration(Contract.StudioResultDocument document)
     {
@@ -322,12 +294,8 @@ public sealed class HistoryComparer
         facts["Dataset"] = Describe(config.Dataset);
         facts["Symbols"] = Describe(config.Symbols);
         facts["Resolution"] = Describe(config.Resolution);
-        facts["StartDate"] = config.StartDate.HasValue
-            ? new ConfigFact(config.StartDate.Value.ToString("O", CultureInfo.InvariantCulture), null)
-            : new ConfigFact(null, Importer.NotRecorded);
-        facts["EndDate"] = config.EndDate.HasValue
-            ? new ConfigFact(config.EndDate.Value.ToString("O", CultureInfo.InvariantCulture), null)
-            : new ConfigFact(null, Importer.NotRecorded);
+        facts["StartDate"] = DateFact(config.StartDate);
+        facts["EndDate"] = DateFact(config.EndDate);
         facts["StartingCapital"] = Describe(config.StartingCapital);
         facts["AccountCurrency"] = string.IsNullOrEmpty(config.AccountCurrency)
             ? new ConfigFact(null, Importer.NotRecorded)
@@ -337,6 +305,10 @@ public sealed class HistoryComparer
             : new ConfigFact(null, config.MarginFactor.Reason ?? Importer.NotRecorded);
         return facts;
     }
+
+    private static ConfigFact DateFact(DateTimeOffset? value) => value.HasValue
+        ? new ConfigFact(value.Value.ToString("O", CultureInfo.InvariantCulture), null)
+        : new ConfigFact(null, Importer.NotRecorded);
 
     private static ConfigFact Describe<T>(Contract.SourceValue<T> source)
     {
@@ -354,24 +326,32 @@ public sealed class HistoryComparer
         return new ConfigFact(value, null);
     }
 
-    private static CurveComparison CompareCurves(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b,
-        CompareCoverage coverage, List<string> warnings)
+    // ---- curve alignment (the single source of coverage truth) ------------------------------
+
+    private sealed record Alignment(
+        IReadOnlyList<CurvePoint> AllPoints,
+        IReadOnlyList<CurveGapSegment> Gaps,
+        int Common, int OnlyA, int OnlyB, int Ambiguous, bool AAvailable, bool BAvailable,
+        DateTime? First, DateTime? Last, int ACount, int BCount, bool Comparable);
+
+    private static Alignment AlignCurves(
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b)
     {
         var sectionA = a.ScoreCard.EquityAndDrawdownCurve;
         var sectionB = b.ScoreCard.EquityAndDrawdownCurve;
-        var warningsOut = new List<string>();
-        if (sectionA.Availability != "available" || sectionB.Availability != "available")
-        {
-            warningsOut.Add("CURVES_NOT_ALIGNED: one or both curves are unavailable; no series was synthesized.");
-            return new CurveComparison(false, warningsOut, Array.Empty<CurveGapSegment>(),
-                Array.Empty<CurvePoint>());
-        }
-
-        var mapA = Index(sectionA.Value, a.Run.Id, warningsOut);
-        var mapB = Index(sectionB.Value, b.Run.Id, warningsOut);
+        var availableA = sectionA.Availability == "available" && sectionA.Value != null;
+        var availableB = sectionB.Availability == "available" && sectionB.Value != null;
+        var currencyA = string.IsNullOrEmpty(a.Configuration.AccountCurrency)
+            ? null : a.Configuration.AccountCurrency;
+        var currencyB = string.IsNullOrEmpty(b.Configuration.AccountCurrency)
+            ? null : b.Configuration.AccountCurrency;
+        var mapA = Index(sectionA.Value, availableA, currencyA);
+        var mapB = Index(sectionB.Value, availableB, currencyB);
         var points = new List<CurvePoint>();
         var gaps = new List<CurveGapSegment>();
+        var common = 0;
+        var onlyA = 0;
+        var onlyB = 0;
         string openSide = null;
         var openStart = default(DateTime);
         var openEnd = default(DateTime);
@@ -394,6 +374,7 @@ public sealed class HistoryComparer
             var gap = !hasA ? "missing-in-a" : !hasB ? "missing-in-b" : "none";
             if (gap == "none")
             {
+                common++;
                 CloseGap();
             }
             else if (openSide == gap)
@@ -409,80 +390,271 @@ public sealed class HistoryComparer
                 openEnd = time;
                 openCount = 1;
             }
-
-            points.Add(new CurvePoint(
-                time,
-                hasA ? new CurveValue(pointA.Equity, pointA.Drawdown, pointA.DrawdownPercent) : null,
-                hasB ? new CurveValue(pointB.Equity, pointB.Drawdown, pointB.DrawdownPercent) : null,
+            if (gap == "missing-in-b") onlyA++;
+            if (gap == "missing-in-a") onlyB++;
+            points.Add(new CurvePoint(time,
+                hasA ? new CurveValue(pointA.Equity, pointA.Drawdown, pointA.DrawdownPercent, currencyA) : null,
+                hasB ? new CurveValue(pointB.Equity, pointB.Drawdown, pointB.DrawdownPercent, currencyB) : null,
                 gap));
         }
         CloseGap();
 
-        var common = points.Count(point => point.Gap == "none");
-        foreach (var gap in gaps)
-        {
-            warningsOut.Add($"MISSING_SAMPLES: {gap.MissingSamples} aligned time(s) from "
-                            + $"{FormatTime(gap.StartUtc)} to {FormatTime(gap.EndUtc)} are "
-                            + $"{gap.Side}; the missing side is null, not zero or interpolated.");
-        }
-        if (common == 0)
-        {
-            warningsOut.Add("NO_COMMON_TIMESTAMPS: the two curves cannot be overlaid on a shared time axis.");
-        }
-
-        var comparable = mapA.Count > 0 && mapB.Count > 0 && common > 0 && gaps.Count == 0;
-        if (comparable)
-        {
-            warningsOut.Add($"ALIGNED: {common} shared timestamps compared without interpolation.");
-        }
-        warnings.AddRange(warningsOut);
-        return new CurveComparison(comparable, warningsOut, gaps, points);
+        var ambiguous = mapA.Ambiguous + mapB.Ambiguous;
+        var comparable = availableA && availableB && common > 0 && gaps.Count == 0 && ambiguous == 0;
+        return new Alignment(
+            points, gaps, common, onlyA, onlyB, ambiguous,
+            availableA, availableB,
+            points.Count == 0 ? null : points[0].TimeUtc,
+            points.Count == 0 ? null : points[^1].TimeUtc,
+            mapA.Count, mapB.Count, comparable);
     }
 
-    private static Dictionary<DateTime, Contract.EquityPoint> Index(
-        IReadOnlyList<Contract.EquityPoint> points, string id, List<string> warnings)
+    private sealed class IndexedSeries
     {
-        var map = new Dictionary<DateTime, Contract.EquityPoint>();
+        public Dictionary<DateTime, Contract.EquityPoint> Points { get; } = new();
+        public int Ambiguous { get; set; }
+        public int Count => Points.Count;
+        public IEnumerable<DateTime> Keys => Points.Keys;
+        public bool TryGetValue(DateTime time, out Contract.EquityPoint point) => Points.TryGetValue(time, out point);
+    }
+
+    private static IndexedSeries Index(
+        IReadOnlyList<Contract.EquityPoint> points, bool available, string currency)
+    {
+        var result = new IndexedSeries();
+        if (!available)
+        {
+            return result;
+        }
         foreach (var point in points)
         {
-            if (!map.TryAdd(point.TimeUtc, point))
+            if (!result.Points.TryAdd(point.TimeUtc, point))
             {
-                warnings.Add($"DUPLICATE_TIMESTAMPS: run {id} has more than one curve point at "
-                             + $"{FormatTime(point.TimeUtc)}; only the first is used and none is averaged.");
+                result.Ambiguous++;
             }
         }
-        return map;
+        return result;
+    }
+
+    private static CompareCoverage BuildCoverage(
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b, Alignment alignment)
+    {
+        var entries = new List<CoverageEntry>();
+        foreach (var document in new[] { a, b })
+        {
+            var curve = document.ScoreCard.EquityAndDrawdownCurve;
+            var trades = document.ScoreCard.ClosedTrades;
+            var hasParameters = document.Strategy.Parameters.Count > 0;
+            var config = CountEffectiveConfiguration(document);
+            entries.Add(new CoverageEntry(document.Run.Id, "equityAndDrawdownCurve", curve.Availability,
+                curve.Reason, curve.Value?.Count ?? 0,
+                curve.Value?.Count > 0 ? curve.Value.Min(point => point.TimeUtc) : null,
+                curve.Value?.Count > 0 ? curve.Value.Max(point => point.TimeUtc) : null));
+            entries.Add(new CoverageEntry(document.Run.Id, "closedTrades", trades.Availability,
+                trades.Reason, trades.Value?.Count ?? 0, null, null));
+            entries.Add(new CoverageEntry(document.Run.Id, "leanStatistics", document.LeanStatistics.Availability,
+                null, document.LeanStatistics.Values.Count, null, null));
+            entries.Add(new CoverageEntry(document.Run.Id, "wlStatistics", document.WLStatistics.Availability,
+                null, document.WLStatistics.Values.Count, null, null));
+            entries.Add(new CoverageEntry(document.Run.Id, "parameters",
+                hasParameters ? "available" : "unavailable",
+                hasParameters ? null : Importer.NotRecorded, document.Strategy.Parameters.Count, null, null));
+            entries.Add(new CoverageEntry(document.Run.Id, "configuration",
+                config == 0 ? "unavailable" : "partial",
+                config == 0 ? Importer.NotRecorded : null, config, null, null));
+        }
+
+        // Every coverage warning below is derived from the exact join, not a second estimate.
+        var warnings = new List<string>();
+        if (!alignment.AAvailable)
+        {
+            warnings.Add("CURVE_UNAVAILABLE_IN_A: " + (a.ScoreCard.EquityAndDrawdownCurve.Reason ?? "no artifact"));
+        }
+        if (!alignment.BAvailable)
+        {
+            warnings.Add("CURVE_UNAVAILABLE_IN_B: " + (b.ScoreCard.EquityAndDrawdownCurve.Reason ?? "no artifact"));
+        }
+        if (alignment.AAvailable && alignment.BAvailable)
+        {
+            if (alignment.ACount != alignment.BCount)
+            {
+                warnings.Add($"COVERAGE_MISMATCH: equity curves have {alignment.ACount} and "
+                             + $"{alignment.BCount} samples; the difference is visible before comparison.");
+            }
+            var aCurve = a.ScoreCard.EquityAndDrawdownCurve.Value;
+            var bCurve = b.ScoreCard.EquityAndDrawdownCurve.Value;
+            var aFirst = aCurve?.Count > 0 ? aCurve.Min(point => point.TimeUtc) : (DateTime?)null;
+            var aLast = aCurve?.Count > 0 ? aCurve.Max(point => point.TimeUtc) : (DateTime?)null;
+            var bFirst = bCurve?.Count > 0 ? bCurve.Min(point => point.TimeUtc) : (DateTime?)null;
+            var bLast = bCurve?.Count > 0 ? bCurve.Max(point => point.TimeUtc) : (DateTime?)null;
+            if (aFirst != bFirst || aLast != bLast)
+            {
+                warnings.Add($"TIME_RANGE_MISMATCH: {FormatTime(aFirst)}–{FormatTime(aLast)} versus "
+                             + $"{FormatTime(bFirst)}–{FormatTime(bLast)}.");
+            }
+        }
+        if (alignment.Ambiguous > 0)
+        {
+            warnings.Add($"DUPLICATE_TIMESTAMPS: {alignment.Ambiguous} duplicate time(s) are ambiguous; "
+                         + "no value was averaged and alignment is not comparable.");
+        }
+        if (alignment.AllPoints.Count > 0 && alignment.Common == 0)
+        {
+            warnings.Add("NO_COMMON_TIMESTAMPS: the two curves cannot be overlaid on a shared time axis.");
+        }
+        foreach (var gap in alignment.Gaps.Take(3))
+        {
+            warnings.Add($"MISSING_SAMPLES: {gap.MissingSamples} aligned time(s) from {FormatTime(gap.StartUtc)} "
+                         + $"to {FormatTime(gap.EndUtc)} are {gap.Side}; the missing side is null, not zero.");
+        }
+        if (alignment.Gaps.Count > 3)
+        {
+            warnings.Add($"MISSING_SAMPLES: {alignment.Gaps.Count - 3} further gap(s) are in the curve payload.");
+        }
+        if (!alignment.AAvailable || !alignment.BAvailable)
+        {
+            warnings.Add("ONE_SIDED_SERIES: only the available side is shown; nothing was synthesized for the other.");
+        }
+
+        var parametersComparable = a.Strategy.Parameters.Count > 0 && b.Strategy.Parameters.Count > 0;
+        if (!parametersComparable)
+        {
+            warnings.Add("PARAMETERS_UNAVAILABLE: at least one run has no recorded parameters; "
+                         + "the diff shows the absence and does not invent defaults.");
+        }
+        var configurationComparable = CountEffectiveConfiguration(a) > 0 && CountEffectiveConfiguration(b) > 0;
+        if (!configurationComparable)
+        {
+            warnings.Add("CONFIGURATION_UNAVAILABLE: recorded configuration is incomplete in at least one run.");
+        }
+        return new CompareCoverage(
+            entries, alignment.Comparable, parametersComparable, configurationComparable,
+            alignment.Common, alignment.OnlyA, alignment.OnlyB, alignment.Ambiguous, warnings);
+    }
+
+    private static int CountEffectiveConfiguration(Contract.StudioResultDocument document)
+    {
+        var count = 0;
+        if (document.Configuration.Dataset.Value != null) count++;
+        if (document.Configuration.Symbols.Value?.Count > 0) count++;
+        if (document.Configuration.Resolution.Value != null) count++;
+        if (document.Configuration.StartDate.HasValue) count++;
+        if (document.Configuration.EndDate.HasValue) count++;
+        if (document.Configuration.StartingCapital.Value != null) count++;
+        if (!string.IsNullOrEmpty(document.Configuration.AccountCurrency)) count++;
+        if (document.Configuration.MarginFactor.Value.HasValue) count++;
+        return count;
+    }
+
+    private static CurveComparison PageCurves(
+        Alignment alignment, int offset, int limit, DateTime? start, DateTime? end, out bool truncated)
+    {
+        var filtered = alignment.AllPoints.Where(point =>
+            (!start.HasValue || point.TimeUtc >= start.Value)
+            && (!end.HasValue || point.TimeUtc < end.Value)).ToArray();
+        var page = filtered.Skip(offset).Take(limit).ToArray();
+        truncated = filtered.Length > offset + page.Length;
+        var warnings = new List<string>
+        {
+            $"ALIGNED: {alignment.Common} shared timestamps; {alignment.OnlyA} one-sided in A, "
+            + $"{alignment.OnlyB} one-sided in B, {alignment.Ambiguous} ambiguous; no interpolation."
+        };
+        if (truncated)
+        {
+            warnings.Add($"CURVE_TRUNCATED: showing {page.Length} of {filtered.Length} aligned points; "
+                         + "request a window or a later offset. No downsampling was applied.");
+        }
+        if (!alignment.Comparable)
+        {
+            warnings.Add("CURVES_NOT_ALIGNED: coverage differs, duplicates exist, or a series is unavailable.");
+        }
+        return new CurveComparison(alignment.Comparable, filtered.Length, offset,
+            limit, truncated, alignment.Ambiguous, warnings, alignment.Gaps, page);
+    }
+
+    // ---- trades -----------------------------------------------------------------------------
+
+    private sealed record TradeKey(string Symbol, string Entry, string Exit, string Direction)
+    {
+        public string Detail(decimal quantity, decimal profit, decimal fees, decimal? ret) =>
+            string.Join("\u0002", quantity.ToString(CultureInfo.InvariantCulture),
+                profit.ToString(CultureInfo.InvariantCulture), fees.ToString(CultureInfo.InvariantCulture),
+                ret?.ToString(CultureInfo.InvariantCulture) ?? "none");
     }
 
     private static TradeComparison CompareTrades(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b)
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b, out bool truncated)
     {
+        truncated = false;
         var sectionA = a.ScoreCard.ClosedTrades;
         var sectionB = b.ScoreCard.ClosedTrades;
         var rows = new[]
         {
-            new TradeCoverage(a.Run.Id, sectionA.Availability, sectionA.Reason, sectionA.Value?.Count ?? 0),
-            new TradeCoverage(b.Run.Id, sectionB.Availability, sectionB.Reason, sectionB.Value?.Count ?? 0)
+            new TradeCoverage(a.Run.Id, sectionA.Availability, sectionA.Reason, sectionA.Value?.Count),
+            new TradeCoverage(b.Run.Id, sectionB.Availability, sectionB.Reason, sectionB.Value?.Count)
         };
         if (sectionA.Value == null || sectionB.Value == null)
         {
-            return new TradeComparison(rows, 0, 0, 0, false);
+            return new TradeComparison(rows, null, null, null, null, null, false, false);
         }
-        var left = sectionA.Value.Select(Key).ToHashSet(StringComparer.Ordinal);
-        var right = sectionB.Value.Select(Key).ToHashSet(StringComparer.Ordinal);
-        return new TradeComparison(
-            rows, left.Intersect(right, StringComparer.Ordinal).Count(),
-            left.Except(right, StringComparer.Ordinal).Count(),
-            right.Except(left, StringComparer.Ordinal).Count(), true);
+
+        var left = Bucket(sectionA.Value, out var truncA);
+        var right = Bucket(sectionB.Value, out var truncB);
+        truncated = truncA || truncB;
+        var common = 0;
+        var onlyA = 0;
+        var onlyB = 0;
+        var differing = 0;
+        var ambiguous = 0;
+        foreach (var key in left.Keys.Concat(right.Keys).Distinct())
+        {
+            var aCount = left.TryGetValue(key, out var aBucket) ? aBucket.Count : 0;
+            var bCount = right.TryGetValue(key, out var bBucket) ? bBucket.Count : 0;
+            var overlap = Math.Min(aCount, bCount);
+            common += overlap;
+            onlyA += Math.Max(0, aCount - overlap);
+            onlyB += Math.Max(0, bCount - overlap);
+            if (aCount > 1) ambiguous++;
+            if (bCount > 1) ambiguous++;
+            if (overlap > 0 && !aBucket.Details.SetEquals(bBucket.Details)) differing++;
+        }
+        return new TradeComparison(rows, common, onlyA, onlyB, differing, ambiguous,
+            truncated, !truncated && ambiguous == 0);
     }
 
-    private static string Key(Contract.ClosedTrade trade) => string.Join(
-        "\u0001", trade.Symbol, trade.EntryTimeUtc.ToString("O", CultureInfo.InvariantCulture),
-        trade.ExitTimeUtc.ToString("O", CultureInfo.InvariantCulture));
+    private sealed class TradeBucket
+    {
+        public int Count;
+        public HashSet<string> Details { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static Dictionary<TradeKey, TradeBucket> Bucket(
+        IReadOnlyList<Contract.ClosedTrade> trades, out bool truncated)
+    {
+        var result = new Dictionary<TradeKey, TradeBucket>();
+        truncated = false;
+        if (trades.Count > HistoryBounds.MaxTradeKeys)
+        {
+            truncated = true;
+        }
+        foreach (var trade in trades.Take(HistoryBounds.MaxTradeKeys))
+        {
+            var key = new TradeKey(
+                trade.Symbol,
+                trade.EntryTimeUtc.ToString("O", CultureInfo.InvariantCulture),
+                trade.ExitTimeUtc.ToString("O", CultureInfo.InvariantCulture),
+                trade.Direction.Value ?? string.Empty);
+            if (!result.TryGetValue(key, out var bucket))
+            {
+                bucket = new TradeBucket();
+                result[key] = bucket;
+            }
+            bucket.Count++;
+            bucket.Details.Add(key.Detail(trade.Quantity, trade.NetProfit, trade.Fees, trade.ReturnPercent));
+        }
+        return result;
+    }
 
     private static string FormatTime(DateTime? time) =>
         time?.ToString("O", CultureInfo.InvariantCulture) ?? "none";
-
-    private static string FormatTime(DateTime time) =>
-        time.ToString("O", CultureInfo.InvariantCulture);
 }

@@ -1,99 +1,149 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.History;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
+using Contract = WLStyle.Studio.Contracts;
 
 namespace QuantConnect.WLStyle.Studio.Api;
 
 /// <summary>
 /// Read-only history list/compare plus a deliberately two-step delete. All mutating requests pass
-/// through A1's origin/CSRF gate; all paths pass through A1's RootedPathResolver.
+/// through A1's origin/CSRF gate; all destructive paths pass through no-follow verification.
 /// </summary>
 public static class HistoryEndpoints
 {
+    private static readonly Type[] ExpectedFailures =
+    {
+        typeof(ResultImportException), typeof(UnauthorizedAccessException), typeof(ArgumentException),
+        typeof(IOException), typeof(InvalidOperationException), typeof(JsonException),
+        typeof(FormatException), typeof(OverflowException)
+    };
+
     public static IEndpointRouteBuilder MapHistoryEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
         endpoints.MapGet("/api/history", (
             HttpContext context, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots) =>
+            StudioRootPaths roots, IConfiguration configuration) =>
         {
-            var catalog = new HistoryCatalog(importer, resolver, roots);
             try
             {
-                return Results.Json(catalog.List(
-                    (string)context.Request.Query["strategy"],
-                    (string)context.Request.Query["from"],
-                    (string)context.Request.Query["to"],
-                    (string)context.Request.Query["status"],
-                    (string)context.Request.Query["sort"],
-                    (string)context.Request.Query["resultHash"],
-                    (string)context.Request.Query["sourceHash"],
-                    (string)context.Request.Query["parameter"]), json);
+                var query = context.Request.Query;
+                var filters = new HistoryListFilters(
+                    Split(HistoryQuery.Single(query, "strategy")),
+                    HistoryQuery.Date("from", HistoryQuery.Single(query, "from"), false),
+                    HistoryQuery.Date("to", HistoryQuery.Single(query, "to"), true),
+                    Split(HistoryQuery.Single(query, "status")),
+                    HistoryQuery.HashPrefix("resultHash", HistoryQuery.Single(query, "resultHash")),
+                    HistoryQuery.HashPrefix("sourceHash", HistoryQuery.Single(query, "sourceHash")),
+                    HistoryQuery.Parameter(HistoryQuery.Single(query, "parameter")),
+                    Sort(HistoryQuery.Single(query, "sort")),
+                    HistoryQuery.Offset(HistoryQuery.Single(query, "offset")),
+                    HistoryQuery.Limit(HistoryQuery.Single(query, "limit"),
+                        HistoryBounds.DefaultLimit, HistoryBounds.MaxLimit));
+                if (filters.From.HasValue && filters.To.HasValue && filters.From.Value >= filters.To.Value)
+                {
+                    throw new HistoryQueryException("filter", "inverted date interval");
+                }
+                HistoryCatalog.ValidateSort(filters.Sort);
+                var page = new HistoryCatalog(importer, resolver, roots, configuration).List(filters);
+                context.Response.Headers["X-Total-Count"] =
+                    page.TotalCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                context.Response.Headers["X-Offset"] =
+                    page.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                context.Response.Headers["X-Limit"] =
+                    page.Limit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return Results.Json(page.Runs, json);
             }
-            catch (ArgumentException)
+            catch (HistoryQueryException exception)
             {
-                return Results.BadRequest(new { error = "Invalid history filter." });
+                return FilterError(exception);
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception exception) when (IsExpected(exception))
             {
-                return Results.BadRequest(new { error = "Path rejected." });
-            }
-            catch (Exception exception) when (IsExpectedImportFailure(exception))
-            {
-                return Results.BadRequest(new { error = "Unable to list history.", reason = "import failed" });
+                return Error(StatusCodes.Status400BadRequest, "Unable to list history.", "import failed");
             }
         });
 
         endpoints.MapGet("/api/history/compare", (
-            string a, string b, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots, ILoggerFactory loggerFactory) =>
+            HttpContext context, ResultImporter importer, RootedPathResolver resolver,
+            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
         {
-            if (!ResultsEndpoints.IsSafeId(a) || !ResultsEndpoints.IsSafeId(b))
-            {
-                return Results.BadRequest(new { error = "Two valid run ids are required." });
-            }
-            var catalog = new HistoryCatalog(importer, resolver, roots);
             try
             {
-                var left = catalog.Load(a);
-                var right = catalog.Load(b);
-                return Results.Json(new HistoryComparer().Compare(left, right), json);
+                var query = context.Request.Query;
+                var a = HistoryQuery.Single(query, "a", required: true);
+                var b = HistoryQuery.Single(query, "b", required: true);
+                foreach (var id in new[] { a, b })
+                {
+                    if (!ResultsEndpoints.IsSafeId(id))
+                    {
+                        return Error(StatusCodes.Status400BadRequest, "invalid query", "unsafe run id",
+                            id: id);
+                    }
+                }
+                var offset = HistoryQuery.Offset(HistoryQuery.Single(query, "offset"));
+                var limit = HistoryQuery.Limit(HistoryQuery.Single(query, "limit"),
+                    HistoryBounds.DefaultComparePoints, HistoryBounds.MaxComparePoints);
+                var from = HistoryQuery.Date("from", HistoryQuery.Single(query, "from"), false)?.UtcDateTime;
+                var to = HistoryQuery.Date("to", HistoryQuery.Single(query, "to"), true)?.UtcDateTime;
+                if (from.HasValue && to.HasValue && from.Value >= to.Value)
+                {
+                    throw new HistoryQueryException("filter", "inverted date interval");
+                }
+
+                var catalog = new HistoryCatalog(importer, resolver, roots, configuration);
+                if (!TryLoad(catalog, a, loggerFactory, out var left, out var error))
+                {
+                    return error;
+                }
+                if (!TryLoad(catalog, b, loggerFactory, out var right, out error))
+                {
+                    return error;
+                }
+                return Results.Json(new HistoryComparer().Compare(left, right, offset, limit, from, to), json);
             }
-            catch (UnauthorizedAccessException)
+            catch (HistoryQueryException exception)
             {
-                return Rejected(a);
+                return FilterError(exception);
             }
-            catch (ResultNotFoundException)
-            {
-                return NotFound(a);
-            }
-            catch (Exception exception) when (IsExpectedImportFailure(exception))
+            catch (Exception exception) when (IsExpected(exception))
             {
                 loggerFactory.CreateLogger(nameof(HistoryEndpoints))
-                    .LogError(exception, "History comparison import failed");
-                return Results.BadRequest(new
-                {
-                    error = "Unable to import result.", reason = "import failed", id = a
-                });
+                    .LogError(exception, "History comparison failed");
+                return Error(StatusCodes.Status400BadRequest, "Unable to compare runs.", "import failed");
             }
         });
 
         endpoints.MapPost("/api/history/{id}/delete-token", (
-            string id, ResultImporter importer, RootedPathResolver resolver, StudioRootPaths roots,
-            ILoggerFactory loggerFactory) =>
+            string id, HttpContext context, ResultImporter importer, RootedPathResolver resolver,
+            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
         {
-            var deleter = new RunFolderDeleter(resolver, roots);
+            var deleter = new RunFolderDeleter();
+            SemaphoreSlim gate = null;
+            string run = null;
             try
             {
-                var directory = deleter.ResolveRun(id, out _);
-                deleter.EnsureNoLinks(directory);
-                var fingerprint = Fingerprint(importer, roots, id);
-                var store = DeleteConfirmationStore.ForRoot(RootedPathResolver.Canonicalize(roots.Results));
-                return Results.Json(store.Issue(id, directory, fingerprint), json);
+                run = deleter.Validate(resolver, roots, id);
+                var busy = deleter.CheckActive(run);
+                if (busy != null)
+                {
+                    return Error(StatusCodes.Status409Conflict, "run-active", busy, id: id);
+                }
+                gate = deleter.Acquire(run);
+                var root = HistoryPathGuard.CanonicalRoot(roots);
+                var fingerprint = RunFingerprint.Capture(run, root, configuration);
+                var store = DeleteConfirmationStore.ForRoot(root);
+                context.Response.Headers["Cache-Control"] = "no-store";
+                return Results.Json(store.Issue(id, run, fingerprint), json);
+            }
+            catch (RunActiveException exception)
+            {
+                return Error(StatusCodes.Status409Conflict, "run-active", exception.Reason, id: id);
             }
             catch (UnauthorizedAccessException)
             {
@@ -103,50 +153,91 @@ public static class HistoryEndpoints
             {
                 return NotFound(id);
             }
-            catch (Exception exception) when (IsExpectedImportFailure(exception))
+            catch (Exception exception) when (IsExpected(exception))
             {
                 loggerFactory.CreateLogger(nameof(HistoryEndpoints))
-                    .LogError(exception, "Delete confirmation import failed");
-                return Results.BadRequest(new
+                    .LogError(exception, "Delete confirmation failed");
+                return Error(StatusCodes.Status400BadRequest, "Unable to import result.", "import failed", id: id);
+            }
+            finally
+            {
+                if (gate != null && run != null)
                 {
-                    error = "Unable to import result.", reason = "import failed", id
-                });
+                    RunFolderDeleter.Release(run, gate);
+                }
             }
         });
 
         endpoints.MapDelete("/api/history/{id}", (
             string id, HttpContext context, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots, ILoggerFactory loggerFactory) =>
+            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
         {
+            var logger = loggerFactory.CreateLogger(nameof(HistoryEndpoints));
             var token = context.Request.Headers["X-Confirm-Token"].ToString();
-            if (string.IsNullOrWhiteSpace(token))
+            if (context.Request.Query.ContainsKey("token"))
             {
-                token = context.Request.Query["token"].ToString();
+                return Error(StatusCodes.Status400BadRequest, "invalid confirmation token",
+                    "token must be in the X-Confirm-Token header", id: id);
             }
             if (string.IsNullOrWhiteSpace(token))
             {
-                return WithId(new { error = "confirmation token required" }, id,
-                    statusCode: StatusCodes.Status400BadRequest);
+                return Error(StatusCodes.Status400BadRequest, "confirmation token required",
+                    "header required", id: id);
             }
 
-            var deleter = new RunFolderDeleter(resolver, roots);
+            var deleter = new RunFolderDeleter();
+            SemaphoreSlim gate = null;
+            string run = null;
             try
             {
-                var directory = deleter.ResolveRun(id, out _);
-                var fingerprint = Fingerprint(importer, roots, id);
-                var store = DeleteConfirmationStore.ForRoot(RootedPathResolver.Canonicalize(roots.Results));
-                var verdict = store.Validate(token, id, directory, fingerprint);
+                run = deleter.Validate(resolver, roots, id);
+                var root = HistoryPathGuard.CanonicalRoot(roots);
+                var store = DeleteConfirmationStore.ForRoot(root);
+                var verdict = store.Check(token, id, run, RunFingerprint.Capture(run, root, configuration));
+                if (verdict == "changed")
+                {
+                    return Error(StatusCodes.Status409Conflict, "run-changed", "run inventory changed", id: id);
+                }
                 if (verdict != null)
                 {
-                    return WithId(new { error = "invalid confirmation token", reason = verdict },
-                        id, statusCode: StatusCodes.Status403Forbidden);
+                    return Error(StatusCodes.Status403Forbidden, "invalid confirmation token", verdict, id: id);
                 }
 
-                // Checked again immediately before the first unlink: nothing outside the root is
-                // ever traversed, and a link planted after the POST is refused rather than followed.
-                deleter.EnsureNoLinks(directory);
-                deleter.Delete(directory);
+                var busy = deleter.CheckActive(run);
+                if (busy != null)
+                {
+                    return Error(StatusCodes.Status409Conflict, "run-active", busy, id: id);
+                }
+                gate = deleter.Acquire(run);
+                // Re-pin and re-check identity under the lock, then rename exactly once.
+                var trash = HistoryPathGuard.PrepareTrash(roots);
+                HistoryPathGuard.ValidateRunIdentity(run, trash);
+                var finalVerdict = store.Check(token, id, run, RunFingerprint.Capture(run, root, configuration));
+                if (finalVerdict != null)
+                {
+                    return finalVerdict == "changed"
+                        ? Error(StatusCodes.Status409Conflict, "run-changed", "run inventory changed", id: id)
+                        : Error(StatusCodes.Status403Forbidden, "invalid confirmation token", finalVerdict, id: id);
+                }
+                if (!store.Consume(token))
+                {
+                    return Error(StatusCodes.Status403Forbidden, "invalid confirmation token", "already used", id: id);
+                }
+                var retired = deleter.RenameToTrash(run, trash, id);
+                store.InvalidateRun(id, run);
+                try
+                {
+                    deleter.Purge(retired, trash, logger);
+                }
+                catch (Exception purgeException) when (IsExpected(purgeException))
+                {
+                    logger.LogWarning(purgeException, "Trash purge deferred");
+                }
                 return Results.Json(new DeleteResult(id, true), json);
+            }
+            catch (RunActiveException exception)
+            {
+                return Error(StatusCodes.Status409Conflict, "run-active", exception.Reason, id: id);
             }
             catch (UnauthorizedAccessException)
             {
@@ -156,43 +247,78 @@ public static class HistoryEndpoints
             {
                 return NotFound(id);
             }
-            catch (Exception exception) when (IsExpectedImportFailure(exception))
+            catch (Exception exception) when (IsExpected(exception))
             {
-                loggerFactory.CreateLogger(nameof(HistoryEndpoints))
-                    .LogError(exception, "History delete failed");
-                return Results.BadRequest(new { error = "Unable to delete run.", reason = "import failed" });
+                logger.LogError(exception, "History delete failed");
+                return Error(StatusCodes.Status400BadRequest, "Unable to delete run.", "import failed", id: id);
+            }
+            finally
+            {
+                if (gate != null && run != null)
+                {
+                    RunFolderDeleter.Release(run, gate);
+                }
             }
         });
 
         return endpoints;
     }
 
-    private static string Fingerprint(ResultImporter importer, StudioRootPaths roots, string id)
+    private static bool TryLoad(HistoryCatalog catalog, string id, ILoggerFactory logs,
+        out Contract.StudioResultDocument document, out IResult error)
     {
-        var document = importer.Import(id);
-        return HistoryArtifactHash.Compute(roots, id, document)
-               ?? throw new ResultImportException("The result artifact has no stable identity.");
+        try
+        {
+            document = catalog.Load(id);
+            error = null;
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            document = null;
+            error = Error(StatusCodes.Status400BadRequest, "Path rejected.", "Path rejected.", id: id);
+            return false;
+        }
+        catch (ResultNotFoundException)
+        {
+            document = null;
+            error = Error(StatusCodes.Status404NotFound, "not found", "run not found", id: id);
+            return false;
+        }
+        catch (Exception exception) when (IsExpected(exception))
+        {
+            logs.CreateLogger(nameof(HistoryEndpoints)).LogError(exception, "Result import failed for {RunId}", id);
+            document = null;
+            error = Error(StatusCodes.Status400BadRequest, "Unable to import result.", "import failed", id: id);
+            return false;
+        }
     }
 
-    // A single shared predicate keeps the catch filters readable and never inspects exception text.
-    private static bool IsExpectedImportFailure(Exception exception) =>
-        exception is ResultImportException or UnauthorizedAccessException or ArgumentException
-            or IOException or InvalidOperationException or JsonException;
+    private static IReadOnlyList<string> Split(string value) =>
+        string.IsNullOrWhiteSpace(value)
+            ? Array.Empty<string>()
+            : value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    private static IResult Rejected(string id) => WithId(
-        new { error = "Path rejected.", reason = "Path rejected." }, id,
-        statusCode: StatusCodes.Status400BadRequest);
+    private static string Sort(string value) => value?.Trim().ToLowerInvariant();
 
-    private static IResult NotFound(string id) => WithId(
-        new { error = "not found" }, id, statusCode: StatusCodes.Status404NotFound);
+    private static bool IsExpected(Exception exception) =>
+        ExpectedFailures.Any(type => type.IsInstanceOfType(exception));
 
-    /// <summary>Only short, path-free ids are echoed; framework text and paths never reach the wire.</summary>
-    private static IResult WithId<T>(T payload, string id, int statusCode)
+    private static IResult FilterError(HistoryQueryException exception) =>
+        Error(StatusCodes.Status400BadRequest, "invalid filter", exception.Message, exception.Field);
+
+    /// <summary>One JSON error shape everywhere. Only short, path-free ids are reflected.</summary>
+    private static IResult Error(int statusCode, string error, string reason,
+        string field = null, string id = null)
     {
-        var body = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (var property in typeof(T).GetProperties())
+        var body = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            body[property.Name] = property.GetValue(payload);
+            ["error"] = error,
+            ["reason"] = reason
+        };
+        if (field != null)
+        {
+            body["field"] = field;
         }
         if (ResultsEndpoints.IsSafeId(id))
         {
@@ -200,4 +326,10 @@ public static class HistoryEndpoints
         }
         return Results.Json(body, statusCode: statusCode);
     }
+
+    private static IResult Rejected(string id) => Error(
+        StatusCodes.Status400BadRequest, "Path rejected.", "Path rejected.", id: id);
+
+    private static IResult NotFound(string id) => Error(
+        StatusCodes.Status404NotFound, "not found", "run not found", id: id);
 }
