@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio — backtests</title>
+  <link rel="stylesheet" href="./backtest.css">
+</head>
+<body>
+  <header>
+    <h1>Backtests</h1>
+    <p class="sub">Local Lean data only · one run at a time · no strategy assembly is loaded into Studio.</p>
+  </header>
+
+  <main>
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">Settings</h2>
+      <form id="run-form">
+        <label>Strategy
+          <select id="strategy" name="strategy" required></select>
+        </label>
+        <label>Symbols (comma separated)
+          <input id="symbols" name="symbols" value="SPY" required autocomplete="off">
+        </label>
+        <label>Resolution
+          <select id="resolution" name="resolution">
+            <option value="Minute" selected>Minute</option>
+            <option value="Second">Second</option>
+            <option value="Hour">Hour</option>
+            <option value="Daily">Daily</option>
+            <option value="Tick">Tick</option>
+          </select>
+        </label>
+        <label>Start date
+          <input id="startDate" name="startDate" type="date" value="2013-10-07" required>
+        </label>
+        <label>End date
+          <input id="endDate" name="endDate" type="date" value="2013-10-07" required>
+        </label>
+        <label>Starting capital
+          <input id="startingCapital" name="startingCapital" type="number" min="1" step="1" value="100000" required>
+        </label>
+        <label>Margin factor
+          <input id="marginFactor" name="marginFactor" type="number" min="0.01" max="1" step="0.01" value="1" required>
+        </label>
+        <label>Position sizer
+          <select id="sizer" name="sizer">
+            <option value="Quantity" selected>Quantity</option>
+            <option value="FixedValue">Fixed value</option>
+            <option value="PercentEquity">Percent of equity</option>
+            <option value="MaxRiskPercent">Max risk percent</option>
+          </select>
+        </label>
+        <label>Commission / share
+          <input id="commissionPerShare" name="commissionPerShare" type="number" min="0" step="0.01" value="0">
+        </label>
+        <label>Slippage %
+          <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="0.01" value="0">
+        </label>
+
+        <fieldset id="parameters">
+          <legend>Strategy parameters</legend>
+          <p class="muted" id="parameter-note">Select a strategy to see its parameters.</p>
+        </fieldset>
+
+        <button id="start" type="submit">Start backtest</button>
+        <p id="form-error" class="error" role="alert"></p>
+      </form>
+    </section>
+
+    <section id="panel" aria-labelledby="panel-title">
+      <h2 id="panel-title">Run</h2>
+      <p class="muted" id="run-id">No run started.</p>
+      <dl id="run-summary"></dl>
+      <div class="actions">
+        <button id="cancel" type="button" disabled>Cancel run</button>
+        <a id="result-link" class="hidden" href="#">Open result</a>
+      </div>
+      <h3>Progress</h3>
+      <ol id="events" class="events"></ol>
+      <details>
+        <summary>Bounded log excerpt</summary>
+        <pre id="excerpt">(none)</pre>
+      </details>
+    </section>
+  </main>
+
+  <script type="module" src="./backtest.js"></script>
+</body>
+</html>

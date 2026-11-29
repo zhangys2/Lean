@@ -44,6 +44,7 @@ public static class StudioHost
             bind
         }));
         app.MapResultsEndpoints();
+        app.MapBacktestsEndpoints().MapStrategiesEndpoints();
         return app;
     }
 
