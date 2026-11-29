@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing.Matching;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio;
 using QuantConnect.WLStyle.Studio.Configuration;
@@ -602,6 +604,265 @@ public class StudioHostTests
         Assert.AreEqual(8, store.SessionOrderCountForTest());
     }
 
+    [Test]
+    public void CredentialSymlinkedLeafFailsAtStartup()
+    {
+        var roots = TestRoots.New("cred-leaf-link");
+        var target = Path.Combine(roots.Parent, "target-credential");
+        File.WriteAllText(target, new string('A', 64));
+        // The target itself is a valid credential, so only the leaf link can cause rejection.
+        File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var link = Path.Combine(roots.Parent, "state", "credential-link");
+        File.CreateSymbolicLink(link, target);
+        WithLoopbackRemote(() =>
+        {
+            try
+            {
+                Assert.Throws<UnauthorizedAccessException>(
+                    () => StudioHost.Build(CredentialBuilder(roots, link)),
+                    "a symlinked credential leaf must fail startup instead of loading its target");
+            }
+            finally
+            {
+                roots.Delete();
+            }
+        });
+    }
+
+    [Test]
+    public void CredentialSymlinkedParentFailsAtStartup()
+    {
+        var roots = TestRoots.New("cred-parent-link");
+        var safeDirectory = Path.Combine(roots.Parent, "safe-state");
+        Directory.CreateDirectory(safeDirectory);
+        File.SetUnixFileMode(safeDirectory,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var link = Path.Combine(roots.Parent, "state", "parent-link");
+        Directory.CreateSymbolicLink(link, safeDirectory);
+        WithLoopbackRemote(() =>
+        {
+            try
+            {
+                Assert.Throws<UnauthorizedAccessException>(
+                    () => StudioHost.Build(CredentialBuilder(roots, Path.Combine(link, "credential"))),
+                    "a symlinked credential parent must fail startup instead of following the link");
+            }
+            finally
+            {
+                roots.Delete();
+            }
+        });
+    }
+
+    [Test]
+    public void CredentialSymlinkedRootContainingPathFailsAtStartup()
+    {
+        var roots = TestRoots.New("cred-root-link");
+        var realResults = Path.Combine(roots.Parent, "results-real");
+        Directory.CreateDirectory(realResults);
+        // An otherwise-safe credential directory: only canonical-root containment can reject it.
+        File.SetUnixFileMode(realResults,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var linkedResults = Path.Combine(roots.Parent, "results-link");
+        Directory.CreateSymbolicLink(linkedResults, realResults);
+        WithLoopbackRemote(() =>
+        {
+            try
+            {
+                Assert.Throws<InvalidOperationException>(
+                    () => StudioHost.Build(CredentialBuilder(
+                        roots, Path.Combine(realResults, "credential"), linkedResults)),
+                    "containment must use the resolver's canonical root, not the lexical link path");
+            }
+            finally
+            {
+                roots.Delete();
+            }
+        });
+    }
+
+    [Test]
+    public void LooseCredentialParentFailsOnReloadAtStartup()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Unix directory modes are required for this test.");
+        }
+        var roots = TestRoots.New("cred-reload");
+        var credential = Path.Combine(roots.Parent, "state", "credential");
+        var directory = Path.GetDirectoryName(credential)!;
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        WithLoopbackRemote(() =>
+        {
+            try
+            {
+                using (StudioHost.Build(CredentialBuilder(roots, credential)))
+                {
+                }
+                Assert.IsTrue(File.Exists(credential));
+                File.SetUnixFileMode(directory, ownerOnly | UnixFileMode.GroupWrite);
+                Assert.Throws<UnauthorizedAccessException>(
+                    () => StudioHost.Build(CredentialBuilder(roots, credential)),
+                    "an existing loose credential parent must be rejected on reload too");
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    File.SetUnixFileMode(directory, ownerOnly);
+                }
+                roots.Delete();
+            }
+        });
+    }
+
+    [Test]
+    public async Task EncodedDotSegmentsAndEncodedQuestionMarkFailClosedInBothModes()
+    {
+        var targets = new[]
+        {
+            "/%2e%2e/api/probe", "/api/%2e/probe", "/%2E/api/probe",
+            "/.%2e/api/probe", "/api/%3f/%2e%2e/probe"
+        };
+        foreach (var remote in new[] { false, true })
+        {
+            await using var host = await HostFixture.StartAsync(remote);
+            foreach (var target in targets)
+            {
+                var (status, body) = await SendRawWithBodyAsync(host, target);
+                Assert.AreEqual(HttpStatusCode.BadRequest, status, $"remote={remote} target={target}");
+                StringAssert.Contains("invalid request path", body,
+                    $"Studio must reject the raw target itself: remote={remote} target={target}");
+            }
+        }
+    }
+
+    [Test]
+    public async Task RawTargetGuardRunsBeforeEndpointSelection()
+    {
+        var policy = new RecordingMatcherPolicy();
+        await using var host = await HostFixture.StartAsync(remote: false, matcherPolicy: policy);
+
+        var allowed = await host.Client.GetAsync("/api/probe");
+        Assert.AreEqual(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.Greater(Volatile.Read(ref policy.Invocations), 0,
+            "the test-only matcher policy must observe routing for an allowed request");
+
+        var before = Volatile.Read(ref policy.Invocations);
+        var rejected = await SendRawAsync(host, "/./api/probe");
+        Assert.AreEqual(HttpStatusCode.BadRequest, rejected);
+        Assert.AreEqual(before, Volatile.Read(ref policy.Invocations),
+            "a guard-rejected request must never enter endpoint selection");
+    }
+
+    [Test]
+    public void SymlinkHopBudgetCountsTotalRealDirectoryLinks()
+    {
+        var scratch = TestRoots.New("budget-real");
+        try
+        {
+            var segments = new List<string>();
+            var directory = scratch.Results;
+            for (var index = 1; index <= 17; index++)
+            {
+                var name = "L" + index.ToString(CultureInfo.InvariantCulture);
+                var link = Path.Combine(directory, name);
+                var target = Path.Combine(directory, "d" + index.ToString(CultureInfo.InvariantCulture));
+                Directory.CreateDirectory(target);
+                Directory.CreateSymbolicLink(link, target);
+                segments.Add(name);
+                directory = target;
+            }
+
+            var resolver = new RootedPathResolver(scratch.Paths);
+            Assert.Throws<UnauthorizedAccessException>(
+                () => resolver.Resolve("Results", string.Join('/', segments)),
+                "17 directory links share one hop budget even though every walk is one level deep");
+            var canonical = resolver.Resolve("Results", string.Join('/', segments.Take(16)));
+            StringAssert.StartsWith(scratch.Results, canonical, "exactly 16 links must still pass");
+        }
+        finally
+        {
+            scratch.Delete();
+        }
+    }
+
+    [Test]
+    public void NestedLinkDotDotIsWalkedFromTheLinkParent()
+    {
+        var scratch = TestRoots.New("dotdot-depth");
+        try
+        {
+            var root = scratch.Results;
+            Directory.CreateDirectory(Path.Combine(root, "a"));
+            Directory.CreateDirectory(Path.Combine(root, "outside"));
+            File.WriteAllText(Path.Combine(root, "outside", "secret.txt"), "in-root");
+
+            // linkA points to a shallower depth; collapsing '..' lexically stays in the root,
+            // while walking linkA first escapes it.
+            File.CreateSymbolicLink(Path.Combine(root, "a", "linkA"), root);
+            File.CreateSymbolicLink(Path.Combine(root, "a", "ref"), "linkA/../../outside/secret.txt");
+            var lexicalTarget = Path.GetFullPath(Path.Combine(
+                root, "a", "linkA", "..", "..", "outside", "secret.txt"));
+            StringAssert.StartsWith(root, lexicalTarget, "lexical resolution would stay inside the root");
+
+            var resolver = new RootedPathResolver(scratch.Paths);
+            Assert.Throws<UnauthorizedAccessException>(() => resolver.Resolve("Results", "a/ref"),
+                "the nested link must be walked from its own parent before '..' is applied");
+        }
+        finally
+        {
+            scratch.Delete();
+        }
+    }
+
+    private static WebApplicationBuilder CredentialBuilder(
+        TestRoots roots, string credentialPath, string results = null)
+    {
+        var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
+        {
+            ["Studio:RemoteAccessEnabled"] = "true",
+            ["Studio:RemoteBind"] = "127.0.0.1",
+            ["Studio:Port"] = "0",
+            ["Studio:CredentialPath"] = credentialPath,
+            ["Studio:Roots:LeanCheckout"] = roots.Lean,
+            ["Studio:Roots:StrategyWorkspace"] = roots.Strategy,
+            ["Studio:Roots:Data"] = roots.Data,
+            ["Studio:Roots:Results"] = results ?? roots.Results
+        });
+        return builder;
+    }
+
+    private static void WithLoopbackRemote(Action action)
+    {
+        var previous = StudioBinding.AllowLoopbackInRemoteMode;
+        StudioBinding.AllowLoopbackInRemoteMode = true;
+        try
+        {
+            action();
+        }
+        finally
+        {
+            StudioBinding.AllowLoopbackInRemoteMode = previous;
+        }
+    }
+
+    private sealed class RecordingMatcherPolicy : MatcherPolicy, IEndpointSelectorPolicy
+    {
+        public int Invocations;
+
+        public override int Order => 0;
+
+        public bool AppliesToEndpoints(IReadOnlyList<Microsoft.AspNetCore.Http.Endpoint> endpoints) => true;
+
+        public Task ApplyAsync(HttpContext httpContext, CandidateSet candidates)
+        {
+            Interlocked.Increment(ref Invocations);
+            return Task.CompletedTask;
+        }
+    }
+
     private static string StudioProjectRoot()
     {
         return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
@@ -681,7 +942,8 @@ public class StudioHostTests
         public RemoteCredentialStore Credentials { get; }
         public string Credential => Credentials.Credential;
 
-        public static async Task<HostFixture> StartAsync(bool remote, bool useDefaultOrigins = false)
+        public static async Task<HostFixture> StartAsync(bool remote, bool useDefaultOrigins = false,
+            MatcherPolicy matcherPolicy = null)
         {
             var roots = TestRoots.New(remote ? "remote" : "local");
             var previousHook = StudioBinding.AllowLoopbackInRemoteMode;
@@ -714,6 +976,10 @@ public class StudioHostTests
                 var logs = new CapturingLoggerProvider();
                 builder.Logging.ClearProviders();
                 builder.Logging.AddProvider(logs);
+                if (matcherPolicy != null)
+                {
+                    builder.Services.AddSingleton(matcherPolicy);
+                }
                 var app = StudioHost.Build(builder, a =>
                 {
                     a.MapGet("/api/probe", () => Results.Ok(new { ok = true }));
@@ -802,6 +1068,13 @@ public class StudioHostTests
     /// </summary>
     private static async Task<HttpStatusCode> SendRawAsync(HostFixture host, string target)
     {
+        var (status, _) = await SendRawWithBodyAsync(host, target);
+        return status;
+    }
+
+    private static async Task<(HttpStatusCode Status, string Body)> SendRawWithBodyAsync(
+        HostFixture host, string target)
+    {
         try
         {
             using var socket = new TcpClient();
@@ -814,13 +1087,14 @@ public class StudioHostTests
             var statusLine = await reader.ReadLineAsync();
             if (string.IsNullOrEmpty(statusLine) || statusLine.Split(' ').Length < 2)
             {
-                return 0;
+                return (0, string.Empty);
             }
-            return (HttpStatusCode)int.Parse(statusLine.Split(' ')[1], CultureInfo.InvariantCulture);
+            var status = (HttpStatusCode)int.Parse(statusLine.Split(' ')[1], CultureInfo.InvariantCulture);
+            return (status, await reader.ReadToEndAsync());
         }
         catch (IOException)
         {
-            return 0;
+            return (0, string.Empty);
         }
     }
 

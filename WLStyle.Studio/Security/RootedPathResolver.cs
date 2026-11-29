@@ -19,6 +19,9 @@ public sealed class RootedPathResolver
         _roots[Configuration.StudioRootPaths.NameOfResults] = Canonicalize(roots.Results);
     }
 
+    /// <summary>The canonical roots used for containment checks, as resolved from configuration.</summary>
+    internal IEnumerable<string> CanonicalRoots => _roots.Values.ToArray();
+
     public string Resolve(string rootName, string relativePath)
     {
         if (!_roots.TryGetValue(rootName, out var root))
