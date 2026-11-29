@@ -166,8 +166,8 @@ namespace QuantConnect.Optimizer.Launcher
 
         protected override void NewResult(string jsonBacktestResult, string backtestId)
         {
-            // Results pushed before a process exit have no exit code available; the status in the
-            // result document still guards them. The Exited handler supplies the real exit code.
+            // A direct result has no observed exit code; the Exited handler supplies it through
+            // RecordResult, which is also the single entry point into the optimizer core.
             RecordResult(jsonBacktestResult, backtestId, null);
         }
 
@@ -195,7 +195,7 @@ namespace QuantConnect.Optimizer.Launcher
                 finally
                 {
                     // A table-parse failure must not drop the optimizer's result.
-                    base.NewResult(jsonBacktestResult, backtestId);
+                    base.NewResult(jsonBacktestResult, backtestId, exitCode);
                 }
             }
         }
