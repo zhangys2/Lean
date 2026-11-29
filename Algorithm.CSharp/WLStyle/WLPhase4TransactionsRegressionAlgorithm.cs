@@ -435,7 +435,8 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     }
 
     /// <summary>
-    /// The 09:33 bar crosses both the stop and the target after the open fill; the stop wins the tie.
+    /// The dispatch bar and the following bar both cross the stop and the target. The protective
+    /// children take the native delayed path and fill on the following bar; the stop still wins.
     /// </summary>
     public sealed class WLPhase4TransactionsCrossedRegressionAlgorithm : WLStrategyBase, IRegressionAlgorithmDefinition
     {
@@ -444,6 +445,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
         private bool _stopFilled;
         private bool _targetFilled;
         private OrderType? _firstProtective;
+        private DateTime _protectiveFillTime;
 
         public override void Initialize()
         {
@@ -494,12 +496,14 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             {
                 _stopFilled = true;
                 _firstProtective ??= OrderType.StopMarket;
+                _protectiveFillTime = orderEvent.Time;
             }
 
             if (order?.Type == OrderType.Limit)
             {
                 _targetFilled = true;
                 _firstProtective ??= OrderType.Limit;
+                _protectiveFillTime = orderEvent.Time;
             }
         }
 
@@ -509,6 +513,10 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
             Ensure(_stopFilled, "The crossed bar did not fill the stop.");
             Ensure(_firstProtective == OrderType.StopMarket,
                 $"Expected the stop to win the dual touch, observed {_firstProtective?.ToString() ?? "none"}.");
+            // Both this bar and the dispatch bar span both levels. Pin the bar actually used so
+            // stop-first is proved on a real dual-touch bar rather than by an unspecified bar.
+            Ensure(_protectiveFillTime == new DateTime(2013, 10, 7, 9, 34, 0).ConvertToUtc(TimeZones.NewYork),
+                $"Expected the protective fill on the 09:34 bar, observed {_protectiveFillTime:O}.");
             base.OnEndOfAlgorithm();
         }
 

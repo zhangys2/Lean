@@ -131,6 +131,8 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly HashSet<Symbol> _wlFillWrapped = new();
         private readonly List<int> _wlDeferredCancels = new();
         private readonly List<(WLQueuedIntent Parent, decimal FillQuantity, int OrderId)> _wlDeferredBrackets = new();
+        private long _wlSignalSliceId = long.MinValue;
+        private int _wlSignalSlots;
 
         /// <summary>Enables the WL transaction queue for this strategy instance.</summary>
         protected void EnableWLTransactions(WLTransactionOptions options)
@@ -313,6 +315,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private void PromoteDeferredFillForwardSignals(Slice slice)
         {
+            var promoted = new List<WLQueuedIntent>();
             foreach (var intent in _wlIntents.Values.ToList())
             {
                 if (intent.SliceId != 0 || intent.Status != WLIntentStatus.Queued)
@@ -325,18 +328,57 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                var promoted = intent with
+                var security = Securities[intent.Symbol];
+                var nextOpenFill = intent.Planned.OrderType == OrderType.Market
+                    && intent.Planned.BasisPrice == WLBasisPrice.NextRealOpen;
+                promoted.Add(intent with
                 {
                     SliceId = slice.Time.Ticks,
-                    SignalUtc = slice.Time.ConvertToUtc(Securities[intent.Symbol].Exchange.TimeZone),
-                    SignalBarEnd = bar.Time,
+                    SignalUtc = slice.Time.ConvertToUtc(security.Exchange.TimeZone),
+                    // The stale signal is replaced by this real bar. Its start stays strictly
+                    // before its EndTime so a next-open wrapper is eligible on this very bar.
+                    SignalBarEnd = nextOpenFill ? bar.Time : bar.EndTime,
                     DeferredUntilSliceId = 0,
-                    SizeAtDispatch = true
-                };
-                _wlIntents[intent.Id] = promoted;
-                if (!_wlFrozen.Any(item => item.Id == intent.Id))
+                    SizeAtDispatch = false,
+                    FrozenEquity = intent.FrozenEquity ?? Portfolio.TotalPortfolioValue
+                });
+            }
+
+            promoted.Sort(CompareIntents);
+            foreach (var candidate in promoted)
+            {
+                var bar = slice.Bars[candidate.Symbol];
+                if (candidate.Planned.Side == WLIntentSide.Entry && !SignalSlotAvailable(candidate.SliceId))
                 {
-                    _wlFrozen.Add(promoted);
+                    MarkIntent(candidate with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
+                    continue;
+                }
+
+                // Signal-close is sized at the real bar's executable close; next-open at its
+                // open. Both marks come from the bar being dispatched, never a later one.
+                var basis = candidate.Planned.BasisPrice == WLBasisPrice.NextRealOpen ? bar.Open : bar.Close;
+                if (basis <= 0m)
+                {
+                    MarkIntent(candidate with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.Invalid);
+                    continue;
+                }
+
+                var entryVolume = candidate.Planned.Side == WLIntentSide.Entry && _wlOptions.EntryVolumePercent.HasValue
+                    ? bar.Volume : (decimal?)null;
+                if (!TrySizeWithBasis(candidate, basis, entryVolume, out var sized) || sized.SizedQuantity <= 0m)
+                {
+                    continue;
+                }
+
+                if (sized.Planned.Side == WLIntentSide.Entry)
+                {
+                    TakeSignalSlot(candidate.SliceId);
+                }
+
+                _wlIntents[sized.Id] = sized with { Status = WLIntentStatus.Queued };
+                if (!_wlFrozen.Any(item => item.Id == sized.Id))
+                {
+                    _wlFrozen.Add(sized with { Status = WLIntentStatus.Queued });
                 }
             }
         }
@@ -384,6 +426,10 @@ namespace QuantConnect.Algorithm.WLStyle
                 due.Add(intent);
             }
 
+            // Admission happens at submission, so the ticket order must be the freeze order:
+            // exits first, then weight descending, ordinal Symbol.ID, then emission sequence.
+            // Promoted fill-forward signals and next-open intents are due here too.
+            due.Sort(CompareIntents);
             foreach (var intent in due)
             {
                 if (TrySubmitIntent(intent, slice, out var submittedScan))
@@ -412,7 +458,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                ExpireWlConditionalOrders(history);
+                ExpireWlConditionalOrders(history, pair.Value);
             }
         }
 
@@ -545,6 +591,56 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
+        /// <summary>
+        /// The documented competition order, shared by the signal freeze and due dispatch so a
+        /// promoted or deferred intent cannot overtake a higher-priority ticket.
+        /// </summary>
+        private static int CompareIntents(WLQueuedIntent left, WLQueuedIntent right)
+        {
+            var exit = (left.Planned.Side == WLIntentSide.Exit ? 0 : 1)
+                .CompareTo(right.Planned.Side == WLIntentSide.Exit ? 0 : 1);
+            if (exit != 0)
+            {
+                return exit;
+            }
+
+            var weight = right.Planned.Weight.CompareTo(left.Planned.Weight);
+            if (weight != 0)
+            {
+                return weight;
+            }
+
+            var symbol = string.Compare(left.Symbol.ID.ToString(), right.Symbol.ID.ToString(), StringComparison.Ordinal);
+            if (symbol != 0)
+            {
+                return symbol;
+            }
+
+            return left.EmissionIndex.CompareTo(right.EmissionIndex);
+        }
+
+        private bool SignalSlotAvailable(long sliceId)
+        {
+            ResetSignalSlots(sliceId);
+            var maxSignals = _wlOptions.PortfolioRules.MaxSignalsPerBar;
+            return maxSignals <= 0 || _wlSignalSlots < maxSignals;
+        }
+
+        private void TakeSignalSlot(long sliceId)
+        {
+            ResetSignalSlots(sliceId);
+            _wlSignalSlots++;
+        }
+
+        private void ResetSignalSlots(long sliceId)
+        {
+            if (sliceId != _wlSignalSliceId)
+            {
+                _wlSignalSliceId = sliceId;
+                _wlSignalSlots = 0;
+            }
+        }
+
         private void FreezeQueuedIntents(Slice slice)
         {
             if (_wlQueued.Count == 0)
@@ -553,13 +649,8 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var ordered = _wlQueued
-                .OrderBy(item => item.Planned.Side == WLIntentSide.Exit ? 0 : 1)
-                .ThenByDescending(item => item.Planned.Weight)
-                .ThenBy(item => item.Symbol.ID.ToString(), StringComparer.Ordinal)
-                .ThenBy(item => item.EmissionIndex)
+                .OrderBy(item => item, Comparer<WLQueuedIntent>.Create(CompareIntents))
                 .ToList();
-            var maxSignals = _wlOptions.PortfolioRules.MaxSignalsPerBar;
-            var emittedEntries = 0;
 
             foreach (var item in ordered)
             {
@@ -583,7 +674,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                if (sized.Planned.Side == WLIntentSide.Entry && maxSignals > 0 && emittedEntries >= maxSignals)
+                if (sized.Planned.Side == WLIntentSide.Entry && !SignalSlotAvailable(_wlSliceId))
                 {
                     MarkIntent(sized with { Status = WLIntentStatus.Invalid }, WLAdmissionReason.MaxSignals);
                     continue;
@@ -598,13 +689,13 @@ namespace QuantConnect.Algorithm.WLStyle
                         SliceId = _wlSliceId,
                         FrozenEquity = sized.FrozenEquity ?? Portfolio.TotalPortfolioValue
                     };
-                    _wlFrozen.Add(deferredSize);
-                    _wlIntents[sized.Id] = deferredSize;
                     if (sized.Planned.Side == WLIntentSide.Entry)
                     {
-                        emittedEntries++;
+                        TakeSignalSlot(_wlSliceId);
                     }
 
+                    _wlFrozen.Add(deferredSize);
+                    _wlIntents[sized.Id] = deferredSize;
                     continue;
                 }
 
@@ -631,12 +722,13 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                _wlFrozen.Add(sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId });
-                _wlIntents[sized.Id] = sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId };
                 if (sized.Planned.Side == WLIntentSide.Entry)
                 {
-                    emittedEntries++;
+                    TakeSignalSlot(_wlSliceId);
                 }
+
+                _wlFrozen.Add(sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId });
+                _wlIntents[sized.Id] = sized with { Status = WLIntentStatus.Queued, SignalUtc = UtcTime, SliceId = _wlSliceId };
             }
         }
 
@@ -827,8 +919,9 @@ namespace QuantConnect.Algorithm.WLStyle
             var properties = new WLOrderProperties(
                 intent.Id,
                 intent.SignalUtc == default ? UtcTime : intent.SignalUtc,
-                // The next-open wrapper must reject the dispatch bar it was submitted on.
-                // SignalBarEnd is the instant PlaceTrade records; LocalTime is that bar's end.
+                // SubmittedLocalTime is the signal bar's end, so the dispatch bar's EndTime is
+                // strictly later and the wrapper fills at its open. security.LocalTime is the
+                // dispatch bar's end and would skip that bar instead.
                 nextOpenFill ? intent.SignalBarEnd : security.LocalTime,
                 nextOpenFill: nextOpenFill);
 
@@ -1235,9 +1328,9 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
-        private void ExpireWlConditionalOrders(BarHistory history)
+        private void ExpireWlConditionalOrders(BarHistory history, TradeBar currentBar)
         {
-            if (history.FillForward[history.Count - 1])
+            if (currentBar.IsFillForward)
             {
                 return;
             }
@@ -1256,7 +1349,10 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
-                if (history.DateTimes[history.Count - 1] <= tracked.SubmittedLocalTime)
+                // The pre-user expiry runs before the current slice is appended to history, so
+                // its real bar is the one to count. A fill-forward slice is skipped by the caller
+                // and adds neither a bar nor a gap in the count.
+                if (currentBar.EndTime <= tracked.SubmittedLocalTime)
                 {
                     continue;
                 }

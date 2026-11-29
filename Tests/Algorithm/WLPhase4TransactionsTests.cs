@@ -87,7 +87,9 @@ namespace QuantConnect.Tests.Algorithm
         public void PartialFillKeepsTheUnfilledRemainderReserved()
         {
             var algorithm = new ReservationProbe();
-            algorithm.InitializeAlgorithm(1000m);
+            // This probe drives fills by hand, so the ticket is never closed and an expiry
+            // would cancel the remainder; expiry is not what this test measures.
+            algorithm.InitializeAlgorithm(1000m, 0);
             algorithm.SetNextIntent(new WLTradeIntent(
                 WLIntentSide.Entry,
                 TransactionType.Buy,
@@ -255,22 +257,252 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
         }
 
-        [TestCase(0, 4, WLIntentStatus.Submitted)]
-        [TestCase(2, 4, WLIntentStatus.Expired)]
-        public void EntryExpiryHorizonUsesAllRealBars(int expiryBars, int barsAfter, WLIntentStatus expected)
+        [Test]
+        public void ExpiryOneBarCancelsBeforeTheSecondEligibleScan()
         {
             var algorithm = new ReservationProbe();
-            algorithm.InitializeAlgorithm(1000m, expiryBars);
+            algorithm.InitializeAlgorithm(1000m, 1);
             algorithm.SetNextIntent(new WLTradeIntent(
-                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m, LimitPrice: 50m, Tag: "expiry"));
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m, LimitPrice: 50m, Tag: "expiry-1"));
             algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
             algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
-            for (var bar = 0; bar < barsAfter; bar++)
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status, "the dispatch bar is not an eligible bar");
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status, "the first eligible real bar must cancel");
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status, "no second eligible fill scan");
+        }
+
+        [Test]
+        public void ExpiryTwoBarsWaitsForTheSecondRealBarAndIgnoresFillForward()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, 2);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m, LimitPrice: 50m, Tag: "expiry-2"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status,
+                "one real bar after submission and a fill-forward gap are not a second bar");
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 35, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status);
+        }
+
+        [Test]
+        public void ExpiryZeroKeepsTheOrderWorking()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, 0);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m, LimitPrice: 50m, Tag: "expiry-0"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            for (var minute = 32; minute <= 37; minute++)
             {
-                algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32 + bar, 0), 100m);
+                algorithm.OnBar(new DateTime(2013, 10, 7, 9, minute, 0), 100m);
             }
 
-            Assert.AreEqual(expected, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+        }
+
+        [Test]
+        public void UntouchedOrderCanFillOnItsLastEligibleBar()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, 1);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m, LimitPrice: 100m, Tag: "fills-last"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            var ticket = algorithm.TicketFor("fills-last");
+            Assert.IsNotNull(ticket);
+            var order = Order.CreateOrder(ticket.SubmitRequest);
+            var fill = new OrderEvent(order.Id, order.Symbol, algorithm.UtcTime, OrderStatus.Filled,
+                OrderDirection.Buy, 100m, 1m, OrderFee.Zero);
+            Assert.IsTrue(((IBacktestFillAdmission)algorithm).AdmitFill(order, fill));
+            algorithm.OnOrderEvent(fill);
+            // The hand-driven fill never reaches the brokerage, so close the ticket the same
+            // way the engine would before the next pre-user expiry pass.
+            order.Status = OrderStatus.Filled;
+            algorithm.Processor.AddOrder(order);
+            ticket.SetOrder(order);
+            Assert.AreEqual(WLIntentStatus.Filled, algorithm.Intent(1).Status);
+
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Filled, algorithm.Intent(1).Status);
+        }
+
+        [Test]
+        public void DueDispatchPrefersTheHigherWeightWhenCapacityIsScarce()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(100m);
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Weight: 1m, Tag: "low-weight")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Weight: 10m, Tag: "high-weight")));
+            algorithm.OnBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.AreEqual(WLIntentStatus.Nsf, algorithm.Intent(1).Status, "the earlier low-weight entry took the cash");
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+            Assert.IsNull(algorithm.TicketFor("low-weight"));
+            Assert.IsNotNull(algorithm.TicketFor("high-weight"));
+        }
+
+        [Test]
+        public void DueDispatchSubmitsExitsBeforeEntries()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 1m);
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 1m, Weight: 0m, Tag: "exit")),
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Weight: 100m, Tag: "entry")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            var exit = algorithm.TicketFor("exit");
+            var entry = algorithm.TicketFor("entry");
+            Assert.IsNotNull(exit);
+            Assert.IsNotNull(entry);
+            Assert.IsTrue(exit.OrderId < entry.OrderId, "the lower-weight exit must be submitted first");
+        }
+
+        [Test]
+        public void DueDispatchBreaksEqualWeightsByOrdinalSymbolId()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, rules: new WLPortfolioRules(MarginFactor: 1m, MaxOpenPositions: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Tag: "spy")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Tag: "ibm")));
+            algorithm.OnBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            var winner = string.Compare(spy.ID.ToString(), ibm.ID.ToString(), StringComparison.Ordinal) <= 0 ? "spy" : "ibm";
+            var loser = winner == "spy" ? "ibm" : "spy";
+            Assert.IsNotNull(algorithm.TicketFor(winner));
+            Assert.IsNull(algorithm.TicketFor(loser));
+        }
+
+        [Test]
+        public void DueDispatchBreaksCompleteTiesByEmissionOrder()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(100m);
+            var spy = algorithm.Symbol;
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Tag: "first")),
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    BasisPrice: WLBasisPrice.NextRealOpen, Tag: "second")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLIntentStatus.Nsf, algorithm.Intent(2).Status);
+        }
+
+        [Test]
+        public void FillForwardSignalSizesSignalCloseAtTheRealClose()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(300m);
+            var spy = algorithm.Symbol;
+            algorithm.SetSignals((spy, new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market,
+                SizeRule: new WLSizeRule(WLSizeMode.FixedValue, 300m), Tag: "ff-close")));
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.AreEqual(0, algorithm.OrdersCount, "a stale bar must not submit anything");
+
+            var dispatch = ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 50m, 60m, 50m, 60m);
+            algorithm.OpeningBars(dispatch);
+            var ticket = algorithm.TicketFor("ff-close");
+            Assert.IsNotNull(ticket);
+            Assert.AreEqual(5m, ticket.Quantity, "300 / 60 close, not 300 / 50 open or 300 / 100 stale close");
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+        }
+
+        [Test]
+        public void FillForwardSignalSizesNextRealOpenAtTheRealOpen()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(300m);
+            var spy = algorithm.Symbol;
+            algorithm.SetSignals((spy, new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market,
+                SizeRule: new WLSizeRule(WLSizeMode.FixedValue, 300m),
+                BasisPrice: WLBasisPrice.NextRealOpen, Tag: "ff-open")));
+            algorithm.OnFillForwardBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+
+            var dispatch = ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 50m, 60m, 50m, 60m);
+            algorithm.OpeningBars(dispatch);
+            var ticket = algorithm.TicketFor("ff-open");
+            Assert.IsNotNull(ticket);
+            Assert.AreEqual(6m, ticket.Quantity, "300 / 50 open, not the real close or the stale close");
+            var marker = ticket.SubmitRequest.OrderProperties as WLOrderProperties;
+            Assert.IsNotNull(marker);
+            Assert.IsTrue(marker.NextOpenFill);
+            Assert.AreEqual(dispatch.Time, marker.SubmittedLocalTime, "next-open must stay eligible on the dispatch bar");
+            Assert.IsTrue(marker.SubmittedLocalTime < dispatch.EndTime);
+        }
+
+        [Test]
+        public void FillForwardPromotionAppliesTheSignalCapInPriorityOrder()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxSignalsPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 1m, Tag: "ff-low")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                    Weight: 10m, Tag: "ff-high")));
+            algorithm.OnFillForwardBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+            Assert.AreEqual(0, algorithm.OrdersCount);
+
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+            Assert.AreEqual(WLIntentStatus.Invalid, algorithm.Intent(1).Status);
+            Assert.AreEqual(WLAdmissionReason.MaxSignals, algorithm.Intent(1).AdmissionReason);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+            Assert.IsNull(algorithm.TicketFor("ff-low"));
+            Assert.IsNotNull(algorithm.TicketFor("ff-high"));
         }
 
         [Test]
@@ -375,11 +607,13 @@ namespace QuantConnect.Tests.Algorithm
         private sealed class ReservationProbe : WLStrategyBase
         {
             private WLTradeIntent? _next;
+            private readonly List<(Symbol Symbol, WLTradeIntent Intent)> _signals = new();
             private bool _queued;
+            private FakeOrderProcessor _processor;
 
             public Symbol Symbol { get; private set; }
 
-            public void InitializeAlgorithm(decimal cash, int expiryBars = 1)
+            public void InitializeAlgorithm(decimal cash, int expiryBars = 1, WLPortfolioRules? rules = null)
             {
                 SetStartDate(2013, 10, 7);
                 SetEndDate(2013, 10, 7);
@@ -389,15 +623,30 @@ namespace QuantConnect.Tests.Algorithm
                 SetFinishedWarmingUp();
                 Symbol = AddEquity("SPY", Resolution.Minute).Symbol;
                 Securities[Symbol].SetFeeModel(new ConstantFeeModel(0));
-                Transactions.SetOrderProcessor(new FakeOrderProcessor { TransactionManager = Transactions });
+                _processor = new FakeOrderProcessor { TransactionManager = Transactions };
+                Transactions.SetOrderProcessor(_processor);
                 EnableWLTransactions(new WLTransactionOptions(
-                    new WLPortfolioRules(StartingCapital: cash, MarginFactor: 1m),
+                    rules ?? new WLPortfolioRules(StartingCapital: cash, MarginFactor: 1m),
                     EntryExpiryBars: expiryBars));
+            }
+
+            public Symbol AddSymbol(string ticker)
+            {
+                var symbol = AddEquity(ticker, Resolution.Minute).Symbol;
+                Securities[symbol].SetFeeModel(new ConstantFeeModel(0));
+                return symbol;
             }
 
             public void SetNextIntent(WLTradeIntent intent)
             {
                 _next = intent;
+                _queued = false;
+            }
+
+            public void SetSignals(params (Symbol Symbol, WLTradeIntent Intent)[] signals)
+            {
+                _signals.Clear();
+                _signals.AddRange(signals);
                 _queued = false;
             }
 
@@ -408,23 +657,70 @@ namespace QuantConnect.Tests.Algorithm
 
             public void OnBar(DateTime time, decimal price)
             {
-                OnData(MakeSlice(time, price));
+                OnData(MakeSlice(Bar(Symbol, time, price)));
             }
 
             public void OnFillForwardBar(DateTime time, decimal price)
             {
-                OnData(MakeSlice(time, price, fillForward: true));
+                OnData(MakeSlice(Bar(Symbol, time, price, fillForward: true)));
+            }
+
+            public void OnBars(params TradeBar[] bars)
+            {
+                OnData(MakeSlice(bars));
+            }
+
+            public void OnFillForwardBars(params TradeBar[] bars)
+            {
+                OnData(MakeSlice(bars.Select(bar => (TradeBar)bar.Clone(true)).ToArray()));
+            }
+
+            public void Opening(DateTime time, decimal price)
+            {
+                AfterOpeningScan(MakeSlice(Bar(Symbol, time, price)));
+            }
+
+            public void OpeningBars(params TradeBar[] bars)
+            {
+                AfterOpeningScan(MakeSlice(bars));
             }
 
             public int OrdersCount => Transactions.GetOrderTickets().Count();
 
-            public void Opening(DateTime time, decimal price)
+            public FakeOrderProcessor Processor => _processor;
+
+            public OrderTicket? TicketFor(string tag)
             {
-                AfterOpeningScan(MakeSlice(time, price));
+                return Transactions.GetOrderTickets().FirstOrDefault(ticket => ticket.SubmitRequest?.Tag == tag);
+            }
+
+            public static TradeBar Bar(Symbol symbol, DateTime start, decimal price, bool fillForward = false)
+            {
+                return Bar(symbol, start, price, price, price, price, fillForward);
+            }
+
+            public static TradeBar Bar(Symbol symbol, DateTime start, decimal open, decimal high, decimal low, decimal close, bool fillForward = false)
+            {
+                var bar = new TradeBar(start, symbol, open, high, low, close, 1000, TimeSpan.FromMinutes(1));
+                return fillForward ? (TradeBar)bar.Clone(true) : bar;
             }
 
             protected override void Initialize(BarHistory bars)
             {
+            }
+
+            protected override void PostExecute(DateTime time, List<BarHistory> bars)
+            {
+                if (_queued || _signals.Count == 0)
+                {
+                    return;
+                }
+
+                _queued = true;
+                foreach (var signal in _signals)
+                {
+                    QueueWLTrade(bars.First(history => history.Symbol == signal.Symbol), signal.Intent);
+                }
             }
 
             protected override void Execute(BarHistory bars, int idx)
@@ -438,15 +734,20 @@ namespace QuantConnect.Tests.Algorithm
                 QueueWLTrade(bars, intent);
             }
 
-            private Slice MakeSlice(DateTime time, decimal price, bool fillForward = false)
+            // Lean delivers a slice at the bars' EndTime; the algorithm clock is the bar end,
+            // not its start. This matters to same-bar expiry and next-open guards.
+            private Slice MakeSlice(params TradeBar[] bars)
             {
-                var realBar = new TradeBar(time, Symbol, price, price, price, price, 1000, TimeSpan.FromMinutes(1));
-                var bar = fillForward ? (TradeBar)realBar.Clone(true) : realBar;
+                var time = bars.Max(bar => bar.EndTime);
                 var utc = time.ConvertToUtc(TimeZones.NewYork);
                 SetDateTime(utc);
-                var slice = new Slice(time, new BaseData[] { bar }, utc);
+                var slice = new Slice(time, bars.Cast<BaseData>().ToArray(), utc);
                 SetCurrentSlice(slice);
-                Securities[Symbol].SetMarketPrice(bar);
+                foreach (var bar in bars)
+                {
+                    Securities[bar.Symbol].SetMarketPrice(bar);
+                }
+
                 return slice;
             }
         }
