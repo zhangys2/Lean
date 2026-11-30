@@ -13,12 +13,23 @@ class Element {
     this.textContent = '';
     this.value = '';
     this.disabled = false;
+    this.parentElement = null;
   }
 
   get options() { return this.tagName === 'select' ? this.children : undefined; }
-  append(...nodes) { this.children.push(...nodes); }
-  prepend(node) { this.children.unshift(node); }
-  replaceChildren(...nodes) { this.children = [...nodes]; }
+  append(...nodes) {
+    for (const node of nodes) node.parentElement = this;
+    this.children.push(...nodes);
+  }
+  prepend(node) {
+    node.parentElement = this;
+    this.children.unshift(node);
+  }
+  replaceChildren(...nodes) {
+    for (const child of this.children) child.parentElement = null;
+    for (const node of nodes) node.parentElement = this;
+    this.children = [...nodes];
+  }
   setAttribute(name, value) { this.attributes.set(name, value); }
   addEventListener(name, listener) { this.listeners.set(name, listener); }
   querySelectorAll(selector) {
@@ -42,12 +53,83 @@ function click(node) {
   return node.disabled ? Promise.resolve() : node.listeners.get('click')();
 }
 
+function findElement(root, predicate) {
+  if (!root) return null;
+  if (predicate(root)) return root;
+  for (const child of root.children) {
+    const match = findElement(child, predicate);
+    if (match) return match;
+  }
+  return null;
+}
+
+function findElements(root, predicate, matches = []) {
+  if (predicate(root)) matches.push(root);
+  for (const child of root.children) findElements(child, predicate, matches);
+  return matches;
+}
+
+function sectionByHeading(host, heading) {
+  const title = findElement(host, (node) => node.tagName === 'h2' && node.textContent.startsWith(heading));
+  assert.ok(title, `missing section heading: ${heading}`);
+  return title.parentElement;
+}
+
+function tableByHeading(host, heading) {
+  const table = findElement(sectionByHeading(host, heading), (node) => node.tagName === 'table');
+  assert.ok(table, `missing table for section: ${heading}`);
+  return table;
+}
+
+function tableHeader(host, sectionHeading, column) {
+  const table = tableByHeading(host, sectionHeading);
+  const headerRow = findElements(table, (node) => node.tagName === 'tr')
+    .find((row) => row.children.length && row.children.every((cell) => cell.tagName === 'th'));
+  assert.ok(headerRow, `missing header row for section: ${sectionHeading}`);
+  const header = headerRow.children.find((cell) => cell.textContent.startsWith(column));
+  assert.ok(header, `missing column ${column} in section: ${sectionHeading}`);
+  return header;
+}
+
+function tableRows(host, sectionHeading) {
+  const table = tableByHeading(host, sectionHeading);
+  const body = findElement(table, (node) => node.tagName === 'tbody');
+  if (body) return body.children;
+  const rows = findElements(table, (node) => node.tagName === 'tr');
+  return rows.slice(1);
+}
+
+function tableCell(host, sectionHeading, row, column) {
+  const header = tableHeader(host, sectionHeading, column);
+  return row.children[header.parentElement.children.indexOf(header)];
+}
+
 function attemptRows(host) {
-  return host.children[1].children[0].children[1].children[0].children[1].children;
+  return tableRows(host, 'Attempts (this page only)');
+}
+
+function attemptCell(host, row, column) {
+  return tableCell(host, 'Attempts (this page only)', row, column);
 }
 
 function metricsHeader(host) {
-  return host.children[1].children[0].children[1].children[0].children[0].children[4];
+  return tableHeader(host, 'Attempts (this page only)', 'Metrics');
+}
+
+function runSelect(host) {
+  const toolbar = findElement(host, (node) => node.className.split(/\s+/).includes('opt-toolbar'));
+  return findElement(toolbar, (node) => node.tagName === 'select');
+}
+
+function axisSelect(host, axis) {
+  const section = sectionByHeading(host, '2-D grid');
+  const controls = findElement(section, (node) => node.className.split(/\s+/).includes('opt-controls'));
+  const label = findElement(controls, (node) => node.tagName === 'span' && node.textContent === `${axis}:`);
+  assert.ok(label, `missing ${axis}-axis label`);
+  const select = controls.children.slice(controls.children.indexOf(label) + 1)
+    .find((node) => node.tagName === 'select');
+  assert.ok(select, `missing selector for ${axis}-axis`);
+  return select;
 }
 
 globalThis.document = { createElement: (name) => new Element(name) };
@@ -85,7 +167,7 @@ test('mounts only the selected result id', async () => {
 
   assert.deepEqual(requestedGets, ['selected-run']);
   assert.deepEqual(requestedPages, ['selected-run']);
-  assert.equal(host.children[0].children[0].value, 'selected-run');
+  assert.equal(runSelect(host).value, 'selected-run');
   assert.equal(controller.document.id, 'selected-run');
   assert.match(descendantText(host), /grid sidecar is malformed/);
   assert.match(descendantText(host), /walk-forward summary has invalid dates/);
@@ -108,7 +190,7 @@ test('shows the selected result id and its unavailable reason when absent from o
   await mountOptimizer(host, { api, id: 'selected-run' });
 
   assert.deepEqual(requestedGets, ['selected-run']);
-  assert.equal(host.children[0].children[0].value, 'selected-run');
+  assert.equal(runSelect(host).value, 'selected-run');
   assert.match(descendantText(host), new RegExp(reason));
 });
 
@@ -168,7 +250,7 @@ test('failed run selection invalidates a pending page from the prior view', asyn
   const switchRun = controller.choose('run-b');
   let selectionFailure;
   try {
-    assert.equal(host.children[0].children[0].value, 'run-b');
+    assert.equal(runSelect(host).value, 'run-b');
     assert.doesNotMatch(descendantText(host), /run-a-row/);
   } catch (error) {
     selectionFailure = error;
@@ -196,10 +278,10 @@ test('sorts the first objective view according to maximize metadata', async () =
   };
   const host = new Element('div');
   await mountOptimizer(host, { api, id: 'run' });
-  const objectiveHeader = host.children[1].children[0].children[1].children[0].children[0].children[3];
+  const objectiveHeader = tableHeader(host, 'Attempts (this page only)', 'Objective');
   objectiveHeader.listeners.get('click')();
 
-  assert.deepEqual(attemptRows(host).map((row) => row.children[2].textContent), ['source=higher', 'source=lower']);
+  assert.deepEqual(attemptRows(host).map((row) => attemptCell(host, row, 'Parameters').textContent), ['source=higher', 'source=lower']);
 });
 
 test('sorts metrics by their rendered text', async () => {
@@ -216,7 +298,7 @@ test('sorts metrics by their rendered text', async () => {
 
   metricsHeader(host).listeners.get('click')();
 
-  assert.deepEqual(attemptRows(host).map((row) => row.children[4].textContent), ['Alpha=2', 'Zulu=1']);
+  assert.deepEqual(attemptRows(host).map((row) => attemptCell(host, row, 'Metrics').textContent), ['Alpha=2', 'Zulu=1']);
 });
 
 test('shows failed badge before the non-ranking badge', async () => {
@@ -231,7 +313,8 @@ test('shows failed badge before the non-ranking badge', async () => {
   const host = new Element('div');
   await mountOptimizer(host, { api, id: 'run' });
 
-  assert.equal(attemptRows(host)[0].children[1].children[0].textContent, 'FAILED');
+  const status = attemptCell(host, attemptRows(host)[0], 'Status');
+  assert.equal(findElement(status, (node) => node.className.split(/\s+/).includes('opt-flag')).textContent, 'FAILED');
 });
 
 test('includes API error reason in optimizer failure messages', async () => {
@@ -290,17 +373,18 @@ test('walk-forward rows do not color in-sample cells as out-of-sample', async ()
   };
   const host = new Element('div');
   await mountOptimizer(host, { api, id: 'run' });
-  const windowRow = host.children[1].children[2].children[1].children[0].children[1];
-  assert.equal(windowRow.children[0].textContent, "0");
+  const heading = 'Walk-forward windows';
+  const windowRow = tableRows(host, heading)[0];
+  assert.equal(tableCell(host, heading, windowRow, 'Window').textContent, '0');
 
-  for (const index of [4, 5, 6, 9]) {
-    assert.match(windowRow.children[index].className, /opt-oos-cell/);
+  for (const column of ['OOS start', 'OOS end excl.', 'OOS Lean end', 'OOS annual']) {
+    assert.match(tableCell(host, heading, windowRow, column).className, /opt-oos-cell/);
   }
-  for (const index of [1, 2, 3, 8, 10, 11]) {
-    assert.doesNotMatch(windowRow.children[index].className, /opt-oos-cell/);
+  for (const column of ['IS start', 'IS end excl.', 'IS Lean end', 'IS annual', 'Efficiency ratio', 'Native selection warning']) {
+    assert.doesNotMatch(tableCell(host, heading, windowRow, column).className, /opt-oos-cell/);
   }
-  assert.equal(windowRow.children[10].textContent, '0.75');
-  assert.equal(windowRow.children[11].textContent, 'native selected failed child');
+  assert.equal(tableCell(host, heading, windowRow, 'Efficiency ratio').textContent, '0.75');
+  assert.equal(tableCell(host, heading, windowRow, 'Native selection warning').textContent, 'native selected failed child');
 });
 
 test('preserves selected heat-map axes across table renders', async () => {
@@ -311,16 +395,16 @@ test('preserves selected heat-map axes across table renders', async () => {
   };
   const host = new Element('div');
   await mountOptimizer(host, { api, id: 'run' });
-  let controls = host.children[1].children[1].children[1];
-  controls.children[1].value = 'FastPeriod';
-  controls.children[3].value = 'SlowPeriod';
-  controls.children[1].listeners.get('change')();
-  controls.children[3].listeners.get('change')();
+  const xAxis = axisSelect(host, 'X');
+  const yAxis = axisSelect(host, 'Y');
+  xAxis.value = 'FastPeriod';
+  yAxis.value = 'SlowPeriod';
+  xAxis.listeners.get('change')();
+  yAxis.listeners.get('change')();
   metricsHeader(host).listeners.get('click')();
 
-  controls = host.children[1].children[1].children[1];
-  assert.equal(controls.children[1].value, 'FastPeriod');
-  assert.equal(controls.children[3].value, 'SlowPeriod');
+  assert.equal(axisSelect(host, 'X').value, 'FastPeriod');
+  assert.equal(axisSelect(host, 'Y').value, 'SlowPeriod');
 });
 
 test('labels absent heat-map pairs as page-only gaps', async () => {
@@ -334,13 +418,13 @@ test('labels absent heat-map pairs as page-only gaps', async () => {
   };
   const host = new Element('div');
   await mountOptimizer(host, { api, id: 'run' });
-  let heatMap = host.children[1].children[1];
-  const controls = heatMap.children[1];
-  controls.children[1].value = 'X';
-  controls.children[3].value = 'Y';
-  controls.children[1].listeners.get('change')();
-  const table = heatMap.children[2].children[0];
-
-  assert.match(heatMap.children[0].textContent, /this page only/);
-  assert.equal(table.children[1].children[2].textContent, 'not on this page');
+  const xAxis = axisSelect(host, 'X');
+  const yAxis = axisSelect(host, 'Y');
+  xAxis.value = 'X';
+  yAxis.value = 'Y';
+  xAxis.listeners.get('change')();
+  const section = sectionByHeading(host, '2-D grid');
+  assert.match(findElement(section, (node) => node.tagName === 'h2').textContent, /this page only/);
+  const table = findElement(section, (node) => node.tagName === 'table' && node.className.split(/\s+/).includes('opt-heat'));
+  assert.equal(findElement(table, (node) => node.tagName === 'td' && node.textContent === 'not on this page').textContent, 'not on this page');
 });

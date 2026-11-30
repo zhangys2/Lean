@@ -90,17 +90,14 @@ public sealed class OptimizerImporter
             if (string.IsNullOrEmpty(id) || id.StartsWith(".", StringComparison.Ordinal)) continue;
             try
             {
-                var configuredRun = Path.Combine(_resultsRoot, id);
-                var runDirectory = _resolver.Resolve(StudioRootPaths.NameOfResults, id);
-                var tables = FindTables(id, runDirectory, configuredRun);
-                var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
-                if (tables.Count == 0 && walkForward == null) continue;
-                if (tables.Count == 0)
+                var run = Resolve(id, requireTable: false);
+                if (run.Tables.Count == 0 && run.WalkForward == null && run.WalkForwardReason == null) continue;
+                if (run.Tables.Count == 0)
                 {
-                    entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0, NoArtifacts));
+                    entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0,
+                        run.WalkForwardReason ?? NoArtifacts));
                     continue;
                 }
-                var run = Resolve(id);
                 var header = ReadTableHeader(run.Tables[0].Path, run.Tables[0].ConfiguredPath);
                 if (!header.HasRows)
                 {
@@ -334,11 +331,11 @@ public sealed class OptimizerImporter
     }
 
     private sealed record ResolvedRun(string Id, string ConfiguredRun, string RunDirectory,
-    string Grid, string ConfiguredGrid,
-    string WalkForward, string ConfiguredWalkForward,
+    string Grid, string ConfiguredGrid, string GridReason,
+    string WalkForward, string ConfiguredWalkForward, string WalkForwardReason,
     IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> Tables);
 
-    private ResolvedRun Resolve(string id)
+    private ResolvedRun Resolve(string id, bool requireTable = true)
     {
         if (string.IsNullOrWhiteSpace(id))
         {
@@ -361,23 +358,30 @@ public sealed class OptimizerImporter
             throw new ResultNotFoundException($"Optimizer folder '{id}' does not exist.");
         }
         var tables = FindTables(id, runDirectory, configuredRun);
-        if (tables.Count == 0)
+        if (requireTable && tables.Count == 0)
         {
             throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
         }
-        var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json")
-                   ?? FindOptional(id, runDirectory, configuredRun, "parameter-export.json");
-        var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
+        var grid = FindOptionalSidecar(runDirectory, configuredRun, "exported-grid.json", "optimizer grid");
+        if (grid.Path == null && grid.Reason == null)
+        {
+            grid = FindOptionalSidecar(runDirectory, configuredRun, "parameter-export.json", "optimizer grid");
+        }
+        var walkForward = FindOptionalSidecar(runDirectory, configuredRun,
+            "wl-walk-forward-summary.json", "walk-forward summary");
         return new ResolvedRun(
             id, configuredRun, runDirectory,
-            grid, grid == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, grid)),
-            walkForward,
-            walkForward == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)),
+            grid.Path, grid.ConfiguredPath, grid.Reason,
+            walkForward.Path, walkForward.ConfiguredPath, walkForward.Reason,
             tables);
     }
 
     private (string objectiveName, string objectiveUnit, string warning, bool? maximize, string[] gridNames, string reason) ReadGridInfo(ResolvedRun run)
     {
+        if (run.GridReason != null)
+        {
+            return (null, null, null, null, Array.Empty<string>(), run.GridReason);
+        }
         if (run.Grid == null)
         {
             return (null, null, null, null, Array.Empty<string>(), null);
@@ -443,6 +447,10 @@ public sealed class OptimizerImporter
 
     private (IReadOnlyList<WalkForwardWindow> Windows, string Reason) ReadWindowsOrEmpty(ResolvedRun run)
     {
+        if (run.WalkForwardReason != null)
+        {
+            return (Array.Empty<WalkForwardWindow>(), run.WalkForwardReason);
+        }
         if (run.WalkForward == null)
         {
             return (Array.Empty<WalkForwardWindow>(), null);
@@ -759,6 +767,29 @@ public sealed class OptimizerImporter
         return tables.OrderBy(table => table.WindowIndex).ThenBy(table => table.Path, StringComparer.Ordinal).ToArray();
     }
 
+    private (string Path, string ConfiguredPath, string Reason) FindOptionalSidecar(
+        string runDirectory, string configuredRun, string fileName, string description)
+    {
+        try
+        {
+            var path = Directory.EnumerateFiles(runDirectory, fileName, SearchOption.TopDirectoryOnly)
+                .OrderBy(candidate => candidate, StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (path == null) return (null, null, null);
+
+            var configuredPath = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, path));
+            if (ResultFileAccess.IsLink(path) || ResultFileAccess.IsLink(configuredPath))
+            {
+                return (null, null, $"A symlinked {description} artifact is not importable.");
+            }
+            return (path, configuredPath, null);
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            return (null, null, SidecarFailureReason(exception, description));
+        }
+    }
+
     private string FindOptional(string id, string runDirectory, string configuredRun, string fileName)
     {
         var candidate = ResultFileAccess.EnumerateFiles(runDirectory, fileName).FirstOrDefault();
@@ -821,7 +852,14 @@ public sealed class OptimizerImporter
         }
     }
 
-    private static bool IsUsableRow(JsonElement row)
+    private readonly record struct RowClassification(string Status, bool Failed, bool Infeasible,
+        bool OutOfSample, decimal? Objective, bool MalformedParameters, bool UnknownStatus)
+    {
+        public bool IsUsable => !Failed && !Infeasible && !OutOfSample && Objective != null
+                                && !MalformedParameters && !UnknownStatus;
+    }
+
+    private static RowClassification ClassifyRow(JsonElement row)
     {
         var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
                      ?? StringOf(Property(row, "status", "Status")) ?? string.Empty;
@@ -835,56 +873,43 @@ public sealed class OptimizerImporter
                           || lowered.Contains("holdout", StringComparison.Ordinal);
         var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
         var parameters = Property(row, "parameters", "Parameters");
-        return !failed && !infeasible && !outOfSample && objective != null
-               && parameters.ValueKind == JsonValueKind.Object
-               && KnownStatuses.Contains(status);
+        return new RowClassification(status, failed, infeasible, outOfSample, objective,
+            parameters.ValueKind != JsonValueKind.Object, !KnownStatuses.Contains(status));
     }
 
+    private static bool IsUsableRow(JsonElement row) => ClassifyRow(row).IsUsable;
     private OptimizerAttempt ReadAttempt(JsonElement row, int ordinal)
     {
         ValidateRowShape(row, ordinal);
         AttemptsMaterialized++;
         var rank = Property(row, "rank", "Rank").GetInt32();
-        var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
-                     ?? StringOf(Property(row, "status", "Status"));
-        var lowered = status.ToLowerInvariant();
-        var failedFlag = BoolOf(Property(row, "failed", "Failed"));
-        var feasibleFlag = BoolOf(Property(row, "feasible", "Feasible"));
-        var failed = failedFlag == true || lowered.Contains(FailedStatus, StringComparison.Ordinal)
-                     || lowered.Contains("error", StringComparison.Ordinal);
-        var infeasible = feasibleFlag == false || lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
-        var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
-                          || lowered.Contains("holdout", StringComparison.Ordinal);
-        var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
+        var classification = ClassifyRow(row);
         var parametersElement = Property(row, "parameters", "Parameters");
-        var malformedParameters = parametersElement.ValueKind != JsonValueKind.Object;
         var parameters = ReadStringMap(parametersElement);
-        var unknownStatus = !KnownStatuses.Contains(status);
 
         var reasons = new List<string>();
-        if (objective == null) reasons.Add("objective not recorded by source");
-        if (malformedParameters) reasons.Add("parameter map missing or malformed");
-        if (unknownStatus) reasons.Add($"unrecognized status: {status}");
+        if (classification.Objective == null) reasons.Add("objective not recorded by source");
+        if (classification.MalformedParameters) reasons.Add("parameter map missing or malformed");
+        if (classification.UnknownStatus) reasons.Add($"unrecognized status: {classification.Status}");
         var nonRanking = reasons.Count > 0;
         var reason = nonRanking ? string.Join("; ", reasons) : null;
-        var order = outOfSample ? OutOfSampleOrderBase + rank
-            : failed || infeasible || nonRanking ? FailedOrderBase + rank
+        var order = classification.OutOfSample ? OutOfSampleOrderBase + rank
+            : classification.Failed || classification.Infeasible || nonRanking ? FailedOrderBase + rank
             : rank;
         return new OptimizerAttempt(
             rank,
-            status,
+            classification.Status,
             ParametersText(parameters),
             parameters,
-            objective,
+            classification.Objective,
             ReadStringMap(Property(row, "metrics", "Metrics")),
-            failed,
-            infeasible,
-            outOfSample,
+            classification.Failed,
+            classification.Infeasible,
+            classification.OutOfSample,
             nonRanking,
             reason,
             order + ordinal);
     }
-
     private IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)

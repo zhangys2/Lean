@@ -187,6 +187,44 @@ public class OptimizerFix4Tests
     }
 
     [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public void SymlinkedOptionalSidecarsDoNotHideValidTables()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("Symbolic links are required to exercise this failure.");
+        const string id = "symlinked-sidecars";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        var run = Path.Combine(_scratch.Results, id);
+        var gridPath = Path.Combine(run, "exported-grid.json");
+        var walkForwardPath = Path.Combine(run, "wl-walk-forward-summary.json");
+        var gridTarget = Path.Combine(_scratch.Parent, "external-grid.json");
+        var walkForwardTarget = Path.Combine(_scratch.Parent, "external-walk-forward.json");
+        File.WriteAllText(gridTarget, "{}");
+        File.WriteAllText(walkForwardTarget, "{}");
+        File.Delete(gridPath);
+        File.Delete(walkForwardPath);
+        File.CreateSymbolicLink(gridPath, gridTarget);
+        File.CreateSymbolicLink(walkForwardPath, walkForwardTarget);
+
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+        var document = importer.Import(id);
+        var metadata = importer.ImportMetadata(id);
+        var listed = importer.List().Single(entry => entry.Id == id);
+
+        Assert.That(document.Attempts, Is.Not.Empty);
+        Assert.That(document.GridReason, Is.Not.Null);
+        Assert.That(document.WalkForwardReason, Is.Not.Null);
+        Assert.That(metadata.GridReason, Is.Not.Null);
+        Assert.That(metadata.WalkForwardReason, Is.Not.Null);
+        Assert.That(document.GridReason, Does.Contain("symlink"));
+        Assert.That(document.WalkForwardReason, Does.Contain("symlink"));
+        Assert.That(metadata.GridReason, Does.Contain("symlink"));
+        Assert.That(metadata.WalkForwardReason, Does.Contain("symlink"));
+        Assert.That(document.GridReason, Does.Not.Contain(_scratch.Results));
+        Assert.That(document.WalkForwardReason, Does.Not.Contain(_scratch.Results));
+        Assert.That(listed.Availability, Is.EqualTo("available"));
+    }
+
+    [Test]
     public void ListUsesHeaderAndSkipsOrdinaryResultFolders()
     {
         const string id = "header-only-run";
