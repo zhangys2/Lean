@@ -66,6 +66,7 @@ def env(config):
     publish(os.path.join(results, "env.json"), json.dumps({
         "TMPDIR": os.environ.get("TMPDIR", ""),
         "STUDIO_RUN_ID": os.environ.get("STUDIO_RUN_ID", ""),
+        "keys": sorted(os.environ.keys()),
     }))
     write_result(config)
     return 0

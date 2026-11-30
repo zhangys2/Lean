@@ -3,7 +3,8 @@
 // Every mutation (start, cancel) happens only from an explicit click on a visible control.
 
 const $ = (id) => document.getElementById(id);
-const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+// persistence-fault is a settled quarantine: Cancel stays disabled until the host restarts.
+const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'persistence-fault']);
 const maxEvents = 50;
 const fields = {
   'wl-symbols': 'symbols', 'wl-resolution': 'resolution', 'wl-start': 'startDate',

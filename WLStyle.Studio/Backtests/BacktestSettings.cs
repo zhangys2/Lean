@@ -81,8 +81,10 @@ public sealed class BacktestRunOptions
             LauncherAssembly = section["LauncherAssembly"] ?? "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
             AlgorithmAssembly = section["AlgorithmAssembly"] ?? "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
             WorkingDirectory = section["WorkingDirectory"] ?? "Launcher/bin/Release",
-            // Resolve once at startup so launch never picks a different binary via inherited PATH.
-            DotnetPath = ResolveAbsoluteDotnet(section["DotnetPath"]),
+            // Resolve only when this host launches via dotnet; executable launchers must not require it.
+            DotnetPath = kind == "dotnet"
+                ? ResolveAbsoluteDotnet(section["DotnetPath"])
+                : (section["DotnetPath"] ?? string.Empty),
             MetadataFileName = section["MetadataFileName"] ?? "parameter-export.json",
             TimeoutSeconds = Bounded(section["TimeoutSeconds"], 900, 1, 3600),
             MaxLogBytes = Bounded(section["MaxLogBytes"], 262144, 1024, 8 * 1024 * 1024),
@@ -244,8 +246,9 @@ public static class BacktestValidation
 
         if (settings.StartingCapital < 1m || settings.StartingCapital > 1_000_000_000m)
             errors.Add(new ValidationError("startingCapital", "Starting capital must be between 1 and 1000000000."));
-        if (settings.MarginFactor < 0.01m || settings.MarginFactor > 1m)
-            errors.Add(new ValidationError("marginFactor", "Margin factor must be between 0.01 and 1."));
+        // P5-G / WLPortfolioRules require at least 1x; Studio passes wl-margin-factor into Lean.
+        if (settings.MarginFactor < 1m || settings.MarginFactor > 50m)
+            errors.Add(new ValidationError("marginFactor", "Margin factor must be between 1 and 50."));
         if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
             errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
         if (settings.CommissionPerShare < 0m || settings.CommissionPerShare > 100m)
@@ -272,7 +275,7 @@ public static class BacktestValidation
             foreach (var symbol in symbols)
             {
                 var check = LocalDataCatalog.Check(resolver, symbol, resolution, start.Value, end.Value);
-                if (!check.Verified)
+                if (!check.DataFound)
                 {
                     errors.Add(new ValidationError("symbols", check.Reason ?? "Local data could not be established."));
                 }

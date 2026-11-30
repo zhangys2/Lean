@@ -162,12 +162,14 @@ public sealed class RunCoordinator
             && ChildProcess.AnyLiveMember(ChildProcess.MarkerVariable + "=" + manifest.Id));
         var changed = _store.Reconcile();
         // After reconcile: interrupted runs with a live marker, plus durable reap-timeout recovery.
+        // Recovery.ProcessGroup is tested with the literal ESRCH rule (zombies still count).
         var orphaned = liveBeforeReconcile || _store.List().Any(manifest =>
             (manifest.Status == RunStatus.Interrupted
                 && ChildProcess.AnyLiveMember(ChildProcess.MarkerVariable + "=" + manifest.Id))
             || (manifest.Recovery != null
                 && manifest.FailureCode == FailureCodes.ReapTimeout
-                && ChildProcess.AnyLiveMember(manifest.Recovery.Marker)));
+                && (ChildProcess.AnyLiveMember(manifest.Recovery.Marker)
+                    || ChildProcess.GroupExists(manifest.Recovery.ProcessGroup))));
         lock (_admission)
         {
             _opened = !_stopping;
@@ -430,7 +432,7 @@ public sealed class RunCoordinator
             try
             {
                 var configPath = _configWriter.Write(_store, state.Id, state.Manifest.Strategy,
-                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), state.Manifest.Parameters);
+                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), LeanParameters(state.Manifest));
                 lock (state.Gate)
                 {
                     state.Manifest.ConfigPath = RunConfigWriter.ConfigLeaf;
@@ -958,12 +960,52 @@ public sealed class RunCoordinator
         {
             startInfo.ArgumentList.Add(argument);
         }
-        // Run-local values are assigned last, so they override anything inherited from the host.
+        // Minimal environment (like the editor child): do not inherit Studio credentials/tokens.
         var privateTemp = _store.Leaf(id, ".tmp");
         Directory.CreateDirectory(privateTemp);
+        startInfo.Environment.Clear();
+        foreach (var (name, value) in ChildLaunchEnvironment())
+        {
+            startInfo.Environment[name] = value;
+        }
         startInfo.Environment["TMPDIR"] = privateTemp;
         startInfo.Environment[ChildProcess.MarkerVariable] = id;
         return startInfo;
+    }
+
+    /// <summary>
+    /// Allowlisted host variables plus run-local keys set by the caller. PATH/HOME/DOTNET_ROOT are
+    /// required for launcher and Lean; everything else stays out of the child.
+    /// </summary>
+    internal static Dictionary<string, string> ChildLaunchEnvironment()
+    {
+        var environment = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var name in new[]
+                 {
+                     "PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE",
+                     "DOTNET_ROOT", "DOTNET_CLI_HOME", "DOTNET_NOLOGO", "DOTNET_CLI_TELEMETRY_OPTOUT",
+                     "PYTHONNET_PYDLL", "PYTHONPATH", "LD_LIBRARY_PATH"
+                 })
+        {
+            var value = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(value))
+            {
+                environment[name] = value;
+            }
+        }
+        return environment;
+    }
+
+    /// <summary>
+    /// Strategy parameter knobs plus P5-G setting keys the runner applies. Catalog margin becomes
+    /// <c>wl-margin-factor</c> so Security.Leverage matches the declared factor (P5-G verifies it).
+    /// </summary>
+    internal static Dictionary<string, string> LeanParameters(RunManifest manifest)
+    {
+        var parameters = new Dictionary<string, string>(
+            manifest.Parameters ?? new Dictionary<string, string>(), StringComparer.Ordinal);
+        parameters[SettingKeys.Margin] = manifest.MarginFactor.ToString(CultureInfo.InvariantCulture);
+        return parameters;
     }
 
     /// <summary>

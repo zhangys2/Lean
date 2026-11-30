@@ -6,11 +6,11 @@ using QuantConnect.WLStyle.Studio.Security;
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
 /// <summary>
-/// Result of checking one symbol against the real Lean local-data layout. <see cref="Verified"/>
-/// means readable archives exist for the requested kind and dates; it does not claim that every
-/// trading day is present (Studio has no market calendar of its own).
+/// Result of checking one symbol against the real Lean local-data layout. <see cref="DataFound"/>
+/// means at least one readable archive or in-range row exists for the request; it does <em>not</em>
+/// mean every trading day is covered (Studio has no market calendar of its own).
 /// </summary>
-public sealed record LocalDataCheck(bool Verified, string? Reason);
+public sealed record LocalDataCheck(bool DataFound, string? Reason);
 
 /// <summary>
 /// Daily/hour data is one zip at equity/usa/&lt;resolution&gt;/&lt;symbol&gt;.zip whose CSV rows start
@@ -51,7 +51,7 @@ public static class LocalDataCatalog
             if (days.Days > MaxCoverageDays)
             {
                 return new LocalDataCheck(false,
-                    $"Coverage for more than {MaxCoverageDays} days is not checked by Studio; narrow the range.");
+                    $"Date ranges longer than {MaxCoverageDays} days are not scanned by Studio; narrow the range.");
             }
             var found = false;
             for (var date = start; date <= end; date = date.AddDays(1))

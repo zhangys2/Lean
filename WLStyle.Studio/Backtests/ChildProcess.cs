@@ -45,12 +45,13 @@ public enum ProbeResult { Gone, Member, NotMember, Unreadable, Unknown }
 
 /// <summary>
 /// Linux process-group supervisor. The child is started under setsid (exec in the same PID), so the
-/// root PID is the process-group id. Cleanup signals the group and every live process whose
-/// environment holds exactly <c>STUDIO_RUN_ID=&lt;run&gt;</c>. The tree counts as gone only when
+/// root PID is the process-group id. Cleanup signals the group via <c>kill(-pgid, …)</c> and every
+/// live process whose environment holds exactly <c>STUDIO_RUN_ID=&lt;run&gt;</c> via pidfd only
+/// (never a bare numeric PID for members). The tree counts as gone only when
 /// <c>kill(-pgid, 0)</c> fails with ESRCH (zombies still count) and the marker sweep finds no live,
-/// unknown or unsignalable member. Every signal goes through a pidfd (never a bare numeric PID);
-/// a member without a stable handle keeps cleanup open until the hard cap. Pipe readers are
-/// byte-bounded and abandoned after a bounded drain. No raw output is ever returned to the API.
+/// unknown or unsignalable member. A member without a stable handle keeps cleanup open until the
+/// hard cap. Pipe readers are byte-bounded and abandoned after a bounded drain. No raw output is
+/// ever returned to the API.
 /// </summary>
 public sealed class ChildProcess : IChildProcess
 {
@@ -405,6 +406,19 @@ public sealed class ChildProcess : IChildProcess
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// Literal ESRCH rule for a stored process group: true until <c>kill(-pgid, 0)</c> returns ESRCH
+    /// (a zombie-only group still counts as present).
+    /// </summary>
+    public static bool GroupExists(int pgid)
+    {
+        if (pgid <= 1)
+        {
+            return false;
+        }
+        return kill(-pgid, 0) == 0 || Marshal.GetLastWin32Error() != Esrch;
     }
 
     /// <summary>Exact match of one NUL-separated environment entry; substrings never match.</summary>
