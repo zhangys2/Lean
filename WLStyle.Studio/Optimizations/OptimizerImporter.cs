@@ -662,24 +662,31 @@ public sealed class OptimizerImporter
             throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
         }
         var names = new HashSet<string>(gridNames, StringComparer.Ordinal);
-        var usableParameters = new List<IReadOnlyDictionary<string, string>>();
         var index = 0;
         foreach (var row in rows.EnumerateArray())
         {
             ValidateRowShape(row, index++);
-            var parameters = ReadStringMap(Property(row, "parameters", "Parameters"));
-            names.UnionWith(parameters.Keys);
-            if (IsUsableRow(row)) usableParameters.Add(parameters);
+            var parameters = Property(row, "parameters", "Parameters");
+            if (parameters.ValueKind != JsonValueKind.Object) continue;
+            foreach (var parameter in parameters.EnumerateObject()) names.Add(parameter.Name);
         }
+
         var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
         var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         var invalidAxes = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var parameters in usableParameters)
+        var usableCount = 0;
+        foreach (var row in rows.EnumerateArray())
         {
+            if (!IsUsableRow(row)) continue;
+            usableCount++;
+            var parameters = Property(row, "parameters", "Parameters");
             foreach (var name in names)
             {
                 if (invalidAxes.Contains(name)) continue;
-                if (!parameters.TryGetValue(name, out var raw) || !TryNumeric(raw, out var numeric))
+                var raw = parameters.TryGetProperty(name, out var parameter)
+                    ? StringOf(parameter) ?? parameter.GetRawText()
+                    : null;
+                if (raw == null || !TryNumeric(raw, out var numeric))
                 {
                     invalidAxes.Add(name);
                     values.Remove(name);
@@ -708,9 +715,8 @@ public sealed class OptimizerImporter
             pair => pair.Key,
             pair => (IReadOnlyDictionary<string, string>)pair.Value,
             StringComparer.Ordinal);
-        return (total, usableParameters.Count, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+        return (total, usableCount, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
-
     private IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> FindTables(string id, string runDirectory, string configuredRun)
     {
         var named = FindOptional(id, runDirectory, configuredRun, "wl-optimization-table.json")
