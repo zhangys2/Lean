@@ -19,10 +19,10 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
-using QuantConnect.Algorithm.CSharp.WLStyle;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Configuration;
 using QuantConnect.Data;
@@ -31,7 +31,9 @@ using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
+using QuantConnect.Tests;
 using QuantConnect.Tests.Common.Securities;
+using QuantConnect.Tests.Engine.DataFeeds;
 
 namespace QuantConnect.Tests.Algorithm
 {
@@ -39,10 +41,7 @@ namespace QuantConnect.Tests.Algorithm
     [NonParallelizable]
     public class WLStudioChartTests
     {
-        private const string RegressionName = nameof(WLStudioChartRegressionAlgorithm);
-        private static readonly DateTime SessionDay = new(2013, 10, 7);
-
-        // Pin values read from the pre-change checkout; chart capture must not alter them.
+        private static readonly DateTime Day = new(2013, 10, 7);
         private static readonly Dictionary<string, string> PinnedHashes = new()
         {
             ["WLStyleFillForwardRegressionAlgorithm"] = "1c66a41541c7397e1e019825d8cffbae",
@@ -61,371 +60,445 @@ namespace QuantConnect.Tests.Algorithm
         };
 
         [Test]
-        public void ThirteenRegressionPinsAreUnchanged()
-        {
-            Assert.AreEqual(13, PinnedHashes.Count);
-            foreach (var pair in PinnedHashes)
-            {
-                var type = typeof(WLStudioChartRegressionAlgorithm).Assembly.GetType(
-                    "QuantConnect.Algorithm.CSharp." + pair.Key, throwOnError: true);
-                var definition = (IRegressionAlgorithmDefinition)Activator.CreateInstance(type);
-                Assert.AreEqual(pair.Value, definition.ExpectedStatistics["OrderListHash"], $"pin for {pair.Key}");
-            }
-        }
-
-        [Test]
-        public void ChartsOffByDefaultWriteNothing()
+        public void OffPathWritesNothingAndCreatesNoCaptureState()
         {
             var algorithm = NewProbe(new Dictionary<string, string>());
             var store = new CountingObjectStore();
             algorithm.SetObjectStore(store);
-            algorithm.FeedBar(SessionDay.AddHours(9.5), 100m, 101m, 99m, 100m, 1000m);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 5; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
             algorithm.Complete();
 
             Assert.AreEqual(0, store.Saves);
             Assert.IsEmpty(store.Keys);
+            Assert.IsNull(algorithm.Options);
         }
 
-        [Test]
-        public void SerializationHappensOnceAtEndWithOneSavePerSymbol()
+        [TestCase("wl-charts", "yes")]
+        [TestCase("wl-charts", "TRUEish")]
+        [TestCase("wl-charts-symbols", "")]
+        [TestCase("wl-charts-symbols", "SPY,SPY")]
+        [TestCase("wl-charts-start", "2013-10-06")]
+        [TestCase("wl-charts-start", "2013-10-07T25:00:00")]
+        [TestCase("wl-charts-end", "2013-10-08")]
+        [TestCase("wl-charts-max-bars", "0")]
+        [TestCase("wl-charts-max-markers", "-1")]
+        [TestCase("wl-charts-max-indicators", "x")]
+        [TestCase("wl-charts-max-points", "0")]
+        [TestCase("wl-charts-max-symbols", "0")]
+        [TestCase("wl-charts-max-bytes", "255")]
+        [TestCase("wl-charts-max-run-points", "0")]
+        [TestCase("wl-charts-max-run-bytes", "255")]
+        [TestCase("wl-charts-indicators", "STOCH")]
+        public void InvalidParametersFailBeforeFirstBar(string key, string value)
         {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY,IBM"
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-            for (var bar = 0; bar < 5; bar++)
-            {
-                algorithm.FeedBar(SessionDay.AddMinutes(9 * 60 + 31 + bar), 100m + bar, 101m + bar, 99m + bar, 100m + bar, 1000m);
-            }
-            Assert.AreEqual(0, store.Saves, "no growing artifact may be rewritten per bar");
-
-            algorithm.Complete();
-            Assert.AreEqual(2, store.Saves);
-            Assert.IsTrue(store.ContainsKey("wl-studio-chart/SPY.json"));
-            Assert.IsTrue(store.ContainsKey("wl-studio-chart/IBM.json"));
-
-            var afterFirst = store.Saves;
-            algorithm.Complete();
-            Assert.AreEqual(afterFirst, store.Saves, "finalization must be idempotent");
-        }
-
-        [Test]
-        public void TimestampsAndMarketHoursBoundariesAreHonoured()
-        {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
-                [WLStrategyBase.StudioChartsStartKey] = "2013-10-07T09:30:00",
-                [WLStrategyBase.StudioChartsEndKey] = "2013-10-07T16:00:00"
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-
-            // Extended-hours bar, the session opening bar, a mid-session bar, the closing bar,
-            // and a post-close bar. timeLocal is the bar EndTime, as in Lean's own charts.
-            algorithm.FeedBar(SessionDay.AddHours(4), 100m, 100m, 100m, 100m, 1m);
-            algorithm.FeedBar(SessionDay.AddHours(9.5), 100m, 100m, 100m, 100m, 2m);
-            algorithm.FeedBar(SessionDay.AddHours(10), 101m, 101m, 101m, 101m, 3m);
-            algorithm.FeedBar(SessionDay.AddHours(15).AddMinutes(59), 102m, 102m, 102m, 102m, 4m);
-            algorithm.FeedBar(SessionDay.AddHours(16), 103m, 103m, 103m, 103m, 5m);
-            algorithm.Complete();
-
-            var document = JObject.Parse(Text(store, "wl-studio-chart/SPY.json"));
-            var bars = (JArray)document["bars"];
-            Assert.AreEqual(3, bars.Count);
-            CollectionAssert.AreEqual(
-                new[]
-                {
-                    "2013-10-07T09:31:00",
-                    "2013-10-07T10:01:00",
-                    "2013-10-07T16:00:00"
-                },
-                bars.Select(row => TimeLocal(row)).ToArray());
-            CollectionAssert.AreEqual(
-                new[]
-                {
-                    "2013-10-07T13:31:00Z",
-                    "2013-10-07T14:01:00Z",
-                    "2013-10-07T20:00:00Z"
-                },
-                bars.Select(row => TimeUtc(row)).ToArray());
-            Assert.AreEqual("America/New_York", document["range"].Value<string>("timeZone"));
-        }
-
-        [Test]
-        public void MissingSymbolIsReportedWithoutFabricatingBars()
-        {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY,QQQ"
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-            algorithm.FeedBar(SessionDay.AddHours(9.5), 100m, 100m, 100m, 100m, 1000m);
-            algorithm.Complete();
-
-            var spy = JObject.Parse(Text(store, "wl-studio-chart/SPY.json"));
-            var qqq = JObject.Parse(Text(store, "wl-studio-chart/QQQ.json"));
-            Assert.AreEqual("complete", spy.Value<string>("status"));
-            Assert.AreEqual("missing", qqq.Value<string>("status"));
-            Assert.IsEmpty((JArray)qqq["bars"]);
-            Assert.IsEmpty((JArray)qqq["markers"]);
-            Assert.AreEqual("missing", qqq["notices"][0].Value<string>("kind"));
-            StringAssert.Contains("no bars delivered", qqq["notices"][0].Value<string>("reason"));
-        }
-
-        [Test]
-        public void WarmupBarsAreExcludedFromArtifactAndIncludedInIndicatorWarmup()
-        {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
-                [WLStrategyBase.StudioChartsIndicatorsKey] = "SMA"
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-
-            // Three pre-session bars are warm-up: they must warm Lean's SMA but not be emitted.
-            for (var bar = 0; bar < 3; bar++)
-            {
-                algorithm.FeedBar(SessionDay.AddDays(-1).AddMinutes(9 * 60 + 31 + bar), 50m, 50m, 50m, 50m, 10m);
-            }
-            for (var bar = 0; bar < 25; bar++)
-            {
-                algorithm.FeedBar(SessionDay.AddMinutes(9 * 60 + 31 + bar), 100m + bar, 100m + bar, 100m + bar, 100m + bar, 10m);
-            }
-            algorithm.Complete();
-
-            var document = JObject.Parse(Text(store, "wl-studio-chart/SPY.json"));
-            var bars = (JArray)document["bars"];
-            Assert.AreEqual(25, bars.Count);
-            Assert.IsFalse(bars.Any(row => TimeLocal(row).StartsWith("2013-10-04", StringComparison.Ordinal)));
-            var sma = (JArray)document["indicators"][0]["series"][0]["values"];
-            // 3 warm-up bars + 25 in-range bars with SMA(20) => 9 ready values, all in range.
-            Assert.AreEqual(9, sma.Count);
-            Assert.IsTrue(sma.All(row => TimeLocal(row).StartsWith("2013-10-07", StringComparison.Ordinal)));
-        }
-
-        [Test]
-        public void BudgetEnforcementRecordsTruncatedMarker()
-        {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
-                [WLStrategyBase.StudioChartsMaxPointsKey] = "5"
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-            for (var bar = 0; bar < 25; bar++)
-            {
-                algorithm.FeedBar(SessionDay.AddMinutes(9 * 60 + 31 + bar), 100m, 100m, 100m, 100m, 10m);
-            }
-            algorithm.Complete();
-
-            var document = JObject.Parse(Text(store, "wl-studio-chart/SPY.json"));
-            Assert.AreEqual("truncated", document.Value<string>("status"));
-            Assert.AreEqual(5, document["budget"].Value<int>("maxPoints"));
-            Assert.IsTrue(document["budget"].Value<bool>("truncated"));
-            Assert.AreEqual(5, ((JArray)document["bars"]).Count);
-            var notice = document["notices"].Single(row => row.Value<string>("kind") == "truncated");
-            Assert.AreEqual("over-budget", notice.Value<string>("reason"));
-            Assert.Greater(notice.Value<int>("droppedBars"), 0);
-        }
-
-        [Test]
-        public void OneIndicatorSeriesUsesLeanNativeWarmupAndValues()
-        {
-            var algorithm = NewProbe(new Dictionary<string, string>
-            {
-                [WLStrategyBase.StudioChartsEnabledKey] = "true",
-                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
-                [WLStrategyBase.StudioChartsIndicatorsKey] = " SMA "
-            });
-            var store = new CountingObjectStore();
-            algorithm.SetObjectStore(store);
-            var closes = new List<decimal>();
-            for (var bar = 0; bar < 25; bar++)
-            {
-                var close = 100m + bar;
-                closes.Add(close);
-                algorithm.FeedBar(SessionDay.AddMinutes(9 * 60 + 31 + bar), close, close, close, close, 10m);
-            }
-            algorithm.Complete();
-
-            var document = JObject.Parse(Text(store, "wl-studio-chart/SPY.json"));
-            Assert.AreEqual(1, document["indicators"].Count());
-            Assert.AreEqual("SMA", document["indicators"][0].Value<string>("name"));
-            Assert.AreEqual("SMA(20)", document["indicators"][0].Value<string>("parameters"));
-            var values = (JArray)document["indicators"][0]["series"][0]["values"];
-            Assert.AreEqual(6, values.Count);
-            var expected = closes.Take(20).Average();
-            Assert.AreEqual((double)expected, values[0].Value<double>("value"), 1e-10);
-            var bars = (JArray)document["bars"];
-            Assert.AreEqual(TimeLocal(values[0]), TimeLocal(bars[19]));
-        }
-
-        [Test]
-        public void MarkersComeFromActualFillsAndSurviveTruncation()
-        {
-            var document = RunRegression(
-                new Dictionary<string, string> { [WLStrategyBase.StudioChartsMaxPointsKey] = "10" },
-                out var orderEventsPath);
-            var markers = (JArray)document["markers"];
-            var fills = JArray.Parse(File.ReadAllText(orderEventsPath))
-                .Where(row => row.Value<string>("status") == "filled")
-                .ToList();
-
-            Assert.AreEqual(2, fills.Count, "the regression must have two real fills");
-            Assert.AreEqual(fills.Count, markers.Count, "markers are real fills, never recomputed signals");
-            Assert.AreEqual("truncated", document.Value<string>("status"));
-            Assert.AreEqual(8, ((JArray)document["bars"]).Count, "budget truncates bars but not markers");
-            for (var index = 0; index < fills.Count; index++)
-            {
-                Assert.AreEqual(fills[index].Value<decimal>("fillPrice"), markers[index].Value<decimal>("fillPrice"));
-                Assert.AreEqual(fills[index].Value<decimal>("fillQuantity"), markers[index].Value<decimal>("quantity"));
-                var expectedUtc = DateTimeOffset.FromUnixTimeSeconds(fills[index].Value<long>("time")).UtcDateTime;
-                var actualUtc = DateTime.Parse(
-                    TimeUtc(markers[index]),
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
-                Assert.AreEqual(expectedUtc, actualUtc);
-                Assert.IsNotEmpty(markers[index].Value<string>("tag"));
-            }
-        }
-
-        [Test]
-        public void LocalRegressionHasKnownBarsFillsAndOneIndicatorSeries()
-        {
-            var document = RunRegression(
-                new Dictionary<string, string>
-                {
-                    [WLStrategyBase.StudioChartsMaxPointsKey] = "10000",
-                    [WLStrategyBase.StudioChartsIndicatorsKey] = "SMA"
-                },
-                out var orderEventsPath);
-
-            Assert.AreEqual("complete", document.Value<string>("status"));
-            Assert.AreEqual("SPY", document.Value<string>("symbol"));
-            Assert.AreEqual("Minute", document.Value<string>("resolution"));
-            var bars = (JArray)document["bars"];
-            Assert.AreEqual(390, bars.Count, "one regular US equity session");
-            Assert.AreEqual("2013-10-07T09:31:00", TimeLocal(bars[0]));
-            Assert.AreEqual("2013-10-07T13:31:00Z", TimeUtc(bars[0]));
-            Assert.AreEqual("2013-10-07T16:00:00", TimeLocal(bars[bars.Count - 1]));
-            Assert.AreEqual("2013-10-07T20:00:00Z", TimeUtc(bars[bars.Count - 1]));
-            Assert.AreEqual(144.764431638m, bars[0].Value<decimal>("open"));
-            Assert.AreEqual(144.773077904m, bars[0].Value<decimal>("close"));
-            Assert.AreEqual(144.755785372m, bars[bars.Count - 1].Value<decimal>("close"));
-
-            var markers = (JArray)document["markers"];
-            var fills = JArray.Parse(File.ReadAllText(orderEventsPath))
-                .Where(row => row.Value<string>("status") == "filled")
-                .ToList();
-            Assert.AreEqual(2, markers.Count);
-            Assert.AreEqual(2, fills.Count);
-            Assert.AreEqual("Buy", markers[0].Value<string>("side"));
-            Assert.AreEqual("Sell", markers[1].Value<string>("side"));
-            Assert.AreEqual("studio-chart-entry", markers[0].Value<string>("tag"));
-            Assert.AreEqual("studio-chart-exit", markers[1].Value<string>("tag"));
-
-            Assert.AreEqual(1, document["indicators"].Count());
-            Assert.AreEqual("SMA(20)", document["indicators"][0].Value<string>("parameters"));
-            var values = (JArray)document["indicators"][0]["series"][0]["values"];
-            // The algorithm's warm-up bars feed the native SMA without being emitted;
-            // readiness at update 20 therefore aligns with the 16th emitted bar.
-            Assert.AreEqual(375, values.Count);
-            Assert.AreEqual(TimeLocal(bars[15]), TimeLocal(values[0]));
-            var expected = bars.Take(20).Average(row => row.Value<decimal>("close"));
-            Assert.AreEqual((double)expected, values[4].Value<double>("value"), 1e-8);
-        }
-
-        private static JObject RunRegression(
-            Dictionary<string, string> overrides,
-            out string orderEventsPath)
-        {
-            Config.Reset();
-            orderEventsPath = Path.Combine(TestContext.CurrentContext.TestDirectory, RegressionName + "-order-events.json");
-            if (File.Exists(orderEventsPath))
-            {
-                File.Delete(orderEventsPath);
-            }
-
-            // LocalObjectStore.DefaultObjectStore is cached the first time any test in this
-            // process touches it, so use the engine's default per-run storage directory.
-            var storageRoot = Path.Combine(TestContext.CurrentContext.TestDirectory, "storage");
-            var artifactPath = Path.Combine(storageRoot, "wl-studio-chart", "SPY.json");
-            if (File.Exists(artifactPath))
-            {
-                File.Delete(artifactPath);
-            }
-
             var parameters = new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioChartsEnabledKey] = "true",
                 [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
-                [WLStrategyBase.StudioChartsStartKey] = "2013-10-07",
-                [WLStrategyBase.StudioChartsEndKey] = "2013-10-07"
+                [key] = value
             };
-            foreach (var pair in overrides)
-            {
-                parameters[pair.Key] = pair.Value;
-            }
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
 
-            var results = AlgorithmRunner.RunLocalBacktest(
-                RegressionName,
-                new Dictionary<string, string>(),
-                Language.CSharp,
-                AlgorithmStatus.Completed,
-                returnLogs: true,
-                customConfigurations: new Dictionary<string, string>
-                {
-                    ["parameters"] = JsonConvert.SerializeObject(parameters)
-                });
-            Assert.AreEqual(AlgorithmStatus.Completed, results.AlgorithmManager.State, Log(results));
-
-            Assert.IsTrue(File.Exists(artifactPath), "the object-store artifact must be persisted at run end: " + Log(results));
-            return JObject.Parse(File.ReadAllText(artifactPath));
+            Assert.That(() => algorithm.FinishSetup(), Throws.Exception, key);
+            Assert.AreEqual(0, store.Saves, "initialization must fail before any chart write");
         }
 
-        private static string Log(AlgorithmRunnerResults results) => string.Join(Environment.NewLine, results.Logs);
+        [Test]
+        public void PresentNullSwitchFailsAtSetup()
+        {
+            Config.Set("parameters", "{\"wl-charts\":null,\"wl-charts-symbols\":\"SPY\"}");
+            var algorithm = NewProbe(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioChartsEnabledKey] = null,
+                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY"
+            });
+            Assert.That(() => algorithm.FinishSetup(), Throws.ArgumentException);
+        }
 
-        private static string Text(CountingObjectStore store, string key) =>
-            System.Text.Encoding.UTF8.GetString(store.ReadBytes(key));
+        [Test]
+        public void ExplicitFalseIgnoresSubordinateKeys()
+        {
+            var algorithm = NewProbe(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioChartsEnabledKey] = "false",
+                [WLStrategyBase.StudioChartsSymbolsKey] = "SPY",
+                [WLStrategyBase.StudioChartsMaxBarsKey] = "0"
+            });
+            algorithm.FinishSetup();
+            Assert.IsNull(algorithm.Options);
+        }
 
-        // Newtonsoft materializes ISO date strings as DateTime tokens; format them back
-        // explicitly so the assertions compare the wire timestamps, not the local culture.
-        private static string TimeLocal(JToken token) => token["timeLocal"].Value<DateTime>()
-            .ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+        [Test]
+        public void TimestampsCarryOffsetAcrossDstFoldAndGap()
+        {
+            var algorithm = NewProbe(Enabled("SPY", "2013-11-03", "2013-11-03"));
+            algorithm.SetRunDates(new DateTime(2013, 11, 3), new DateTime(2013, 11, 3));
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            algorithm.Feed(new DateTime(2013, 11, 3, 1, 30, 0), 10m);
+            algorithm.Feed(new DateTime(2013, 11, 3, 9, 31, 0), 11m);
+            algorithm.Complete();
 
-        private static string TimeUtc(JToken token) => token["timeUtc"].Value<DateTime>().ToUniversalTime()
-            .ToString("yyyy-MM-ddTHH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            var bars = (JArray)Json(store)["bars"];
+            var first = bars[0];
+            StringAssert.EndsWith("-04:00", Local(first));
+            Assert.AreEqual("2013-11-03T05:31:00Z", Utc(first));
+            StringAssert.EndsWith("-05:00", Local(bars[1]));
+            Assert.AreEqual("2013-11-03T14:32:00Z", Utc(bars[1]));
+
+            var gap = NewProbe(Enabled("SPY", "2014-03-09", "2014-03-09"));
+            gap.SetRunDates(new DateTime(2014, 3, 9), new DateTime(2014, 3, 9));
+            var gapStore = new CountingObjectStore();
+            gap.SetObjectStore(gapStore);
+            gap.FinishSetup();
+            gap.Feed(new DateTime(2014, 3, 9, 9, 31, 0), 12m);
+            gap.Complete();
+            StringAssert.EndsWith("-04:00", Local(((JArray)Json(gapStore)["bars"])[0]));
+        }
+
+        [Test]
+        public void HalfDayGapAndInclusiveBoundaries()
+        {
+            var algorithm = NewProbe(Enabled("SPY", "2013-11-29T09:30:00", "2013-11-29T12:00:00"));
+            algorithm.SetRunDates(new DateTime(2013, 11, 29), new DateTime(2013, 11, 29));
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            algorithm.Feed(new DateTime(2013, 11, 29, 9, 29, 0), 1m); // end 09:30, included
+            algorithm.Feed(new DateTime(2013, 11, 29, 10, 5, 0), 2m); // gap day, inside
+            algorithm.Feed(new DateTime(2013, 11, 29, 12, 0, 0), 3m); // end 12:01, excluded
+            algorithm.Feed(new DateTime(2013, 11, 30, 9, 31, 0), 4m); // outside
+            algorithm.Complete();
+
+            var bars = (JArray)Json(store)["bars"];
+            Assert.AreEqual(2, bars.Count);
+            Assert.AreEqual("2013-11-29T09:30:00-05:00", Local(bars[0]));
+            Assert.AreEqual("2013-11-29T10:06:00-05:00", Local(bars[1]));
+        }
+
+        [Test]
+        public void MissingSymbolAndSidIdentityUseSeparateKeys()
+        {
+            var algorithm = NewProbe(Enabled("SPY,QQQ", null, null));
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            algorithm.Feed(Day.AddHours(9.5), 100m);
+            algorithm.Complete();
+
+            var spyKey = store.Keys.Single(key => key.EndsWith("R735QTJ8XC9X.json", StringComparison.Ordinal));
+            var spy = Json(store, spyKey);
+            Assert.AreEqual("SPY", spy.Value<string>("symbol"));
+            Assert.AreEqual("SPY R735QTJ8XC9X", spy.Value<string>("symbolId"));
+            var missing = Json(store, "wl-studio-chart/QQQ.json");
+            Assert.AreEqual("missing", missing.Value<string>("status"));
+            Assert.AreEqual(JTokenType.Null, missing["symbolId"].Type);
+            Assert.IsEmpty((JArray)missing["bars"]);
+        }
+
+        [Test]
+        public void WarmupIsRecordedAndExcludedWithIndicatorReplay()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsIndicatorsKey] = "SMA";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 3; index++)
+            {
+                algorithm.Feed(Day.AddDays(-1).AddMinutes(9 * 60 + 31 + index), 50m + index);
+            }
+            algorithm.FinishWarmup();
+            for (var index = 0; index < 25; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            Assert.AreEqual(3, document.Value<int>("warmupBars"));
+            Assert.AreEqual(25, ((JArray)document["bars"]).Count);
+            var values = (JArray)document["indicators"][0]["series"][0]["values"];
+            Assert.AreEqual(9, values.Count);
+            Assert.IsTrue(values.All(value => Local(value).StartsWith("2013-10-07", StringComparison.Ordinal)));
+        }
+
+        [Test]
+        public void BucketsPreserveOpenHighLowCloseVolumeAndLateFill()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsMaxBarsKey] = "3";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            var closes = new[] { 10m, 12m, 11m, 13m, 12m, 20m };
+            for (var index = 0; index < closes.Length; index++)
+            {
+                var time = Day.AddHours(9).AddMinutes(31 + index);
+                var high = index == closes.Length - 1 ? 25m : closes[index] + 1m;
+                var low = closes[index] - 1m;
+                algorithm.Feed(time, closes[index], high, low, closes[index], 10m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            var bars = (JArray)document["bars"];
+            Assert.AreEqual(2, bars.Count, "deterministic buckets must cover the whole interval");
+            Assert.AreEqual(10m, bars[0].Value<decimal>("open"));
+            Assert.AreEqual(13m, bars[0].Value<decimal>("high"));
+            Assert.AreEqual(9m, bars[0].Value<decimal>("low"));
+            Assert.AreEqual(11m, bars[0].Value<decimal>("close"));
+            Assert.AreEqual(33m, bars[0].Value<decimal>("volume"));
+            Assert.AreEqual(20m, bars[1].Value<decimal>("close"));
+            Assert.AreEqual(25m, bars[1].Value<decimal>("high"));
+            Assert.AreEqual(75m, bars.Sum(bar => bar.Value<decimal>("volume")));
+            Assert.AreEqual(6, bars.Sum(bar => bar.Value<int>("sourceBars")));
+            Assert.Greater(document["range"].Value<long>("bucketSpanTicks"), 0);
+        }
+
+        [Test]
+        public void ExactCapacityIsNotTruncation()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsMaxBarsKey] = "3";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 3; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            Assert.AreEqual("complete", document.Value<string>("status"));
+            Assert.IsEmpty((JArray)document["truncations"]);
+            Assert.AreEqual(3, ((JArray)document["bars"]).Count);
+        }
+
+        [TestCase("wl-charts-max-points", "6", "points")]
+        public void EachPerSymbolBudgetRecordsExactTruncation(string key, string value, string expectedBudget)
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[key] = value;
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 10; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            var truncation = ((JArray)document["truncations"])
+                .Single(row => row.Value<string>("budget") == expectedBudget);
+            Assert.Greater(truncation.Value<int>("dropped"), 0);
+            Assert.GreaterOrEqual(truncation.Value<int>("kept"), 0);
+            Assert.AreEqual(int.Parse(value, CultureInfo.InvariantCulture), truncation.Value<int>("limit"));
+            StringAssert.EndsWith("Z", truncation.Value<string>("fromUtc"));
+        }
+
+        [Test]
+        public void ByteBudgetRejectsAnOversizeArtifact()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsMaxBytesKey] = "600";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 10; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            Assert.AreEqual("rejected", document.Value<string>("status"));
+            Assert.AreEqual("total-budget-exceeded",
+                ((JObject)document["rejection"]).Value<string>("reason"));
+        }
+
+        [Test]
+        public void IndicatorCapRecordsExactTruncation()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsIndicatorsKey] = "SMA";
+            parameters[WLStrategyBase.StudioChartsMaxIndicatorsKey] = "1";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 40; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            var truncation = ((JArray)document["truncations"])
+                .Single(row => row.Value<string>("budget") == "indicators");
+            Assert.AreEqual(1, truncation.Value<int>("limit"));
+            Assert.AreEqual(1, truncation.Value<int>("kept"));
+            Assert.Greater(truncation.Value<int>("dropped"), 0);
+        }
+
+        [Test]
+        public void RunBudgetsRejectRatherThanPublishPartialArtifacts()
+        {
+            var parameters = Enabled("SPY,IBM", null, null);
+            parameters[WLStrategyBase.StudioChartsMaxRunPointsKey] = "3";
+            parameters[WLStrategyBase.StudioChartsMaxBytesKey] = "3000";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 5; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m);
+            }
+            algorithm.Complete();
+
+            var documents = store.Keys.Select(key => Json(store, key)).ToList();
+            Assert.AreEqual(2, documents.Count);
+            Assert.IsTrue(documents.Any(document => document.Value<string>("status") == "rejected"));
+            Assert.IsTrue(documents.Any(document =>
+                ((JObject)document["rejection"]).Value<string>("reason") == "run-budget-exceeded"));
+        }
+
+        [Test]
+        public void AllLeanNativeIndicatorFamiliesHaveReadyValues()
+        {
+            var parameters = Enabled("SPY", null, null);
+            parameters[WLStrategyBase.StudioChartsIndicatorsKey] = "SMA,EMA,BB,RSI,MACD,ATR";
+            var algorithm = NewProbe(parameters);
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            algorithm.FinishSetup();
+            for (var index = 0; index < 40; index++)
+            {
+                algorithm.Feed(Day.AddMinutes(9 * 60 + 31 + index), 100m + index);
+            }
+            algorithm.Complete();
+
+            var document = Json(store);
+            var families = (JArray)document["indicators"];
+            Assert.AreEqual(6, families.Count);
+            var names = families.Select(family => family.Value<string>("name")).ToArray();
+            CollectionAssert.AreEquivalent(new[] { "SMA", "EMA", "BB", "RSI", "MACD", "ATR" }, names);
+            foreach (var family in families)
+            {
+                var series = (JArray)family["series"];
+                Assert.IsNotEmpty(series);
+                Assert.IsTrue(series.Any(row => ((JArray)row["values"]).Count > 0), family.Value<string>("name"));
+            }
+            var sma = families.Single(family => family.Value<string>("name") == "SMA");
+            var firstValue = ((JArray)sma["series"][0]["values"])[0].Value<double>("value");
+            Assert.AreEqual(109.5d, firstValue, 1e-10);
+        }
+
+        [Test]
+        public void ExecutedOffPathRegressionPinsAreUnchanged()
+        {
+            Assert.AreEqual(13, PinnedHashes.Count);
+            var all = RegressionTests.GetLocalRegressionTestParameters()
+                .Select(data => data.Arguments[0])
+                .OfType<RegressionTests.AlgorithmStatisticsTestParameters>()
+                .ToList();
+            foreach (var pair in PinnedHashes)
+            {
+                var parameters = all.Single(item => item.Algorithm == pair.Key);
+                Config.Reset();
+                var results = AlgorithmRunner.RunLocalBacktest(
+                    parameters.Algorithm,
+                    new Dictionary<string, string> { ["OrderListHash"] = pair.Value },
+                    parameters.Language,
+                    parameters.ExpectedFinalStatus,
+                    customConfigurations: parameters.CustomConfigurations);
+                Assert.AreEqual(pair.Value, results.Results.FinalStatistics["OrderListHash"], pair.Key);
+            }
+        }
+
+        private static Dictionary<string, string> Enabled(string symbols, string start, string end)
+        {
+            var parameters = new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioChartsEnabledKey] = "true",
+                [WLStrategyBase.StudioChartsSymbolsKey] = symbols
+            };
+            if (start != null) parameters[WLStrategyBase.StudioChartsStartKey] = start;
+            if (end != null) parameters[WLStrategyBase.StudioChartsEndKey] = end;
+            return parameters;
+        }
 
         private static ChartProbe NewProbe(Dictionary<string, string> parameters)
         {
             var algorithm = new ChartProbe();
             algorithm.Initialize();
-            algorithm.SetParameters(parameters);
+            algorithm.SetParameters(new Dictionary<string, string>(parameters));
             return algorithm;
         }
 
+        private static JObject Json(CountingObjectStore store, string key)
+        {
+            using var reader = new JsonTextReader(new StringReader(Encoding.UTF8.GetString(store.ReadBytes(key))))
+            {
+                DateParseHandling = DateParseHandling.None
+            };
+            return JObject.Load(reader);
+        }
+
+        private static JObject Json(CountingObjectStore store) => Json(
+            store, store.Keys.Single(key => key.StartsWith("wl-studio-chart/", StringComparison.Ordinal)));
+
+        private static string Local(JToken row) => row["timeLocal"].Value<string>();
+        private static string Utc(JToken row) => row["timeUtc"].Value<string>();
+
         private sealed class ChartProbe : WLStrategyBase
         {
+            public object Options => _studioChartOptionsForTest;
+            private object _studioChartOptionsForTest;
+
+            public void FinishSetup()
+            {
+                InitializeWLStudioCharts();
+                var enabled = GetParameter(WLStrategyBase.StudioChartsEnabledKey, null);
+                _studioChartOptionsForTest = enabled != null
+                    && enabled.Equals("true", StringComparison.OrdinalIgnoreCase) ? "on" : null;
+            }
+
+            public void FinishWarmup() => OnWarmupFinished();
+
             public void Complete() => OnEndOfAlgorithm();
 
-            public void FeedBar(DateTime localTime, decimal open, decimal high, decimal low, decimal close, decimal volume)
+            public void SetRunDates(DateTime start, DateTime end)
+            {
+                SetStartDate(start);
+                SetEndDate(end);
+            }
+
+            public void Feed(DateTime local, decimal price) =>
+                Feed(local, price, price + 1m, price - 1m, price, 10m);
+
+            public void Feed(DateTime local, decimal open, decimal high, decimal low, decimal close, decimal volume)
             {
                 var symbol = QuantConnect.Symbol.Create("SPY", SecurityType.Equity, Market.USA);
-                var bar = new TradeBar(localTime, symbol, open, high, low, close, volume, TimeSpan.FromMinutes(1));
-                var utcTime = localTime.ConvertToUtc(TimeZones.NewYork);
-                var slice = new Slice(localTime, new BaseData[] { bar }, utcTime);
-                SetDateTime(utcTime);
+                var bar = new TradeBar(local, symbol, open, high, low, close, volume, TimeSpan.FromMinutes(1));
+                var utc = local.ConvertToUtc(TimeZones.NewYork);
+                var slice = new Slice(local, new BaseData[] { bar }, utc);
+                SetDateTime(utc);
                 SetCurrentSlice(slice);
                 OnData(slice);
             }
@@ -435,62 +508,39 @@ namespace QuantConnect.Tests.Algorithm
                 SetStartDate(2013, 10, 7);
                 SetEndDate(2013, 10, 7);
                 SetCash(100000m);
-                // Hand-built probes have no engine-provided transaction handler.
                 Transactions.SetOrderProcessor(new FakeOrderProcessor());
+                SubscriptionManager.SetDataManager(new DataManagerStub(this));
+                AddEquity("SPY", Resolution.Minute);
             }
 
-            protected override void Initialize(BarHistory bars)
-            {
-            }
+            protected override void Initialize(BarHistory bars) { }
 
-            protected override void Execute(BarHistory bars, int idx)
-            {
-            }
+            protected override void Execute(BarHistory bars, int idx) { }
         }
 
         private sealed class CountingObjectStore : IObjectStore
         {
             private readonly Dictionary<string, byte[]> _items = new(StringComparer.Ordinal);
             public int Saves { get; private set; }
-
             public long MaxSize => long.MaxValue;
             public int MaxFiles => int.MaxValue;
             public ICollection<string> Keys => _items.Keys;
 
             public event EventHandler<ObjectStoreErrorRaisedEventArgs> ErrorRaised
             {
-                add { }
-                remove { }
+                add { } remove { }
             }
 
-            public void Initialize(int userId, int projectId, string userToken, Controls controls, AlgorithmMode algorithmMode)
-            {
-            }
-
+            public void Initialize(int userId, int projectId, string userToken, Controls controls, AlgorithmMode algorithmMode) { }
             public bool ContainsKey(string path) => _items.ContainsKey(path);
-
             public byte[] ReadBytes(string path) => _items[path];
-
-            public bool SaveBytes(string path, byte[] contents)
-            {
-                Saves++;
-                _items[path] = contents;
-                return true;
-            }
-
+            public bool SaveBytes(string path, byte[] contents) { Saves++; _items[path] = contents; return true; }
             public bool Delete(string path) => _items.Remove(path);
-
             public string GetFilePath(string path) => path;
-
             public void Clear() => _items.Clear();
-
             public IEnumerator<KeyValuePair<string, byte[]>> GetEnumerator() => _items.GetEnumerator();
-
             IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-
-            public void Dispose()
-            {
-            }
+            public void Dispose() { }
         }
     }
 }

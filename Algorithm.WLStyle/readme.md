@@ -303,132 +303,171 @@ prints the session date (2010-01-29), not the Friday bar's end timestamp.
 
 ## Per-symbol Studio chart artifacts (P5-F)
 
-Chart capture is opt-in for any `WLStrategyBase` backtest and is controlled only
-by Lean parameters. No parameter means no capture: no histories are copied, no
-indicator is created, no object-store key is written, and the existing regression
-pins are unchanged. A present but malformed value fails fast and names its key.
-All keys are backtest-only; supply them only to UI-launched or local backtests.
+Chart capture is opt-in for any `WLStrategyBase` backtest. When `wl-charts` is
+absent the end-of-run path is one null check: no capture object, indicator,
+parameter lookup or object-store write is created, and deterministic outputs are
+unchanged. No input may fail late: every key is validated once in
+`PostInitialize`, after the engine has applied job dates and its out-of-sample
+cap but before the first bar, and invalid input aborts initialization. All keys
+are backtest-only; a supplied `wl-charts` in live mode fails immediately.
+Subordinate keys are ignored when the switch is absent or explicitly `false`.
 
-| Key | Value | Effect |
+| Key | Value | Default |
 | --- | --- | --- |
-| `wl-charts` | exactly `true` or `false` (case-insensitive) | Master switch. Absent or `false` is off; any other value is rejected. |
-| `wl-charts-symbols` | comma-separated equity tickers matching `^[A-Z0-9][A-Z0-9.\-]{0,15}$`, no duplicates | Required when enabled. Only these symbols get artifacts; a configured symbol with no delivered bars gets a `missing` artifact instead of invented data. |
-| `wl-charts-start` | local `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss` | Optional inclusive lower boundary; a date-only value starts at 00:00. Cannot precede the run's start date. |
-| `wl-charts-end` | local `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss` | Optional inclusive upper boundary; a date-only value includes the whole day. Cannot extend past the run's end date. |
-| `wl-charts-max-points` | integer 1–100000 (default 20000) | Combined bar + marker + emitted indicator-value budget per symbol. Exceeding it stops appending bar/indicator points and records a `truncated` / `over-budget` notice instead of exhausting memory. Real fill markers are never dropped. |
-| `wl-charts-indicators` | comma subset of `SMA`, `EMA`, `BB`, `RSI`, `MACD`, `ATR` | Optional bounded visualization series. Absent means no indicators. Fixed Lean-native parameters: SMA(20), EMA(20), BB(20,2), RSI(14), MACD(12,26,9), ATR(14, Wilder). |
+| `wl-charts` | `true` / `false` (case-insensitive) | absent = off |
+| `wl-charts-symbols` | 1–`wl-charts-max-symbols` comma-separated US equity tickers or SID strings (no duplicates) | required when enabled |
+| `wl-charts-start` | exchange-local `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss`, inside the run window | run start date at 00:00 |
+| `wl-charts-end` | same format, inside the run window | run end date at 23:59:59.9999999 |
+| `wl-charts-indicators` | comma subset of `SMA`,`EMA`,`BB`,`RSI`,`MACD`,`ATR` | none |
+| `wl-charts-max-bars` | 1–100000 emitted bars per symbol | 2000 |
+| `wl-charts-max-markers` | 0–100000 fill markers per symbol | 500 |
+| `wl-charts-max-indicators` | 0–200000 indicator values per symbol | 4000 |
+| `wl-charts-max-points` | 1–500000 combined points per symbol | 10000 |
+| `wl-charts-max-symbols` | 1–64 configured symbols | 8 |
+| `wl-charts-max-bytes` | 256–67108864 UTF-8 bytes per artifact | 2097152 |
+| `wl-charts-max-run-points` | 1–1000000 combined points for all artifacts | 50000 |
+| `wl-charts-max-run-bytes` | 256–268435456 UTF-8 bytes for all artifacts | 8388608 |
 
-Bars come from the adapter's per-symbol `BarHistory`, which is appended by the
-existing lifecycle. `timeLocal` is the bar's **end** time in the security's
-exchange time zone (the same time Lean uses for chart points); `timeUtc` is the
-same instant in UTC. OHLCV and the fill-forward flag are index-aligned with that
-history. Only bars whose end time is inside the configured range are emitted.
-Bars delivered before the lower boundary (warm-up bars) are still fed to the
-indicators so they warm up with the same data as the run, but they never appear
-in the artifact and are never emitted as indicator values. Indicators are pure
-Lean-native indicator instances (`SimpleMovingAverage`,
-`ExponentialMovingAverage`, `BollingerBands`, `RelativeStrengthIndex`,
-`MovingAverageConvergenceDivergence`, `AverageTrueRange`); values stay absent
-until Lean reports the indicator ready. Nothing computed here is returned to
-`Execute`, `PostExecute`, order sizing, or any other strategy code, and this is
-not a WealthLab numerical-parity claim. Composite families emit three named
-component series: `BBUpper`/`BBMiddle`/`BBLower` and
-`MACD`/`MACDSignal`/`MACDHistogram`.
+Budgets are enforced while rows are appended: fills are collected first and
+reserved their budget, then bars, then indicator values. Row byte counts are
+measured with `Encoding.UTF8.GetByteCount` before retention; tag text is capped
+at 128 characters. Per-symbol and per-run point/byte ceilings are checked before
+the artifact is published. A request that exceeds the per-symbol total or the
+run budget produces a small `status: "rejected"` artifact with a named reason
+rather than a partial success; a completed backtest is never failed by chart
+capture after initialization.
 
-Markers are read from the engine's real `OrderTicket.OrderEvents` with status
-`Filled` or `PartiallyFilled` for the configured symbol and time range. They
-carry the order id, unique event id, local/UTC time, side, quantity, fill price,
-order type, status, tag and fee. No signal is recomputed and submitted-but-unfilled
-orders never produce a marker. Markers are sorted by UTC time, then order id and
-event id, so the JSON is deterministic; they are retained even when the bar
-budget truncates the price series.
+### Warmup, identity and time
 
-Points are accumulated in memory during the run and serialized exactly once
-from the single `FinalizeWLStudioCharts()` call in `OnEndOfAlgorithm()`. The
-object-store key is `wl-studio-chart/<symbol>.json` (the ticker is the only
-variable part). One `SaveString` per configured symbol occurs at run end; no
-growing artifact is rewritten on any bar. With P5-B's per-run object-store root
-of `<run>/storage`, Studio reads the artifact from
-`<run>/storage/wl-studio-chart/<symbol>.json`.
+Warmup is tracked independently of the chart window. `OnWarmupFinished`
+records the delivered-bar count per symbol; those indices may feed indicators
+but are never emitted. Bars outside the inclusive exchange-local chart window
+are excluded separately. The configured range is always validated to be inside
+the run window, and both boundaries are serialized as exchange-local timestamps
+**with their numeric UTC offset** plus authoritative UTC. Local wall times are
+converted with NodaTime: unambiguous times use their single mapping, repeated
+times use the earlier offset, and skipped times use the earlier resolver result.
+This makes DST folds/gaps explicit rather than reconstructed at read time. Fills
+carry Lean's authoritative UTC instant and are converted to local for display.
 
-### Proposed artifact contract (v1, subject to Studio P5-F API review)
+Symbols are resolved to unambiguous US-equity SIDs. A configured entry may be a
+display ticker or an SID string; a match to more than one SID is rejected, a
+non-equity or non-USA security is not eligible, and a genuinely missing symbol
+produces `status: "missing"` with no invented bars. The object-store key uses
+the SID: `wl-studio-chart/<SID>.json` (non-alphanumeric SID characters become
+`_`). `symbol` is the display ticker and `symbolId` is the real `Symbol.ID`.
+With P5-B's per-run object-store root this is
+`<run>/storage/wl-studio-chart/<SID>.json`.
+
+### Dense ranges and buckets
+
+If the in-range bar count fits `wl-charts-max-bars`, the bucket span is the
+smallest observed bar interval, so each bucket is one delivered bar. Otherwise
+the smallest fixed, local-time-aligned span (1 s through 1 day) that fits the
+budget is chosen. Each bucket aggregates first open, maximum high, minimum low,
+last close, summed volume and a fill-forward flag (`sourceBars` records how many
+bars were merged). Bucket boundaries are aligned by tick division from local
+midnight, so they are deterministic. Fill markers are never cut off: each one
+keeps its exact UTC/local time, signed fill quantity, price, fee and event
+identity and also carries the `bucketLocal` boundary it belongs to. Indicator
+values are **downsampled by last-ready-value per component per bucket**; they
+are not recomputed on aggregated bars. All values are emitted only when the
+native Lean indicator is ready after replaying every delivered bar including
+warmup.
+
+### Truncation record
+
+`truncations` is an array; an entry exists only when at least one eligible point
+was actually dropped. Each entry names the budget (`bars`, `markers` or
+`indicators`), its `limit`, `kept`, `dropped`, and the inclusive range covered in
+both local (with offset) and UTC. Exact capacity is not truncation: `kept ==
+limit` with `dropped == 0` leaves the array empty. Only in-range, post-warmup
+bars are candidates.
+
+### Exact v1 wire contract
+
+Root object (all field names are exact; `null` means JSON `null`):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `schemaVersion` | int | always `1` |
+| `status` | string | `complete`, `missing`, `truncated`, `rejected` |
+| `symbol` | string | display ticker, or configured text when unresolved |
+| `symbolId` | string or null | Lean `Symbol.ID.ToString()`, null when unresolved/rejected |
+| `keyIdentity` | string | SID when resolved, otherwise configured text |
+| `resolution` | string or null | `Security.Resolution` when resolved |
+| `warmupBars` | int | delivered bars recorded at `OnWarmupFinished` |
+| `range.startLocal`, `range.endLocal` | string | `yyyy-MM-ddTHH:mm:ss±HH:mm` exchange local |
+| `range.timeZone` | string | NodaTime zone id |
+| `range.bucketSpanTicks` | long | fixed aligned bucket span in ticks |
+| `budget.*` | int | `maxBars`,`maxMarkers`,`maxIndicators`,`maxPoints`,`maxBytes`,`usedPoints`,`usedBytes`,`barCount`,`markerCount`,`indicatorCount` |
+| `truncations[]` | array | exact entries as described above |
+| `bars[]`, `markers[]`, `indicators[]` | arrays | may be empty; never fabricated |
+
+Bar row: `timeLocal` (string with offset), `timeUtc` (`...Z`), `open`, `high`,
+`low`, `close`, `volume`, `fillForward` (bool), `sourceBars` (int). Prices and
+volume are Lean decimal values, never recomputed signals.
+
+Marker row: `timeLocal`, `timeUtc`, `orderId` (int), `eventId` (int, unique only
+per order; identity is the pair), `symbol` (string), `side` (`Buy`/`Sell`, from
+the signed fill quantity), `quantity` (signed decimal), `fillPrice` (decimal),
+`fillPriceCurrency` (string), `orderType` (string or null), `status` (`Filled`
+or `PartiallyFilled`), `tag` (string or null, the final ticket tag truncated to
+128 characters), `fee` (decimal in `feeCurrency`), `feeCurrency` (string),
+`bucketLocal` (string with offset). Only real non-zero fills are markers;
+submitted, canceled and rejected events are not.
+
+Indicator family: `name`, `parameters`, `series[]`; each series has `name`,
+`parameters` and `values[]` of `{timeLocal,timeUtc,value}`. Composite families
+emit `BBUpper`/`BBMiddle`/`BBLower` and `MACD`/`MACDSignal`/`MACDHistogram`.
+
+Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
 
 ```json
 {
   "schemaVersion": 1,
+  "status": "complete",
   "symbol": "SPY",
   "symbolId": "SPY R735QTJ8XC9X",
+  "keyIdentity": "SPY R735QTJ8XC9X",
   "resolution": "Minute",
-  "status": "complete",
+  "warmupBars": 0,
   "range": {
-    "startLocal": "2013-10-07T00:00:00",
-    "endLocal": "2013-10-07T23:59:59.9999999",
-    "timeZone": "America/New_York"
+    "startLocal": "2013-10-07T00:00:00-04:00",
+    "endLocal": "2013-10-07T23:59:59-04:00",
+    "timeZone": "America/New_York",
+    "bucketSpanTicks": 600000000
   },
   "budget": {
-    "maxPoints": 20000,
-    "usedPoints": 767,
-    "barCount": 390,
-    "markerCount": 2,
-    "truncated": false
+    "maxBars": 2000, "maxMarkers": 500, "maxIndicators": 4000,
+    "maxPoints": 10000, "maxBytes": 2097152, "usedPoints": 393,
+    "usedBytes": 61000, "barCount": 390, "markerCount": 2, "indicatorCount": 0
   },
-  "notices": [],
+  "truncations": [],
   "bars": [
     {
-      "timeLocal": "2013-10-07T09:31:00",
+      "timeLocal": "2013-10-07T09:31:00-04:00",
       "timeUtc": "2013-10-07T13:31:00Z",
-      "open": 144.799016702,
-      "high": 144.799016702,
-      "low": 144.799016702,
-      "close": 144.799016702,
-      "volume": 100,
-      "fillForward": false
+      "open": 144.764431638, "high": 144.842248032,
+      "low": 144.747139106, "close": 144.773077904,
+      "volume": 944284, "fillForward": false, "sourceBars": 1
     }
   ],
   "markers": [
     {
-      "timeLocal": "2013-10-07T09:32:00",
+      "timeLocal": "2013-10-07T09:32:00-04:00",
       "timeUtc": "2013-10-07T13:32:00Z",
-      "orderId": 1,
-      "eventId": 2,
-      "symbol": "SPY",
-      "side": "Buy",
-      "quantity": 1,
-      "fillPrice": 144.79,
-      "fillPriceCurrency": "USD",
-      "orderType": "Market",
-      "status": "Filled",
-      "tag": "studio-chart-entry",
-      "fee": 2.0,
-      "feeCurrency": "USD"
+      "orderId": 1, "eventId": 2, "symbol": "SPY", "side": "Buy",
+      "quantity": 1, "fillPrice": 144.799016702,
+      "fillPriceCurrency": "USD", "orderType": "Market", "status": "Filled",
+      "tag": "studio-chart-entry", "fee": 1, "feeCurrency": "USD",
+      "bucketLocal": "2013-10-07T09:31:00-04:00"
     }
   ],
-  "indicators": [
-    {
-      "name": "SMA",
-      "parameters": "SMA(20)",
-      "series": [
-        {
-          "name": "SMA",
-          "parameters": "SMA(20)",
-          "values": [
-            { "timeLocal": "2013-10-07T09:50:00", "timeUtc": "2013-10-07T13:50:00Z", "value": 144.12 }
-          ]
-        }
-      ]
-    }
-  ]
+  "indicators": []
 }
 ```
 
-`status` is `complete`, `missing` (configured symbol never delivered a bar in
-the range) or `truncated` (bar/indicator budget exhausted). A `notices` entry
-with `kind: "missing"` or `kind: "truncated"` explains the non-complete state;
-`truncated` carries `reason: "over-budget"`, `maxPoints` and `droppedBars`.
-Indicators are an empty array when no indicator key is supplied, and a family's
-series are omitted entirely until Lean reports them ready.
-
 The Studio API/UI side (`WLStyle.Studio/MarketData/`, `Api/MarketData*.cs`,
-`wwwroot/market-chart/`) is deferred until P5-B lands and is not part of this
-engine-side change. This section is a proposed wire contract for that owner,
-not an edit to `StudioResultDocument` v1.
+`wwwroot/market-chart/`) is deferred until P5-B lands. This section is the
+engine's proposed wire contract, not an edit to `StudioResultDocument` v1.
