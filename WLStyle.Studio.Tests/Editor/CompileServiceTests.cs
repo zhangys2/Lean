@@ -119,6 +119,7 @@ public class CompileServiceTests
         Assert.That(second.SourceHash, Is.EqualTo(harness.Workspace.AggregateHash()));
     }
 
+    // CI excludes Studio/Editor suites because of the Actions budget; run this real SDK build only under the locked local wrapper.
     [Test, Explicit("Run only inside the prescribed locked build/test command")]
     public async Task RealDotnetBuildProducesSuccessAndLocationDiagnostics()
     {

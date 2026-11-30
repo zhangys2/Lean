@@ -48,54 +48,15 @@ public sealed class StrategyWorkspace
         lock (_gate)
         {
             var files = new List<string>();
-            var pending = new Stack<(string Path, int Depth)>();
-            pending.Push((_root, 0));
-            var visitedEntries = 0;
-            long totalBytes = 0;
-            while (pending.TryPop(out var current))
+            foreach (var (path, length) in EnumerateFilesWithSizes())
             {
-                EnsureNoLinksAbsolute(current.Path, allowMissing: false);
-                foreach (var entry in Directory.EnumerateFileSystemEntries(current.Path))
+                if (files.Count >= _options.MaxFiles)
                 {
-                    if (++visitedEntries > MaxTraversalEntries)
-                    {
-                        throw new EditorValidationException(
-                            $"Workspace exceeds the {MaxTraversalEntries}-entry traversal limit.");
-                    }
-
-                    EnsureNoLinksAbsolute(entry, allowMissing: false);
-                    var attributes = File.GetAttributes(entry);
-                    if ((attributes & FileAttributes.Directory) != 0)
-                    {
-                        var depth = current.Depth + 1;
-                        if (depth > MaxTraversalDepth)
-                        {
-                            throw new EditorValidationException(
-                                $"Workspace exceeds the {MaxTraversalDepth}-directory traversal depth limit.");
-                        }
-
-                        pending.Push((entry, depth));
-                        continue;
-                    }
-
-                    if (!IsAllowedExtension(entry)) continue;
-                    if (files.Count >= _options.MaxFiles)
-                    {
-                        throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
-                    }
-
-                    EnsureNoLinksAbsolute(entry, allowMissing: false);
-                    var length = new FileInfo(entry).Length;
-                    EnsureSize(length);
-                    if (length > _options.MaxTotalBytes - totalBytes)
-                    {
-                        throw new EditorValidationException(
-                            $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
-                    }
-
-                    totalBytes += length;
-                    files.Add(ToRelative(entry));
+                    throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
                 }
+
+                EnsureSize(length);
+                files.Add(ToRelative(path));
             }
 
             files.Sort(StringComparer.Ordinal);
@@ -107,30 +68,14 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
-            var files = ListFiles();
+            _ = ListFiles();
             var fullPath = Resolve(relativePath);
             if (!File.Exists(fullPath))
             {
                 throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
             }
 
-            long otherBytes = 0;
-            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            foreach (var file in files)
-            {
-                var listedPath = Resolve(file);
-                if (string.Equals(listedPath, fullPath, pathComparison)) continue;
-                EnsureNoLinksAbsolute(listedPath, allowMissing: false);
-                otherBytes += new FileInfo(listedPath).Length;
-            }
-
-            var available = _options.MaxTotalBytes - otherBytes;
-            if (available < 0)
-            {
-                throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
-            }
-
-            var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, available));
+            var bytes = ReadBounded(fullPath, _options.MaxFileBytes);
             return new SourceFileDto(relativePath, SourceTextFormat.Detect(bytes).Decode(bytes), SourceHash.Compute(bytes));
         }
     }
@@ -178,6 +123,16 @@ public sealed class StrategyWorkspace
                         $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
                 }
             }
+            else if (newBytes.LongLength > currentBytes.LongLength)
+            {
+                var growth = newBytes.LongLength - currentBytes.LongLength;
+                var currentTotal = GetAggregateFileSize();
+                if (growth > _options.MaxTotalBytes - currentTotal)
+                {
+                    throw new EditorValidationException(
+                        $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                }
+            }
 
             var directory = Path.GetDirectoryName(fullPath)!;
             EnsureNoLinksAbsolute(directory, allowMissing: true);
@@ -218,7 +173,16 @@ public sealed class StrategyWorkspace
             foreach (var relative in files)
             {
                 var fullPath = Resolve(relative);
-                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, _options.MaxTotalBytes - totalBytes));
+                var remainingBytes = _options.MaxTotalBytes - totalBytes;
+                EnsureNoLinksAbsolute(fullPath, allowMissing: false);
+                var fileLength = new FileInfo(fullPath).Length;
+                EnsureSize(fileLength);
+                if (fileLength > remainingBytes)
+                {
+                    throw new EditorValidationException("workspace is over the size limit, shrink it.");
+                }
+
+                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, remainingBytes));
                 totalBytes += bytes.LongLength;
                 snapshot.Add(relative, bytes);
             }
@@ -237,6 +201,57 @@ public sealed class StrategyWorkspace
         }
 
         return SourceHash.Compute(Encoding.UTF8.GetBytes(builder.ToString()));
+    }
+
+    private IEnumerable<(string Path, long Length)> EnumerateFilesWithSizes()
+    {
+        var pending = new Stack<(string Path, int Depth)>();
+        pending.Push((_root, 0));
+        var visitedEntries = 0;
+        while (pending.TryPop(out var current))
+        {
+            EnsureNoLinksAbsolute(current.Path, allowMissing: false);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current.Path))
+            {
+                if (++visitedEntries > MaxTraversalEntries)
+                {
+                    throw new EditorValidationException(
+                        $"Workspace exceeds the {MaxTraversalEntries}-entry traversal limit.");
+                }
+
+                EnsureNoLinksAbsolute(entry, allowMissing: false);
+                var attributes = File.GetAttributes(entry);
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    var depth = current.Depth + 1;
+                    if (depth > MaxTraversalDepth)
+                    {
+                        throw new EditorValidationException(
+                            $"Workspace exceeds the {MaxTraversalDepth}-directory traversal depth limit.");
+                    }
+
+                    pending.Push((entry, depth));
+                    continue;
+                }
+
+                if (!IsAllowedExtension(entry)) continue;
+                EnsureNoLinksAbsolute(entry, allowMissing: false);
+                yield return (entry, new FileInfo(entry).Length);
+            }
+        }
+    }
+
+    private long GetAggregateFileSize()
+    {
+        long totalBytes = 0;
+        foreach (var (_, length) in EnumerateFilesWithSizes())
+        {
+            totalBytes = length > _options.MaxTotalBytes - totalBytes
+                ? _options.MaxTotalBytes
+                : totalBytes + length;
+        }
+
+        return totalBytes;
     }
 
     private string Resolve(string relativePath)

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
-const [editorModule] = process.argv.slice(2);
-if (!editorModule) throw new Error('Expected editor module path.');
+const [editorModule, scenario] = process.argv.slice(2);
+if (!editorModule || !scenario) throw new Error('Expected editor module path and scenario.');
 
 class Element {
   constructor(tag = 'div') {
@@ -89,12 +89,17 @@ globalThis.monaco = {
   },
 };
 
-const server = { path: 'Alpha.cs', text: 'alpha original\n', sourceHash: 'alpha-hash-1' };
+const alpha = { path: 'Alpha.cs', text: 'alpha original\n', sourceHash: 'alpha-hash-1' };
+const beta = { path: 'Beta.cs', text: 'beta original\n', sourceHash: 'beta-hash-1' };
+const serverFiles = new Map([[alpha.path, alpha], [beta.path, beta]]);
 const saves = [];
 const api = {
-  async listFiles() { return [{ path: server.path, label: server.path }]; },
-  async getFile() { return { ...server }; },
+  async listFiles() {
+    return [...serverFiles.values()].map((file) => ({ path: file.path, label: file.path }));
+  },
+  async getFile(path) { return { ...serverFiles.get(path) }; },
   async putFile(path, text, baseSourceHash) {
+    const server = serverFiles.get(path);
     if (baseSourceHash !== server.sourceHash) {
       const error = new Error('Source changed on server.');
       error.status = 409;
@@ -103,8 +108,8 @@ const api = {
     }
     saves.push({ path, text, baseSourceHash });
     server.text = text;
-    server.sourceHash = 'alpha-hash-3';
-    return { path, text, sourceHash: server.sourceHash };
+    server.sourceHash = path === 'Alpha.cs' ? 'alpha-hash-3' : 'beta-hash-3';
+    return { ...server };
   },
   async compile() { return { success: true, diagnostics: [] }; },
 };
@@ -115,6 +120,7 @@ const controller = await mountEditor(host, { api });
 const shell = host.children[0];
 const part = (role) => shell.querySelector(`[data-role="${role}"]`);
 const alphaButton = () => part('files').querySelectorAll('button')[0];
+const betaButton = () => part('files').querySelectorAll('button')[1];
 const waitFor = async (predicate) => {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (predicate()) return;
@@ -123,24 +129,46 @@ const waitFor = async (predicate) => {
   throw new Error('Timed out waiting for editor UI state.');
 };
 
-controller.editor.getModel().setValue('local unsaved draft\n');
-server.text = 'external server revision\n';
-server.sourceHash = 'alpha-hash-2';
-part('save').click();
-await waitFor(() => !part('conflict').hidden);
-assert.match(alphaButton().textContent, /\*/);
+if (scenario === 'reload-conflict') {
+  controller.editor.getModel().setValue('local unsaved draft\n');
+  alpha.text = 'external server revision\n';
+  alpha.sourceHash = 'alpha-hash-2';
+  part('save').click();
+  await waitFor(() => !part('conflict').hidden);
+  assert.match(alphaButton().textContent, /\*/);
 
-part('reload').click();
-await waitFor(() => controller.editor.getValue() === 'external server revision\n');
-assert.equal(controller.getSourceHash(), 'alpha-hash-2');
-assert.doesNotMatch(alphaButton().textContent, /\*/);
-assert.equal(part('conflict').hidden, true);
+  part('reload').click();
+  await waitFor(() => controller.editor.getValue() === 'external server revision\n');
+  assert.equal(controller.getSourceHash(), 'alpha-hash-2');
+  assert.doesNotMatch(alphaButton().textContent, /\*/);
+  assert.equal(part('conflict').hidden, true);
 
-controller.editor.getModel().setValue('edit after reload\n');
-part('save').click();
-await waitFor(() => saves.length === 1);
-assert.deepEqual(saves[0], {
-  path: 'Alpha.cs', text: 'edit after reload\n', baseSourceHash: 'alpha-hash-2',
-});
+  controller.editor.getModel().setValue('edit after reload\n');
+  part('save').click();
+  await waitFor(() => saves.length === 1);
+  assert.deepEqual(saves[0], {
+    path: 'Alpha.cs', text: 'edit after reload\n', baseSourceHash: 'alpha-hash-2',
+  });
+} else if (scenario === 'reselect-conflict') {
+  controller.editor.getModel().setValue('local unsaved draft\n');
+  alpha.text = 'external server revision\n';
+  alpha.sourceHash = 'alpha-hash-2';
+  part('save').click();
+  await waitFor(() => !part('conflict').hidden);
+  assert.equal(controller.getSourceHash(), 'alpha-hash-1');
+
+  betaButton().click();
+  await waitFor(() => controller.editor.getValue() === 'beta original\n');
+  assert.equal(part('conflict').hidden, true);
+
+  alphaButton().click();
+  await waitFor(() => controller.editor.getValue() === 'local unsaved draft\n');
+  assert.equal(part('conflict').hidden, false);
+  assert.equal(controller.getSourceHash(), 'alpha-hash-1');
+  assert.match(alphaButton().textContent, /\*/);
+} else {
+  throw new Error(`Unknown editor conflict scenario: ${scenario}`);
+}
+
 await controller.destroy();
-console.log('Editor conflict reload DOM scenario passed.');
+console.log(`Editor conflict ${scenario} DOM scenario passed.`);

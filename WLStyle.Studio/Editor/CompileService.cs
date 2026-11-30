@@ -29,7 +29,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     private static readonly TimeSpan StaleBuildAge = TimeSpan.FromHours(24);
     private static readonly TimeSpan KillWait = TimeSpan.FromSeconds(3);
     private static readonly Regex AbsolutePathPattern = new(
-        "(?<![A-Za-z0-9])(?:[A-Za-z]:[\\\\/]|/)[^\\s\\\"'<>]+",
+        @"(?<![A-Za-z0-9])(?:(?<quote>['""])(?<quotedPath>(?:[A-Za-z]:[\\/]|\\\\|/)[^'""<>\r\n]+)\k<quote>|(?<fileUriPath>(?i:file:///)(?:[A-Za-z]:[\\/])?[^\s""'<>]+(?:\s+(?=[^\s""'<>]*[\\/])[^\s""'<>]+)*)|(?<unquotedPath>(?:[A-Za-z]:[\\/]|\\\\|(?<![:/])/)[^\s""'<>]+(?:\s+(?=[^\s""'<>]*[\\/])[^\s""'<>]+)*))",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly SemaphoreSlim _compileGate = new(1, 1);
 
@@ -473,8 +473,23 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 .Replace(slash, string.Empty, comparison)
                 .Replace(backslash, string.Empty, comparison);
         }
-        return sanitized;
+        return ScrubAbsolutePaths(sanitized);
     }
+
+    private static string ScrubAbsolutePaths(string message) => AbsolutePathPattern.Replace(message, match =>
+    {
+        var quote = match.Groups["quote"].Value;
+        var path = match.Groups["quotedPath"].Success
+            ? match.Groups["quotedPath"].Value
+            : match.Groups["fileUriPath"].Success
+                ? match.Groups["fileUriPath"].Value
+                : match.Groups["unquotedPath"].Value;
+        var trimmedPath = path.TrimEnd('.', ',', ';', ':', ')', ']');
+        var suffix = path[trimmedPath.Length..];
+        var fileName = Path.GetFileName(trimmedPath.Replace('\\', '/'));
+        var replacement = string.IsNullOrEmpty(fileName) ? "[path]" : fileName;
+        return quote + replacement + suffix + quote;
+    });
 
     private CompileResultDto StaleResult(string currentHash, Stopwatch stopwatch, string message) =>
         new(currentHash, false, stopwatch.ElapsedMilliseconds,
