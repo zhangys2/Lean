@@ -251,20 +251,42 @@ public class OptimizerFix4Tests
     }
 
     [Test]
-    public void MetadataCachesParsedTablesForPaging()
+    public void InPlaceTableRewriteInvalidatesParsedTableCache()
     {
         const string id = "cached-table-run";
         OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
         var tablePath = Path.Combine(_scratch.Results, id, "wl-window-00", "wl-optimization-table.json");
         var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
 
-        var metadata = importer.ImportMetadata(id);
-        File.WriteAllText(tablePath, "{");
+        var before = importer.ImportMetadata(id);
+        Assert.That(before.CandidateCount, Is.EqualTo(6));
+
+        File.WriteAllText(tablePath, JsonSerializer.Serialize(new
+        {
+            objective = "Rewritten objective",
+            rows = new[]
+            {
+                new
+                {
+                    rank = 17,
+                    runId = "rewritten-run",
+                    processStatus = "completed",
+                    parameters = new Dictionary<string, string> { ["Period"] = "9", ["FastPeriod"] = "18" },
+                    metrics = new Dictionary<string, string> { ["SharpeRatio"] = "1.5" },
+                    objective = 42m
+                }
+            }
+        }));
+        File.SetLastWriteTimeUtc(tablePath, DateTime.UtcNow.AddMinutes(1));
+
+        var after = importer.ImportMetadata(id);
         var page = importer.ImportPage(id, 0, 1);
 
-        Assert.That(metadata.CandidateCount, Is.EqualTo(6));
-        Assert.That(page.Total, Is.EqualTo(6));
-        Assert.That(page.Rows.Single().ObjectiveValue, Is.Not.Null);
+        Assert.That(after.CandidateCount, Is.EqualTo(1));
+        Assert.That(page.Total, Is.EqualTo(1));
+        Assert.That(page.Rows.Single().Rank, Is.EqualTo(17));
+        Assert.That(page.Rows.Single().ObjectiveValue, Is.EqualTo(42m));
+        Assert.That(page.Rows.Single().Parameters["FastPeriod"], Is.EqualTo("18"));
     }
 
     [Test]

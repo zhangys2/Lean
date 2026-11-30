@@ -193,7 +193,8 @@ public sealed class OptimizerImporter
         }
     }
 
-    private sealed record CachedTable(int? WindowIndex, string Path, string ConfiguredPath, JsonElement Root);
+    private sealed record ResolvedTable(int? WindowIndex, string Path, string ConfiguredPath, DateTime LastWriteTimeUtc, long Length);
+    private sealed record CachedTable(ResolvedTable Source, JsonElement Root);
     private sealed record CachedRun(string Id, string RunDirectory, IReadOnlyList<CachedTable> Tables);
     private sealed record OptimizerTableHeader(string ObjectiveName, string ObjectiveUnit, bool HasRows);
 
@@ -203,10 +204,7 @@ public sealed class OptimizerImporter
             || cached.Tables.Count != run.Tables.Count) return false;
         for (var index = 0; index < cached.Tables.Count; index++)
         {
-            var cachedTable = cached.Tables[index];
-            var source = run.Tables[index];
-            if (cachedTable.WindowIndex != source.WindowIndex || cachedTable.Path != source.Path
-                || cachedTable.ConfiguredPath != source.ConfiguredPath) return false;
+            if (cached.Tables[index].Source != run.Tables[index]) return false;
         }
         return true;
     }
@@ -221,7 +219,7 @@ public sealed class OptimizerImporter
         foreach (var table in run.Tables)
         {
             using var document = LoadJson(table.Path, table.ConfiguredPath, _options.MaxResultJsonBytes, "optimizer table");
-            tables.Add(new CachedTable(table.WindowIndex, table.Path, table.ConfiguredPath, document.RootElement.Clone()));
+            tables.Add(new CachedTable(table, document.RootElement.Clone()));
         }
         var parsed = tables.ToArray();
         lock (_tableCacheLock)
@@ -333,7 +331,7 @@ public sealed class OptimizerImporter
     private sealed record ResolvedRun(string Id, string ConfiguredRun, string RunDirectory,
     string Grid, string ConfiguredGrid, string GridReason,
     string WalkForward, string ConfiguredWalkForward, string WalkForwardReason,
-    IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> Tables);
+    IReadOnlyList<ResolvedTable> Tables);
 
     private ResolvedRun Resolve(string id, bool requireTable = true)
     {
@@ -498,7 +496,7 @@ public sealed class OptimizerImporter
             {
                 throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
             }
-            attempts.AddRange(tableAttempts.Select(attempt => attempt with { WindowIndex = table.WindowIndex }));
+            attempts.AddRange(tableAttempts.Select(attempt => attempt with { WindowIndex = table.Source.WindowIndex }));
         }
         var orderedAttempts = attempts
             .OrderBy(attempt => attempt.WindowIndex ?? int.MinValue)
@@ -649,7 +647,7 @@ public sealed class OptimizerImporter
                 ValidateRowShape(row, absoluteIndex);
                 if (absoluteIndex >= start && absoluteIndex < end)
                 {
-                    page.Add(ReadAttempt(row, absoluteIndex) with { WindowIndex = table.WindowIndex });
+                    page.Add(ReadAttempt(row, absoluteIndex) with { WindowIndex = table.Source.WindowIndex });
                 }
                 index++;
             }
@@ -725,9 +723,16 @@ public sealed class OptimizerImporter
             StringComparer.Ordinal);
         return (total, usableCount, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
-    private IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> FindTables(string id, string runDirectory, string configuredRun)
+    private static ResolvedTable SnapshotTable(int? windowIndex, string path, string configuredPath)
     {
-        var tables = new List<(int? WindowIndex, string Path, string ConfiguredPath)>();
+        var file = new FileInfo(path);
+        file.Refresh();
+        return new ResolvedTable(windowIndex, path, configuredPath, file.LastWriteTimeUtc, file.Length);
+    }
+
+    private IReadOnlyList<ResolvedTable> FindTables(string id, string runDirectory, string configuredRun)
+    {
+        var tables = new List<ResolvedTable>();
         foreach (var directory in ResultFileAccess.EnumerateDirectories(runDirectory))
         {
             var configuredDirectory = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, directory));
@@ -755,7 +760,7 @@ public sealed class OptimizerImporter
             {
                 continue;
             }
-            tables.Add((index, candidate, configuredCandidate));
+            tables.Add(SnapshotTable(index, candidate, configuredCandidate));
         }
 
         if (tables.Count == 0)
@@ -764,7 +769,8 @@ public sealed class OptimizerImporter
                         ?? FindOptional(id, runDirectory, configuredRun, "optimization-table.json");
             if (named != null)
             {
-                tables.Add((null, named, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, named))));
+                tables.Add(SnapshotTable(null, named,
+                    Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, named))));
             }
         }
         return tables.OrderBy(table => table.WindowIndex).ThenBy(table => table.Path, StringComparer.Ordinal).ToArray();

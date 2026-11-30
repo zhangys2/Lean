@@ -163,6 +163,7 @@ async function populateList(selected) {
 
 async function choose(id, { refresh = false } = {}) {
   clearError();
+  // Invalidate any optimizer mount still loading for the previous result.
   optimizerMountGeneration++;
   const select = document.getElementById('result-select');
   select.value = id || '';
