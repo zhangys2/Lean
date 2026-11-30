@@ -115,7 +115,7 @@ test('renders distinct windows and child run ids from the real two-window fixtur
     'utf8')));
   const rows = tables.flatMap((table, windowIndex) => table.rows.map((row, ordinal) => ({
     rank: row.rank,
-    displayOrder: windowIndex * table.rows.length + row.rank + ordinal,
+    displayOrder: windowIndex * table.rows.length + ordinal,
     status: row.processStatus,
     parameters: row.parameters,
     metrics: row.metrics,
@@ -242,4 +242,21 @@ test('retry after failed Next requests the failed offset', async () => {
   await retry.listeners.get('click')();
 
   assert.deepEqual(offsets, [0, 100, 100]);
+});
+
+test('sorts two-digit window indices numerically', async () => {
+  const rows = Array.from({ length: 12 }, (_, ordinal) => {
+    const windowIndex = 11 - ordinal;
+    return {
+      rank: 1, displayOrder: ordinal, status: 'completed',
+      parameters: { window: String(windowIndex) }, metrics: {}, objectiveValue: 1, windowIndex,
+    };
+  });
+  const host = new Element('div');
+
+  await mountOptimizer(host, { api: apiWithRows(rows), id: 'run' });
+  tableHeader(host, 'Attempts (this page only)', 'Window').listeners.get('click')();
+
+  assert.deepEqual(attemptRows(host).map((row) => cell(host, row, 'Window').textContent),
+    Array.from({ length: 12 }, (_, index) => String(index)));
 });
