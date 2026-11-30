@@ -125,21 +125,24 @@ test('renders distinct windows and child run ids from the real two-window fixtur
     runId: row.runId,
     isFlagged: row.processStatus === 'out-of-sample',
     isOutOfSample: row.processStatus === 'out-of-sample',
-  })));
+  }))).reverse();
   const host = new Element('div');
 
   await mountOptimizer(host, { api: apiWithRows(rows), id: 'run' });
 
-  const winners = attemptRows(host).filter((row) => cell(host, row, 'Producer rank').textContent === '1');
-  assert.equal(winners.length, 2);
-  assert.deepEqual(winners.map((row) => [
+  assert.deepEqual(attemptRows(host).map((row) => [
     cell(host, row, 'Window').textContent,
     cell(host, row, 'Run ID').textContent,
     cell(host, row, 'Parameters').textContent,
-    cell(host, row, 'Objective').textContent,
   ]), [
-    ['0', 'ba7f3c9d-9db1-4a3a-95e6-3d800d2633c4', 'Period=1', '0'],
-    ['1', '999c80fa-9fda-4007-a002-9c801b625262', 'Period=1', '0'],
+    ['0', 'ba7f3c9d-9db1-4a3a-95e6-3d800d2633c4', 'Period=1'],
+    ['0', '51fdc9c4-290d-47cd-a808-944c41252608', 'Period=2'],
+    ['0', '107f8867-2fb4-4f18-aa2d-7c6ed8039aa4', 'Period=3'],
+    ['1', '999c80fa-9fda-4007-a002-9c801b625262', 'Period=1'],
+    ['1', 'e755c27b-a30b-4d9f-91c5-72f42b6a6086', 'Period=2'],
+    ['1', '704870ad-5e46-49c2-9a83-62abfc3ac050', 'Period=3'],
+    ['0', 'oos-00', 'Period=1'],
+    ['1', 'oos-01', 'Period=1'],
   ]);
 });
 

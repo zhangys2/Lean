@@ -76,6 +76,7 @@ replacement characters, but saves are rejected and leave the original bytes inta
   capped by UTF-8 bytes, including line separators. Diagnostic messages scrub
   build and reference directories; fallback diagnostics omit lines containing
   absolute paths.
+- Known limit: Unquoted absolute paths with spaces in compile diagnostics are redacted only up to a slash-free word (for example, "Files" or "Visual" ends the match); quoted paths are fully redacted.
 - The compile process runs as the Studio operating-system user. This boundary
   does not provide an OS sandbox; untrusted source compilation retains that
   user's filesystem permissions. No compiled assembly is loaded or executed by
