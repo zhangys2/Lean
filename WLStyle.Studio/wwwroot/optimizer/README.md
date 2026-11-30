@@ -24,7 +24,4 @@ Producer ranks are displayed unchanged. Failed, infeasible and out-of-sample row
 and always sorted below usable candidates, so they are never ranked first. Walk-forward
 in-sample and out-of-sample values stay in separate labelled columns. The 2-D grid is rendered
 only when two axes have usable numeric values across successful candidates; an empty cell is
-shown as "missing", never as zero.
-
-Host integration note: `StudioHost.Build` must call `app.MapOptimizationsEndpoints()` once for
-these endpoints to be routed. That one-line registration lives outside this ticket's owned paths.
+shown as "not on this page", never as zero.

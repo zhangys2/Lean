@@ -46,8 +46,10 @@ public sealed record OptimizerAttempt(
     bool IsNonRanking,
     string NonRankingReason,
     long DisplayOrder,
-    int? WindowIndex = null)
+    int? WindowIndex = null,
+    string RunId = null)
 {
+    public string ObjectiveSortValue => ObjectiveValue?.ToString(System.Globalization.CultureInfo.InvariantCulture);
     public bool IsFlagged => IsFailed || IsInfeasible || IsOutOfSample || IsNonRanking;
 }
 

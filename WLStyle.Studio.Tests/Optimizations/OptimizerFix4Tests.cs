@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using NUnit.Framework;
@@ -58,6 +60,51 @@ public class OptimizerFix4Tests
         Assert.That(page.Rows.Select(attempt => attempt.Parameters["Window"]).ToArray(),
             Is.EqualTo(new[] { "3", "20", "100" }));
         Assert.That(importer.ImportMetadata(id).CandidateCount, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void Fix5RealWalkForwardAttemptsRetainWindowAndRunId()
+    {
+        const string id = "fix5-real-walk-forward";
+        OptimizerFixture.StageRealWalkForward(_scratch, id);
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var winners = importer.ImportPage(id, 0, 100).Rows
+            .Where(attempt => attempt.Rank == 1)
+            .OrderBy(attempt => attempt.WindowIndex)
+            .ToArray();
+
+        Assert.That(winners.Length, Is.EqualTo(2));
+        Assert.That(winners.Select(attempt => attempt.WindowIndex), Is.EqualTo(new int?[] { 0, 1 }));
+        Assert.That(winners.Select(attempt => attempt.ParametersText), Is.EqualTo(new[] { "Period=1", "Period=1" }));
+        Assert.That(winners.Select(attempt => attempt.ObjectiveValue), Is.EqualTo(new decimal?[] { 0m, 0m }));
+        var runId = typeof(OptimizerAttempt).GetProperty("RunId");
+        Assert.That(runId, Is.Not.Null, "attempts must retain the producer child run id");
+        Assert.That(winners.Select(attempt => runId.GetValue(attempt)),
+            Is.EqualTo(new object[] { "ba7f3c9d-9db1-4a3a-95e6-3d800d2633c4", "999c80fa-9fda-4007-a002-9c801b625262" }));
+    }
+
+    [Test]
+    public void Fix5AttemptSerializesCanonicalObjectiveSortValue()
+    {
+        const string id = "fix5-objective-sort-value";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        var tablePath = Path.Combine(_scratch.Results, id, "wl-window-00", "wl-optimization-table.json");
+        var table = JsonNode.Parse(File.ReadAllText(tablePath));
+        var objective = decimal.Parse("9007199254740993.123456789123456789", CultureInfo.InvariantCulture);
+        table["rows"][0]["objective"] = JsonValue.Create(objective);
+        File.WriteAllText(tablePath, table.ToJsonString());
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var attempt = importer.ImportPage(id, 0, 1).Rows.Single();
+        var sortValue = typeof(OptimizerAttempt).GetProperty("ObjectiveSortValue");
+
+        Assert.That(sortValue, Is.Not.Null, "the exact decimal sort value must survive JSON serialization");
+        Assert.That(sortValue.GetValue(attempt), Is.EqualTo(objective.ToString(CultureInfo.InvariantCulture)));
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(
+            attempt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.That(json.RootElement.GetProperty("objectiveSortValue").GetString(),
+            Is.EqualTo(objective.ToString(CultureInfo.InvariantCulture)));
     }
 
     [Test]
@@ -228,7 +275,64 @@ public class OptimizerFix4Tests
     }
 
     [Test]
-    public void ListUsesHeaderAndSkipsOrdinaryResultFolders()
+    public void Fix5ListRejectsTruncatedBodyInLaterWindowWithoutMaterializingAttempts()
+    {
+        const string id = "fix5-truncated-second-window";
+        OptimizerFixture.StageRealWalkForward(_scratch, id);
+        File.WriteAllText(Path.Combine(_scratch.Results, id, "window-01", "wl-optimization-table.json"),
+            "{\"objective\":\"Truncated\",\"rows\":[{\"rank\":1,\"parameters\":{},\"objective\":1}");
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var entry = importer.List().Single(item => item.Id == id);
+
+        Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(MaterializedAttempts(importer), Is.Zero);
+    }
+
+    [Test]
+    public void Fix5ListRejectsInvalidJsonAfterRowsWithoutMaterializingAttempts()
+    {
+        const string id = "fix5-invalid-table-body";
+        var run = Path.Combine(_scratch.Results, id);
+        Directory.CreateDirectory(run);
+        File.WriteAllText(Path.Combine(run, "wl-optimization-table.json"),
+            "{\"objective\":\"Invalid body\",\"rows\":[{\"rank\":1,\"parameters\":{},\"objective\":1}]} trailing");
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var entry = importer.List().Single(item => item.Id == id);
+
+        Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(MaterializedAttempts(importer), Is.Zero);
+    }
+
+    [Test]
+    public void Fix5ListRejectsOversizedLaterWindowWithoutMaterializingAttempts()
+    {
+        const string id = "fix5-oversized-second-window";
+        OptimizerFixture.StageRealWalkForward(_scratch, id);
+        var firstTable = Path.Combine(_scratch.Results, id, "window-00", "wl-optimization-table.json");
+        var secondTable = Path.Combine(_scratch.Results, id, "window-01", "wl-optimization-table.json");
+        var firstLength = new FileInfo(firstTable).Length;
+        var secondLength = new FileInfo(secondTable).Length;
+        var limit = Math.Max(firstLength, secondLength) + 1;
+        File.AppendAllText(secondTable, new string(' ', checked((int)(limit + 1 - secondLength))));
+        var options = new ResultImportOptions
+        {
+            MaxResultJsonBytes = limit,
+            MaxCandidateProbeBytes = limit + 4096
+        };
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths), options);
+
+        var entry = importer.List().Single(item => item.Id == id);
+
+        Assert.That(new FileInfo(firstTable).Length, Is.LessThan(limit));
+        Assert.That(new FileInfo(secondTable).Length, Is.GreaterThan(limit));
+        Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(MaterializedAttempts(importer), Is.Zero);
+    }
+
+    [Test]
+    public void Fix5ListRejectsOversizedTableWithoutMaterializingAttemptsAndSkipsOrdinaryFolders()
     {
         const string id = "header-only-run";
         var run = Path.Combine(_scratch.Results, id);
@@ -244,9 +348,9 @@ public class OptimizerFix4Tests
         var entries = importer.List();
 
         var entry = entries.Single(item => item.Id == id);
-        Assert.That(entry.Availability, Is.EqualTo("available"));
-        Assert.That(entry.ObjectiveName, Is.EqualTo("Header Objective"));
-        Assert.That(entry.CandidateCount, Is.Null, "the header does not provide a candidate count");
+        Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(entry.CandidateCount, Is.Null);
+        Assert.That(MaterializedAttempts(importer), Is.Zero);
         Assert.That(entries.Select(item => item.Id), Does.Not.Contain("ordinary-backtest"));
     }
 
@@ -300,6 +404,11 @@ public class OptimizerFix4Tests
 
         Assert.That(document.Id, Is.EqualTo(id));
     }
+
+    private static int MaterializedAttempts(OptimizerImporter importer) =>
+        (int)typeof(OptimizerImporter)
+            .GetProperty("AttemptsMaterialized", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(importer)!;
 
     private static void WriteWindow(string run, string folder, int index, string warning)
     {

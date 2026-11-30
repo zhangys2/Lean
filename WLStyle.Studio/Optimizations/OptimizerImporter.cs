@@ -98,7 +98,7 @@ public sealed class OptimizerImporter
                         run.WalkForwardReason ?? NoArtifacts));
                     continue;
                 }
-                var header = ReadTableHeader(run.Tables[0].Path, run.Tables[0].ConfiguredPath);
+                var header = run.Tables.Select(table => ReadTableHeader(table.Path, table.ConfiguredPath)).Aggregate((first, next) => next.HasRows ? first : next);
                 if (!header.HasRows)
                 {
                     entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0,
@@ -237,9 +237,8 @@ public sealed class OptimizerImporter
             throw new UnauthorizedAccessException("A symlinked optimizer table is not importable.");
         }
         using var source = ResultFileAccess.OpenRead(path, _resultsRoot);
-        using var bounded = new BoundedReadStream(source, _options.MaxCandidateProbeBytes,
-            $"optimizer table header exceeds the configured {_options.MaxCandidateProbeBytes} byte limit.");
-        var maximum = (int)Math.Clamp(_options.MaxCandidateProbeBytes, 1, int.MaxValue);
+        using var bounded = new BoundedReadStream(source, _options.MaxResultJsonBytes, $"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit.");
+        var maximum = (int)Math.Clamp(_options.MaxResultJsonBytes, 1, int.MaxValue);
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(8192, maximum));
         try
         {
@@ -251,7 +250,7 @@ public sealed class OptimizerImporter
                 CommentHandling = JsonCommentHandling.Skip
             });
             var rootSeen = false;
-            var awaitingRowsArray = false;
+            (bool awaitingRowsArray, bool hasRows) = (false, false);
             string pendingProperty = null;
             string objectiveName = null;
             string objectiveUnit = null;
@@ -259,10 +258,7 @@ public sealed class OptimizerImporter
             {
                 if (buffered == buffer.Length)
                 {
-                    if (buffer.Length >= maximum)
-                    {
-                        throw new ResultLimitException($"optimizer table header exceeds the configured {_options.MaxCandidateProbeBytes} byte limit.");
-                    }
+                    if (buffer.Length >= maximum) { throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit."); }
                     var larger = ArrayPool<byte>.Shared.Rent(Math.Min(maximum, Math.Max(buffer.Length + 1, buffer.Length * 2)));
                     buffer.AsSpan(0, buffered).CopyTo(larger);
                     ArrayPool<byte>.Shared.Return(buffer);
@@ -288,7 +284,7 @@ public sealed class OptimizerImporter
                         {
                             throw new JsonException("optimizer table rows is not an array");
                         }
-                        return new OptimizerTableHeader(objectiveName, objectiveUnit, true);
+                        { hasRows = true; awaitingRowsArray = false; pendingProperty = null; }
                     }
                     if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1)
                     {
@@ -319,7 +315,7 @@ public sealed class OptimizerImporter
                 var remaining = buffered + bytesRead - consumed;
                 if (remaining > 0) Buffer.BlockCopy(buffer, consumed, buffer, 0, remaining);
                 buffered = remaining;
-                if (finalBlock) return new OptimizerTableHeader(objectiveName, objectiveUnit, false);
+                if (finalBlock) return new OptimizerTableHeader(objectiveName, objectiveUnit, hasRows);
             }
         }
         finally
@@ -905,19 +901,18 @@ public sealed class OptimizerImporter
         var order = classification.OutOfSample ? OutOfSampleOrderBase + rank
             : classification.Failed || classification.Infeasible || nonRanking ? FailedOrderBase + rank
             : rank;
-        return new OptimizerAttempt(
-            rank,
-            classification.Status,
-            ParametersText(parameters),
-            parameters,
-            classification.Objective,
-            ReadStringMap(Property(row, "metrics", "Metrics")),
-            classification.Failed,
-            classification.Infeasible,
-            classification.OutOfSample,
-            nonRanking,
-            reason,
-            order + ordinal);
+        return new OptimizerAttempt(rank,
+        classification.Status,
+        ParametersText(parameters),
+        parameters,
+        classification.Objective,
+        ReadStringMap(Property(row, "metrics", "Metrics")),
+        classification.Failed,
+        classification.Infeasible,
+        classification.OutOfSample,
+        nonRanking,
+        reason,
+        order + ordinal, RunId: StringOf(Property(row, "runId", "RunId")));
     }
     private IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
     {

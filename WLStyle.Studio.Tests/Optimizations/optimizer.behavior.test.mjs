@@ -272,8 +272,8 @@ test('sorts the first objective view according to maximize metadata', async () =
     list: async () => [{ id: 'run', availability: 'available' }],
     get: async (id) => ({ id, maximize: true, numericAxes: [], walkForwardWindows: [] }),
     table: async () => ({ rows: [
-      { rank: 1, displayOrder: 1, status: 'completed', parameters: { source: 'lower' }, metrics: {}, objectiveValue: 1 },
-      { rank: 2, displayOrder: 2, status: 'completed', parameters: { source: 'higher' }, metrics: {}, objectiveValue: 2 },
+      { rank: 1, displayOrder: 1, status: 'completed', parameters: { source: 'lower' }, metrics: {}, objectiveValue: 1, objectiveSortValue: '1' },
+      { rank: 2, displayOrder: 2, status: 'completed', parameters: { source: 'higher' }, metrics: {}, objectiveValue: 2, objectiveSortValue: '2' },
     ], total: 2 }),
   };
   const host = new Element('div');

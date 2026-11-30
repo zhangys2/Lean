@@ -106,7 +106,7 @@ export async function mountOptimizer(host, options = {}) {
   let documentData = null;
   // A generation counter discards stale responses when the user switches runs.
   let generation = 0;
-  let pagerBusy = false;
+  let pagerBusy = false, pageError = null;
   let pageRequest = 0;
   let pageRows = [];
   let totalRows = 0;
@@ -125,97 +125,123 @@ export async function mountOptimizer(host, options = {}) {
   }
 
   function orderedRows() {
-    const usable = usableRows();
-    const flagged = pageRows.filter((row) => isFlagged(row));
-    const compare = (a, b) => {
-      let left;
-      let right;
-      if (sortKey === "objectiveValue") {
-        const leftMissing = a.objectiveValue === null || a.objectiveValue === undefined;
-        const rightMissing = b.objectiveValue === null || b.objectiveValue === undefined;
-        if (leftMissing && rightMissing) return Number(a.displayOrder) - Number(b.displayOrder);
-        if (leftMissing) return 1;
-        if (rightMissing) return -1;
-        left = Number(a.objectiveValue);
-        right = Number(b.objectiveValue);
-      } else if (sortKey === "rank" || sortKey === "displayOrder") {
-        left = Number(a[sortKey]);
-        right = Number(b[sortKey]);
-      } else if (sortKey === "metricsText") {
-        left = metricsText(a).toLowerCase();
-        right = metricsText(b).toLowerCase();
-      } else {
-        left = text(a[sortKey]).toLowerCase();
-        right = text(b[sortKey]).toLowerCase();
-      }
-      if (left < right) return ascending ? -1 : 1;
-      if (left > right) return ascending ? 1 : -1;
-      return Number(a.displayOrder) - Number(b.displayOrder);
-    };
-    return [...usable.sort(compare), ...flagged.sort(compare)];
-  }
+      const usable = usableRows();
+      const flagged = pageRows.filter((row) => isFlagged(row));
+      const compareDisplayOrder = (a, b) => Number(a.displayOrder) - Number(b.displayOrder);
+      const compare = (a, b) => {
+        if (sortKey === 'objectiveValue') {
+          if (ascending === null) return compareDisplayOrder(a, b);
+          const leftMissing = a.objectiveSortValue === null || a.objectiveSortValue === undefined;
+          const rightMissing = b.objectiveSortValue === null || b.objectiveSortValue === undefined;
+          if (leftMissing && rightMissing) return compareDisplayOrder(a, b);
+          if (leftMissing) return 1;
+          if (rightMissing) return -1;
+          const order = compareDecimalStrings(String(a.objectiveSortValue), String(b.objectiveSortValue));
+          if (order !== 0) return ascending ? order : -order;
+          return compareDisplayOrder(a, b);
+        }
+        let left;
+        let right;
+        if (sortKey === 'rank' || sortKey === 'displayOrder') {
+          left = Number(a[sortKey]);
+          right = Number(b[sortKey]);
+        } else if (sortKey === 'metricsText') {
+          left = metricsText(a).toLowerCase();
+          right = metricsText(b).toLowerCase();
+        } else {
+          left = text(a[sortKey]).toLowerCase();
+          right = text(b[sortKey]).toLowerCase();
+        }
+        if (left < right) return ascending ? -1 : 1;
+        if (left > right) return ascending ? 1 : -1;
+        return compareDisplayOrder(a, b);
+      };
+      return [...usable.sort(compare), ...flagged.sort(compare)];
+    }
 
   function renderTable() {
-    const card = element('section', 'card');
-    card.append(element('h2', '', `Attempts (this page only) ${totalRows ? `${offset + 1}–${Math.min(offset + pageRows.length, totalRows)} of ${totalRows}` : '(none)'}`));
-    const columns = [
-      ['rank', 'Producer rank'],
-      ['status', 'Status'],
-      ['parametersText', 'Parameters'],
-      ['objectiveValue', `Objective${documentData?.objectiveUnit ? ` (${documentData.objectiveUnit})` : ''}`],
-      ['metricsText', 'Metrics'],
-    ];
-    const wrap = element('div', 'table-scroll');
-    const table = element('table');
-    const headRow = element('tr');
-    for (const [key, label] of columns) {
-      const head = element('th', 'sortable', label);
-      head.addEventListener('click', () => {
-        if (sortKey === key) ascending = !ascending;
-        else {
-          sortKey = key;
-          ascending = key === 'objectiveValue' ? documentData?.maximize !== true : true;
+      const card = element('section', 'card');
+      card.append(element('h2', '', `Attempts (this page only) ${totalRows ? `${offset + 1}–${Math.min(offset + pageRows.length, totalRows)} of ${totalRows}` : '(none)' }`));
+      const showWindow = pageRows.some((row) => row.windowIndex !== null && row.windowIndex !== undefined);
+      const showRunId = pageRows.some((row) => row.runId !== null && row.runId !== undefined && row.runId !== '');
+      const objectiveDirection = documentData?.maximize === true
+        ? 'maximize'
+        : documentData?.maximize === false ? 'minimize' : 'direction unknown';
+      const columns = [];
+      if (showWindow) columns.push(['windowIndex', 'Window']);
+      if (showRunId) columns.push(['runId', 'Run ID']);
+      columns.push(
+        ['rank', 'Producer rank'],
+        ['status', 'Status'],
+        ['parametersText', 'Parameters'],
+        ['objectiveValue', `Objective (${objectiveDirection})${documentData?.objectiveUnit ? ` (${documentData.objectiveUnit})` : ''}`],
+        ['metricsText', 'Metrics'],
+      );
+      const wrap = element('div', 'table-scroll');
+      const table = element('table');
+      const headRow = element('tr');
+      for (const [key, label] of columns) {
+        const head = element('th', 'sortable', label);
+        head.addEventListener('click', () => {
+          if (sortKey === key) {
+            ascending = ascending === null ? true : !ascending;
+          } else {
+            sortKey = key;
+            if (key === 'objectiveValue') {
+              const maximize = documentData?.maximize;
+              ascending = maximize === true ? false : maximize === false ? true : null;
+            } else {
+              ascending = true;
+            }
+          }
+          render();
+        });
+        headRow.append(head);
+      }
+      table.append(headRow);
+      const tbody = element('tbody');
+      for (const row of orderedRows()) {
+        const tr = element('tr', isOutOfSample(row) ? 'opt-oos' : isFlagged(row) ? 'opt-flagged' : '');
+        if (showWindow) tr.append(element('td', 'opt-mono', text(row.windowIndex)));
+        if (showRunId) tr.append(element('td', 'opt-mono', text(row.runId)));
+        tr.append(element('td', '', text(row.rank)));
+        const statusCell = element('td', '', text(row.status));
+        if (isFlagged(row)) {
+          statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isFailed ? 'FAILED' : row.isInfeasible ? 'INFEASIBLE' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
         }
-        render();
-      });
-      headRow.append(head);
-    }
-    table.append(headRow);
-    const tbody = element('tbody');
-    for (const row of orderedRows()) {
-      const tr = element('tr', isOutOfSample(row) ? 'opt-oos' : isFlagged(row) ? 'opt-flagged' : '');
-      tr.append(element('td', '', text(row.rank)));
-      const statusCell = element('td', '', text(row.status));
-      if (isFlagged(row)) {
-        statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isFailed ? 'FAILED' : row.isInfeasible ? 'INFEASIBLE' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
+        if (row.nonRankingReason) {
+          statusCell.append(element('span', 'opt-reason', row.nonRankingReason));
+        }
+        tr.append(statusCell);
+        tr.append(element('td', 'opt-mono', parameterText(row)));
+        tr.append(element('td', 'opt-mono', num(row.objectiveValue)));
+        tr.append(element('td', 'opt-mono', metricsText(row)));
+        tbody.append(tr);
       }
-      if (row.nonRankingReason) {
-        statusCell.append(element('span', 'opt-reason', row.nonRankingReason));
+      table.append(tbody);
+      wrap.append(table);
+      card.append(wrap);
+  
+      const pager = element('div', 'pager');
+      const previous = element('button', '', 'Previous');
+      previous.type = 'button';
+      previous.disabled = offset === 0;
+      previous.addEventListener('click', () => loadPage(activeId, offset - PAGE_SIZE, generation, true));
+      const next = element('button', '', 'Next');
+      next.type = 'button';
+      next.disabled = offset + pageRows.length >= totalRows;
+      next.addEventListener('click', () => loadPage(activeId, offset + PAGE_SIZE, generation, true));
+      pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
+      if (pageError) {
+        const retry = element('button', '', 'Retry');
+        retry.type = 'button';
+        retry.addEventListener('click', () => loadPage(activeId, offset, generation, true));
+        pager.append(retry);
       }
-      tr.append(statusCell);
-      tr.append(element('td', 'opt-mono', parameterText(row)));
-      tr.append(element('td', 'opt-mono', num(row.objectiveValue)));
-      tr.append(element('td', 'opt-mono', metricsText(row)));
-      tbody.append(tr);
+      card.append(pager);
+      card.append(element('p', 'opt-muted', 'Sort applies to this page only; global server-side sorting is not available in this bounded preview.'));
+      return card;
     }
-    table.append(tbody);
-    wrap.append(table);
-    card.append(wrap);
-
-    const pager = element('div', 'pager');
-    const previous = element('button', '', 'Previous');
-    previous.type = 'button';
-    previous.disabled = offset === 0;
-    previous.addEventListener('click', () => loadPage(activeId, offset - PAGE_SIZE, generation, true));
-    const next = element('button', '', 'Next');
-    next.type = 'button';
-    next.disabled = offset + pageRows.length >= totalRows;
-    next.addEventListener('click', () => loadPage(activeId, offset + PAGE_SIZE, generation, true));
-    pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
-    card.append(pager);
-    card.append(element('p', 'opt-muted', 'Sort applies to this page only; global server-side sorting is not available in this bounded preview.'));
-    return card;
-  }
 
   function canonicalSortValue(axisName, raw) {
     const byValue = documentData?.axisSortValues?.[axisName];
@@ -400,18 +426,14 @@ export async function mountOptimizer(host, options = {}) {
       // Only pager clicks are dropped while busy; a run switch must always start its load.
       if (fromPager && pagerBusy) return;
       const ticket = ++pageRequest;
-      pagerBusy = true;
+      { pagerBusy = true; pageError = null; }
       for (const button of body.querySelectorAll(".pager button")) button.disabled = true;
       try {
         let page;
         try {
           page = await api.table(runId, Math.max(0, nextOffset), PAGE_SIZE);
         } catch (error) {
-          if (ticket === pageRequest && mine === generation) {
-            render();
-            body.prepend(unavailable("Optimizer table", error?.message || String(error)));
-            say("Page load failed");
-          }
+          if (ticket === pageRequest && mine === generation) { pageError = error?.message || String(error); render(); body.prepend(unavailable("Optimizer table", pageError)); say("Page load failed"); }
           return;
         }
         if (ticket !== pageRequest || mine !== generation) return;
@@ -427,7 +449,7 @@ export async function mountOptimizer(host, options = {}) {
 
   async function choose(id) {
       const selectedId = id || "";
-      pagerBusy = true;
+      { pagerBusy = true; pageError = null; }
       for (const button of body.querySelectorAll(".pager button")) button.disabled = true;
       if (selectedId && !Array.from(select.options).some((option) => option.value === selectedId)) {
         const option = element("option", "", selectedId);
