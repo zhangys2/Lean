@@ -102,6 +102,19 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         /// <summary>
+        /// Applies optional Studio run-setting overrides before the engine locks settings.
+        /// The implementation lives in WLStrategyBase.StudioOverrides.cs.
+        /// </summary>
+        public override void PostInitialize()
+        {
+            ApplyStudioOverrides();
+            base.PostInitialize();
+        }
+
+        // P5-G optional Studio overrides (implemented in WLStrategyBase.StudioOverrides.cs).
+        protected partial void ApplyStudioOverrides();
+
+        /// <summary>
         /// Gets the most recently closed trade for the supplied symbol.
         /// </summary>
         protected Trade LastPosition(BarHistory bars)
