@@ -21,15 +21,21 @@ public interface IChildProcess : IAsyncDisposable
     Task<CleanupResult> CleanupAsync(bool terminate);
 
     int ExitCode { get; }
+
+    int ProcessGroup { get; }
 }
+
+/// <summary>What one /proc or signal observation established about a process.</summary>
+public enum ProbeResult { Gone, Member, NotMember, Unreadable, Unknown }
 
 /// <summary>
 /// Linux process-group supervisor. The child is started under setsid (exec in the same PID), so the
 /// root PID is the process-group id. Cleanup signals the group and every live process whose
-/// environment holds exactly <c>STUDIO_RUN_ID=&lt;run&gt;</c>, waits until <c>kill(-pgid, 0)</c> reports
-/// ESRCH and the marker sweep finds nothing, escalates to SIGKILL after the grace period, and gives
-/// up only at a hard cap. Pipe readers are byte-bounded and cancelled after a bounded drain. No raw
-/// output is ever returned to the API.
+/// environment holds exactly <c>STUDIO_RUN_ID=&lt;run&gt;</c>. The tree counts as gone only when
+/// <c>kill(-pgid, 0)</c> fails with ESRCH (zombies still count) and the marker sweep finds no live,
+/// unknown or unsignalable member. Every signal goes through a pidfd (never a bare numeric PID);
+/// a member without a stable handle keeps cleanup open until the hard cap. Pipe readers are
+/// byte-bounded and abandoned after a bounded drain. No raw output is ever returned to the API.
 /// </summary>
 public sealed class ChildProcess : IChildProcess
 {
@@ -54,7 +60,6 @@ public sealed class ChildProcess : IChildProcess
     [DllImport("libc", SetLastError = true)]
     private static extern int close(int fd);
 
-    private static int s_pidfdSupported = 1;
 
     private readonly Process _process;
     private readonly int _pgid;
@@ -65,6 +70,9 @@ public sealed class ChildProcess : IChildProcess
     private readonly int _hardCapMs;
     private readonly int _outputEventLines;
     private readonly Action<long, long> _onOutput;
+    private readonly Func<string, bool> _fault;
+    private int _rootPidfd = -1;
+    private bool _groupGone;
     private readonly CancellationTokenSource _readers = new();
     private readonly object _cleanupLock = new();
     private Task<CleanupResult> _cleanup;
@@ -74,8 +82,10 @@ public sealed class ChildProcess : IChildProcess
     private long _bytes;
     private int _disposed;
 
-    private ChildProcess(Process process, string runId, BacktestRunOptions options, Action<long, long> onOutput)
+    private ChildProcess(Process process, string runId, BacktestRunOptions options, Action<long, long> onOutput,
+        Func<string, bool> fault)
     {
+        _fault = fault;
         _process = process;
         // setsid execs the command as this PID in a new session, so the PID is the group id.
         _pgid = process.Id;
@@ -90,6 +100,8 @@ public sealed class ChildProcess : IChildProcess
     }
 
     public Task<int> RootExited { get; }
+
+    public int ProcessGroup => _pgid;
 
     public int ExitCode
     {
@@ -111,7 +123,7 @@ public sealed class ChildProcess : IChildProcess
     /// verbatim, so run-local values (TMPDIR, the run marker) always win over anything inherited.
     /// </summary>
     public static ChildProcess Start(ProcessStartInfo startInfo, string stdoutPath, string stderrPath,
-        string runId, BacktestRunOptions options, Action<long, long> onOutput = null)
+        string runId, BacktestRunOptions options, Action<long, long> onOutput = null, Func<string, bool> fault = null)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
         if (!startInfo.Environment.TryGetValue(MarkerVariable, out var marker)
@@ -145,7 +157,22 @@ public sealed class ChildProcess : IChildProcess
         }
         var process = Process.Start(supervised)
                       ?? throw new InvalidOperationException("Unable to start the supervised child process.");
-        var instance = new ChildProcess(process, runId, options, onOutput);
+        var instance = new ChildProcess(process, runId, options, onOutput, fault);
+        // The root is our unreaped child, so its PID cannot be reused yet: take a stable handle now.
+        instance._rootPidfd = fault?.Invoke("root-pidfd") == true ? -1 : OpenPidfd(process.Id);
+        if (instance._rootPidfd < 0)
+        {
+            // Fail closed: without a stable identity the root is never signalled by number later.
+            try
+            {
+                process.Kill(entireProcessTree: false);
+                process.WaitForExit(5000);
+            }
+            catch (Exception)
+            {
+            }
+            throw new InvalidOperationException("No stable process handle for the launched root.");
+        }
         instance._stdoutCapture = instance.CaptureAsync(process.StandardOutput.BaseStream, stdoutPath);
         instance._stderrCapture = instance.CaptureAsync(process.StandardError.BaseStream, stderrPath);
         return instance;
@@ -196,7 +223,7 @@ public sealed class ChildProcess : IChildProcess
     {
         while (true)
         {
-            if (RootExited.IsCompleted && GroupEmpty() && !AnyMarked())
+            if (_fault?.Invoke("not-gone") != true && RootExited.IsCompleted && GroupEmpty() && !AnyMarked())
             {
                 return true;
             }
@@ -214,24 +241,24 @@ public sealed class ChildProcess : IChildProcess
         var finished = await Task.WhenAny(captures, Task.Delay(_drainMs)).ConfigureAwait(false) == captures;
         if (!finished)
         {
-            // A holder outside the group and the marker set keeps a pipe open: stop reading anyway.
+            // A holder outside the group and the marker set keeps a pipe open: stop reading anyway,
+            // and do not wait unboundedly for a reader stuck in its own callback.
             _readers.Cancel();
-            try
-            {
-                await captures.ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
+            await Task.WhenAny(captures, Task.Delay(_drainMs)).ConfigureAwait(false);
         }
         return finished;
     }
 
     private void SignalAll(int signal)
     {
-        if (_pgid > 1)
+        if (_pgid > 1 && !_groupGone)
         {
-            kill(-_pgid, signal);
+            // The PGID cannot be reused while the group still has a member; once ESRCH has been
+            // seen the group is latched gone and never signalled again.
+            if (kill(-_pgid, signal) != 0 && Marshal.GetLastWin32Error() == Esrch)
+            {
+                _groupGone = true;
+            }
         }
         foreach (var target in FindMarked())
         {
@@ -240,46 +267,33 @@ public sealed class ChildProcess : IChildProcess
                 target.Signal(signal);
             }
         }
-        try
+        if (_rootPidfd >= 0 && !RootExited.IsCompleted)
         {
-            if (!_process.HasExited)
-            {
-                // Before setsid has run, the root is not yet a group leader.
-                kill(_pgid, signal);
-            }
-        }
-        catch (InvalidOperationException)
-        {
+            pidfd_send_signal(_rootPidfd, signal, IntPtr.Zero, 0);
         }
     }
 
-    /// <summary>True when kill(-pgid, 0) reports ESRCH, or only zombies awaiting their adopter remain.</summary>
+    /// <summary>Literal rule: the group is empty only when kill(-pgid, 0) fails with ESRCH.</summary>
     private bool GroupEmpty()
     {
-        if (_pgid <= 1)
+        if (_groupGone || _pgid <= 1)
         {
             return true;
         }
         if (kill(-_pgid, 0) != 0 && Marshal.GetLastWin32Error() == Esrch)
         {
+            _groupGone = true;
             return true;
         }
-        foreach (var pid in ProcessIds())
-        {
-            var stat = ReadStat(pid);
-            if (stat.Group == _pgid && stat.State is not ('Z' or 'X' or '\0'))
-            {
-                return false;
-            }
-        }
-        return true;
+        return false;
     }
 
+    /// <summary>True while any process is a live member, or cannot be classified.</summary>
     private bool AnyMarked()
     {
         foreach (var pid in ProcessIds())
         {
-            if (IsLiveMember(pid))
+            if (Probe(pid) is ProbeResult.Member or ProbeResult.Unknown)
             {
                 return true;
             }
@@ -287,43 +301,63 @@ public sealed class ChildProcess : IChildProcess
         return false;
     }
 
-    /// <summary>Live processes whose environment holds exactly this run's marker entry.</summary>
+    /// <summary>Live members. One without a stable handle is returned unsignalable, never by number.</summary>
     private List<MarkedProcess> FindMarked()
     {
         var found = new List<MarkedProcess>();
         foreach (var pid in ProcessIds())
         {
-            if (!IsLiveMember(pid))
+            if (Probe(pid) != ProbeResult.Member)
             {
                 continue;
             }
             // Take a stable handle, then confirm membership through it: if the PID was reused in
             // between, the handle names a process that is re-checked, never an unchecked stranger.
-            var handle = OpenPidfd(pid);
-            if (handle >= 0 && !IsLiveMember(pid))
+            var handle = _fault?.Invoke("pidfd-open") == true ? -1 : OpenPidfd(pid);
+            if (handle >= 0 && Probe(pid) != ProbeResult.Member)
             {
                 CloseFd(handle);
                 continue;
             }
-            found.Add(new MarkedProcess(pid, handle));
+            found.Add(new MarkedProcess(handle));
         }
         return found;
     }
 
-    private bool IsLiveMember(int pid)
+    /// <summary>
+    /// Gone: no such process or a zombie (cannot be signalled; the group check covers in-group
+    /// zombies). Unreadable: another user's process, which we could not signal anyway. Unknown:
+    /// any other failure, which keeps cleanup open (fail closed).
+    /// </summary>
+    internal ProbeResult Probe(int pid)
     {
-        if (ReadStat(pid).State is 'Z' or 'X' or '\0')
-        {
-            return false;
-        }
         try
         {
-            return HasExactEntry(File.ReadAllBytes($"/proc/{pid}/environ"), _marker);
+            var stat = File.ReadAllText($"/proc/{pid}/stat");
+            var fields = stat[(stat.LastIndexOf(')') + 1)..].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length == 0 || fields[0] is "Z" or "X" or "x")
+            {
+                return ProbeResult.Gone;
+            }
+            return HasExactEntry(File.ReadAllBytes($"/proc/{pid}/environ"), _marker)
+                ? ProbeResult.Member
+                : ProbeResult.NotMember;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                           or ArgumentException)
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
-            return false;
+            return ProbeResult.Gone;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return ProbeResult.Unreadable;
+        }
+        catch (IOException exception) when (exception.HResult == 3 /* ESRCH */)
+        {
+            return ProbeResult.Gone;
+        }
+        catch (Exception)
+        {
+            return ProbeResult.Unknown;
         }
     }
 
@@ -336,6 +370,32 @@ public sealed class ChildProcess : IChildProcess
                 yield return pid;
             }
         }
+    }
+
+    /// <summary>True when a live process (not a zombie) carries exactly this marker entry.</summary>
+    public static bool AnyLiveMember(string markerEntry)
+    {
+        var marker = Encoding.UTF8.GetBytes(markerEntry);
+        foreach (var pid in ProcessIds())
+        {
+            try
+            {
+                var stat = File.ReadAllText($"/proc/{pid}/stat");
+                var state = stat[(stat.LastIndexOf(')') + 1)..].TrimStart();
+                if (state.Length == 0 || state[0] is 'Z' or 'X')
+                {
+                    continue;
+                }
+                if (HasExactEntry(File.ReadAllBytes($"/proc/{pid}/environ"), marker))
+                {
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return false;
     }
 
     /// <summary>Exact match of one NUL-separated environment entry; substrings never match.</summary>
@@ -357,35 +417,14 @@ public sealed class ChildProcess : IChildProcess
         return false;
     }
 
-    private static (char State, int Group) ReadStat(int pid)
-    {
-        try
-        {
-            var stat = File.ReadAllText($"/proc/{pid}/stat");
-            var fields = stat[(stat.LastIndexOf(')') + 1)..].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var state = fields.Length > 0 && fields[0].Length > 0 ? fields[0][0] : '\0';
-            var group = fields.Length > 2 && int.TryParse(fields[2], out var pgid) ? pgid : -1;
-            return (state, group);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return ('\0', -1);
-        }
-    }
-
     private static int OpenPidfd(int pid)
     {
-        if (Volatile.Read(ref s_pidfdSupported) == 0)
-        {
-            return -1;
-        }
         try
         {
             return pidfd_open(pid, 0);
         }
         catch (EntryPointNotFoundException)
         {
-            Volatile.Write(ref s_pidfdSupported, 0);
             return -1;
         }
     }
@@ -398,26 +437,20 @@ public sealed class ChildProcess : IChildProcess
         }
     }
 
+    /// <summary>A member to signal through its pidfd. Without one it is deliberately never signalled.</summary>
     private sealed class MarkedProcess : IDisposable
     {
-        private readonly int _pid;
         private int _pidfd;
 
-        public MarkedProcess(int pid, int pidfd)
-        {
-            _pid = pid;
-            _pidfd = pidfd;
-        }
+        public MarkedProcess(int pidfd) => _pidfd = pidfd;
 
         public void Signal(int signal)
         {
             if (_pidfd >= 0)
             {
+                // ESRCH means it is already gone; any other error leaves it a live member, which
+                // keeps cleanup open until it exits or the hard cap is reached.
                 pidfd_send_signal(_pidfd, signal, IntPtr.Zero, 0);
-            }
-            else if (Volatile.Read(ref s_pidfdSupported) == 0)
-            {
-                kill(_pid, signal);
             }
         }
 
@@ -521,6 +554,8 @@ public sealed class ChildProcess : IChildProcess
             return;
         }
         await CleanupAsync(terminate: true).ConfigureAwait(false);
+        CloseFd(_rootPidfd);
+        _rootPidfd = -1;
         _readers.Dispose();
         _process.Dispose();
     }

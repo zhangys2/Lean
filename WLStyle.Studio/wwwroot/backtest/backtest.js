@@ -127,6 +127,8 @@ function payload() {
 
 function resetPanel() {
   $('events').replaceChildren();
+  $('gap-note').textContent = '';
+  $('gap-note').classList.add('hidden');
   $('run-summary').replaceChildren();
   $('result-link').classList.add('hidden');
   $('cancel').disabled = true;
@@ -225,7 +227,12 @@ function watch(id) {
     if (mine !== generation) return;
     try {
       const gap = JSON.parse(message.data);
-      appendLine(`events ${gap.from}–${gap.to} are no longer retained`, 'warning');
+      const text = `events ${gap.from}–${gap.to} are no longer retained`;
+      // Pinned outside the bounded list, so a long replay cannot scroll the loss notice away.
+      const note = $('gap-note');
+      note.textContent = note.textContent ? `${note.textContent}; ${text}` : `Gap: ${text}`;
+      note.classList.remove('hidden');
+      appendLine(text, 'warning');
     } catch { /* ignore malformed frame */ }
   });
   stream.addEventListener('terminal', (message) => {

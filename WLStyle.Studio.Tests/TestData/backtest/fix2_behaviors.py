@@ -113,7 +113,38 @@ def gate(config):
     return 0
 
 
+ZOMBIE_PARENT = (
+    "import os, sys, time\n"
+    "child = os.fork()\n"
+    "if child == 0:\n"
+    "    os._exit(0)\n"
+    "time.sleep(0.2)\n"
+    "os.setsid()\n"
+    "path = sys.argv[1]\n"
+    "with open(path + '.tmp', 'w') as stream:\n"
+    "    stream.write(str(os.getpid()))\n"
+    "os.replace(path + '.tmp', path)\n"
+    "while True:\n"
+    "    time.sleep(1)\n"
+)
+
+
+def zombie(config):
+    """Leaves a zombie in the run's process group whose (unmarked, moved-away) parent never reaps it."""
+    results = config["results-destination-folder"]
+    environment = dict(os.environ)
+    environment.pop("STUDIO_RUN_ID", None)
+    subprocess.Popen([sys.executable, "-c", ZOMBIE_PARENT, os.path.join(results, "zombie-parent.pid")],
+                     env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    wait_for(os.path.join(results, "zombie-parent.pid"))
+    publish(os.path.join(results, "launcher.pid"), str(os.getpid()))
+    write_result(config)
+    return 0
+
+
 BEHAVIORS = {
+    "zombie": zombie,
     "stubborn": stubborn, "env": env, "hash": launched_hash, "empty-summary": empty_summary,
     "chatty": chatty, "traded": traded, "gate": gate,
 }

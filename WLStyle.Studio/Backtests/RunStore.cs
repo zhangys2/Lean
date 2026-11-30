@@ -19,10 +19,12 @@ public static class RunStatus
     public const string Failed = "failed";
     public const string Cancelled = "cancelled";
     public const string Interrupted = "interrupted";
+    /// <summary>Not terminal: a terminal decision exists but has no durable record.</summary>
+    public const string PersistenceFault = "persistence-fault";
 
     public static readonly string[] All =
     {
-        Queued, Starting, Running, Finalizing, Completed, Failed, Cancelled, Interrupted
+        Queued, Starting, Running, Finalizing, Completed, Failed, Cancelled, Interrupted, PersistenceFault
     };
 
     public static bool IsTerminal(string status) => status is Completed or Failed or Cancelled or Interrupted;
@@ -41,15 +43,30 @@ public static class FailureCodes
     public const string ResultMissing = "result-missing";
     public const string ResultIncomplete = "result-incomplete";
     public const string ReapTimeout = "reap-timeout";
+    public const string PersistenceFault = "persistence-fault";
     public const string Shutdown = "shutdown";
     public const string UnknownError = "unknown-error";
 
     public static readonly string[] All =
     {
         None, LaunchFailed, ConfigFailed, BuildChanged, Timeout, Cancelled, EngineError, ResultMissing,
-        ResultIncomplete, ReapTimeout, Shutdown, UnknownError
+        ResultIncomplete, ReapTimeout, PersistenceFault, Shutdown, UnknownError
     };
 }
+
+/// <summary>Outcome of one manifest persistence attempt.</summary>
+public enum PersistResult
+{
+    /// <summary>Nothing new is visible: precondition failed, or the write failed before rename.</summary>
+    Refused,
+    /// <summary>The rename is visible, but the directory entry is not known to be on disk.</summary>
+    VisibleNotSynced,
+    /// <summary>File and directory entry are synced.</summary>
+    Durable
+}
+
+/// <summary>Process ownership kept for a run whose tree could not be verified as reaped.</summary>
+public sealed record RecoveryInfo(int ProcessGroup, int RootPid, string Marker);
 
 public sealed record RunEvent(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
@@ -63,6 +80,8 @@ public sealed record RequestedSettings(
 /// <summary>On-disk manifest. It is never serialized to the browser directly; see <see cref="RunView"/>.</summary>
 public sealed record RunManifest
 {
+    /// <summary>2 = written by this runner (provenance-checked projection); absent = legacy.</summary>
+    public int SchemaVersion { get; set; }
     public string Id { get; set; } = string.Empty;
     public string Status { get; set; } = RunStatus.Queued;
     public string Phase { get; set; } = RunStatus.Queued;
@@ -100,6 +119,7 @@ public sealed record RunManifest
     public DateTimeOffset? StartedUtc { get; set; }
     public DateTimeOffset? CompletedUtc { get; set; }
     public List<RunEvent> Events { get; set; } = new();
+    public RecoveryInfo? Recovery { get; set; }
 }
 
 /// <summary>
@@ -109,6 +129,7 @@ public sealed record RunManifest
 /// </summary>
 public sealed class RunStore
 {
+    public const int CurrentSchema = 2;
     public const string ManifestName = "manifest.json";
     public const string OwnedSentinel = ".run-owned";
     public const long MaxManifestBytes = 4 * 1024 * 1024;
@@ -131,10 +152,15 @@ public sealed class RunStore
     [DllImport("libc", SetLastError = true)]
     private static extern int close(int fd);
 
+    private const int Eintr = 4;
+
     private readonly StudioRootPaths _roots;
     private readonly RootedPathResolver _resolver;
     private readonly int _maxEvents;
     private string _resultsRoot;
+
+    /// <summary>Test seam: returning true injects a failure at "write", "rename" or "sync".</summary>
+    internal Func<string, bool> FaultSeam { get; set; }
 
     /// <summary>Does no disk I/O.</summary>
     public RunStore(StudioRootPaths roots, RootedPathResolver resolver, int maxEvents = 200)
@@ -218,32 +244,63 @@ public sealed class RunStore
         return manifest;
     }
 
-    /// <summary>Creates a brand-new run folder (mkdir fails if anything exists), the sentinel and the manifest.</summary>
+    /// <summary>
+    /// Creates a brand-new run folder (mkdir fails if anything exists), the sentinel and the first
+    /// manifest, and syncs every new directory entry. Anything short of durable throws.
+    /// </summary>
     public void Create(RunManifest manifest)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ValidateId(manifest.Id);
+        manifest.SchemaVersion = CurrentSchema;
         var configured = Path.Combine(ResultsRoot, manifest.Id);
         if (mkdir(configured, Convert.ToUInt32("750", 8)) != 0)
         {
             throw new IOException("A fresh run folder could not be created; an existing folder is never reused.");
         }
-        using (new FileStream(Leaf(manifest.Id, OwnedSentinel), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var sentinel = new FileStream(Leaf(manifest.Id, OwnedSentinel), FileMode.CreateNew, FileAccess.Write,
+                   FileShare.None))
         {
+            sentinel.Flush(flushToDisk: true);
         }
-        WriteAtomic(manifest.Id, manifest);
+        if (WriteAtomic(manifest.Id, manifest) != PersistResult.Durable || !SyncDirectory(ResultsRoot))
+        {
+            throw new IOException("The new run folder is not durable.");
+        }
     }
 
-    /// <summary>Durably replaces a nonterminal manifest. A terminal manifest on disk is never overwritten.</summary>
-    public bool Write(RunManifest manifest)
+    /// <summary>
+    /// Replaces a nonterminal manifest. A missing sentinel or manifest, or a terminal manifest on
+    /// disk, is a refusal: nothing is written.
+    /// </summary>
+    public PersistResult Write(RunManifest manifest)
     {
-        if (!Exists(manifest.Id) || RunStatus.IsTerminal(Load(manifest.Id).Status))
+        try
         {
-            return false;
+            if (!Exists(manifest.Id) || RunStatus.IsTerminal(Load(manifest.Id).Status))
+            {
+                return PersistResult.Refused;
+            }
+        }
+        catch (Exception)
+        {
+            return PersistResult.Refused;
         }
         manifest.UpdatedUtc = DateTimeOffset.UtcNow;
-        WriteAtomic(manifest.Id, manifest);
-        return true;
+        return WriteAtomic(manifest.Id, manifest);
+    }
+
+    /// <summary>Retries only the directory sync of an already-renamed manifest generation.</summary>
+    public PersistResult Resync(string id)
+    {
+        try
+        {
+            return !Fault("sync") && SyncDirectory(RunDirectory(id)) ? PersistResult.Durable : PersistResult.VisibleNotSynced;
+        }
+        catch (Exception)
+        {
+            return PersistResult.VisibleNotSynced;
+        }
     }
 
     /// <summary>Startup-only read/modify/write; the caller holds the results-root lease and no run is active.</summary>
@@ -260,8 +317,7 @@ public sealed class RunStore
         }
         mutate(manifest);
         manifest.UpdatedUtc = DateTimeOffset.UtcNow;
-        WriteAtomic(id, manifest);
-        return true;
+        return WriteAtomic(id, manifest) == PersistResult.Durable;
     }
 
     public IReadOnlyList<RunManifest> List()
@@ -332,6 +388,9 @@ public sealed class RunStore
         }
     }
 
+    public static RunManifest Clone(RunManifest manifest) =>
+        JsonSerializer.Deserialize<RunManifest>(JsonSerializer.Serialize(manifest, Json), Json);
+
     public static void ValidateId(string id)
     {
         if (!RunView.IsValidId(id))
@@ -340,29 +399,75 @@ public sealed class RunStore
         }
     }
 
-    private void WriteAtomic(string id, RunManifest manifest)
+    /// <summary>Same-directory temp, fsync, rename, then a checked directory fsync.</summary>
+    private PersistResult WriteAtomic(string id, RunManifest manifest)
     {
-        var path = ManifestPath(id);
-        var temporary = Leaf(id, ManifestName + "." + Guid.NewGuid().ToString("N") + ".tmp");
-        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        string temporary = null;
+        try
         {
-            JsonSerializer.Serialize(stream, manifest, Json);
-            stream.Flush(flushToDisk: true);
+            var path = ManifestPath(id);
+            temporary = Leaf(id, ManifestName + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            if (Fault("write"))
+            {
+                throw new IOException("Injected write fault.");
+            }
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, manifest, Json);
+                stream.Flush(flushToDisk: true);
+            }
+            if (Fault("rename"))
+            {
+                throw new IOException("Injected rename fault.");
+            }
+            File.Move(temporary, path, overwrite: true);
+            temporary = null;
+            return !Fault("sync") && SyncDirectory(Path.GetDirectoryName(path)!)
+                ? PersistResult.Durable
+                : PersistResult.VisibleNotSynced;
         }
-        File.Move(temporary, path, overwrite: true);
-        FsyncDirectory(Path.GetDirectoryName(path)!);
+        catch (Exception)
+        {
+            return PersistResult.Refused;
+        }
+        finally
+        {
+            if (temporary != null)
+            {
+                try
+                {
+                    File.Delete(temporary);
+                }
+                catch (Exception)
+                {
+                    // Best effort: an uncommitted temp file is never read as a manifest.
+                }
+            }
+        }
     }
 
-    private static void FsyncDirectory(string directory)
+    private bool Fault(string stage) => FaultSeam?.Invoke(stage) == true;
+
+    /// <summary>fsync of a directory: open and fsync results are checked, EINTR is retried.</summary>
+    public static bool SyncDirectory(string directory)
     {
         const int readOnlyDirectory = 0x10000; // O_RDONLY | O_DIRECTORY on Linux
-        var fd = open(directory, readOnlyDirectory);
+        int fd;
+        do
+        {
+            fd = open(directory, readOnlyDirectory);
+        } while (fd < 0 && Marshal.GetLastWin32Error() == Eintr);
         if (fd < 0)
         {
-            return;
+            return false;
         }
-        fsync(fd);
+        int result;
+        do
+        {
+            result = fsync(fd);
+        } while (result != 0 && Marshal.GetLastWin32Error() == Eintr);
         close(fd);
+        return result == 0;
     }
 
     public static string NewId() => "run-" + DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)

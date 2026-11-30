@@ -38,6 +38,15 @@ public static class BacktestsEndpoints
             {
                 return Results.BadRequest(new { errors = rejected.Errors });
             }
+            catch (RunnerQuarantinedException quarantined)
+            {
+                return Results.Json(new { error = "runner-quarantined", code = quarantined.Code }, Json,
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+            catch (BuildUnverifiableException)
+            {
+                return Results.Json(new { error = "build-unverifiable" }, Json, statusCode: StatusCodes.Status409Conflict);
+            }
             catch (RunActiveException)
             {
                 return Results.Json(new { error = "another-run-active" }, Json, statusCode: StatusCodes.Status409Conflict);
@@ -63,7 +72,7 @@ public static class BacktestsEndpoints
         {
             try
             {
-                return Results.Json(coordinator.List().Select(RunView.From).ToArray(), Json);
+                return Results.Json(coordinator.Views(), Json);
             }
             catch (Exception)
             {
@@ -76,10 +85,10 @@ public static class BacktestsEndpoints
         {
             try
             {
-                var manifest = coordinator.Get(id);
-                return manifest == null
+                var view = coordinator.View(id);
+                return view == null
                     ? Results.Json(new { error = "unknown-run" }, Json, statusCode: StatusCodes.Status404NotFound)
-                    : Results.Json(RunView.From(manifest), Json);
+                    : Results.Json(view, Json);
             }
             catch (Exception exception)
             {
@@ -96,6 +105,8 @@ public static class BacktestsEndpoints
                 {
                     CancelOutcome.NotFound => Results.Json(new { error = "unknown-run" }, Json,
                         statusCode: StatusCodes.Status404NotFound),
+                    CancelOutcome.PersistenceFault => Results.Json(new { error = FailureCodes.PersistenceFault }, Json,
+                        statusCode: StatusCodes.Status503ServiceUnavailable),
                     CancelOutcome.AlreadyTerminal => Results.Json(new { error = "already-terminal", status = result.Status },
                         Json, statusCode: StatusCodes.Status409Conflict),
                     _ => Results.Json(new { accepted = true, status = RunStatus.Cancelled }, Json,
@@ -110,11 +121,11 @@ public static class BacktestsEndpoints
 
         endpoints.MapGet("/api/runs/{id}/events", async (string id, HttpContext context, RunCoordinator coordinator) =>
         {
-            RunManifest manifest;
+            RunView view;
             try
             {
-                manifest = coordinator.Get(id);
-                if (manifest == null)
+                view = coordinator.View(id);
+                if (view == null)
                 {
                     return Results.Json(new { error = "unknown-run" }, Json, statusCode: StatusCodes.Status404NotFound);
                 }
@@ -129,11 +140,9 @@ public static class BacktestsEndpoints
             context.Response.Headers["X-Accel-Buffering"] = "no";
             try
             {
-                await StreamAsync(context, coordinator, id, manifest).ConfigureAwait(false);
+                await StreamAsync(context, coordinator, id, view).ConfigureAwait(false);
             }
-            catch (Exception exception) when (exception is OperationCanceledException or IOException
-                                               or JsonException or InvalidDataException
-                                               or UnauthorizedAccessException)
+            catch (Exception)
             {
                 // Headers are sent; the stream simply ends and the browser reconnects.
             }
@@ -152,7 +161,12 @@ public static class BacktestsEndpoints
         _ => Results.Json(new { error = "run-unavailable" }, Json, statusCode: StatusCodes.Status500InternalServerError)
     };
 
-    private static async Task StreamAsync(HttpContext context, RunCoordinator coordinator, string id, RunManifest manifest)
+    /// <summary>
+    /// One connection: retained events after Last-Event-ID (with a gap frame when the ring dropped
+    /// some), then live polling. Initial replay and live polling share one rule: when the projected
+    /// run is terminal and no terminal event was sent, exactly one terminal frame is synthesized.
+    /// </summary>
+    private static async Task StreamAsync(HttpContext context, RunCoordinator coordinator, string id, RunView view)
     {
         await using var writer = new StreamWriter(context.Response.Body, new UTF8Encoding(false)) { AutoFlush = false };
         var lastId = 0L;
@@ -161,69 +175,57 @@ public static class BacktestsEndpoints
         {
             lastId = supplied;
         }
-        if (lastId > manifest.LastEventSequence)
+        if (lastId > view.LastEventSequence)
         {
             // An id from the future (another run, a reset) restarts from what is retained.
             lastId = 0;
         }
-        var terminal = await WriteFreshAsync(writer, manifest, ref lastId).ConfigureAwait(false);
-        if (!terminal && RunStatus.IsTerminal(manifest.Status))
-        {
-            // A reconnect after the terminal event receives one explicit terminal frame and closes.
-            var view = RunView.From(manifest);
-            var code = view.Status == RunStatus.Completed ? "run-completed" : "run-" + RunView.SafeFailureCode(view.FailureCode);
-            await WriteEventAsync(writer, new RunEventView(Math.Max(lastId, view.LastEventSequence),
-                manifest.CompletedUtc ?? DateTimeOffset.UtcNow, view.Status, "info", code,
-                new Dictionary<string, long>())).ConfigureAwait(false);
-            terminal = true;
-        }
+        var cursor = new Cursor { LastId = lastId };
+        var terminal = await WriteBatchAsync(writer, view, cursor).ConfigureAwait(false);
         await writer.FlushAsync(context.RequestAborted).ConfigureAwait(false);
         while (!terminal && !context.RequestAborted.IsCancellationRequested)
         {
             await Task.Delay(250, context.RequestAborted).ConfigureAwait(false);
-            var current = coordinator.Get(id);
+            await coordinator.SeamAsync("sse-poll").ConfigureAwait(false);
+            var current = coordinator.View(id);
             if (current == null)
             {
                 break;
             }
-            terminal = await WriteFreshAsync(writer, current, ref lastId).ConfigureAwait(false);
+            terminal = await WriteBatchAsync(writer, current, cursor).ConfigureAwait(false);
             await writer.FlushAsync(context.RequestAborted).ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// Writes retained events after <paramref name="lastId"/>. When the ring has already dropped
-    /// some of them, an explicit gap frame names the missing sequence range first.
-    /// </summary>
-    private static Task<bool> WriteFreshAsync(StreamWriter writer, RunManifest manifest, ref long lastId)
+    private sealed class Cursor
     {
-        var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null)
-            .OrderBy(item => item.Sequence).ToArray();
-        var from = lastId;
-        var fresh = events.Where(item => item.Sequence > from).ToArray();
-        var gapFrom = lastId + 1;
-        var gapTo = fresh.Length > 0 ? fresh[0].Sequence - 1 : 0;
-        var terminal = fresh.Any(item => RunStatus.IsTerminal(item.Phase));
-        if (fresh.Length > 0)
-        {
-            lastId = fresh[^1].Sequence;
-        }
-        return WriteBatchAsync(writer, gapTo >= gapFrom ? (gapFrom, gapTo) : null, fresh, terminal);
+        public long LastId { get; set; }
     }
 
-    private static async Task<bool> WriteBatchAsync(StreamWriter writer, (long From, long To)? gap,
-        RunEvent[] fresh, bool terminal)
+    private static async Task<bool> WriteBatchAsync(StreamWriter writer, RunView view, Cursor cursor)
     {
-        if (gap != null)
+        var fresh = view.Events.Where(item => item.Sequence > cursor.LastId).OrderBy(item => item.Sequence).ToArray();
+        if (fresh.Length > 0 && fresh[0].Sequence > cursor.LastId + 1)
         {
             await writer.WriteAsync("event: gap\ndata: ").ConfigureAwait(false);
-            await writer.WriteAsync(JsonSerializer.Serialize(new { from = gap.Value.From, to = gap.Value.To }, Json))
+            await writer.WriteAsync(JsonSerializer.Serialize(new { from = cursor.LastId + 1, to = fresh[0].Sequence - 1 }, Json))
                 .ConfigureAwait(false);
             await writer.WriteAsync("\n\n").ConfigureAwait(false);
         }
+        var terminal = false;
         foreach (var item in fresh)
         {
-            await WriteEventAsync(writer, RunView.Event(item)).ConfigureAwait(false);
+            await WriteEventAsync(writer, item).ConfigureAwait(false);
+            cursor.LastId = item.Sequence;
+            terminal |= RunStatus.IsTerminal(item.Phase);
+        }
+        if (!terminal && RunStatus.IsTerminal(view.Status))
+        {
+            var code = view.Status == RunStatus.Completed ? "run-completed" : "run-" + view.FailureCode;
+            await WriteEventAsync(writer, new RunEventView(Math.Max(cursor.LastId, view.LastEventSequence),
+                view.CompletedUtc ?? DateTimeOffset.UtcNow, view.Status, "info", code,
+                new Dictionary<string, long>())).ConfigureAwait(false);
+            terminal = true;
         }
         return terminal;
     }

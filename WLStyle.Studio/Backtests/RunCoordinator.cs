@@ -8,7 +8,7 @@ using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
-public enum CancelOutcome { Accepted, AlreadyAccepted, AlreadyTerminal, NotFound }
+public enum CancelOutcome { Accepted, AlreadyAccepted, AlreadyTerminal, NotFound, PersistenceFault }
 
 /// <summary>A cancel decision and the status taken under the same lock as that decision.</summary>
 public sealed record CancelResult(CancelOutcome Outcome, string Status);
@@ -33,6 +33,25 @@ public sealed class RunActiveException : InvalidOperationException
 public sealed class RunnerUnavailableException : InvalidOperationException
 {
     public RunnerUnavailableException() : base("The runner is not accepting runs.")
+    {
+    }
+}
+
+/// <summary>Admission is closed until restart or operator action (persistence fault, unverified reap).</summary>
+public sealed class RunnerQuarantinedException : InvalidOperationException
+{
+    public RunnerQuarantinedException(string code) : base("The runner is quarantined.")
+    {
+        Code = code;
+    }
+
+    public string Code { get; }
+}
+
+/// <summary>The configured build has no pdb, so Lean would not load the snapshot's own bytes.</summary>
+public sealed class BuildUnverifiableException : InvalidOperationException
+{
+    public BuildUnverifiableException() : base("The configured build cannot be loaded from its snapshot.")
     {
     }
 }
@@ -72,6 +91,8 @@ public sealed class RunCoordinator
     private readonly object _admission = new();
     private readonly List<Task> _workers = new();
     private RunState _current;
+    private RunState _quarantine;
+    private string _quarantineCode;
     private bool _opened;
     private bool _stopping;
 
@@ -91,8 +112,33 @@ public sealed class RunCoordinator
     /// <summary>Test seam awaited by the runner outside every lock (admit, prelaunch, launch, postexit, preimport, precommit).</summary>
     public Func<string, Task> Gate { get; set; }
 
-    /// <summary>Test seam invoked synchronously while the run gate is held (commit, cancel).</summary>
+    /// <summary>
+    /// Test seam invoked synchronously at the run gate: "cancel-wait", "launch-wait" and
+    /// "commit-wait" immediately before the gate is taken, "cancel" and "commit" while it is held.
+    /// </summary>
     public Action<string> LockedGate { get; set; }
+
+    /// <summary>Test seam for process supervision faults ("root-pidfd", "pidfd-open", "not-gone").</summary>
+    public Func<string, bool> ProcessFault { get; set; }
+
+    /// <summary>Test seam for manifest persistence faults ("write", "rename", "sync").</summary>
+    public Func<string, bool> PersistFault
+    {
+        get => _store.FaultSeam;
+        set => _store.FaultSeam = value;
+    }
+
+    /// <summary>Fixed code while admission is quarantined; null when runs are admitted.</summary>
+    public string QuarantineCode
+    {
+        get
+        {
+            lock (_admission)
+            {
+                return _quarantineCode;
+            }
+        }
+    }
 
     public StrategyCatalog Catalog => _catalog;
 
@@ -109,16 +155,103 @@ public sealed class RunCoordinator
             }
         }
         var changed = _store.Reconcile();
+        // Ownership survives a restart: a run that ended in reap-timeout keeps admission closed
+        // while any process still carries its exact marker.
+        var orphaned = _store.List().Any(manifest => manifest.Recovery != null
+            && manifest.FailureCode == FailureCodes.ReapTimeout
+            && ChildProcess.AnyLiveMember(manifest.Recovery.Marker));
         lock (_admission)
         {
             _opened = !_stopping;
+            if (orphaned)
+            {
+                _quarantineCode = FailureCodes.ReapTimeout;
+            }
         }
         return changed;
     }
 
     public IReadOnlyList<RunManifest> List() => _store.List();
 
-    public RunManifest Get(string id) => _store.Exists(id) ? _store.Load(id) : null;
+    /// <summary>The manifest of this run folder; a manifest naming another run is not served.</summary>
+    public RunManifest Get(string id)
+    {
+        if (!_store.Exists(id))
+        {
+            return null;
+        }
+        var manifest = _store.Load(id);
+        return string.Equals(manifest.Id, id, StringComparison.Ordinal) ? manifest : null;
+    }
+
+    /// <summary>
+    /// Browser projection of one run. The active run in persistence fault is projected from its
+    /// in-memory record with the fixed persistence-fault overlay, whatever the disk currently shows.
+    /// </summary>
+    public RunView View(string id)
+    {
+        var active = ActiveState(id);
+        if (active != null)
+        {
+            lock (active.Gate)
+            {
+                if (active.PersistenceFault)
+                {
+                    return RunView.From(active.Manifest, id, Context(), true);
+                }
+                if (active.Terminal && !active.Durable && active.PreTerminal != null)
+                {
+                    // Committing: the rename may be visible before it is durable, so the last
+                    // nonterminal record is reported until the commit outcome is known.
+                    return RunView.From(active.PreTerminal, id, Context(), false);
+                }
+            }
+        }
+        var manifest = Get(id);
+        return manifest == null ? null : RunView.From(manifest, id, Context(), false);
+    }
+
+    public IReadOnlyList<RunView> Views()
+    {
+        var context = Context();
+        RunState active;
+        lock (_admission)
+        {
+            active = _current;
+        }
+        var views = _store.List()
+            .Where(manifest => active == null || !string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
+            .Select(manifest => RunView.From(manifest, manifest.Id, context, false)).ToList();
+        if (active != null && View(active.Id) is { } current)
+        {
+            views.Insert(0, current);
+        }
+        return views;
+    }
+
+    private RunState ActiveState(string id)
+    {
+        lock (_admission)
+        {
+            return _current != null && string.Equals(_current.Id, id, StringComparison.Ordinal) ? _current : null;
+        }
+    }
+
+    private ProjectionContext Context()
+    {
+        IReadOnlyList<StrategyDescriptor> strategies;
+        try
+        {
+            strategies = _catalog.List();
+        }
+        catch (Exception)
+        {
+            strategies = Array.Empty<StrategyDescriptor>();
+        }
+        return new ProjectionContext(
+            strategies.ToDictionary(strategy => strategy.TypeName, StringComparer.Ordinal),
+            _options.AlgorithmAssembly);
+    }
 
     public async Task<RunView> StartAsync(BacktestSettings settings)
     {
@@ -138,9 +271,23 @@ public sealed class RunCoordinator
             {
                 throw new RunnerUnavailableException();
             }
+            if (_quarantineCode != null)
+            {
+                throw new RunnerQuarantinedException(_quarantineCode);
+            }
             if (_current != null)
             {
+                if (_current.PersistenceFault)
+                {
+                    throw new RunnerQuarantinedException(FailureCodes.PersistenceFault);
+                }
                 throw new RunActiveException();
+            }
+            if (!File.Exists(Path.ChangeExtension(_catalog.AssemblyPath, ".pdb")))
+            {
+                // Without a pdb Lean calls Assembly.LoadFrom, which can bind an already-loaded
+                // same-identity assembly instead of the snapshot; with one it loads the bytes.
+                throw new BuildUnverifiableException();
             }
             var manifest = NewManifest(settings, descriptor);
             _store.Create(manifest);
@@ -158,7 +305,10 @@ public sealed class RunCoordinator
                 }
                 lock (state.Gate)
                 {
-                    WriteLocked(state);
+                    if (WriteLocked(state) != PersistResult.Durable)
+                    {
+                        throw new IOException("The snapshot record is not durable.");
+                    }
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -170,7 +320,7 @@ public sealed class RunCoordinator
                 throw new RunnerUnavailableException();
             }
             _current = state;
-            accepted = RunView.From(manifest);
+            accepted = RunView.From(manifest, manifest.Id, Context(), false);
             _workers.RemoveAll(task => task.IsCompleted);
             _workers.Add(Task.Run(() => ExecuteAsync(state)));
         }
@@ -196,12 +346,19 @@ public sealed class RunCoordinator
         if (state == null)
         {
             // Not active: the slot is released only after the terminal manifest is durable.
-            return _store.Exists(id)
-                ? new CancelResult(CancelOutcome.AlreadyTerminal, RunView.From(_store.Load(id)).Status)
+            var view = View(id);
+            return view != null
+                ? new CancelResult(CancelOutcome.AlreadyTerminal, view.Status)
                 : new CancelResult(CancelOutcome.NotFound, RunView.Unavailable);
         }
+        LockedSeam("cancel-wait");
         lock (state.Gate)
         {
+            if (state.PersistenceFault)
+            {
+                // A decision without a durable record is never reported as a final status.
+                return new CancelResult(CancelOutcome.PersistenceFault, RunStatus.PersistenceFault);
+            }
             if (state.Terminal)
             {
                 return new CancelResult(CancelOutcome.AlreadyTerminal, state.TerminalStatus);
@@ -284,15 +441,8 @@ public sealed class RunCoordinator
                 Commit(state, RunStatus.Failed, FailureCodes.ConfigFailed);
                 return;
             }
-            // The digest is re-taken at launch from the exact file Lean will load.
-            var launchedDigest = "sha256:" + StrategyCatalog.Digest(_store.Leaf(state.Id, state.Manifest.LaunchedAssembly));
-            if (!string.Equals(launchedDigest, state.Manifest.BuildDigest, StringComparison.Ordinal))
-            {
-                Commit(state, RunStatus.Failed, FailureCodes.BuildChanged);
-                return;
-            }
-
             await SeamAsync("launch").ConfigureAwait(false);
+            LockedSeam("launch-wait");
             lock (state.Gate)
             {
                 // Final may-launch check and process creation are one step under the run gate.
@@ -301,11 +451,18 @@ public sealed class RunCoordinator
                     CommitLocked(state, RunStatus.Cancelled, FailureCodes.Cancelled, null, null);
                     return;
                 }
+                // The digest is re-taken at launch, under the gate, from the exact file Lean loads.
+                var launchedDigest = "sha256:" + StrategyCatalog.Digest(_store.Leaf(state.Id, state.Manifest.LaunchedAssembly));
+                if (!string.Equals(launchedDigest, state.Manifest.BuildDigest, StringComparison.Ordinal))
+                {
+                    CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
+                    return;
+                }
                 try
                 {
                     child = ChildProcess.Start(startInfo, _store.Leaf(state.Id, "stdout.log"),
                         _store.Leaf(state.Id, "stderr.log"), state.Id, _options,
-                        (lines, bytes) => OnOutput(state, lines, bytes));
+                        (lines, bytes) => OnOutput(state, lines, bytes), name => ProcessFault?.Invoke(name) == true);
                 }
                 catch (Exception exception) when (exception is System.ComponentModel.Win32Exception
                                                    or InvalidOperationException or IOException)
@@ -355,7 +512,12 @@ public sealed class RunCoordinator
             await SeamAsync("postexit").ConfigureAwait(false);
             if (!cleanup.Reaped)
             {
-                _log.LogError("Run {RunId}: process tree could not be reaped within the hard cap.", state.Id);
+                _log.LogError("Run {RunId}: process tree could not be reaped within the hard cap; admission quarantined.",
+                    state.Id);
+                state.Recovery = new RecoveryInfo(child.ProcessGroup, child.ProcessGroup,
+                    ChildProcess.MarkerVariable + "=" + state.Id);
+                // The supervisor (root handle, readers) stays owned by the quarantined state.
+                state.Child = child;
                 Commit(state, RunStatus.Failed, FailureCodes.ReapTimeout, exitCode);
                 return;
             }
@@ -426,7 +588,8 @@ public sealed class RunCoordinator
         }
         finally
         {
-            if (child != null)
+            // An unverified tree keeps its supervisor (handles and ownership) until restart.
+            if (child != null && !state.Quarantined)
             {
                 try
                 {
@@ -458,6 +621,7 @@ public sealed class RunCoordinator
     private void Commit(RunState state, string status, string code, int? exitCode = null,
         EffectiveSettings effective = null)
     {
+        LockedSeam("commit-wait");
         lock (state.Gate)
         {
             CommitLocked(state, status, code, exitCode, effective);
@@ -494,6 +658,7 @@ public sealed class RunCoordinator
         }
         LockedSeam("commit");
         var manifest = state.Manifest;
+        state.PreTerminal = RunStore.Clone(manifest);
         manifest.Status = finalStatus;
         manifest.Phase = finalStatus;
         manifest.FailureCode = finalCode;
@@ -514,33 +679,46 @@ public sealed class RunCoordinator
         state.Terminal = true;
         state.TerminalStatus = finalStatus;
         state.Status = finalStatus;
-        var persisted = false;
-        for (var attempt = 0; attempt < 2 && !persisted; attempt++)
+        if (finalCode == FailureCodes.ReapTimeout)
         {
-            try
-            {
-                _store.Write(manifest);
-                persisted = true;
-            }
-            catch (Exception exception)
-            {
-                _log.LogError(exception, "Run {RunId}: terminal manifest write failed.", state.Id);
-            }
+            manifest.Recovery = state.Recovery;
+            state.Quarantined = true;
         }
-        if (persisted)
+        // One retry for a refusal; a visible-but-unsynced rename retries only the directory sync.
+        var result = _store.Write(manifest);
+        if (result == PersistResult.Refused)
         {
-            lock (_admission)
+            result = _store.Write(manifest);
+        }
+        for (var attempt = 0; attempt < 3 && result == PersistResult.VisibleNotSynced; attempt++)
+        {
+            result = _store.Resync(state.Id);
+        }
+        lock (_admission)
+        {
+            if (finalCode == FailureCodes.ReapTimeout)
             {
+                // Quarantine admission; ownership stays with this state until restart.
+                _quarantine = state;
+                _quarantineCode = FailureCodes.ReapTimeout;
+            }
+            if (result == PersistResult.Durable)
+            {
+                state.Durable = true;
                 if (ReferenceEquals(_current, state))
                 {
                     _current = null;
                 }
             }
+            else
+            {
+                // Keep the slot: no new run, and no final status reported, without a durable record.
+                state.PersistenceFault = true;
+            }
         }
-        else
+        if (result != PersistResult.Durable)
         {
-            // Fail closed: disk and memory disagree, so no new run is admitted until restart.
-            state.PersistFailed = true;
+            _log.LogError("Run {RunId}: terminal manifest is not durable ({Result}); admission held.", state.Id, result);
         }
     }
 
@@ -587,17 +765,15 @@ public sealed class RunCoordinator
         }
     }
 
-    /// <summary>Caller holds the run gate. A failed nonterminal write is logged; the run continues.</summary>
-    private void WriteLocked(RunState state)
+    /// <summary>Caller holds the run gate. A nondurable progress write is logged; the run continues.</summary>
+    private PersistResult WriteLocked(RunState state)
     {
-        try
+        var result = _store.Write(state.Manifest);
+        if (result != PersistResult.Durable)
         {
-            _store.Write(state.Manifest);
+            _log.LogWarning("Run {RunId}: progress manifest write was {Result}.", state.Id, result);
         }
-        catch (Exception exception)
-        {
-            _log.LogError(exception, "Run {RunId}: manifest write failed.", state.Id);
-        }
+        return result;
     }
 
     private RunManifest NewManifest(BacktestSettings settings, StrategyDescriptor descriptor)
@@ -642,20 +818,33 @@ public sealed class RunCoordinator
     }
 
     /// <summary>
-    /// Copies the configured build (and its pdb, so Lean loads these exact bytes) into the run
-    /// folder. The manifest digest is of this immutable copy, which is what Lean is pointed at.
+    /// Copies the configured build and its pdb into the run folder. With the pdb outside Lean's
+    /// base directory, Lean's loader reads these exact bytes (Assembly.Load(bytes, pdb)); the
+    /// manifest digest is of this copy. Files and folder are made read-only: the snapshot is
+    /// immutable for the trusted local user, not a sandbox against same-UID rewrites.
     /// </summary>
     private string SnapshotBuild(RunManifest manifest)
     {
         var source = _catalog.AssemblyPath;
+        var pdb = Path.ChangeExtension(source, ".pdb");
         var name = Path.GetFileName(source);
         var bytes = File.ReadAllBytes(source);
-        Directory.CreateDirectory(_store.Leaf(manifest.Id, "build"));
-        WriteNew(_store.Leaf(manifest.Id, "build/" + name), bytes);
-        var pdb = Path.ChangeExtension(source, ".pdb");
-        if (File.Exists(pdb))
+        var symbols = File.ReadAllBytes(pdb);
+        var folder = _store.Leaf(manifest.Id, "build");
+        Directory.CreateDirectory(folder);
+        var assemblyCopy = _store.Leaf(manifest.Id, "build/" + name);
+        var pdbCopy = _store.Leaf(manifest.Id, "build/" + Path.GetFileName(pdb));
+        WriteNew(assemblyCopy, bytes);
+        WriteNew(pdbCopy, symbols);
+        foreach (var file in new[] { assemblyCopy, pdbCopy })
         {
-            WriteNew(_store.Leaf(manifest.Id, "build/" + Path.GetFileName(pdb)), File.ReadAllBytes(pdb));
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.GroupRead);
+        }
+        File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute
+                                     | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+        if (!RunStore.SyncDirectory(folder) || !RunStore.SyncDirectory(_store.RunDirectory(manifest.Id)))
+        {
+            throw new IOException("The build snapshot is not durable.");
         }
         var digest = StrategyCatalog.Digest(bytes);
         manifest.LaunchedAssembly = "build/" + name;
@@ -670,7 +859,7 @@ public sealed class RunCoordinator
         stream.Flush(flushToDisk: true);
     }
 
-    private async Task SeamAsync(string name)
+    internal async Task SeamAsync(string name)
     {
         var gate = Gate;
         if (gate != null)
@@ -757,7 +946,12 @@ public sealed class RunCoordinator
         public bool ShutdownRequested { get; set; }
         public bool Terminal { get; set; }
         public string TerminalStatus { get; set; }
-        public bool PersistFailed { get; set; }
+        public bool Durable { get; set; }
+        public bool PersistenceFault { get; set; }
+        public bool Quarantined { get; set; }
+        public RecoveryInfo Recovery { get; set; }
+        public ChildProcess Child { get; set; }
+        public RunManifest PreTerminal { get; set; }
 
         public bool CancelRequested()
         {

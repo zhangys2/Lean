@@ -29,10 +29,34 @@ socket.onmessage = (message) => {
     const { resolve, reject } = pending.get(data.id);
     pending.delete(data.id);
     if (data.error) reject(new Error(JSON.stringify(data.error))); else resolve(data.result);
+  } else if (data.method === 'Fetch.requestPaused') {
+    onPaused(data.params);
   } else if (data.method === 'Network.requestWillBeSent' && data.params.request.method !== 'GET') {
     posts.push(new URL(data.params.request.url).pathname);
   }
 };
+// Replaces one event-stream response with a large replay: a gap frame, then more events than
+// the page's 50-entry list holds. Only the first stream request is intercepted.
+let intercepted = 0;
+function replayBody() {
+  let body = 'event: gap\ndata: {"from":1,"to":40}\n\n';
+  for (let sequence = 41; sequence <= 100; sequence++) {
+    const event = { sequence, atUtc: new Date().toISOString(), phase: 'running', level: 'info',
+      code: 'output-progress', counters: { lines: sequence } };
+    body += `id: ${sequence}\nevent: phase\ndata: ${JSON.stringify(event)}\n\n`;
+  }
+  return Buffer.from(body).toString('base64');
+}
+function onPaused(params) {
+  if (params.request.url.includes('/events') && intercepted++ === 0) {
+    send('Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'text/event-stream' }], body: replayBody() })
+      .then(() => send('Fetch.disable'));
+  } else {
+    send('Fetch.continueRequest', { requestId: params.requestId });
+  }
+}
+
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = ++nextId;
   pending.set(id, { resolve, reject });
@@ -168,6 +192,28 @@ if (!(await evaluate('document.getElementById("result-link").classList.contains(
 if (existsSync(join(results, second, 'result.json'))) fail('cancelled run has a result');
 if (!posts.some((path) => path.endsWith(`/api/runs/${second}/cancel`))) fail('cancel was not issued by the click');
 step('cancel by click; not completed');
+
+// 6. A long replay must not scroll the gap notice away: it is pinned outside the list.
+await navigate(`${base}/backtest/index.html`);
+await waitFor('strategy catalog', 'document.querySelectorAll("#strategy option").length > 0');
+await chooseStrategy(strategy);
+await waitFor('runnable strategy', '!document.getElementById("start").disabled');
+await send('Fetch.enable', { patterns: [{ urlPattern: '*/events*', requestStage: 'Request' }] });
+await click('#start');
+await waitFor('replayed events fill the list', 'document.querySelectorAll("#events li").length >= 50');
+const gap = await waitFor('pinned gap note', `(() => {
+  const note = document.getElementById('gap-note');
+  return note && !note.classList.contains('hidden') ? note.textContent : '';
+})()`);
+if (!gap.includes('1–40')) fail(`gap note does not name the missing range: ${gap}`);
+if (await evaluate('[...document.querySelectorAll("#events li")].some((item) => item.textContent.includes("1–40"))')) {
+  fail('the in-list gap line should have scrolled out of the 50-entry list in this replay');
+}
+const third = runIdOf(await waitFor('third run id', 'document.getElementById("run-id").textContent.includes("run-") ? document.getElementById("run-id").textContent : ""'));
+writeFileSync(join(results, third, 'release'), '1');
+await waitFor('third run completed', `document.getElementById('run-id').textContent.includes(${JSON.stringify(third + ' — completed')})`);
+if (!(await text('#gap-note')).includes('1–40')) fail('the gap notice disappeared');
+step('long replay keeps the pinned gap notice visible');
 
 socket.close();
 console.log('smoke driver passed');

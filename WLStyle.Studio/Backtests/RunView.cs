@@ -3,6 +3,9 @@ using System.Text.RegularExpressions;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
+/// <summary>What the projection may vouch for: the current catalog and the configured build path.</summary>
+public sealed record ProjectionContext(IReadOnlyDictionary<string, StrategyDescriptor> Strategies, string ConfiguredAssembly);
+
 /// <summary>Browser-safe event: every string is an allowlisted code.</summary>
 public sealed record RunEventView(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
@@ -10,8 +13,10 @@ public sealed record RunEventView(
 
 /// <summary>
 /// The only run shape that leaves the process (JSON and SSE). It is projected field by field from
-/// a manifest, so free text in any manifest, including ones written by older Studio versions, is
-/// replaced by an allowlisted code or "unavailable" and never returned.
+/// a manifest. Shape checks alone are not trusted: type names must be catalog entries, artifact
+/// paths must be exact known names, and the id and result link are those of the requested run.
+/// Manifests from before <see cref="RunStore.CurrentSchema"/> are legacy: their identity,
+/// settings and paths are reported unavailable; only enum-mapped status and codes survive.
 /// </summary>
 public sealed record RunView
 {
@@ -25,19 +30,18 @@ public sealed record RunView
     private static readonly Regex ParameterNamePattern = new("^[A-Za-z_][A-Za-z0-9_]{0,63}$", RegexOptions.Compiled);
     private static readonly Regex ParameterValuePattern = new("^[-+]?[0-9][0-9,]{0,30}(\\.[0-9]{1,16})?([eE][-+]?[0-9]{1,3})?$", RegexOptions.Compiled);
     private static readonly Regex DigestPattern = new("^sha256:[0-9a-f]{64}$", RegexOptions.Compiled);
-    private static readonly Regex RelativeAssemblyPattern = new("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,8}$", RegexOptions.Compiled);
     private static readonly Regex CounterPattern = new("^[a-z][a-z-]{0,31}$", RegexOptions.Compiled);
 
     private static readonly HashSet<string> Levels = new(StringComparer.Ordinal) { "info", "warning", "error" };
     private static readonly HashSet<string> Counters = new(StringComparer.Ordinal) { "lines", "bytes" };
-    private static readonly HashSet<string> FixedPaths = new(StringComparer.Ordinal)
-    {
-        "config/lean.json", "stdout.log", "stderr.log"
-    };
 
     /// <summary>Event codes the runner itself emits; anything else is reported as unknown-event.</summary>
     public static readonly HashSet<string> EventCodes = BuildEventCodes();
 
+    public const int Version = 2;
+
+    public int ProjectionVersion { get; init; } = Version;
+    public bool Legacy { get; init; }
     public string Id { get; init; } = string.Empty;
     public string Status { get; init; } = Unavailable;
     public string Phase { get; init; } = Unavailable;
@@ -47,11 +51,11 @@ public sealed record RunView
     public string Resolution { get; init; } = Unavailable;
     public string StartDate { get; init; } = Unavailable;
     public string EndDate { get; init; } = Unavailable;
-    public decimal StartingCapital { get; init; }
-    public decimal MarginFactor { get; init; }
+    public decimal? StartingCapital { get; init; }
+    public decimal? MarginFactor { get; init; }
     public string Sizer { get; init; } = Unavailable;
-    public decimal CommissionPerShare { get; init; }
-    public decimal SlippagePercent { get; init; }
+    public decimal? CommissionPerShare { get; init; }
+    public decimal? SlippagePercent { get; init; }
     public IReadOnlyDictionary<string, string> Parameters { get; init; } = new Dictionary<string, string>();
     public RequestedSettings Requested { get; init; }
     public EffectiveSettings Effective { get; init; }
@@ -79,43 +83,68 @@ public sealed record RunView
     public static bool IsValidId(string id) =>
         id != null && IdPattern.IsMatch(id);
 
-    public static RunView From(RunManifest manifest)
+    public static RunView From(RunManifest manifest, string requestedId, ProjectionContext context, bool persistenceFault)
     {
         ArgumentNullException.ThrowIfNull(manifest);
-        var id = IsValidId(manifest.Id) ? manifest.Id : Unavailable;
+        ArgumentNullException.ThrowIfNull(context);
+        var id = IsValidId(requestedId) ? requestedId : Unavailable;
+        var legacy = manifest.SchemaVersion < RunStore.CurrentSchema;
         var status = OneOf(manifest.Status, RunStatus.All);
         var code = SafeFailureCode(manifest.FailureCode);
+        if (RunStatus.IsTerminal(status) && status != RunStatus.Completed && code == FailureCodes.None)
+        {
+            // A failure recorded only as text (older manifests) is an unknown error, not "none".
+            code = FailureCodes.UnknownError;
+        }
+        var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null).Select(Event);
+        if (persistenceFault)
+        {
+            status = RunStatus.PersistenceFault;
+            code = FailureCodes.PersistenceFault;
+            events = events.Where(item => !RunStatus.IsTerminal(item.Phase));
+        }
         var resultId = status == RunStatus.Completed && string.Equals(manifest.ResultId, id, StringComparison.Ordinal)
-            ? id : string.Empty;
+            && string.Equals(manifest.Id, id, StringComparison.Ordinal) ? id : string.Empty;
+        var launchedName = "build/" + Path.GetFileName(context.ConfiguredAssembly ?? string.Empty);
+        // Symbols and parameters are vouched for only through the catalog entry that admitted the
+        // run: its fixed universe and its declared parameter names.
+        context.Strategies.TryGetValue(manifest.Strategy ?? string.Empty, out var descriptor);
+        if (legacy)
+        {
+            descriptor = null;
+        }
         return new RunView
         {
+            Legacy = legacy,
             Id = id,
             Status = status,
-            Phase = OneOf(manifest.Phase, RunStatus.All),
-            Strategy = TypeName(manifest.Strategy),
-            Dataset = manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = SafeSymbols(manifest.Symbols),
-            Resolution = OneOf(manifest.Resolution, BacktestValidation.Resolutions),
-            StartDate = Date(manifest.StartDate),
-            EndDate = Date(manifest.EndDate),
-            StartingCapital = manifest.StartingCapital,
-            MarginFactor = manifest.MarginFactor,
-            Sizer = OneOf(manifest.Sizer, BacktestValidation.Sizers),
-            CommissionPerShare = manifest.CommissionPerShare,
-            SlippagePercent = manifest.SlippagePercent,
-            Parameters = SafeParameters(manifest.Parameters),
-            Requested = SafeRequested(manifest.Requested),
-            Effective = SafeEffective(manifest.Effective),
-            BuildAssembly = RelativeAssembly(manifest.BuildAssembly),
-            LaunchedAssembly = RelativeAssembly(manifest.LaunchedAssembly),
-            BuildDigest = manifest.BuildDigest != null && DigestPattern.IsMatch(manifest.BuildDigest)
+            Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
+            Strategy = legacy ? Unavailable : CatalogType(manifest.Strategy, context),
+            Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
+            Symbols = BoundSymbols(manifest.Symbols, descriptor),
+            Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
+            StartDate = legacy ? Unavailable : Date(manifest.StartDate),
+            EndDate = legacy ? Unavailable : Date(manifest.EndDate),
+            StartingCapital = legacy ? null : manifest.StartingCapital,
+            MarginFactor = legacy ? null : manifest.MarginFactor,
+            Sizer = legacy ? Unavailable : OneOf(manifest.Sizer, BacktestValidation.Sizers),
+            CommissionPerShare = legacy ? null : manifest.CommissionPerShare,
+            SlippagePercent = legacy ? null : manifest.SlippagePercent,
+            Parameters = BoundParameters(manifest.Parameters, descriptor),
+            Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
+            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
+            BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
+                ? manifest.BuildAssembly : Unavailable,
+            LaunchedAssembly = !legacy && string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal)
+                ? manifest.LaunchedAssembly : Unavailable,
+            BuildDigest = !legacy && manifest.BuildDigest != null && DigestPattern.IsMatch(manifest.BuildDigest)
                 ? manifest.BuildDigest : Unavailable,
             // Studio records no source revision; any stored value is not served.
             SourceRevision = Unavailable,
-            BuiltType = TypeName(manifest.BuiltType),
-            ConfigPath = FixedPath(manifest.ConfigPath),
-            StdoutPath = FixedPath(manifest.StdoutPath),
-            StderrPath = FixedPath(manifest.StderrPath),
+            BuiltType = legacy ? Unavailable : CatalogType(manifest.BuiltType, context),
+            ConfigPath = legacy ? string.Empty : FixedPath(manifest.ConfigPath, "config/lean.json"),
+            StdoutPath = legacy ? string.Empty : FixedPath(manifest.StdoutPath, "stdout.log"),
+            StderrPath = legacy ? string.Empty : FixedPath(manifest.StderrPath, "stderr.log"),
             ResultId = resultId,
             ResultUrl = resultId.Length == 0 ? string.Empty : "/?result=" + resultId,
             FailureCode = code,
@@ -126,9 +155,55 @@ public sealed record RunView
             CreatedUtc = manifest.CreatedUtc,
             UpdatedUtc = manifest.UpdatedUtc,
             StartedUtc = manifest.StartedUtc,
-            CompletedUtc = manifest.CompletedUtc,
-            Events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null).Select(Event).ToArray()
+            CompletedUtc = persistenceFault ? null : manifest.CompletedUtc,
+            Events = events.ToArray()
         };
+    }
+
+    private static string CatalogType(string value, ProjectionContext context) =>
+        value != null && TypeNamePattern.IsMatch(value) && context.Strategies.ContainsKey(value) ? value : Unavailable;
+
+    private static HashSet<string> Universe(StrategyDescriptor descriptor)
+    {
+        var fixedSymbols = descriptor?.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Symbols)?.FixedValue;
+        return fixedSymbols == null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : fixedSymbols.Split(',').Select(item => item.Trim().ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>Requested symbols are shown only when they are exactly the admitting strategy's universe.</summary>
+    private static string[] BoundSymbols(IEnumerable<string> symbols, StrategyDescriptor descriptor)
+    {
+        var list = SafeSymbols(symbols);
+        var universe = Universe(descriptor);
+        return universe.Count != 0 && list.Length == universe.Count
+               && list.All(symbol => universe.Contains(symbol.ToUpperInvariant()))
+            ? list
+            : Array.Empty<string>();
+    }
+
+    private static IReadOnlyDictionary<string, string> BoundParameters(IReadOnlyDictionary<string, string> parameters,
+        StrategyDescriptor descriptor)
+    {
+        if (descriptor == null)
+        {
+            return new Dictionary<string, string>();
+        }
+        var declared = descriptor.Parameters.Select(item => item.Name).ToHashSet(StringComparer.Ordinal);
+        return SafeParameters(parameters).Where(pair => declared.Contains(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+    }
+
+    /// <summary>Traded symbols are result-derived; they are shown only inside the admitting universe.</summary>
+    private static string TradedWithin(string value, StrategyDescriptor descriptor)
+    {
+        var checkedList = SymbolList(value);
+        if (checkedList is EffectiveSettings.UnknownValue or Unavailable)
+        {
+            return checkedList;
+        }
+        var universe = Universe(descriptor);
+        return checkedList.Split(',').All(symbol => universe.Contains(symbol.ToUpperInvariant())) ? checkedList : Unavailable;
     }
 
     public static RunEventView Event(RunEvent item) => new(
@@ -151,7 +226,7 @@ public sealed record RunView
         {
             "run-queued", "run-starting", "process-started", "launcher-started", "run-finalizing",
             "timeout-teardown", "cancel-requested", "shutdown-requested", "run-interrupted", "run-completed",
-            "output-progress", "descendants-killed", "events-dropped"
+            "output-progress", "descendants-killed"
         };
         foreach (var code in FailureCodes.All)
         {
@@ -174,12 +249,8 @@ public sealed record RunView
     private static string Number(string value) =>
         value != null && DecimalPattern.IsMatch(value) ? value : Unavailable;
 
-    private static string RelativeAssembly(string value) =>
-        value != null && RelativeAssemblyPattern.IsMatch(value) && !value.Contains("..", StringComparison.Ordinal)
-            ? value : Unavailable;
-
-    private static string FixedPath(string value) =>
-        value != null && FixedPaths.Contains(value) ? value : string.Empty;
+    private static string FixedPath(string value, string expected) =>
+        string.Equals(value, expected, StringComparison.Ordinal) ? value : string.Empty;
 
     private static string[] SafeSymbols(IEnumerable<string> symbols) =>
         (symbols ?? Array.Empty<string>())
@@ -204,6 +275,16 @@ public sealed record RunView
             .Take(64)
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
 
+    private static RequestedSettings SafeRequested(RequestedSettings requested, StrategyDescriptor descriptor)
+    {
+        var safe = SafeRequested(requested);
+        return safe with
+        {
+            Symbols = BoundSymbols(requested?.Symbols, descriptor),
+            Parameters = new Dictionary<string, string>(BoundParameters(requested?.Parameters, descriptor), StringComparer.Ordinal)
+        };
+    }
+
     private static RequestedSettings SafeRequested(RequestedSettings requested)
     {
         if (requested == null)
@@ -222,6 +303,16 @@ public sealed record RunView
             Number(requested.Commission),
             Number(requested.Slippage),
             new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal));
+    }
+
+    private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor)
+    {
+        var safe = SafeEffective(effective);
+        return safe with
+        {
+            Symbols = safe.Symbols == EffectiveSettings.UnknownValue ? safe.Symbols : Unavailable,
+            TradedSymbols = TradedWithin(effective?.TradedSymbols, descriptor)
+        };
     }
 
     private static EffectiveSettings SafeEffective(EffectiveSettings effective)

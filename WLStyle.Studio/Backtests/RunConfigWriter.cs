@@ -83,6 +83,10 @@ public sealed class RunConfigWriter
             stream.Flush(flushToDisk: true);
         }
         Directory.CreateDirectory(storage);
+        if (!RunStore.SyncDirectory(store.Leaf(id, "config")) || !RunStore.SyncDirectory(runDirectory))
+        {
+            throw new IOException("The run config is not durable.");
+        }
         return configPath;
     }
 }

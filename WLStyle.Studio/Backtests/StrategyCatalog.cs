@@ -97,7 +97,15 @@ public sealed class StrategyCatalog
 
     public string AssemblyPath => _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _configuredAssembly);
 
-    public IReadOnlyList<StrategyDescriptor> List() => Current().Strategies;
+    /// <summary>
+    /// Discovery (type names, digest) is cached per build file; sidecar metadata is re-read on
+    /// every call, so publishing, replacing or deleting an export takes effect immediately.
+    /// </summary>
+    public IReadOnlyList<StrategyDescriptor> List()
+    {
+        var discovery = Current();
+        return discovery.TypeNames.Select(typeName => Describe(typeName, discovery.Digest)).ToArray();
+    }
 
     public StrategyDescriptor Find(string typeName) => string.IsNullOrWhiteSpace(typeName)
         ? null
@@ -128,34 +136,33 @@ public sealed class StrategyCatalog
         }
     }
 
-    private Snapshot Load(string path, (long, long) stamp)
+    private static Snapshot Load(string path, (long, long) stamp)
     {
         if (stamp.Item1 < 0)
         {
-            return new Snapshot(stamp, Array.Empty<StrategyDescriptor>());
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>());
         }
         var bytes = File.ReadAllBytes(path);
-        var digest = Digest(bytes);
-        var result = new List<StrategyDescriptor>();
-        foreach (var typeName in ReadStrategyTypeNames(bytes))
+        return new Snapshot(stamp, Digest(bytes), ReadStrategyTypeNames(bytes));
+    }
+
+    private StrategyDescriptor Describe(string typeName, string digest)
+    {
+        var (parameters, availability, reason) = ReadParameters(typeName, digest);
+        var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
+        FixedSettings.TryGetValue(typeName, out var fixedValues);
+        var capabilities = SettingKeys.All.Select(key =>
         {
-            var (parameters, availability, reason) = ReadParameters(typeName, digest);
-            var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
-            FixedSettings.TryGetValue(typeName, out var fixedValues);
-            var capabilities = SettingKeys.All.Select(key =>
-            {
-                var known = fixedValues != null && fixedValues.TryGetValue(key, out var value);
-                return new SettingCapability(key, false, known ? fixedValues[key] : null,
-                    known ? FixedByStrategy : FixedValueUnpublished);
-            }).ToArray();
-            var runnable = capabilities.All(capability => capability.Applicable || capability.FixedValue != null);
-            result.Add(new StrategyDescriptor(
-                typeName, shortName, parameters, parameters.Any(parameter => parameter.Applicable),
-                capabilities, availability, reason, runnable,
-                runnable ? null : $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}.",
-                digest));
-        }
-        return new Snapshot(stamp, result);
+            var known = fixedValues != null && fixedValues.TryGetValue(key, out _);
+            return new SettingCapability(key, false, known ? fixedValues[key] : null,
+                known ? FixedByStrategy : FixedValueUnpublished);
+        }).ToArray();
+        var runnable = capabilities.All(capability => capability.Applicable || capability.FixedValue != null);
+        return new StrategyDescriptor(
+            typeName, shortName, parameters, parameters.Any(parameter => parameter.Applicable),
+            capabilities, availability, reason, runnable,
+            runnable ? null : $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}.",
+            digest);
     }
 
     public static IReadOnlyList<string> ReadStrategyTypeNames(string assemblyPath) =>
@@ -421,5 +428,5 @@ public sealed class StrategyCatalog
         return string.Empty;
     }
 
-    private sealed record Snapshot((long, long) Stamp, IReadOnlyList<StrategyDescriptor> Strategies);
+    private sealed record Snapshot((long, long) Stamp, string Digest, IReadOnlyList<string> TypeNames);
 }

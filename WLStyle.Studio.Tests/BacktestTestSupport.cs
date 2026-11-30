@@ -289,6 +289,11 @@ public sealed class BacktestScratchCleanup
         {
             try
             {
+                // Run snapshots are read-only by design; make folders writable so they can be removed.
+                foreach (var directory in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
+                {
+                    File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
                 Directory.Delete(path, recursive: true);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
