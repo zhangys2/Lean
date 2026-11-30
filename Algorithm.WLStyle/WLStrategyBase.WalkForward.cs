@@ -57,27 +57,10 @@ namespace QuantConnect.Algorithm.WLStyle
 
             var leanEnd = endExclusive.AddDays(-1);
 
-            // Read the engine-provided window and its out-of-sample cap before writing any
-            // date. A child window may only shorten this immutable range, never widen it.
-            var lowerBound = StartDate.Date;
-            var upperBound = EndDate.Date;
-            var cutoff = ConfiguredOutOfSampleCutoff();
-            if (cutoff.HasValue && cutoff.Value < upperBound)
-            {
-                upperBound = cutoff.Value;
-            }
-            if (start < lowerBound)
-            {
-                throw new InvalidOperationException(
-                    $"Walk-forward override start {start:yyyy-MM-dd} is before "
-                    + $"the engine's lower bound {lowerBound:yyyy-MM-dd}.");
-            }
-            if (leanEnd > upperBound)
-            {
-                throw new InvalidOperationException(
-                    $"'{WalkForwardEndParameter}' value {endExclusive:yyyy-MM-dd} cannot extend past "
-                    + $"the engine's allowed end date {upperBound:yyyy-MM-dd}.");
-            }
+            // StartDate/EndDate still hold the strategy's own Initialize values here; the engine
+            // overwrites them with the authoritative job period afterward. Bounds are therefore
+            // checked in PostInitialize against the captured job window and out-of-sample cap.
+            // Parsing and ordering are protocol checks and stay early.
 
             // Keep the requested child window for the authoritative PostInitialize check.
             _walkForwardStart = start;

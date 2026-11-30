@@ -1,5 +1,4 @@
-﻿
-Microsoft Visual Studio Solution File, Format Version 12.00
+﻿Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.4.33205.214
 MinimumVisualStudioVersion = 15.0.0.0
@@ -61,6 +60,8 @@ EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.WLStyle.Studio", "WLStyle.Studio\QuantConnect.WLStyle.Studio.csproj", "{C3A67B52-18EA-4EC3-A7A3-A7DD04C037B8}"
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "QuantConnect.WLStyle.Studio.Tests", "WLStyle.Studio.Tests\QuantConnect.WLStyle.Studio.Tests.csproj", "{B25A67FC-30BA-4BFC-9083-506AB4EFE069}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "WLStyle.Studio.Editor.Tests", "WLStyle.Studio.Tests\Editor\WLStyle.Studio.Editor.Tests.csproj", "{EBF13A49-1FF0-4D66-83A1-06FCCD95270C}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -170,6 +171,10 @@ Global
 		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{B25A67FC-30BA-4BFC-9083-506AB4EFE069}.Release|Any CPU.Build.0 = Release|Any CPU
+		{EBF13A49-1FF0-4D66-83A1-06FCCD95270C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EBF13A49-1FF0-4D66-83A1-06FCCD95270C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EBF13A49-1FF0-4D66-83A1-06FCCD95270C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EBF13A49-1FF0-4D66-83A1-06FCCD95270C}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

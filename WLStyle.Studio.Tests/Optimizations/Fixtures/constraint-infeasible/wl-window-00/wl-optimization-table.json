@@ -1,0 +1,26 @@
+{
+  "objective": "Statistics.Net Profit",
+  "metricColumns": ["Statistics.Sharpe Ratio"],
+  "rows": [
+    {
+      "rank": 1,
+      "runId": "fixture-run-20",
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": false,
+      "parameters": { "lookback": "20", "riskPct": "1" },
+      "metrics": { "Statistics.Sharpe Ratio": "0.4" },
+      "objective": 10.0
+    },
+    {
+      "rank": 2,
+      "runId": "fixture-run-21",
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": true,
+      "parameters": { "lookback": "20", "riskPct": "2" },
+      "metrics": { "Statistics.Sharpe Ratio": "0.9" },
+      "objective": 20.0
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "maximize": true,
+  "metricColumns": [],
+  "numericUnitConvention": "Invariant decimal; percent signs removed without scaling; currency remains in the source statistic's native unit; non-numeric values preserved.",
+  "objective": "Statistics.Sharpe Ratio",
+  "rows": [
+    {
+      "failed": false,
+      "feasible": true,
+      "metrics": {},
+      "objective": 0.0,
+      "orderListHash": "2017fd7700296146382ca220f0fd83bf",
+      "parameters": {
+        "Period": "1"
+      },
+      "processStatus": "completed",
+      "rank": 1,
+      "runId": "999c80fa-9fda-4007-a002-9c801b625262"
+    },
+    {
+      "failed": false,
+      "feasible": true,
+      "metrics": {},
+      "objective": 0.0,
+      "orderListHash": "2017fd7700296146382ca220f0fd83bf",
+      "parameters": {
+        "Period": "2"
+      },
+      "processStatus": "completed",
+      "rank": 2,
+      "runId": "e755c27b-a30b-4d9f-91c5-72f42b6a6086"
+    },
+    {
+      "failed": false,
+      "feasible": true,
+      "metrics": {},
+      "objective": 0.0,
+      "orderListHash": "e009a29bc60ef608abd909baea0d883d",
+      "parameters": {
+        "Period": "3"
+      },
+      "processStatus": "completed",
+      "rank": 3,
+      "runId": "704870ad-5e46-49c2-9a83-62abfc3ac050"
+    },
+    {
+      "failed": false,
+      "feasible": true,
+      "metrics": {},
+      "objective": 0.0,
+      "orderListHash": "a3103aeef70c5c8586aed710100cec2a",
+      "parameters": {
+        "Period": "1"
+      },
+      "processStatus": "out-of-sample",
+      "rank": 0,
+      "runId": "oos-01"
+    }
+  ]
+}

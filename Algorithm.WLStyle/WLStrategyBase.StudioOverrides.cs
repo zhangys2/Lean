@@ -18,11 +18,15 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using QuantConnect.Configuration;
+using QuantConnect.Data.Market;
 using QuantConnect.Data.UniverseSelection;
+using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
+using QuantConnect.Orders.Fills;
 using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 
@@ -47,7 +51,9 @@ namespace QuantConnect.Algorithm.WLStyle
     /// Dates and cash are resolved by helpers a strategy may call before subscribing,
     /// and applied authoritatively once in <c>PostInitialize</c> after the engine has
     /// applied its job dates and out-of-sample cap. Security models are also applied
-    /// once at that point, and to later universe additions. Symbols and the size rule
+    /// once at that point, to later universe additions, and again whenever the engine
+    /// re-runs the security initializer (a same-step <c>RemoveSecurity</c>/<c>AddEquity</c>
+    /// reuses the instance and replaces the brokerage models). Symbols and the size rule
     /// are opt-in: they only take effect when a strategy declares the capability and
     /// resolves them through <see cref="WLSymbolsOrDefault"/> /
     /// <see cref="WLSizeRuleOrDefault"/>. Supplied keys that the running strategy does
@@ -94,11 +100,20 @@ namespace QuantConnect.Algorithm.WLStyle
             ["MaxRiskPercent"] = WLSizeMode.MaxRiskPercent
         };
 
-        private readonly HashSet<Security> _configuredSecurities = new();
+        // State travels with the Security instance, not its symbol: a universe removal that
+        // is not a reset leaves the overrides attached, while a real reinitialization replaces
+        // the model instances and is detected on next use. Weak keys avoid retaining removed
+        // securities for the lifetime of the algorithm.
+        private static readonly ConditionalWeakTable<Security, StudioSecurityState> SecurityStates = new();
+        // A detached security used only to give ConstantSlippageModel the exact bar that was
+        // filled. It is never added to Securities, so it cannot affect the running algorithm.
+        private static readonly ConditionalWeakTable<Security, Security> SlippageProbes = new();
+
         private StudioOverrideValues _studioOverrides;
         private bool _symbolsResolved;
         private bool _sizerResolved;
         private bool _modelsApplied;
+        private bool _studioRepairInstalled;
 
         // Immutable engine bounds. Captured once before any override writes a date, so a
         // walk-forward child cannot make its own window the allowed job window.
@@ -108,15 +123,9 @@ namespace QuantConnect.Algorithm.WLStyle
         private DateTime? _walkForwardStart;
         private DateTime? _walkForwardEnd;
 
-        /// <summary>
-        /// Earliest available hook: parameters are in config before Lean creates the algorithm,
-        /// so unsupported strategy-level keys can be rejected before derived Initialize runs.
-        /// Values themselves are still resolved later through GetParameter.
-        /// </summary>
-        protected WLStrategyBase()
-        {
-            RejectUnsupportedKeysFromConfig();
-        }
+        // No constructor-time work: StudioCapabilities is virtual, so reading it from a
+        // base constructor would see derived fields before their initializers run. The
+        // unsupported-key check runs in ApplyStudioOverrides instead, after construction.
 
         /// <summary>Declares the strategy-level keys this strategy consumes. Default: none.</summary>
         protected virtual WLStudioCapabilities StudioCapabilities => WLStudioCapabilities.None;
@@ -217,6 +226,10 @@ namespace QuantConnect.Algorithm.WLStyle
         // Single lifecycle call site: implemented here, invoked from WLStrategyBase.cs.
         protected partial void ApplyStudioOverrides()
         {
+            // Safe now: the derived constructor and field initializers have run, so the
+            // virtual capability declaration cannot read an uninitialized derived field.
+            RejectUnsupportedKeysFromConfig();
+            InstallStudioRepairInitializer();
             var values = StudioOverrides;
             CaptureEngineWindow();
             ValidateWLStudioCapabilities();
@@ -255,17 +268,182 @@ namespace QuantConnect.Algorithm.WLStyle
         public override void OnSecuritiesChanged(SecurityChanges changes)
         {
             base.OnSecuritiesChanged(changes);
-            if (!_modelsApplied || changes == null)
+            if (changes == null || !_modelsApplied)
             {
                 return;
             }
 
-            var values = StudioOverrides;
-            if (values.MarginFactor.HasValue || values.Commission.HasValue || values.Slippage.HasValue)
+            // Lean filters custom and internal securities out of the lists handed to user code,
+            // but the readme's promise covers every security type. Read the unfiltered view for
+            // the duration of this call (the same mutable object is later passed to the framework
+            // callback, so the original flags are restored) and use one rule at setup and runtime.
+            var custom = changes.FilterCustomSecurities;
+            var internalSecurities = changes.FilterInternalSecurities;
+            IReadOnlyList<Security> added;
+            try
             {
-                // Duplicate notifications of already configured securities are harmless no-ops.
-                ApplySecuritySettings(changes.AddedSecurities, initial: false);
+                changes.FilterCustomSecurities = false;
+                changes.FilterInternalSecurities = false;
+                added = changes.AddedSecurities;
             }
+            finally
+            {
+                changes.FilterCustomSecurities = custom;
+                changes.FilterInternalSecurities = internalSecurities;
+            }
+
+            ApplySecuritySettings(added, initial: false);
+            foreach (var security in added)
+            {
+                RestoreFillWrappers(security);
+            }
+        }
+
+        /// <summary>
+        /// Reapplies overrides when a security was reinitialized behind our back (for example a
+        /// same-step <c>RemoveSecurity</c>/<c>AddEquity</c> that produces no selection callback).
+        /// Called from the security initializer, the fill wrappers and before WL admission.
+        /// </summary>
+        internal void EnsureStudioModels(Security security)
+        {
+            if (!_modelsApplied)
+            {
+                return;
+            }
+
+            ApplySecuritySettings(new[] { security }, initial: false);
+            RestoreFillWrappers(security);
+        }
+
+        /// <summary>
+        /// Reinstalls the adapter fill wrappers around a security's current fill model. The
+        /// wrappers are idempotent: installation inspects the attached chain first.
+        /// </summary>
+        private void RestoreFillWrappers(Security security)
+        {
+            var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
+            if (state.AdapterFillRequested)
+            {
+                InstallAdapterFillModel(security);
+            }
+            if (state.TransactionFillRequested)
+            {
+                InstallTransactionFillModel(security);
+            }
+        }
+
+        /// <summary>Attaches the adapter fill wrapper once, around the current native model.</summary>
+        private WLStyleFillModel InstallAdapterFillModel(Security security)
+        {
+            var fillModel = FindFillWrapper<WLStyleFillModel>(security.FillModel);
+            if (fillModel == null)
+            {
+                fillModel = new WLStyleFillModel(security.FillModel);
+                security.SetFillModel(fillModel);
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).AdapterFillRequested = true;
+            return fillModel;
+        }
+
+        /// <summary>Attaches the WL transaction fill wrapper once, around the current native model.</summary>
+        private void InstallTransactionFillModel(Security security)
+        {
+            if (FindFillWrapper<WLTransactionFillModel>(security.FillModel) == null)
+            {
+                security.SetFillModel(new WLTransactionFillModel(security.FillModel));
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).TransactionFillRequested = true;
+        }
+
+        /// <summary>
+        /// Runs the studio repair after the engine's security initializer. A same-step
+        /// <c>RemoveSecurity</c>/<c>AddEquity</c> reuses the security instance and re-runs the
+        /// initializer, which replaces the brokerage models; repairing inside that call closes
+        /// the window before any order or WL admission check can observe the reset models.
+        /// </summary>
+        private void InstallStudioRepairInitializer()
+        {
+            if (_studioRepairInstalled)
+            {
+                return;
+            }
+
+            _studioRepairInstalled = true;
+            AddSecurityInitializer(new StudioRepairSecurityInitializer(this));
+            // CreateSecurity applies an explicit leverage after the initializer runs, so also
+            // repair when the security joins the collection (the AddEquity path).
+            Securities.CollectionChanged += (object sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs args) =>
+            {
+                if (!_modelsApplied || args.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+                {
+                    return;
+                }
+
+                foreach (Security security in args.NewItems)
+                {
+                    EnsureStudioModels(security);
+                }
+            };
+        }
+
+        private sealed class StudioRepairSecurityInitializer : ISecurityInitializer
+        {
+            private readonly WLStrategyBase _strategy;
+
+            public StudioRepairSecurityInitializer(WLStrategyBase strategy)
+            {
+                _strategy = strategy;
+            }
+
+            public void Initialize(Security security)
+            {
+                _strategy.EnsureStudioModels(security);
+            }
+        }
+
+        /// <summary>
+        /// Prices adapter open fills off the exact TradeBar that produced the fill. A constant
+        /// model otherwise reads whichever datum the cache last saw (often a QuoteBar), which
+        /// need not be the bar used for the fill. Other models keep their own approximation.
+        /// </summary>
+        internal static decimal OpenFillSlippage(Security security, Order order, TradeBar fillBar)
+        {
+            var model = security.SlippageModel;
+            if (model is not ConstantSlippageModel)
+            {
+                return model.GetSlippageApproximation(security, order);
+            }
+
+            var probe = SlippageProbes.GetValue(security, source => new Security(
+                source.Symbol,
+                null,
+                new Cash(source.QuoteCurrency.Symbol, 0m, 1m),
+                source.SymbolProperties,
+                null,
+                RegisteredSecurityDataTypesProvider.Null,
+                new SecurityCache()));
+            probe.SetMarketPrice(fillBar);
+            return model.GetSlippageApproximation(
+                probe, new MarketOnOpenOrder(order.Symbol, order.Quantity, order.Time));
+        }
+
+        /// <summary>Finds an adapter wrapper anywhere in the attached fill-model chain.</summary>
+        internal static T FindFillWrapper<T>(IFillModel model) where T : class
+        {
+            while (model != null)
+            {
+                if (model is T match)
+                {
+                    return match;
+                }
+                model = model switch
+                {
+                    WLStyleFillModel adapter => adapter.Inner,
+                    WLTransactionFillModel transaction => transaction.Inner,
+                    _ => null
+                };
+            }
+            return null;
         }
 
         /// <summary>
@@ -323,8 +501,10 @@ namespace QuantConnect.Algorithm.WLStyle
             if (_walkForwardStart.Value < ImmutableJobStart || _walkForwardEnd.Value > ImmutableAllowedEnd)
             {
                 throw new ArgumentException(
-                    $"Walk-forward window ({_walkForwardStart.Value:yyyy-MM-dd} to {_walkForwardEnd.Value:yyyy-MM-dd}) "
-                    + $"is outside the engine's immutable bounds "
+                    $"'{WalkForwardEndParameter}' value {_walkForwardEnd.Value.AddDays(1):yyyy-MM-dd} "
+                    + $"and '{WalkForwardStartParameter}' value {_walkForwardStart.Value:yyyy-MM-dd} give a "
+                    + $"walk-forward window ({_walkForwardStart.Value:yyyy-MM-dd} to {_walkForwardEnd.Value:yyyy-MM-dd}) "
+                    + $"outside the engine's immutable bounds "
                     + $"({ImmutableJobStart:yyyy-MM-dd} to {ImmutableAllowedEnd:yyyy-MM-dd}).");
             }
         }
@@ -445,21 +625,83 @@ namespace QuantConnect.Algorithm.WLStyle
 
             // A separately owned WLPortfolioAdmission cannot be rewritten from here; reject
             // the disagreement instead of letting Lean buying power and P4 admission diverge.
-            foreach (var field in GetType().GetFields(
-                         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            // GetFields on the runtime type misses private fields declared on a base class,
+            // so walk the hierarchy. Include properties as well as fields.
+            foreach (var type in EnumerateTypeHierarchy())
             {
-                if (field.FieldType != typeof(WLPortfolioAdmission))
+                foreach (var field in type.GetFields(DeclaredInstanceMembers))
                 {
-                    continue;
+                    if (field.FieldType != typeof(WLPortfolioAdmission))
+                    {
+                        continue;
+                    }
+                    // An unreadable member cannot be proven to hold no contradictory book, so
+                    // the override fails closed instead of silently passing as "no book".
+                    WLPortfolioAdmission admission;
+                    try
+                    {
+                        admission = field.GetValue(this) as WLPortfolioAdmission;
+                    }
+                    catch (Exception exception)
+                    {
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' cannot be verified: reading the strategy's standalone "
+                            + $"WLPortfolioAdmission field {field.Name} failed.",
+                            exception);
+                    }
+                    RejectContradictoryAdmission(admission, factor, field.Name);
                 }
-                if (field.GetValue(this) is WLPortfolioAdmission admission
-                    && admission.Rules.MarginFactor is decimal standalone
-                    && standalone != factor)
+                foreach (var property in type.GetProperties(DeclaredInstanceMembers))
                 {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's standalone "
-                        + $"WLPortfolioAdmission margin factor ({standalone}).");
+                    if (property.PropertyType != typeof(WLPortfolioAdmission)
+                        || property.GetIndexParameters().Length != 0
+                        || property.GetMethod == null)
+                    {
+                        // Indexers and write-only properties are never read: invoking them can
+                        // throw or run arbitrary strategy code that has nothing to do with admission.
+                        continue;
+                    }
+                    WLPortfolioAdmission admission;
+                    try
+                    {
+                        admission = property.GetValue(this) as WLPortfolioAdmission;
+                    }
+                    catch (Exception exception)
+                    {
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' cannot be verified: reading the strategy's standalone "
+                            + $"WLPortfolioAdmission property {property.Name} failed.",
+                            exception);
+                    }
+                    RejectContradictoryAdmission(admission, factor, property.Name);
                 }
+            }
+        }
+
+        private const BindingFlags DeclaredInstanceMembers =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        private IEnumerable<Type> EnumerateTypeHierarchy()
+        {
+            for (var type = GetType(); type != null && type != typeof(object); type = type.BaseType)
+            {
+                yield return type;
+            }
+        }
+
+        private void RejectContradictoryAdmission(WLPortfolioAdmission admission, decimal factor, string member)
+        {
+            if (admission == null)
+            {
+                return;
+            }
+            // A null MarginFactor means an unlevered (1x) overlay, not "unset".
+            var declared = admission.Rules.OverlayFactor;
+            if (declared != factor)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's standalone "
+                    + $"WLPortfolioAdmission margin factor ({declared}) declared by {member}.");
             }
         }
 
@@ -467,15 +709,34 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             var values = StudioOverrides;
             var targets = new List<Security>();
+            var equities = new List<Security>();
             foreach (var security in securities)
             {
-                if (security.Type == SecurityType.Equity && _configuredSecurities.Add(security))
+                var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
+                // The brokerage initializer replaces these instances on every real reset/re-add.
+                // Reference identity, not symbol or a "seen" set, decides whether the override is
+                // still attached, and the buying-power model is also compared by value: an in-place
+                // SetLeverage that changes GetLeverage makes the security stale. A removal that did
+                // not reset changes nothing and stays a no-op.
+                var stale = !state.Configured
+                    || (values.Commission.HasValue && !ReferenceEquals(security.FeeModel, state.FeeModel))
+                    || (values.Slippage.HasValue && !ReferenceEquals(security.SlippageModel, state.SlippageModel))
+                    || (values.MarginFactor.HasValue && security.Type == SecurityType.Equity
+                        && (!ReferenceEquals(security.BuyingPowerModel, state.BuyingPowerModel)
+                            || !LeverageMatches(security.BuyingPowerModel.GetLeverage(security),
+                                values.MarginFactor.Value)));
+                if (!stale)
                 {
-                    targets.Add(security);
+                    continue;
+                }
+                targets.Add(security);
+                if (security.Type == SecurityType.Equity)
+                {
+                    equities.Add(security);
                 }
             }
 
-            if (initial && values.MarginFactor.HasValue && targets.Count == 0
+            if (initial && values.MarginFactor.HasValue && equities.Count == 0
                 && Securities.Values.All(security => security.Type != SecurityType.Equity))
             {
                 throw new InvalidOperationException(
@@ -485,37 +746,99 @@ namespace QuantConnect.Algorithm.WLStyle
             if (values.MarginFactor.HasValue)
             {
                 var factor = values.MarginFactor.Value;
-                foreach (var security in targets)
+                foreach (var security in equities)
                 {
-                    var before = security.BuyingPowerModel.GetLeverage(security);
-                    if (LeverageMatches(before, factor))
-                    {
-                        // Already applied (for example on a duplicate universe notification).
-                        continue;
-                    }
-
-                    security.SetLeverage(factor);
-                    if (!LeverageMatches(security.BuyingPowerModel.GetLeverage(security), factor))
-                    {
-                        throw new InvalidOperationException(
-                            $"'{StudioMarginFactorKey}' ({factor}) is not supported by the buying-power model "
-                            + $"of {security.Symbol}.");
-                    }
+                    VerifySessionInvariantLeverage(security, factor);
+                    SecurityStates.GetValue(security, _ => new StudioSecurityState()).BuyingPowerModel =
+                        security.BuyingPowerModel;
                 }
             }
 
+            // Commission and slippage are native Lean models with no equity-only semantics:
+            // apply them to every security the keys cover, not just equities, including custom
+            // and internal securities that Lean hides from the user callback.
             foreach (var security in targets)
             {
+                var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
                 if (values.Commission.HasValue)
                 {
                     security.FeeModel = new ConstantFeeModel(values.Commission.Value, AccountCurrency);
+                    state.FeeModel = security.FeeModel;
                 }
                 if (values.Slippage.HasValue)
                 {
                     security.SlippageModel = new ConstantSlippageModel(values.Slippage.Value);
+                    state.SlippageModel = security.SlippageModel;
                 }
+                state.Configured = true;
             }
             _modelsApplied = true;
+        }
+
+        /// <summary>
+        /// Sets the requested factor and samples GetLeverage in both an open and a closed
+        /// session, restoring the security's original clock. A model whose leverage changes
+        /// with the session, or which ignores SetLeverage, cannot be proven and is rejected.
+        /// </summary>
+        private void VerifySessionInvariantLeverage(Security security, decimal factor)
+        {
+            security.SetLeverage(factor);
+            var original = TimeKeeper.GetLocalTimeKeeper(security.Exchange.TimeZone);
+            // A security created after PostInitialize has no clock of its own yet, so give
+            // it the algorithm clock before the probe reads LocalTime.
+            security.SetLocalTimeKeeper(original);
+            try
+            {
+                foreach (var utc in SessionSampleTimes(security))
+                {
+                    security.SetLocalTimeKeeper(new QuantConnect.TimeKeeper(utc, security.Exchange.TimeZone)
+                        .GetLocalTimeKeeper(security.Exchange.TimeZone));
+                    if (!LeverageMatches(security.BuyingPowerModel.GetLeverage(security), factor))
+                    {
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' ({factor}) is not supported by the buying-power model "
+                            + $"of {security.Symbol}: leverage differs between session states or SetLeverage is ignored.");
+                    }
+                }
+            }
+            finally
+            {
+                security.SetLocalTimeKeeper(original);
+            }
+        }
+
+        /// <summary>
+        /// One regular-session and one closed-session UTC sample for the security's exchange,
+        /// derived from its published hours: the next regular open after the security's clock
+        /// and the instant just before it. No fixed date and no whole-hour grid, so a short
+        /// session or a market closed on one calendar day still probes both states.
+        /// </summary>
+        private static IEnumerable<DateTime> SessionSampleTimes(Security security)
+        {
+            var hours = security.Exchange.Hours;
+            DateTime openLocal;
+            DateTime closedLocal;
+            try
+            {
+                openLocal = hours.GetNextMarketOpen(security.LocalTime, false);
+                closedLocal = openLocal.AddMinutes(-1);
+            }
+            catch (Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' cannot verify both session states for {security.Symbol}.",
+                    exception);
+            }
+
+            // A 24/7 exchange has no closed instant, so the factor cannot be proven either way.
+            if (!hours.IsOpen(openLocal, false) || hours.IsOpen(closedLocal, false))
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' cannot verify both session states for {security.Symbol}.");
+            }
+
+            yield return closedLocal.ConvertToUtc(security.Exchange.TimeZone);
+            yield return openLocal.ConvertToUtc(security.Exchange.TimeZone);
         }
 
         private static bool LeverageMatches(decimal actual, decimal requested) =>
@@ -742,6 +1065,17 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             return value;
+        }
+
+        /// <summary>Per-instance override state. Weak keys mean removed securities can be collected.</summary>
+        private sealed class StudioSecurityState
+        {
+            public bool Configured;
+            public IFeeModel FeeModel;
+            public ISlippageModel SlippageModel;
+            public IBuyingPowerModel BuyingPowerModel;
+            public bool AdapterFillRequested;
+            public bool TransactionFillRequested;
         }
 
         private sealed record StudioOverrideValues(

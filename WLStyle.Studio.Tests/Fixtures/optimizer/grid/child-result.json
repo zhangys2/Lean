@@ -1,0 +1,2089 @@
+{
+  "algorithmConfiguration": {
+    "accountCurrency": "USD",
+    "accountType": 0,
+    "brokerage": 0,
+    "endDate": "2020-12-31T23:59:59Z",
+    "name": "OptimizationBacktest",
+    "outOfSampleDays": 0,
+    "outOfSampleMaxEndDate": null,
+    "parameters": {
+      "ema-fast": "10",
+      "ema-slow": "20",
+      "intrinio-password": "",
+      "intrinio-username": "",
+      "lookback": "20",
+      "riskPct": "2",
+      "stopPct": "5"
+    },
+    "startDate": "2010-01-01T00:00:00Z",
+    "tags": [],
+    "tradingDaysPerYear": 252
+  },
+  "analysis": [
+    {
+      "issue": "The equity curve is flat for several days in a row.",
+      "name": "FlatEquityCurveAnalysis",
+      "sample": [
+        {
+          "end": "2010-01-30T05:00:00",
+          "start": "2010-01-01T05:00:00Z",
+          "trading_days": 20
+        },
+        {
+          "end": "2013-01-09T05:00:00",
+          "start": "2013-01-08T05:00:00",
+          "trading_days": 2
+        },
+        {
+          "end": "2016-02-10T05:00:00",
+          "start": "2016-02-09T05:00:00",
+          "trading_days": 2
+        }
+      ],
+      "solutions": [
+        "Log how often each entry condition passes individually: when several conditions must align (trend, volume, indicator thresholds), it is common that they are never all true at the same time. Relax the single most restrictive condition and re-run, changing one condition per backtest instead of redesigning the strategy.",
+        "Check if you need to warm-up some data structures, including indicators, RollingWindow objects, and training data. Log how many assets pass IsReady or warm-up gates: they can silently exclude most of the universe.",
+        "Check if the algorithm subscribes to any assets. Is the universe selection actually selecting anything? Log the selection count on each rebalance.",
+        "Check custom data sources actually deliver data by logging the first points received: a reader or date-format error can silently produce no data and therefore no signals.",
+        "Check minimum-history or training-window requirements against the history the data source actually provides: if a model requires more history than exists, the trading logic may never activate.",
+        "Check if there is enough cash to satisfy the minimum order sizes."
+      ]
+    },
+    {
+      "issue": "The algorithm sometimes only utilizes a small proportion of the margin available.",
+      "name": "PortfolioMarginUsageAnalysis",
+      "sample": "Number of days when the 3-day SMA of the margin usage drops below 50%: 3886",
+      "solutions": [
+        "Adjust the strategy logic or position sizing to utilize more margin.",
+        "If the algorithm logic leads to periods of time when the portfolio sits in cash, consider holding a \"risk-free\" asset during these periods."
+      ]
+    },
+    {
+      "issue": "The strategy has a lower Sharpe ratio than the benchmark.",
+      "name": "PerformanceRelativeToBenchmarkAnalysis",
+      "sample": {
+        "backtestSharpe": -1.4199885219228632,
+        "benchmarkSharpe": -0.7490632718397585
+      },
+      "solutions": [
+        "Try adjusting the trading rules and/or the universe to get a strategy that outperforms the benchmark."
+      ]
+    },
+    {
+      "count": 3,
+      "issue": "The strategy underperformed the benchmark during some crisis events in terms of risk-adjusted returns.",
+      "name": "CrisisEventsAnalysis",
+      "sample": {
+        "backtestSharpe": -1.2277931451808306,
+        "benchmarkSharpe": -0.7741156604927433,
+        "crisisEvent": "Fukushima Meltdown 2011"
+      },
+      "solutions": [
+        "Consider adding risk management techniques such as stop-loss orders, position sizing, Option hedging, and diversification to mitigate losses during turbulent periods."
+      ]
+    }
+  ],
+  "charts": {
+    "Assets Sales Volume": {
+      "chartType": 0,
+      "name": "Assets Sales Volume",
+      "series": {
+        "IWM": {
+          "color": "",
+          "index": 0,
+          "name": "IWM",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 7,
+          "unit": "$",
+          "values": [
+            [
+              1267592400,
+              40608.5295
+            ],
+            [
+              1267678800,
+              40608.5295
+            ],
+            [
+              1609390800,
+              3371510.7785
+            ],
+            [
+              1609448400,
+              3371510.7785
+            ]
+          ]
+        },
+        "QQQ": {
+          "color": "",
+          "index": 0,
+          "name": "QQQ",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 7,
+          "unit": "$",
+          "values": [
+            [
+              1312344000,
+              44011.5332
+            ],
+            [
+              1312430400,
+              44011.5332
+            ],
+            [
+              1609390800,
+              3140972.2890
+            ],
+            [
+              1609448400,
+              3140972.2890
+            ]
+          ]
+        },
+        "SPY": {
+          "color": "",
+          "index": 0,
+          "name": "SPY",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 7,
+          "unit": "$",
+          "values": [
+            [
+              1265086800,
+              40268.7127
+            ],
+            [
+              1265173200,
+              40268.7127
+            ],
+            [
+              1609390800,
+              1708629.5988
+            ],
+            [
+              1609448400,
+              1708629.5988
+            ]
+          ]
+        }
+      }
+    },
+    "Benchmark": {
+      "chartType": 0,
+      "name": "Benchmark",
+      "series": {
+        "Benchmark": {
+          "color": "",
+          "index": 0,
+          "name": "Benchmark",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "$",
+          "values": [
+            [
+              1262322000,
+              89.2338
+            ],
+            [
+              1262408400,
+              89.2338
+            ],
+            [
+              1609390800,
+              370.7758
+            ],
+            [
+              1609448400,
+              372.6597
+            ]
+          ]
+        }
+      }
+    },
+    "Capacity": {
+      "chartType": 0,
+      "name": "Capacity",
+      "series": {
+        "Strategy Capacity": {
+          "color": "",
+          "index": 0,
+          "name": "Strategy Capacity",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "$",
+          "values": [
+            [
+              1262322000,
+              0.0
+            ],
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1609390800,
+              435033000.0
+            ],
+            [
+              1609448400,
+              432213000.0
+            ]
+          ]
+        }
+      }
+    },
+    "Drawdown": {
+      "chartType": 0,
+      "name": "Drawdown",
+      "series": {
+        "Equity Drawdown": {
+          "color": "",
+          "index": 0,
+          "name": "Equity Drawdown",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "%",
+          "values": [
+            [
+              1262322000,
+              0.0
+            ],
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1609390800,
+              -0.64
+            ],
+            [
+              1609448400,
+              -0.72
+            ]
+          ]
+        }
+      }
+    },
+    "Exposure": {
+      "chartType": 0,
+      "name": "Exposure",
+      "series": {
+        "Equity - Long Ratio": {
+          "color": "",
+          "index": 0,
+          "name": "Equity - Long Ratio",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "",
+          "values": [
+            [
+              1262322000,
+              0.0
+            ],
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1609390800,
+              0.46
+            ],
+            [
+              1609448400,
+              0.4595
+            ]
+          ]
+        },
+        "Equity - Short Ratio": {
+          "color": "",
+          "index": 0,
+          "name": "Equity - Short Ratio",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "",
+          "values": [
+            [
+              1262322000,
+              0.0
+            ],
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1609390800,
+              0.0
+            ],
+            [
+              1609448400,
+              0.0
+            ]
+          ]
+        }
+      }
+    },
+    "Portfolio Margin": {
+      "chartType": 0,
+      "legendDisabled": true,
+      "name": "Portfolio Margin",
+      "series": {
+        "IWM": {
+          "color": "",
+          "index": 0,
+          "indexName": "Margin Used (%)",
+          "name": "IWM",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 3,
+          "tooltip": "{SERIES_NAME}: {VALUE}%",
+          "unit": "%",
+          "values": [
+            [
+              1267592400,
+              40.25
+            ],
+            [
+              1267678800,
+              40.37
+            ],
+            [
+              1609390800,
+              46.0
+            ],
+            [
+              1609448400,
+              45.95
+            ]
+          ]
+        },
+        "QQQ": {
+          "color": "",
+          "index": 0,
+          "indexName": "Margin Used (%)",
+          "name": "QQQ",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 3,
+          "tooltip": "{SERIES_NAME}: {VALUE}%",
+          "unit": "%",
+          "values": [
+            [
+              1312344000,
+              39.26
+            ],
+            [
+              1312430400,
+              39.49
+            ],
+            [
+              1601524800,
+              44.24
+            ],
+            [
+              1601697600,
+              null
+            ]
+          ]
+        },
+        "SPY": {
+          "color": "",
+          "index": 0,
+          "indexName": "Margin Used (%)",
+          "name": "SPY",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 3,
+          "tooltip": "{SERIES_NAME}: {VALUE}%",
+          "unit": "%",
+          "values": [
+            [
+              1265086800,
+              40.47
+            ],
+            [
+              1265173200,
+              40.77
+            ],
+            [
+              1561953600,
+              41.83
+            ],
+            [
+              1562126400,
+              null
+            ]
+          ]
+        }
+      }
+    },
+    "Portfolio Turnover": {
+      "chartType": 0,
+      "name": "Portfolio Turnover",
+      "series": {
+        "Portfolio Turnover": {
+          "color": "",
+          "index": 0,
+          "name": "Portfolio Turnover",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 0,
+          "unit": "%",
+          "values": [
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1262494800,
+              0.0
+            ],
+            [
+              1609390800,
+              0.0
+            ],
+            [
+              1609448400,
+              0.0
+            ]
+          ]
+        }
+      }
+    },
+    "Strategy Equity": {
+      "chartType": 0,
+      "name": "Strategy Equity",
+      "series": {
+        "Equity": {
+          "index": 0,
+          "name": "Equity",
+          "seriesType": 2,
+          "unit": "$",
+          "values": [
+            [
+              1262322000,
+              100000.0,
+              100000.0,
+              100000.0,
+              100000.0
+            ],
+            [
+              1262408400,
+              100000.0,
+              100000.0,
+              100000.0,
+              100000.0
+            ],
+            [
+              1609437600,
+              210548.1418,
+              210548.1418,
+              210548.1418,
+              210548.1418
+            ],
+            [
+              1609448400,
+              210548.1418,
+              210548.1418,
+              210375.5664,
+              210375.5664
+            ]
+          ]
+        },
+        "Return": {
+          "color": "",
+          "index": 1,
+          "name": "Return",
+          "scatterMarkerSymbol": "none",
+          "seriesType": 3,
+          "unit": "%",
+          "values": [
+            [
+              1262322000,
+              0.0
+            ],
+            [
+              1262408400,
+              0.0
+            ],
+            [
+              1609390800,
+              0.4658467
+            ],
+            [
+              1609448400,
+              -0.08196481
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "orders": {
+    "1": {
+      "brokerId": [
+        "1"
+      ],
+      "contingentId": 0,
+      "createdTime": "2010-01-29T21:00:00Z",
+      "direction": 0,
+      "id": 1,
+      "isMarketable": false,
+      "lastFillTime": "2010-02-01T21:00:00Z",
+      "orderSubmissionData": {
+        "askPrice": 85.97480958000,
+        "bidPrice": 85.97480958000,
+        "lastPrice": 85.97480958000
+      },
+      "price": 86.5993821,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "submittedLocalTime": "2010-01-29T16:00:00",
+        "timeInForce": {}
+      },
+      "quantity": 465.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "SPY R735QTJ8XC9X",
+        "permtick": "SPY",
+        "value": "SPY"
+      },
+      "tag": "WL parity entry 20100129",
+      "time": "2010-01-29T21:00:00Z",
+      "type": 4,
+      "value": 40268.7126765
+    },
+    "152": {
+      "brokerId": [
+        "152"
+      ],
+      "contingentId": 0,
+      "createdTime": "2020-09-30T20:00:00Z",
+      "direction": 1,
+      "id": 152,
+      "isMarketable": false,
+      "lastFillTime": "2020-10-01T20:00:00Z",
+      "orderSubmissionData": {
+        "askPrice": 276.98744796000,
+        "bidPrice": 276.98744796000,
+        "lastPrice": 276.98744796000
+      },
+      "price": 281.005081905,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "submittedLocalTime": "2020-09-30T16:00:00",
+        "timeInForce": {}
+      },
+      "quantity": -297.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "QQQ RIWIV7K5Z9LX",
+        "permtick": "QQQ",
+        "value": "QQQ"
+      },
+      "tag": "WL parity exit 20200930",
+      "time": "2020-09-30T20:00:00Z",
+      "type": 4,
+      "value": -83458.509325785
+    },
+    "153": {
+      "brokerId": [
+        "153"
+      ],
+      "contingentId": 0,
+      "createdTime": "2020-10-01T20:00:00Z",
+      "direction": 0,
+      "id": 153,
+      "isMarketable": false,
+      "lastFillTime": "2020-10-02T20:00:00Z",
+      "orderSubmissionData": {
+        "askPrice": 151.42138270000,
+        "bidPrice": 151.42138270000,
+        "lastPrice": 151.42138270000
+      },
+      "price": 148.68509145,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "submittedLocalTime": "2020-10-01T16:00:00",
+        "timeInForce": {}
+      },
+      "quantity": 494.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "IWM RV0PWMLXVHPH",
+        "permtick": "IWM",
+        "value": "IWM"
+      },
+      "tag": "WL parity entry 20201001",
+      "time": "2020-10-01T20:00:00Z",
+      "type": 4,
+      "value": 73450.43517630
+    },
+    "2": {
+      "brokerId": [
+        "2"
+      ],
+      "contingentId": 0,
+      "createdTime": "2010-02-26T21:00:00Z",
+      "direction": 1,
+      "id": 2,
+      "isMarketable": false,
+      "lastFillTime": "2010-03-01T21:00:00Z",
+      "orderSubmissionData": {
+        "askPrice": 88.68929784000,
+        "bidPrice": 88.68929784000,
+        "lastPrice": 88.68929784000
+      },
+      "price": 89.0416208,
+      "priceAdjustmentMode": 1,
+      "priceCurrency": "USD",
+      "properties": {
+        "submittedLocalTime": "2010-02-26T16:00:00",
+        "timeInForce": {}
+      },
+      "quantity": -465.0,
+      "securityType": 1,
+      "status": 3,
+      "symbol": {
+        "id": "SPY R735QTJ8XC9X",
+        "permtick": "SPY",
+        "value": "SPY"
+      },
+      "tag": "WL parity exit 20100226",
+      "time": "2010-02-26T21:00:00Z",
+      "type": 4,
+      "value": -41404.3536720
+    }
+  },
+  "profitLoss": {
+    "2010-03-01T21:00:00Z": 1130.9909955,
+    "2010-04-01T20:00:00Z": 2529.24379218,
+    "2020-06-01T20:00:00Z": 8224.950126176,
+    "2020-10-01T20:00:00Z": 14244.190657785
+  },
+  "rollingWindow": {
+    "M12_20100131": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0",
+        "annualStandardDeviation": "0",
+        "annualVariance": "0",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0",
+        "compoundingAnnualReturn": "0",
+        "drawdown": "0",
+        "drawdownRecovery": "0",
+        "endEquity": "100000",
+        "expectancy": "0",
+        "informationRatio": "1.9970",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0",
+        "profitLossRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startEquity": "100000",
+        "totalNetProfit": "0",
+        "trackingError": "0.1351",
+        "treynorRatio": "0",
+        "valueAtRisk95": "0",
+        "valueAtRisk99": "0",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M12_20100228": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.0435",
+        "annualStandardDeviation": "0.0388",
+        "annualVariance": "0.0015",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.1988",
+        "compoundingAnnualReturn": "0.0626",
+        "drawdown": "0.017",
+        "drawdownRecovery": "15",
+        "endEquity": "100969.4858",
+        "expectancy": "0",
+        "informationRatio": "0.5379",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0069",
+        "probabilisticSharpeRatio": "0.4965",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.0046",
+        "sortinoRatio": "0.5983",
+        "startEquity": "100000",
+        "totalNetProfit": "0.0097",
+        "trackingError": "0.1147",
+        "treynorRatio": "0.1959",
+        "valueAtRisk95": "-0.004",
+        "valueAtRisk99": "-0.006",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M12_20201130": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.1142",
+        "annualStandardDeviation": "0.1234",
+        "annualVariance": "0.0152",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0538",
+        "beta": "0.4080",
+        "compoundingAnnualReturn": "0.2659",
+        "drawdown": "0.127",
+        "drawdownRecovery": "96",
+        "endEquity": "204328.5214",
+        "expectancy": "0",
+        "informationRatio": "0.1224",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0067",
+        "probabilisticSharpeRatio": "0.6453",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.4460",
+        "sortinoRatio": "1.4238",
+        "startEquity": "161371.2153",
+        "totalNetProfit": "0.2662",
+        "trackingError": "0.1716",
+        "treynorRatio": "0.4374",
+        "valueAtRisk95": "-0.010",
+        "valueAtRisk99": "-0.015",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-5044.5662",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-3463.9154",
+        "averageMFE": "14166.5958",
+        "averageProfit": "9122.0296",
+        "averageProfitLoss": "9122.0296",
+        "averageTradeDuration": "109.07:40:00",
+        "averageWinningTradeDuration": "109.07:40:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-9787.584",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 3,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "21742.1639",
+        "maximumIntraTradeDrawdown": "-21742.1641",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 3,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "4742.5541",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "1.9234",
+        "sortinoRatio": "0",
+        "startDateTime": "2019-11-04T21:00:00Z",
+        "totalFees": "11.530",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 3,
+        "totalProfit": "27366.0888",
+        "totalProfitLoss": "27366.0888",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    },
+    "M12_20201231": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.1249",
+        "annualStandardDeviation": "0.1245",
+        "annualVariance": "0.0155",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0530",
+        "beta": "0.4086",
+        "compoundingAnnualReturn": "0.2828",
+        "drawdown": "0.127",
+        "drawdownRecovery": "96",
+        "endEquity": "210375.5664",
+        "expectancy": "0",
+        "informationRatio": "0.1711",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0067",
+        "probabilisticSharpeRatio": "0.6768",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.5329",
+        "sortinoRatio": "1.5411",
+        "startEquity": "163926.2262",
+        "totalNetProfit": "0.2834",
+        "trackingError": "0.1721",
+        "treynorRatio": "0.4669",
+        "valueAtRisk95": "-0.009",
+        "valueAtRisk99": "-0.013",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-5044.5662",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-3463.9154",
+        "averageMFE": "14166.5958",
+        "averageProfit": "9122.0296",
+        "averageProfitLoss": "9122.0296",
+        "averageTradeDuration": "109.07:40:00",
+        "averageWinningTradeDuration": "109.07:40:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-9787.584",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 3,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "21742.1639",
+        "maximumIntraTradeDrawdown": "-21742.1641",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 3,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "4742.5541",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "1.9234",
+        "sortinoRatio": "0",
+        "startDateTime": "2019-11-04T21:00:00Z",
+        "totalFees": "11.530",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 3,
+        "totalProfit": "27366.0888",
+        "totalProfitLoss": "27366.0888",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    },
+    "M1_20100131": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0",
+        "annualStandardDeviation": "0",
+        "annualVariance": "0",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0",
+        "compoundingAnnualReturn": "0",
+        "drawdown": "0",
+        "drawdownRecovery": "0",
+        "endEquity": "100000",
+        "expectancy": "0",
+        "informationRatio": "1.9970",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0",
+        "profitLossRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startEquity": "100000",
+        "totalNetProfit": "0",
+        "trackingError": "0.1351",
+        "treynorRatio": "0",
+        "valueAtRisk95": "0",
+        "valueAtRisk99": "0",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M1_20100228": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "-0.0090",
+        "annualStandardDeviation": "0.0570",
+        "annualVariance": "0.0033",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.4048",
+        "compoundingAnnualReturn": "0.1393",
+        "drawdown": "0.017",
+        "drawdownRecovery": "15",
+        "endEquity": "100969.4858",
+        "expectancy": "0",
+        "informationRatio": "-1.2933",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0143",
+        "probabilisticSharpeRatio": "0.4993",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.0287",
+        "sortinoRatio": "0.9014",
+        "startEquity": "100000",
+        "totalNetProfit": "0.0097",
+        "trackingError": "0.0838",
+        "treynorRatio": "0.1449",
+        "valueAtRisk95": "-0.006",
+        "valueAtRisk99": "-0.008",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M1_20201130": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.2666",
+        "annualStandardDeviation": "0.0867",
+        "annualVariance": "0.0075",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.4584",
+        "compoundingAnnualReturn": "1.6361",
+        "drawdown": "0.007",
+        "drawdownRecovery": "5",
+        "endEquity": "204328.5214",
+        "expectancy": "0",
+        "informationRatio": "-6.6047",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0.9983",
+        "profitLossRatio": "0",
+        "sharpeRatio": "11.8439",
+        "sortinoRatio": "23.1627",
+        "startEquity": "188953.2312",
+        "totalNetProfit": "0.0814",
+        "trackingError": "0.0956",
+        "treynorRatio": "2.2396",
+        "valueAtRisk95": "-0.006",
+        "valueAtRisk99": "-0.010",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M1_20201231": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.1918",
+        "annualStandardDeviation": "0.0630",
+        "annualVariance": "0.0040",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.5425",
+        "compoundingAnnualReturn": "0.5581",
+        "drawdown": "0.011",
+        "drawdownRecovery": "4",
+        "endEquity": "210375.5664",
+        "expectancy": "0",
+        "informationRatio": "1.3789",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0.8940",
+        "profitLossRatio": "0",
+        "sharpeRatio": "5.1037",
+        "sortinoRatio": "7.6281",
+        "startEquity": "202681.8711",
+        "totalNetProfit": "0.0380",
+        "trackingError": "0.0598",
+        "treynorRatio": "0.5928",
+        "valueAtRisk95": "-0.005",
+        "valueAtRisk99": "-0.008",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M3_20100131": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0",
+        "annualStandardDeviation": "0",
+        "annualVariance": "0",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0",
+        "compoundingAnnualReturn": "0",
+        "drawdown": "0",
+        "drawdownRecovery": "0",
+        "endEquity": "100000",
+        "expectancy": "0",
+        "informationRatio": "1.9970",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0",
+        "profitLossRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startEquity": "100000",
+        "totalNetProfit": "0",
+        "trackingError": "0.1351",
+        "treynorRatio": "0",
+        "valueAtRisk95": "0",
+        "valueAtRisk99": "0",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M3_20100228": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.0435",
+        "annualStandardDeviation": "0.0388",
+        "annualVariance": "0.0015",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.1988",
+        "compoundingAnnualReturn": "0.0626",
+        "drawdown": "0.017",
+        "drawdownRecovery": "15",
+        "endEquity": "100969.4858",
+        "expectancy": "0",
+        "informationRatio": "0.5379",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0069",
+        "probabilisticSharpeRatio": "0.4965",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.0046",
+        "sortinoRatio": "0.5983",
+        "startEquity": "100000",
+        "totalNetProfit": "0.0097",
+        "trackingError": "0.1147",
+        "treynorRatio": "0.1959",
+        "valueAtRisk95": "-0.004",
+        "valueAtRisk99": "-0.006",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M3_20201130": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.1296",
+        "annualStandardDeviation": "0.1038",
+        "annualVariance": "0.0108",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0746",
+        "beta": "0.5106",
+        "compoundingAnnualReturn": "0.3161",
+        "drawdown": "0.058",
+        "drawdownRecovery": "35",
+        "endEquity": "204328.5214",
+        "expectancy": "0",
+        "informationRatio": "0.7126",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0092",
+        "probabilisticSharpeRatio": "0.6483",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.8306",
+        "sortinoRatio": "2.0510",
+        "startEquity": "190883.2564",
+        "totalNetProfit": "0.0704",
+        "trackingError": "0.1006",
+        "treynorRatio": "0.3721",
+        "valueAtRisk95": "-0.010",
+        "valueAtRisk99": "-0.015",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-6054.8814",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-141.6693",
+        "averageMFE": "20302.0421",
+        "averageProfit": "14247.1607",
+        "averageProfitLoss": "14247.1607",
+        "averageTradeDuration": "121.00:00:00",
+        "averageWinningTradeDuration": "121.00:00:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-141.6693",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 1,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "11298.6115",
+        "maximumIntraTradeDrawdown": "-20443.7114",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 1,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": "2020-06-02T20:00:00Z",
+        "totalFees": "2.970",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 1,
+        "totalProfit": "14247.1607",
+        "totalProfitLoss": "14247.1607",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    },
+    "M3_20201231": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.2310",
+        "annualStandardDeviation": "0.0784",
+        "annualVariance": "0.0062",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0766",
+        "beta": "0.4275",
+        "compoundingAnnualReturn": "0.6338",
+        "drawdown": "0.027",
+        "drawdownRecovery": "23",
+        "endEquity": "210375.5664",
+        "expectancy": "0",
+        "informationRatio": "0.2755",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0090",
+        "probabilisticSharpeRatio": "0.9749",
+        "profitLossRatio": "0",
+        "sharpeRatio": "4.8968",
+        "sortinoRatio": "7.5603",
+        "startEquity": "185964.922",
+        "totalNetProfit": "0.1313",
+        "trackingError": "0.0938",
+        "treynorRatio": "0.8986",
+        "valueAtRisk95": "-0.007",
+        "valueAtRisk99": "-0.010",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-6054.8814",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-141.6693",
+        "averageMFE": "20302.0421",
+        "averageProfit": "14247.1607",
+        "averageProfitLoss": "14247.1607",
+        "averageTradeDuration": "121.00:00:00",
+        "averageWinningTradeDuration": "121.00:00:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-141.6693",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 1,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "11298.6115",
+        "maximumIntraTradeDrawdown": "-20443.7114",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 1,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": "2020-06-02T20:00:00Z",
+        "totalFees": "2.970",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 1,
+        "totalProfit": "14247.1607",
+        "totalProfitLoss": "14247.1607",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    },
+    "M6_20100131": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0",
+        "annualStandardDeviation": "0",
+        "annualVariance": "0",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0",
+        "compoundingAnnualReturn": "0",
+        "drawdown": "0",
+        "drawdownRecovery": "0",
+        "endEquity": "100000",
+        "expectancy": "0",
+        "informationRatio": "1.9970",
+        "lossRate": "0",
+        "portfolioTurnover": "0",
+        "probabilisticSharpeRatio": "0",
+        "profitLossRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startEquity": "100000",
+        "totalNetProfit": "0",
+        "trackingError": "0.1351",
+        "treynorRatio": "0",
+        "valueAtRisk95": "0",
+        "valueAtRisk99": "0",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M6_20100228": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.0435",
+        "annualStandardDeviation": "0.0388",
+        "annualVariance": "0.0015",
+        "averageLossRate": "0",
+        "averageWinRate": "0",
+        "beta": "0.1988",
+        "compoundingAnnualReturn": "0.0626",
+        "drawdown": "0.017",
+        "drawdownRecovery": "15",
+        "endEquity": "100969.4858",
+        "expectancy": "0",
+        "informationRatio": "0.5379",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0069",
+        "probabilisticSharpeRatio": "0.4965",
+        "profitLossRatio": "0",
+        "sharpeRatio": "1.0046",
+        "sortinoRatio": "0.5983",
+        "startEquity": "100000",
+        "totalNetProfit": "0.0097",
+        "trackingError": "0.1147",
+        "treynorRatio": "0.1959",
+        "valueAtRisk95": "-0.004",
+        "valueAtRisk99": "-0.006",
+        "winRate": "0"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "0",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "0",
+        "averageMFE": "0",
+        "averageProfit": "0",
+        "averageProfitLoss": "0",
+        "averageTradeDuration": "00:00:00",
+        "averageWinningTradeDuration": "00:00:00",
+        "endDateTime": null,
+        "largestLoss": "0",
+        "largestMAE": "0",
+        "largestMFE": "0",
+        "largestProfit": "0",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 0,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "0",
+        "maximumIntraTradeDrawdown": "0",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "00:00:00",
+        "medianWinningTradeDuration": "00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 0,
+        "profitFactor": "0",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "0",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": null,
+        "totalFees": "0",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 0,
+        "totalProfit": "0",
+        "totalProfitLoss": "0",
+        "winLossRatio": "0",
+        "winRate": "0"
+      }
+    },
+    "M6_20201130": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.1243",
+        "annualStandardDeviation": "0.0911",
+        "annualVariance": "0.0083",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0632",
+        "beta": "0.4595",
+        "compoundingAnnualReturn": "0.3995",
+        "drawdown": "0.058",
+        "drawdownRecovery": "35",
+        "endEquity": "204328.5214",
+        "expectancy": "0",
+        "informationRatio": "-0.3944",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0091",
+        "probabilisticSharpeRatio": "0.8902",
+        "profitLossRatio": "0",
+        "sharpeRatio": "2.9025",
+        "sortinoRatio": "3.0646",
+        "startEquity": "172725.9421",
+        "totalNetProfit": "0.1830",
+        "trackingError": "0.1027",
+        "treynorRatio": "0.5753",
+        "valueAtRisk95": "-0.008",
+        "valueAtRisk99": "-0.012",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-4033.8882",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-302.0810",
+        "averageMFE": "15272.6036",
+        "averageProfit": "11238.7154",
+        "averageProfitLoss": "11238.7154",
+        "averageTradeDuration": "74.12:00:00",
+        "averageWinningTradeDuration": "74.12:00:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-462.4928",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 2,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "11298.6115",
+        "maximumIntraTradeDrawdown": "-20443.7114",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 2,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "4254.5841",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "2.6416",
+        "sortinoRatio": "0",
+        "startDateTime": "2020-05-04T20:00:00Z",
+        "totalFees": "8.290",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 2,
+        "totalProfit": "22477.4308",
+        "totalProfitLoss": "22477.4308",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    },
+    "M6_20201231": {
+      "closedTrades": [],
+      "portfolioStatistics": {
+        "alpha": "0.0974",
+        "annualStandardDeviation": "0.0877",
+        "annualVariance": "0.0077",
+        "averageLossRate": "0",
+        "averageWinRate": "0.0805",
+        "beta": "0.5257",
+        "compoundingAnnualReturn": "0.4110",
+        "drawdown": "0.058",
+        "drawdownRecovery": "35",
+        "endEquity": "210375.5664",
+        "expectancy": "0",
+        "informationRatio": "-0.6400",
+        "lossRate": "0",
+        "portfolioTurnover": "0.0045",
+        "probabilisticSharpeRatio": "0.9081",
+        "profitLossRatio": "0",
+        "sharpeRatio": "3.0046",
+        "sortinoRatio": "3.3997",
+        "startEquity": "176904.5501",
+        "totalNetProfit": "0.1892",
+        "trackingError": "0.0820",
+        "treynorRatio": "0.5011",
+        "valueAtRisk95": "-0.008",
+        "valueAtRisk99": "-0.012",
+        "winRate": "1"
+      },
+      "tradeStatistics": {
+        "averageEndTradeDrawdown": "-6054.8814",
+        "averageLosingTradeDuration": "00:00:00",
+        "averageLoss": "0",
+        "averageMAE": "-141.6693",
+        "averageMFE": "20302.0421",
+        "averageProfit": "14247.1607",
+        "averageProfitLoss": "14247.1607",
+        "averageTradeDuration": "121.00:00:00",
+        "averageWinningTradeDuration": "121.00:00:00",
+        "endDateTime": "2020-10-01T20:00:00Z",
+        "largestLoss": "0",
+        "largestMAE": "-141.6693",
+        "largestMFE": "20302.0421",
+        "largestProfit": "14247.1607",
+        "lossRate": "0",
+        "maxConsecutiveLosingTrades": 0,
+        "maxConsecutiveWinningTrades": 1,
+        "maximumClosedTradeDrawdown": "0",
+        "maximumDrawdownDuration": "00:00:00",
+        "maximumEndTradeDrawdown": "11298.6115",
+        "maximumIntraTradeDrawdown": "-20443.7114",
+        "medianLosingTradeDuration": "00:00:00",
+        "medianTradeDuration": "121.00:00:00",
+        "medianWinningTradeDuration": "121.00:00:00",
+        "numberOfLosingTrades": 0,
+        "numberOfWinningTrades": 1,
+        "profitFactor": "10",
+        "profitLossDownsideDeviation": "0",
+        "profitLossRatio": "0",
+        "profitLossStandardDeviation": "0",
+        "profitToMaxDrawdownRatio": "10",
+        "sharpeRatio": "0",
+        "sortinoRatio": "0",
+        "startDateTime": "2020-06-02T20:00:00Z",
+        "totalFees": "2.970",
+        "totalLoss": "0",
+        "totalNumberOfTrades": 1,
+        "totalProfit": "14247.1607",
+        "totalProfitLoss": "14247.1607",
+        "winLossRatio": "10",
+        "winRate": "1"
+      }
+    }
+  },
+  "runtimeStatistics": {
+    "Equity": "$210,375.57",
+    "Fees": "-$379.00",
+    "Holdings": "$96,671.80",
+    "Net Profit": "$87,154.20",
+    "Probabilistic Sharpe Ratio": "4.370%",
+    "Return": "110.38 %",
+    "Unrealized": "$23,218.89",
+    "Volume": "$8,221,112.67",
+    "WL_ParityAdmittedEntries": "77",
+    "WL_ParityFirstEntryQty": "465",
+    "WL_ParityFirstEntrySession": "2010-01-29",
+    "WL_ParityFirstEntrySymbol": "SPY",
+    "WL_ParityFirstNsfReason": "MaxOpen",
+    "WL_ParityFirstNsfSymbol": "IWM",
+    "WL_ParityFirstQqqRankDate": "2011-04-29",
+    "WL_ParityFirstRankCount": "2",
+    "WL_ParityFirstRankHasQqq": "False",
+    "WL_ParityNsfTotal": "77",
+    "WL_ParityTransitions": "76"
+  },
+  "serverStatistics": {
+    "CPU Usage": "fixture-redacted",
+    "Hostname": "fixture-host",
+    "LEAN Version": "v2.5.0.0",
+    "Total RAM (MB)": "fixture-redacted",
+    "Up Time": "fixture-redacted",
+    "Used RAM (MB)": "fixture-redacted"
+  },
+  "state": {
+    "EndTime": "2026-11-29T16:37:14Z",
+    "Hostname": "fixture-host",
+    "InsightCount": "0",
+    "LogCount": "8",
+    "Name": "OptimizationBacktest",
+    "OptimizationId": "p5-of-grid-fixture",
+    "OrderCount": "153",
+    "RuntimeError": "",
+    "StackTrace": "",
+    "StartTime": "2026-11-29T16:37:10Z",
+    "Status": "Completed"
+  },
+  "statistics": {
+    "Alpha": "-0",
+    "Annual Standard Deviation": "0.065",
+    "Annual Variance": "0.004",
+    "Average Loss": "-1.54%",
+    "Average Win": "2.10%",
+    "Beta": "0.415",
+    "Compounding Annual Return": "6.990%",
+    "Drawdown": "12.700%",
+    "Drawdown Recovery": "521",
+    "End Equity": "210375.57",
+    "Estimated Strategy Capacity": "$430000000.00",
+    "Expectancy": "0.557",
+    "Information Ratio": "-0.625",
+    "Loss Rate": "34%",
+    "Lowest Capacity Asset": "IWM RV0PWMLXVHPH",
+    "Net Profit": "110.376%",
+    "Portfolio Turnover": "1.53%",
+    "Probabilistic Sharpe Ratio": "4.370%",
+    "Profit-Loss Ratio": "1.37",
+    "Sharpe Ratio": "0.586",
+    "Sortino Ratio": "0.607",
+    "Start Equity": "100000",
+    "Total Fees": "$379.00",
+    "Total Orders": "153",
+    "Tracking Error": "0.088",
+    "Treynor Ratio": "0.092",
+    "Win Rate": "66%"
+  },
+  "totalPerformance": {
+    "closedTrades": [
+      {
+        "direction": 0,
+        "duration": "28.00:00:00",
+        "endTradeDrawdown": 2148.4094,
+        "entryPrice": 86.5993821,
+        "entryTime": "2010-02-01T21:00:00Z",
+        "exitPrice": 89.0416208,
+        "exitTime": "2010-03-01T21:00:00Z",
+        "id": "8ae7ef3a-d854-4e8f-a2b3-ad79559ae127",
+        "isWin": true,
+        "mae": -1306.918,
+        "mfe": 1388.8331,
+        "orderIds": [
+          1,
+          2
+        ],
+        "profitLoss": 1135.6410,
+        "quantity": 465.0,
+        "symbols": [
+          {
+            "id": "SPY R735QTJ8XC9X",
+            "permtick": "SPY",
+            "value": "SPY"
+          }
+        ],
+        "totalFees": 4.650
+      },
+      {
+        "direction": 0,
+        "duration": "29.23:00:00",
+        "endTradeDrawdown": 800.06,
+        "entryPrice": 55.02510776,
+        "entryTime": "2010-03-02T21:00:00Z",
+        "exitPrice": 58.46226737,
+        "exitTime": "2010-04-01T20:00:00Z",
+        "id": "5d758a2d-2c3c-4688-ad2b-b0979d66b546",
+        "isWin": true,
+        "mae": 0.0,
+        "mfe": 2977.0357,
+        "orderIds": [
+          3,
+          4
+        ],
+        "profitLoss": 2536.6238,
+        "quantity": 738.0,
+        "symbols": [
+          {
+            "id": "IWM RV0PWMLXVHPH",
+            "permtick": "IWM",
+            "value": "IWM"
+          }
+        ],
+        "totalFees": 7.38
+      },
+      {
+        "direction": 0,
+        "duration": "28.00:00:00",
+        "endTradeDrawdown": 5066.3987,
+        "entryPrice": 122.10379728,
+        "entryTime": "2020-05-04T20:00:00Z",
+        "exitPrice": 137.574229848,
+        "exitTime": "2020-06-01T20:00:00Z",
+        "id": "fc12cd13-0a26-4995-b5d1-65a27c415331",
+        "isWin": true,
+        "mae": -462.4928,
+        "mfe": 10243.1651,
+        "orderIds": [
+          149,
+          150
+        ],
+        "profitLoss": 8230.2701,
+        "quantity": 532.0,
+        "symbols": [
+          {
+            "id": "IWM RV0PWMLXVHPH",
+            "permtick": "IWM",
+            "value": "IWM"
+          }
+        ],
+        "totalFees": 5.32
+      },
+      {
+        "direction": 0,
+        "duration": "121.00:00:00",
+        "endTradeDrawdown": 11298.6115,
+        "entryPrice": 233.034844,
+        "entryTime": "2020-06-02T20:00:00Z",
+        "exitPrice": 281.005081905,
+        "exitTime": "2020-10-01T20:00:00Z",
+        "id": "8feb17a5-1466-41df-a80b-25348b5686f3",
+        "isWin": true,
+        "mae": -141.6693,
+        "mfe": 20302.0421,
+        "orderIds": [
+          151,
+          152
+        ],
+        "profitLoss": 14247.1607,
+        "quantity": 297.0,
+        "symbols": [
+          {
+            "id": "QQQ RIWIV7K5Z9LX",
+            "permtick": "QQQ",
+            "value": "QQQ"
+          }
+        ],
+        "totalFees": 2.970
+      }
+    ],
+    "portfolioStatistics": {
+      "alpha": "-0.0005",
+      "annualStandardDeviation": "0.0654",
+      "annualVariance": "0.0043",
+      "averageLossRate": "-0.0154",
+      "averageWinRate": "0.0210",
+      "beta": "0.4146",
+      "compoundingAnnualReturn": "0.0699",
+      "drawdown": "0.127",
+      "drawdownRecovery": "521",
+      "endEquity": "210375.5664",
+      "expectancy": "0.5573",
+      "informationRatio": "-0.6250",
+      "lossRate": "0.3421",
+      "portfolioTurnover": "0.0153",
+      "probabilisticSharpeRatio": "0.0437",
+      "profitLossRatio": "1.3671",
+      "sharpeRatio": "0.5856",
+      "sortinoRatio": "0.6072",
+      "startEquity": "100000",
+      "totalNetProfit": "1.1038",
+      "trackingError": "0.0883",
+      "treynorRatio": "0.0924",
+      "valueAtRisk95": "-0.009",
+      "valueAtRisk99": "-0.013",
+      "winRate": "0.6579"
+    },
+    "tradeStatistics": {
+      "averageEndTradeDrawdown": "-1537.0450",
+      "averageLosingTradeDuration": "43.12:11:32.3076925",
+      "averageLoss": "-2038.8270",
+      "averageMAE": "-1727.9295",
+      "averageMFE": "2688.7977",
+      "averageProfit": "2810.8541",
+      "averageProfitLoss": "1151.7527",
+      "averageTradeDuration": "49.22:22:53.6842110",
+      "averageWinningTradeDuration": "53.06:33:36.0000004",
+      "endDateTime": "2020-10-01T20:00:00Z",
+      "largestLoss": "-9467.199",
+      "largestMAE": "-12049.16",
+      "largestMFE": "20302.0421",
+      "largestProfit": "14247.1607",
+      "lossRate": "0.3421",
+      "maxConsecutiveLosingTrades": 3,
+      "maxConsecutiveWinningTrades": 11,
+      "maximumClosedTradeDrawdown": "-10370.9986",
+      "maximumDrawdownDuration": "423.00:00:00",
+      "maximumEndTradeDrawdown": "21742.1639",
+      "maximumIntraTradeDrawdown": "-21742.1641",
+      "medianLosingTradeDuration": "31.01:00:00",
+      "medianTradeDuration": "31.00:00:00",
+      "medianWinningTradeDuration": "30.00:00:00",
+      "numberOfLosingTrades": 26,
+      "numberOfWinningTrades": 50,
+      "profitFactor": "2.6513",
+      "profitLossDownsideDeviation": "2184.4716",
+      "profitLossRatio": "1.3787",
+      "profitLossStandardDeviation": "3396.4261",
+      "profitToMaxDrawdownRatio": "8.4402",
+      "sharpeRatio": "0.3391",
+      "sortinoRatio": "0.5272",
+      "startDateTime": "2010-02-01T21:00:00Z",
+      "totalFees": "376.530",
+      "totalLoss": "-53009.5022",
+      "totalNumberOfTrades": 76,
+      "totalProfit": "140542.7068",
+      "totalProfitLoss": "87533.2046",
+      "winLossRatio": "1.9231",
+      "winRate": "0.6579"
+    }
+  }
+}

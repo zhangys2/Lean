@@ -1,0 +1,23 @@
+{
+  "objective": "Statistics.Net Profit",
+  "rows": [
+    {
+      "rank": 1,
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": true,
+      "parameters": { "Risk": "1,000" },
+      "metrics": {},
+      "objective": 10.0
+    },
+    {
+      "rank": 2,
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": true,
+      "parameters": { "Risk": "2" },
+      "metrics": {},
+      "objective": 20.0
+    }
+  ]
+}

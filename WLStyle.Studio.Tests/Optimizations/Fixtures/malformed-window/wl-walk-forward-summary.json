@@ -1,0 +1,10 @@
+[
+  {
+    "Index": 0,
+    "inSample": { "start": "not-a-date", "endExclusive": "2024-02-01", "leanEnd": "2024-01-31" },
+    "outOfSample": { "start": "2024-02-01", "endExclusive": "2024-02-15", "leanEnd": "2024-02-14" },
+    "selectedParameters": { "Period": "1" },
+    "inSampleAnnualReturn": 0.1,
+    "outOfSampleAnnualReturn": 0.02
+  }
+]
