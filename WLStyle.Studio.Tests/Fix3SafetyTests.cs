@@ -455,11 +455,11 @@ public class Fix3SafetyTests
         var digest = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(
             Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.CSharp.dll")))).ToLowerInvariant();
         File.WriteAllText(sidecar, "{ \"strategy\": \"" + Parity + "\", \"buildHash\": \"" + digest + "\", \"parameters\": ["
-                                   + "{ \"name\": \"lookback\", \"type\": \"int\", \"default\": 20, \"min\": 10, \"max\": 40, \"step\": 10 } ] }");
+                                   + "{ \"name\": \"lookback\", \"type\": \"decimal\", \"default\": 20, \"min\": 10, \"max\": 40, \"step\": 10 } ] }");
         Assert.IsTrue(await LookbackApplicable(host), "a newly published export was not seen");
 
         File.WriteAllText(sidecar, "{ \"strategy\": \"" + Parity + "\", \"buildHash\": \"" + digest + "\", \"parameters\": ["
-                                   + "{ \"name\": \"lookback\", \"type\": \"int\", \"default\": 20, \"min\": 40, \"max\": 10, \"step\": 10 } ] }");
+                                   + "{ \"name\": \"lookback\", \"type\": \"decimal\", \"default\": 20, \"min\": 40, \"max\": 10, \"step\": 10 } ] }");
         Assert.IsFalse(await LookbackApplicable(host), "a replaced, invalid export stayed enabled");
 
         File.Delete(sidecar);

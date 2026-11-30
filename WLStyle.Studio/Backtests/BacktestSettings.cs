@@ -69,8 +69,6 @@ public sealed class BacktestRunOptions
     public static BacktestRunOptions Load(Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
         var section = configuration.GetSection("Studio:Backtests");
-        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
-        var defaultDotnet = string.IsNullOrWhiteSpace(dotnetRoot) ? "dotnet" : Path.Combine(dotnetRoot, "dotnet");
         var kind = section["LauncherKind"] ?? "dotnet";
         if (kind is not ("dotnet" or "executable"))
         {
@@ -83,7 +81,8 @@ public sealed class BacktestRunOptions
             LauncherAssembly = section["LauncherAssembly"] ?? "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
             AlgorithmAssembly = section["AlgorithmAssembly"] ?? "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
             WorkingDirectory = section["WorkingDirectory"] ?? "Launcher/bin/Release",
-            DotnetPath = section["DotnetPath"] ?? defaultDotnet,
+            // Resolve once at startup so launch never picks a different binary via inherited PATH.
+            DotnetPath = ResolveAbsoluteDotnet(section["DotnetPath"]),
             MetadataFileName = section["MetadataFileName"] ?? "parameter-export.json",
             TimeoutSeconds = Bounded(section["TimeoutSeconds"], 900, 1, 3600),
             MaxLogBytes = Bounded(section["MaxLogBytes"], 262144, 1024, 8 * 1024 * 1024),
@@ -99,6 +98,46 @@ public sealed class BacktestRunOptions
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value >= min && value <= max
             ? value
             : fallback;
+
+    /// <summary>
+    /// Absolute path to the dotnet host. A bare command name is resolved against PATH (and
+    /// DOTNET_ROOT) once at load; relative paths with a separator are rejected.
+    /// </summary>
+    internal static string ResolveAbsoluteDotnet(string configured)
+    {
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        var fallback = string.IsNullOrWhiteSpace(dotnetRoot) ? "dotnet" : Path.Combine(dotnetRoot, "dotnet");
+        var name = string.IsNullOrWhiteSpace(configured) ? fallback : configured.Trim();
+        if (Path.IsPathRooted(name))
+        {
+            return File.Exists(name)
+                ? Path.GetFullPath(name)
+                : throw new InvalidOperationException("Studio:Backtests:DotnetPath does not exist.");
+        }
+        if (name.Contains('/') || name.Contains('\\'))
+        {
+            throw new InvalidOperationException(
+                "Studio:Backtests:DotnetPath must be an absolute path or a PATH command name.");
+        }
+        if (!string.IsNullOrWhiteSpace(dotnetRoot))
+        {
+            var underRoot = Path.Combine(dotnetRoot, name);
+            if (File.Exists(underRoot))
+            {
+                return Path.GetFullPath(underRoot);
+            }
+        }
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(directory, name);
+            if (File.Exists(candidate))
+            {
+                return Path.GetFullPath(candidate);
+            }
+        }
+        throw new InvalidOperationException("Studio:Backtests:DotnetPath could not be resolved on PATH.");
+    }
 }
 
 /// <summary>API payload for POST /api/backtests. Unknown JSON properties are rejected.</summary>

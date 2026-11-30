@@ -7,6 +7,21 @@ namespace QuantConnect.WLStyle.Studio.Backtests;
 /// <summary>Outcome of the single shared cleanup of a run's process tree.</summary>
 public sealed record CleanupResult(bool Reaped, bool Escalated, bool DrainCompleted);
 
+/// <summary>
+/// The root started but has no stable pidfd. The caller owns teardown: keep admission until the
+/// group is verified gone, otherwise persist recovery and quarantine. Never an ordinary launch failure.
+/// </summary>
+public sealed class RootHandleUnavailableException : Exception
+{
+    public RootHandleUnavailableException(ChildProcess child)
+        : base("No stable process handle for the launched root.")
+    {
+        Child = child ?? throw new ArgumentNullException(nameof(child));
+    }
+
+    public ChildProcess Child { get; }
+}
+
 public interface IChildProcess : IAsyncDisposable
 {
     /// <summary>Completes with the root's exit code when the root process exits (pipes may still be open).</summary>
@@ -159,19 +174,13 @@ public sealed class ChildProcess : IChildProcess
                       ?? throw new InvalidOperationException("Unable to start the supervised child process.");
         var instance = new ChildProcess(process, runId, options, onOutput, fault);
         // The root is our unreaped child, so its PID cannot be reused yet: take a stable handle now.
+        // The fault callback may block (tests wait for a forked descendant) before forcing failure.
         instance._rootPidfd = fault?.Invoke("root-pidfd") == true ? -1 : OpenPidfd(process.Id);
         if (instance._rootPidfd < 0)
         {
-            // Fail closed: without a stable identity the root is never signalled by number later.
-            try
-            {
-                process.Kill(entireProcessTree: false);
-                process.WaitForExit(5000);
-            }
-            catch (Exception)
-            {
-            }
-            throw new InvalidOperationException("No stable process handle for the launched root.");
+            // Owned teardown: do not Kill-and-forget. The coordinator reaps the group (or quarantines).
+            // Without a stable identity the root is never signalled by bare numeric PID later.
+            throw new RootHandleUnavailableException(instance);
         }
         instance._stdoutCapture = instance.CaptureAsync(process.StandardOutput.BaseStream, stdoutPath);
         instance._stderrCapture = instance.CaptureAsync(process.StandardError.BaseStream, stderrPath);

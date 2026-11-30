@@ -18,6 +18,9 @@ let currentId = null;
 let controller = null;
 let source = null;
 let pollTimer = null;
+// Bounded list of recent SSE gap ranges (pinned note must not grow without a cap).
+const maxGapNotes = 3;
+let recentGaps = [];
 
 function csrf() {
   const match = document.cookie.split('; ').find((row) => row.startsWith('studio-csrf='));
@@ -127,6 +130,7 @@ function payload() {
 
 function resetPanel() {
   $('events').replaceChildren();
+  recentGaps = [];
   $('gap-note').textContent = '';
   $('gap-note').classList.add('hidden');
   $('run-summary').replaceChildren();
@@ -229,8 +233,13 @@ function watch(id) {
       const gap = JSON.parse(message.data);
       const text = `events ${gap.from}–${gap.to} are no longer retained`;
       // Pinned outside the bounded list, so a long replay cannot scroll the loss notice away.
+      // Cap retained notices: a high-output run that repeatedly rolls the ring must not grow forever.
+      recentGaps.push(text);
+      if (recentGaps.length > maxGapNotes) recentGaps = recentGaps.slice(-maxGapNotes);
       const note = $('gap-note');
-      note.textContent = note.textContent ? `${note.textContent}; ${text}` : `Gap: ${text}`;
+      note.textContent = recentGaps.length === 1
+        ? `Gap: ${recentGaps[0]}`
+        : `Gaps (latest ${recentGaps.length}): ${recentGaps.join('; ')}`;
       note.classList.remove('hidden');
       appendLine(text, 'warning');
     } catch { /* ignore malformed frame */ }

@@ -154,12 +154,20 @@ public sealed class RunCoordinator
                 throw new InvalidOperationException("The runner was already opened or stopped.");
             }
         }
+        // Fail closed before reconcile: a nondurable reap-timeout leaves a nonterminal manifest
+        // without Recovery. Reconstruct ownership from the run id and refuse admission while any
+        // process still carries that exact marker.
+        var liveBeforeReconcile = _store.List().Any(manifest =>
+            !RunStatus.IsTerminal(manifest.Status)
+            && ChildProcess.AnyLiveMember(ChildProcess.MarkerVariable + "=" + manifest.Id));
         var changed = _store.Reconcile();
-        // Ownership survives a restart: a run that ended in reap-timeout keeps admission closed
-        // while any process still carries its exact marker.
-        var orphaned = _store.List().Any(manifest => manifest.Recovery != null
-            && manifest.FailureCode == FailureCodes.ReapTimeout
-            && ChildProcess.AnyLiveMember(manifest.Recovery.Marker));
+        // After reconcile: interrupted runs with a live marker, plus durable reap-timeout recovery.
+        var orphaned = liveBeforeReconcile || _store.List().Any(manifest =>
+            (manifest.Status == RunStatus.Interrupted
+                && ChildProcess.AnyLiveMember(ChildProcess.MarkerVariable + "=" + manifest.Id))
+            || (manifest.Recovery != null
+                && manifest.FailureCode == FailureCodes.ReapTimeout
+                && ChildProcess.AnyLiveMember(manifest.Recovery.Marker)));
         lock (_admission)
         {
             _opened = !_stopping;
@@ -292,6 +300,9 @@ public sealed class RunCoordinator
             var manifest = NewManifest(settings, descriptor);
             _store.Create(manifest);
             state = new RunState(manifest);
+            // Retain the candidate before any fallible durable transition so a refused/unsynced
+            // terminal write keeps the slot and exposes persistence-fault (never a free empty slot).
+            _current = state;
             try
             {
                 var digest = SnapshotBuild(manifest);
@@ -319,7 +330,6 @@ public sealed class RunCoordinator
                 }
                 throw new RunnerUnavailableException();
             }
-            _current = state;
             accepted = RunView.From(manifest, manifest.Id, Context(), false);
             _workers.RemoveAll(task => task.IsCompleted);
             _workers.Add(Task.Run(() => ExecuteAsync(state)));
@@ -458,11 +468,18 @@ public sealed class RunCoordinator
                     CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     return;
                 }
+                var rootHandleFailed = false;
                 try
                 {
                     child = ChildProcess.Start(startInfo, _store.Leaf(state.Id, "stdout.log"),
                         _store.Leaf(state.Id, "stderr.log"), state.Id, _options,
                         (lines, bytes) => OnOutput(state, lines, bytes), name => ProcessFault?.Invoke(name) == true);
+                }
+                catch (RootHandleUnavailableException exception)
+                {
+                    // Owned teardown outside the gate: keep admission until the group is verified gone.
+                    child = exception.Child;
+                    rootHandleFailed = true;
                 }
                 catch (Exception exception) when (exception is System.ComponentModel.Win32Exception
                                                    or InvalidOperationException or IOException)
@@ -470,12 +487,47 @@ public sealed class RunCoordinator
                     CommitLocked(state, RunStatus.Failed, FailureCodes.LaunchFailed, null, null);
                     return;
                 }
-                state.Status = RunStatus.Running;
-                state.Manifest.Status = RunStatus.Running;
-                state.Manifest.Phase = RunStatus.Running;
-                state.Manifest.StartedUtc = DateTimeOffset.UtcNow;
-                _store.Append(state.Manifest, RunStatus.Running, "info", "process-started");
-                WriteLocked(state);
+                if (rootHandleFailed)
+                {
+                    // Do not publish running: the root has no stable handle yet.
+                }
+                else
+                {
+                    state.Status = RunStatus.Running;
+                    state.Manifest.Status = RunStatus.Running;
+                    state.Manifest.Phase = RunStatus.Running;
+                    state.Manifest.StartedUtc = DateTimeOffset.UtcNow;
+                    _store.Append(state.Manifest, RunStatus.Running, "info", "process-started");
+                    WriteLocked(state);
+                }
+            }
+
+            if (child != null && state.Status != RunStatus.Running && !state.Terminal)
+            {
+                // Root pidfd failure: reap under ownership, or quarantine with recovery.
+                CleanupResult rootCleanup;
+                try
+                {
+                    rootCleanup = await child.CleanupAsync(terminate: true).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    rootCleanup = new CleanupResult(false, true, false);
+                }
+                var rootExit = child.RootExited.IsCompleted ? child.RootExited.Result : -1;
+                if (!rootCleanup.Reaped)
+                {
+                    _log.LogError(
+                        "Run {RunId}: root handle unavailable and process tree could not be reaped; admission quarantined.",
+                        state.Id);
+                    state.Recovery = new RecoveryInfo(child.ProcessGroup, child.ProcessGroup,
+                        ChildProcess.MarkerVariable + "=" + state.Id);
+                    state.Child = child;
+                    Commit(state, RunStatus.Failed, FailureCodes.ReapTimeout, rootExit);
+                    return;
+                }
+                Commit(state, RunStatus.Failed, FailureCodes.LaunchFailed, rootExit);
+                return;
             }
 
             using var timeout = new CancellationTokenSource();
@@ -914,15 +966,17 @@ public sealed class RunCoordinator
         return startInfo;
     }
 
+    /// <summary>
+    /// DotnetPath is resolved to an absolute executable at options load. A relative PATH name or a
+    /// missing file is rejected here so launch never inherits an ambiguous PATH lookup.
+    /// </summary>
     private static string ResolveDotnet(string configured)
     {
-        if (string.IsNullOrWhiteSpace(configured)) return "dotnet";
-        if (Path.IsPathRooted(configured))
+        if (string.IsNullOrWhiteSpace(configured) || !Path.IsPathRooted(configured) || !File.Exists(configured))
         {
-            return File.Exists(configured) ? configured : throw new LaunchPreconditionException();
+            throw new LaunchPreconditionException();
         }
-        if (!configured.Contains('/')) return configured;
-        throw new LaunchPreconditionException();
+        return configured;
     }
 
     private sealed class LaunchPreconditionException : Exception

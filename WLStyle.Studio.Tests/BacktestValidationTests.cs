@@ -88,9 +88,10 @@ public class BacktestValidationTests
         Assert.IsTrue(errors.Any(error => error.Message.Contains("Unknown parameter", StringComparison.Ordinal)),
             "case-mismatched parameter names must be rejected");
 
-        settings.Parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["lookback"] = "20.5" };
+        settings.Parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["lookback"] = "not-a-number" };
         errors = Validate(catalog, resolver, settings);
-        Assert.IsTrue(errors.Any(error => error.Message.Contains("integer", StringComparison.Ordinal)));
+        Assert.IsTrue(errors.Any(error => error.Field == "parameters"),
+            "non-numeric text must fail the engine decimal parser");
     }
 
     [Test]

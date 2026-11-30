@@ -45,22 +45,23 @@ public sealed class StrategyCatalog
     public const string FixedByStrategy = "fixed by strategy";
     public const string FixedValueUnpublished = "fixed by strategy; value not published by the catalog";
 
-    // Declared AddParameter defaults in the public Phase 4 example strategies. These are values,
-    // not ranges; a range is shown only when a valid, build-bound P4 export is present.
-    private static readonly Dictionary<string, (string Name, string Default)[]> DeclaredDefaults =
+    // Declared AddParameter name/type/default in the public Phase 4 example strategies. Types match
+    // the strategy's AddParameter type argument; a range is shown only when a valid, build-bound
+    // P4 export names the same type. Mismatched or missing types leave the declaration unavailable.
+    private static readonly Dictionary<string, (string Name, string Type, string Default)[]> DeclaredDefaults =
         new(StringComparer.Ordinal)
         {
             ["QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo"] = new[]
             {
-                ("riskPct", "2"), ("stopPct", "5"), ("lookback", "20")
+                ("riskPct", "decimal", "2"), ("stopPct", "decimal", "5"), ("lookback", "decimal", "20")
             },
             ["QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle"] = new[]
             {
-                ("Fast", "10"), ("Slow", "30")
+                ("Fast", "int", "10"), ("Slow", "int", "30")
             },
             ["QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ParameterExportRegressionAlgorithm"] = new[]
             {
-                ("period", "2"), ("threshold", "0.2"), ("fixed", "0.25")
+                ("period", "decimal", "2"), ("threshold", "decimal", "0.2"), ("fixed", "decimal", "0.25")
             }
         };
 
@@ -256,7 +257,7 @@ public sealed class StrategyCatalog
     {
         var declared = DeclaredDefaults.TryGetValue(typeName, out var values)
             ? values
-            : Array.Empty<(string Name, string Default)>();
+            : Array.Empty<(string Name, string Type, string Default)>();
         string metadataPath;
         try
         {
@@ -289,17 +290,23 @@ public sealed class StrategyCatalog
                 {
                     return Unavailable(declaration, "No verified export for this declaration.");
                 }
+                // M5: a stale/mislabeled sidecar type must not enable a range the strategy parses differently.
+                if (!string.Equals(range.Type, declaration.Type, StringComparison.Ordinal))
+                {
+                    return Unavailable(declaration,
+                        "Exported type does not match the declared AddParameter type.");
+                }
                 if (range.Default != null
-                    && (!BacktestValidation.TryParseEngineValue(range.Type, declaration.Default, out var declaredValue)
+                    && (!BacktestValidation.TryParseEngineValue(declaration.Type, declaration.Default, out var declaredValue)
                         || declaredValue != range.Default.Value))
                 {
                     return Unavailable(declaration, "Exported default does not match the declared default.");
                 }
-                if (!BacktestValidation.TryParseEngineValue(range.Type, declaration.Default, out _))
+                if (!BacktestValidation.TryParseEngineValue(declaration.Type, declaration.Default, out _))
                 {
-                    return Unavailable(declaration, "Declared default does not parse as the exported type.");
+                    return Unavailable(declaration, "Declared default does not parse as the declared type.");
                 }
-                return new ParameterDescriptor(declaration.Name, range.Type, declaration.Default,
+                return new ParameterDescriptor(declaration.Name, declaration.Type, declaration.Default,
                     range.Min, range.Max, range.Step, MetadataAvailable, null, true);
             }).ToArray();
             return descriptors.Any(descriptor => descriptor.Applicable)
@@ -379,10 +386,10 @@ public sealed class StrategyCatalog
         return false;
     }
 
-    private static ParameterDescriptor Unavailable((string Name, string Default) declaration, string reason) =>
-        new(declaration.Name, UnknownType, declaration.Default, null, null, null, MetadataUnavailable, reason, false);
+    private static ParameterDescriptor Unavailable((string Name, string Type, string Default) declaration, string reason) =>
+        new(declaration.Name, declaration.Type, declaration.Default, null, null, null, MetadataUnavailable, reason, false);
 
-    private static ParameterDescriptor[] FromDeclared((string Name, string Default)[] declared, string reason) =>
+    private static ParameterDescriptor[] FromDeclared((string Name, string Type, string Default)[] declared, string reason) =>
         declared.Select(value => Unavailable(value, reason)).ToArray();
 
     private static Dictionary<string, string> Fixed(string symbols, string resolution, string start,

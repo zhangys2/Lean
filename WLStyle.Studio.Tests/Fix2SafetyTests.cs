@@ -645,11 +645,19 @@ public class Fix2SafetyTests
     [Test]
     public async Task M5_IntegerParameterTextMustParseWithTheEngineParser()
     {
-        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("m5-parser"));
+        // Fast is AddParameter int; lookback is decimal. Bind a build-matched SmaCross export.
+        var roots = BacktestTestSupport.NewScratch("m5-parser");
+        var sma = "QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle";
+        var digest = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(
+            Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.CSharp.dll")))).ToLowerInvariant();
+        File.WriteAllText(Path.Combine(roots.Strategy, sma + ".parameter-export.json"),
+            "{ \"strategy\": \"" + sma + "\", \"buildHash\": \"" + digest + "\", \"parameters\": ["
+            + "{ \"name\": \"Fast\", \"type\": \"int\", \"default\": 10, \"min\": 5, \"max\": 15, \"step\": 1 } ] }");
+        await using var host = await BacktestHostFixture.StartAsync(roots);
         foreach (var text in new[] { "20.0", "2e1" })
         {
-            var settings = ParitySettings();
-            settings.Parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["lookback"] = text };
+            var settings = BacktestTestSupport.Settings(sma);
+            settings.Parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["Fast"] = text };
             var response = await host.PostAsync("/api/backtests", settings);
             var body = await response.Content.ReadAsStringAsync();
             await StopIfAccepted(host, response, body);
@@ -801,8 +809,8 @@ public class Fix2SafetyTests
             Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.CSharp.dll")))).ToLowerInvariant();
         var entries = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["lookback"] = "{ \"name\": \"lookback\", \"type\": \"int\", \"default\": 20, \"min\": 10, \"max\": 40, \"step\": 10 }",
-            ["riskPct"] = "{ \"name\": \"riskPct\", \"type\": \"double\", \"default\": 2, \"min\": 1, \"max\": 3, \"step\": 1 }"
+            ["lookback"] = "{ \"name\": \"lookback\", \"type\": \"decimal\", \"default\": 20, \"min\": 10, \"max\": 40, \"step\": 10 }",
+            ["riskPct"] = "{ \"name\": \"riskPct\", \"type\": \"decimal\", \"default\": 2, \"min\": 1, \"max\": 3, \"step\": 1 }"
         };
         var header = identity ? $"\"strategy\": \"{Parity}\", \"buildHash\": \"{digest}\", " : string.Empty;
         File.WriteAllText(Path.Combine(roots.Strategy, Parity + ".parameter-export.json"),
