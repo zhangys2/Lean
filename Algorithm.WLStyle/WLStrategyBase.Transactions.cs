@@ -692,17 +692,24 @@ namespace QuantConnect.Algorithm.WLStyle
                         var newlyBooked = cumulative - live.BookedQuantity;
                         if (newlyBooked > 0m)
                         {
-                            try
+                            // A cumulative total can overshoot the row, when a fill the admission
+                            // never reserved is booked. Consume what is left, as ConsumeExitFill
+                            // does for exits, and keep the total so a replay stays a no-op.
+                            var booked = Math.Min(newlyBooked, _wlAdmission.RemainingQuantity(intentId));
+                            if (booked > 0m)
                             {
-                                _wlAdmission.NotePartialFill(intentId, newlyBooked);
-                                live = live with { BookedQuantity = cumulative };
+                                try
+                                {
+                                    _wlAdmission.NotePartialFill(intentId, booked);
+                                }
+                                catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
+                                {
+                                    // No live reservation: the base lifecycle can still deliver
+                                    // fills after a veto or bracket close.
+                                }
                             }
-                            catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
-                            {
-                                // No live reservation, or a cumulative total that overshoots what
-                                // the admission row still holds. NotePartialFill throws
-                                // ArgumentOutOfRangeException in that case.
-                            }
+
+                            live = live with { BookedQuantity = cumulative };
                         }
                     }
 
