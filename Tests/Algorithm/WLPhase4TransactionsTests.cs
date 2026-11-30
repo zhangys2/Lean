@@ -1424,6 +1424,221 @@ namespace QuantConnect.Tests.Algorithm
                 "an out-of-order replay consumes nothing");
         }
 
+        [Test]
+        public void SameIntentCancelDuringSubmissionHonorsTheTicketAndKeepsItsReserve()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+
+            WLIntentState? duringSubmit = null;
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != "cancel-during-submit")
+                {
+                    return;
+                }
+
+                // The ticket-to-intent mapping is installed only after SubmitOrderRequest
+                // returns. A same-intent cancel from here must bind provisionally, not take
+                // the queued path that drops reservations without a ticket to cancel.
+                Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                duringSubmit = algorithm.Intent(1);
+            });
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: "cancel-during-submit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.IsNotNull(duringSubmit);
+            Assert.AreNotEqual(WLIntentStatus.Queued, duringSubmit!.Status,
+                "the submit is in flight; the cancel is bound provisionally, not as a queued cancel");
+            Assert.AreNotEqual(WLIntentStatus.Canceled, duringSubmit.Status,
+                "the intent is not terminal until Lean acknowledges the cancel");
+            Assert.IsTrue(duringSubmit.CancelPending, "the cancel is recorded while submitting");
+
+            var ticket = algorithm.TicketFor("cancel-during-submit")!;
+            Assert.IsNotNull(ticket.CancelRequest,
+                "the cancel recorded during submission must be honored against the returned ticket");
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status,
+                "the intent is not Canceled until Lean acknowledges the cancellation");
+            Assert.IsTrue(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "20 held, 10 still reserved by the cancel-pending working order");
+
+            algorithm.AcknowledgeCancel(ticket);
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+            Assert.IsFalse(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(20m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 35, 0)));
+        }
+
+        [Test]
+        public void InlineCanceledDuringSubmissionSeesTheProvisionalBinding()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+
+            WLIntentStatus? seen = null;
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != "inline-canceled")
+                {
+                    return;
+                }
+
+                seen = algorithm.Intent(1).Status;
+                // Lean books the order before publishing the callback, so the fallback
+                // attribution through WLOrderProperties can find this still-unmapped id.
+                var order = Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.Canceled;
+                algorithm.Processor.AddOrder(order);
+                ticket.SetOrder(order);
+                algorithm.OnOrderEvent(new OrderEvent(
+                    ticket.OrderId, spy, algorithm.UtcTime, OrderStatus.Canceled,
+                    OrderDirection.Sell, 0m, 0m, OrderFee.Zero));
+            });
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: "inline-canceled"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.AreNotEqual(WLIntentStatus.Queued, seen,
+                "the event arrives before the ticket-to-intent mapping exists; a provisional binding is installed");
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+            Assert.AreEqual(20m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "the inline terminal event releases the reservation once");
+        }
+
+        [Test]
+        public void InlinePartialFillDuringSubmissionConsumesOnceAgainstTheProvisionalBinding()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+
+            WLIntentStatus? seen = null;
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != "inline-partial")
+                {
+                    return;
+                }
+
+                seen = algorithm.Intent(1).Status;
+                var order = Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.PartiallyFilled;
+                algorithm.Processor.AddOrder(order);
+                ticket.SetOrder(order);
+                var fill = new OrderEvent(ticket.OrderId, spy, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Sell, 100m, -4m, OrderFee.Zero);
+                ticket.AddOrderEvent(fill);
+                algorithm.OnOrderEvent(fill);
+                algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+            });
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: "inline-partial"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.AreNotEqual(WLIntentStatus.Queued, seen,
+                "the fill arrives before the ticket-to-intent mapping exists; a provisional binding is installed");
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "16 held, the partial consumed 4 of the 10-share row");
+        }
+
+        [Test]
+        public void InlineFillDuringSubmissionResolvesTheProvisionalBinding()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+
+            WLIntentStatus? seen = null;
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != "inline-filled")
+                {
+                    return;
+                }
+
+                seen = algorithm.Intent(1).Status;
+                var order = Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.Filled;
+                algorithm.Processor.AddOrder(order);
+                ticket.SetOrder(order);
+                var fill = new OrderEvent(ticket.OrderId, spy, algorithm.UtcTime,
+                    OrderStatus.Filled, OrderDirection.Sell, 100m, -10m, OrderFee.Zero);
+                ticket.AddOrderEvent(fill);
+                algorithm.OnOrderEvent(fill);
+                algorithm.Portfolio[spy].SetHoldings(100m, 10m);
+            });
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: "inline-filled"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            Assert.AreNotEqual(WLIntentStatus.Queued, seen,
+                "the fill arrives before the ticket-to-intent mapping exists; a provisional binding is installed");
+            Assert.AreEqual(WLIntentStatus.Filled, algorithm.Intent(1).Status);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "the inline fill released the whole row");
+        }
+
+        [Test]
+        public void ExpiredEntryPartialThenCanceledReleasesAllBuyingPower()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 1);
+            var spy = algorithm.Symbol;
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
+                LimitPrice: 100m, Tag: "expiring-entry"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            var ticket = algorithm.TicketFor("expiring-entry")!;
+
+            // The first eligible real bar requests the expiry cancel and releases the
+            // admission reservation.
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status);
+
+            // A late partial fill is re-admitted by the fill gate, then reaches OnOrderEvent.
+            var order = Order.CreateOrder(ticket.SubmitRequest);
+            order.Status = OrderStatus.PartiallyFilled;
+            ticket.SetOrder(order);
+            var partial = new OrderEvent(order.Id, spy, algorithm.UtcTime,
+                OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 4m, OrderFee.Zero);
+            Assert.IsTrue(((IBacktestFillAdmission)algorithm).AdmitFill(order, partial));
+            ticket.AddOrderEvent(partial);
+            algorithm.OnOrderEvent(partial);
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+
+            // Lean finally acknowledges the expiry cancel.
+            algorithm.AcknowledgeCancel(ticket);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status,
+                "the late partial must not erase the expiry disposition");
+
+            // All buying power is back: a seven-share entry fits in the 1000 cash account.
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 7m,
+                Tag: "after-expired-entry"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 35, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 36, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
+                "a late fill on an expired entry must not leave a stale buying-power reservation");
+        }
+
         /// <summary>A user margin model that runs a callback when sizing asks for one contract.</summary>
         private sealed class CallbackMarginModel : BuyingPowerModel
         {

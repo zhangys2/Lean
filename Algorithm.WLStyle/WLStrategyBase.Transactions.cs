@@ -33,6 +33,10 @@ namespace QuantConnect.Algorithm.WLStyle
     public enum WLIntentStatus
     {
         Queued,
+        // The submit call is in flight. A provisional binding: order events and a cancel
+        // delivered synchronously inside SubmitOrderRequest are attributed to this intent
+        // before the ticket-to-intent mapping exists.
+        Submitting,
         Submitted,
         Partial,
         Filled,
@@ -260,6 +264,16 @@ namespace QuantConnect.Algorithm.WLStyle
                 ReleaseExitReservation(intent);
                 _wlAdmission.Release(id.Value);
                 _wlIntents[id.Value] = intent with { Status = WLIntentStatus.Canceled };
+                return true;
+            }
+
+            if (intent.Status == WLIntentStatus.Submitting)
+            {
+                // SubmitOrderRequest has not returned yet, so there is no ticket to cancel.
+                // Bind the request to the provisional state and honor it after the call
+                // returns. Keep both reservations: the order may still fill, and a cancel
+                // that fails leaves it working.
+                _wlIntents[id.Value] = intent with { CancelRequested = true };
                 return true;
             }
 
@@ -634,10 +648,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 // Bracket children share the parent intent, whose reservation was already released.
                 if (!protective && orderEvent.FillQuantity != 0m)
                 {
-                    if (intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitted or WLIntentStatus.Partial)
+                    if (intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting or WLIntentStatus.Submitted
+                        or WLIntentStatus.Partial or WLIntentStatus.Expired)
                     {
                         // A released or terminal reservation has no remainder to consume; the base
                         // lifecycle can still deliver fills after a veto or bracket close.
+                        // Expired entries are re-admitted by AdmitFill on a late fill: consume
+                        // that freshly booked capacity so it cannot survive the cancel ack.
                         try
                         {
                             _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
@@ -691,7 +708,7 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 // A native ticket.Cancel is pending too. Mark it; the row stays reserved.
                 if (!protective && !intent.CancelRequested
-                    && intent.Status is WLIntentStatus.Submitted or WLIntentStatus.Partial)
+                    && intent.Status is WLIntentStatus.Submitting or WLIntentStatus.Submitted or WLIntentStatus.Partial)
                 {
                     _wlIntents[intentId] = intent with { CancelRequested = true };
                 }
@@ -724,9 +741,16 @@ namespace QuantConnect.Algorithm.WLStyle
                 // Expiry and CancelWLIntent record their request before Lean drains it. This
                 // acknowledgment releases the live remainder; a no-op once the row is gone.
                 ReleaseExitReservation(intent);
-                if (expired && intent.Status != WLIntentStatus.Expired)
+                if (expired)
                 {
-                    _wlIntents[intentId] = intent with { Status = WLIntentStatus.Expired, OrderId = orderEvent.OrderId };
+                    // A late fill on an expired entry is re-admitted by AdmitFill. The
+                    // partial-fill path consumes what it can; this terminal acknowledgment
+                    // is the last chance to drop any residual buying-power reservation.
+                    _wlAdmission.Release(intentId);
+                    if (intent.Status != WLIntentStatus.Expired)
+                    {
+                        _wlIntents[intentId] = intent with { Status = WLIntentStatus.Expired, OrderId = orderEvent.OrderId };
+                    }
                     return;
                 }
 
@@ -1173,6 +1197,16 @@ namespace QuantConnect.Algorithm.WLStyle
                 request = AttachBracket(request, intent, properties);
             }
 
+            // Install a provisional binding before submitting. SubmitOrderRequest can
+            // synchronously deliver an order event, and strategy code in that callback can
+            // cancel this intent, before the ticket-to-intent mapping below exists. Every
+            // post-submit step therefore works from the live state, not this stale snapshot.
+            if (_wlIntents.TryGetValue(intent.Id, out var beforeSubmit)
+                && beforeSubmit.Status == WLIntentStatus.Queued)
+            {
+                _wlIntents[intent.Id] = beforeSubmit with { Status = WLIntentStatus.Submitting };
+            }
+
             var tickets = attached ? Order(request) : new List<OrderTicket> { SubmitOrderRequest(request) };
             var ticket = tickets[0];
             if (ticket.Status == OrderStatus.Invalid)
@@ -1230,14 +1264,24 @@ namespace QuantConnect.Algorithm.WLStyle
                     _wlDeferredBrackets.Add((filledIntent, filled, ticket.OrderId));
                 }
             }
-            else if (_wlIntents.TryGetValue(intent.Id, out var live) && live.Status is WLIntentStatus.Queued)
+            else if (_wlIntents.TryGetValue(intent.Id, out var live)
+                && live.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting)
             {
                 _wlIntents[intent.Id] = intent with
                 {
                     Status = WLIntentStatus.Submitted,
                     OrderId = ticket.OrderId,
-                    HadExecutablePrice = HasExecutablePrice(intent.Planned.OrderType)
+                    HadExecutablePrice = HasExecutablePrice(intent.Planned.OrderType),
+                    CancelRequested = live.CancelRequested
                 };
+
+                // A cancel delivered inside SubmitOrderRequest had no ticket to act on.
+                // Honor it now against the returned ticket. The reservations stay until
+                // Lean's terminal acknowledgment, as for any other working-order cancel.
+                if (live.CancelRequested && !ticket.Status.IsClosed())
+                {
+                    ticket.Cancel("WL intent canceled during submission.");
+                }
             }
             needsScan = intent.Planned.OrderType == OrderType.Market;
             return true;
@@ -1764,7 +1808,7 @@ namespace QuantConnect.Algorithm.WLStyle
         /// <summary>A requested cancel Lean has neither confirmed nor refused.</summary>
         private bool IsCancelPending(WLQueuedIntent intent)
         {
-            if (!intent.CancelRequested || intent.Status is not (WLIntentStatus.Submitted or WLIntentStatus.Partial))
+            if (!intent.CancelRequested || intent.Status is not (WLIntentStatus.Submitting or WLIntentStatus.Submitted or WLIntentStatus.Partial))
             {
                 return false;
             }
