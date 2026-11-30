@@ -1,0 +1,104 @@
+{
+  "maximize": true,
+  "metricColumns": [
+    "Statistics.Sharpe Ratio",
+    "Statistics.Drawdown"
+  ],
+  "numericUnitConvention": "Invariant decimal; percent signs removed without scaling; currency remains in the source statistic's native unit; non-numeric values preserved.",
+  "objective": "Statistics.Net Profit",
+  "rows": [
+    {
+      "failed": false,
+      "feasible": true,
+      "metrics": {
+        "Statistics.Drawdown": "12.700",
+        "Statistics.Sharpe Ratio": "0.586"
+      },
+      "objective": 110.376,
+      "orderListHash": "89116a398c2d4a5c9ad345784daed23c",
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "2",
+        "stopPct": "5"
+      },
+      "processStatus": "completed",
+      "rank": 1,
+      "runId": "cc340c29-29b5-4474-a1c1-e71ac1ebaeb5"
+    },
+    {
+      "failed": true,
+      "feasible": false,
+      "metrics": {},
+      "objective": null,
+      "orderListHash": null,
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "1",
+        "stopPct": "3"
+      },
+      "processStatus": "failed",
+      "rank": 2,
+      "runId": "c44cd545-a2db-4ba0-9c70-c29fca73571d"
+    },
+    {
+      "failed": true,
+      "feasible": false,
+      "metrics": {},
+      "objective": null,
+      "orderListHash": null,
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "1",
+        "stopPct": "5"
+      },
+      "processStatus": "failed",
+      "rank": 3,
+      "runId": "0633164a-7a35-4aad-a4e1-0bdeaa008bf5"
+    },
+    {
+      "failed": true,
+      "feasible": false,
+      "metrics": {},
+      "objective": null,
+      "orderListHash": null,
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "2",
+        "stopPct": "3"
+      },
+      "processStatus": "failed",
+      "rank": 4,
+      "runId": "a48380df-5621-4fb9-8140-bba3a9c7e8e6"
+    },
+    {
+      "failed": true,
+      "feasible": false,
+      "metrics": {},
+      "objective": null,
+      "orderListHash": null,
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "3",
+        "stopPct": "3"
+      },
+      "processStatus": "failed",
+      "rank": 5,
+      "runId": "aee70d46-8180-4536-8f15-72581e560064"
+    },
+    {
+      "failed": true,
+      "feasible": false,
+      "metrics": {},
+      "objective": null,
+      "orderListHash": null,
+      "parameters": {
+        "lookback": "20",
+        "riskPct": "3",
+        "stopPct": "5"
+      },
+      "processStatus": "failed",
+      "rank": 6,
+      "runId": "971971c2-e14c-42f3-a7c7-1d96583f57db"
+    }
+  ]
+}

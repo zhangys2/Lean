@@ -1,6 +1,7 @@
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
+using QuantConnect.WLStyle.Studio.OptimizerImport;
 using QuantConnect.WLStyle.Studio.Security;
 using WLStyle.Studio.Api;
 using WLStyle.Studio.Editor;
@@ -42,6 +43,7 @@ public static class StudioHost
             builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
         }
         builder.Services.AddSingleton<ResultImporter>();
+        builder.Services.AddSingleton<OptimizerImporter>();
         builder.Services.AddEditorServices(
             new EditorWorkspaceOptions
             {
@@ -69,6 +71,7 @@ public static class StudioHost
         app.UseStaticFiles();
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
+        app.MapOptimizationsEndpoints();
         // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
         app.MapEditorEndpoints();
         configure?.Invoke(app);
