@@ -525,6 +525,7 @@ public sealed class OptimizerImporter
         var names = new HashSet<string>(gridInfo.gridNames, StringComparer.Ordinal);
         var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
         var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        HashSet<string> commonNumericAxes = null;
         foreach (var table in GetCachedTables(run))
         {
             var root = table.Root;
@@ -535,6 +536,17 @@ public sealed class OptimizerImporter
                 throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
             }
             candidateCount += metadata.count;
+            if (metadata.usableCount > 0)
+            {
+                if (commonNumericAxes == null)
+                {
+                    commonNumericAxes = new HashSet<string>(metadata.axisValues.Keys, StringComparer.Ordinal);
+                }
+                else
+                {
+                    commonNumericAxes.IntersectWith(metadata.axisValues.Keys);
+                }
+            }
             names.UnionWith(metadata.parameterNames);
             foreach (var axis in metadata.axisValues)
             {
@@ -555,14 +567,18 @@ public sealed class OptimizerImporter
                 foreach (var value in axis.Value) axisValues[value.Key] = value.Value;
             }
         }
-        var axisValuesResult = values.ToDictionary(
-            pair => pair.Key,
-            pair => (IReadOnlyDictionary<string, decimal>)pair.Value,
-            StringComparer.Ordinal);
-        var axisSortValuesResult = sortValues.ToDictionary(
-            pair => pair.Key,
-            pair => (IReadOnlyDictionary<string, string>)pair.Value,
-            StringComparer.Ordinal);
+        var axisValuesResult = values
+            .Where(pair => commonNumericAxes?.Contains(pair.Key) == true)
+            .ToDictionary(
+                pair => pair.Key,
+                pair => (IReadOnlyDictionary<string, decimal>)pair.Value,
+                StringComparer.Ordinal);
+        var axisSortValuesResult = sortValues
+            .Where(pair => commonNumericAxes?.Contains(pair.Key) == true)
+            .ToDictionary(
+                pair => pair.Key,
+                pair => (IReadOnlyDictionary<string, string>)pair.Value,
+                StringComparer.Ordinal);
         var (windows, walkForwardReason) = ReadWindowsOrEmpty(run);
         return new OptimizerMetadata(
             id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
@@ -611,7 +627,7 @@ public sealed class OptimizerImporter
         return new OptimizerPage(page, total, Math.Clamp(offset, 0, total), count);
     }
 
-    private (int count, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> axisSortValues, string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
+    private (int count, int usableCount, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> axisSortValues, string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
         {
@@ -669,7 +685,7 @@ public sealed class OptimizerImporter
             pair => pair.Key,
             pair => (IReadOnlyDictionary<string, string>)pair.Value,
             StringComparer.Ordinal);
-        return (total, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+        return (total, usableParameters.Count, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
 
     private IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> FindTables(string id, string runDirectory, string configuredRun)

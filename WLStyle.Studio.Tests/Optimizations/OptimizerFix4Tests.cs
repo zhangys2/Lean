@@ -117,6 +117,21 @@ public class OptimizerFix4Tests
         var malformedMetadata = importer.ImportMetadata(malformedId);
         Assert.That(malformedMetadata.NumericAxes, Is.EqualTo(malformedDocument.NumericAxes));
         Assert.That(malformedMetadata.NumericAxes, Does.Contain("FastPeriod"));
+
+        const string crossId = "cross-window-axis";
+        var run = Path.Combine(_scratch.Results, crossId);
+        Directory.CreateDirectory(run);
+        WriteWindow(run, "wl-window-00", 0, "window 0");
+        WriteWindow(run, "wl-window-01", 1, "window 1");
+        var secondPath = Path.Combine(run, "wl-window-01", "wl-optimization-table.json");
+        var secondTable = JsonNode.Parse(File.ReadAllText(secondPath));
+        secondTable["rows"][0]["parameters"]["Window"] = "not numeric";
+        File.WriteAllText(secondPath, secondTable.ToJsonString());
+
+        var crossDocument = importer.Import(crossId);
+        var crossMetadata = importer.ImportMetadata(crossId);
+        Assert.That(crossDocument.NumericAxes, Does.Not.Contain("Window"));
+        Assert.That(crossMetadata.NumericAxes, Is.EqualTo(crossDocument.NumericAxes));
     }
 
     [Test]

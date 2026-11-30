@@ -66,11 +66,17 @@ test('mounts only the selected result id', async () => {
     ],
     get: async (id) => {
       requestedGets.push(id);
-      return { id, availability: 'available', numericAxes: [], walkForwardWindows: [] };
+      return {
+        id, availability: 'available', numericAxes: [], gridReason: 'grid sidecar is malformed',
+        walkForwardWindows: [], walkForwardReason: 'walk-forward summary has invalid dates',
+      };
     },
     table: async (id) => {
       requestedPages.push(id);
-      return { rows: [], total: 0 };
+      return { rows: [{
+        rank: 1, displayOrder: 1, status: 'completed',
+        parameters: { source: 'valid-table-row' }, metrics: {}, objectiveValue: 4,
+      }], total: 1 };
     },
   };
   const host = new Element('div');
@@ -81,6 +87,9 @@ test('mounts only the selected result id', async () => {
   assert.deepEqual(requestedPages, ['selected-run']);
   assert.equal(host.children[0].children[0].value, 'selected-run');
   assert.equal(controller.document.id, 'selected-run');
+  assert.match(descendantText(host), /grid sidecar is malformed/);
+  assert.match(descendantText(host), /walk-forward summary has invalid dates/);
+  assert.match(descendantText(host), /valid-table-row/);
 });
 
 test('shows the selected result id and its unavailable reason when absent from optimizer list', async () => {
@@ -131,7 +140,8 @@ test('failed page requests show the reason and leave valid pager controls enable
 test('failed run selection invalidates a pending page from the prior view', async () => {
   const requestedPages = [];
   let rejectRunB;
-  let resolveRunBPage;
+  let resolveRunAPage;
+  let runACalls = 0;
   const api = {
     list: async () => [
       { id: 'run-a', label: 'A', availability: 'available' },
@@ -142,24 +152,37 @@ test('failed run selection invalidates a pending page from the prior view', asyn
       : new Promise((_, reject) => { rejectRunB = reject; }),
     table: (id) => {
       requestedPages.push(id);
-      if (id === 'run-a') return Promise.resolve({ rows: [], total: 201 });
-      return new Promise((resolvePage) => { resolveRunBPage = resolvePage; });
+      if (id === 'run-a' && runACalls++ === 0) return Promise.resolve({ rows: [{
+        rank: 1, displayOrder: 1, status: 'completed',
+        parameters: { source: 'run-a-row' }, metrics: {}, objectiveValue: 3,
+      }], total: 201 });
+      return new Promise((resolvePage) => { resolveRunAPage = resolvePage; });
     },
   };
   const host = new Element('div');
   const controller = await mountOptimizer(host, { api, id: 'run-a' });
 
-  const switchRun = controller.choose('run-b');
+  assert.match(descendantText(host), /run-a-row/);
   const next = host.querySelectorAll('.pager button')[1];
-  const pagerClick = click(next);
+  const pagerClick = next.listeners.get('click')();
+  const switchRun = controller.choose('run-b');
+  let selectionFailure;
+  try {
+    assert.equal(host.children[0].children[0].value, 'run-b');
+    assert.doesNotMatch(descendantText(host), /run-a-row/);
+  } catch (error) {
+    selectionFailure = error;
+  }
   rejectRunB(new Error('selected run is unavailable'));
   await switchRun;
-  if (resolveRunBPage) resolveRunBPage({ rows: [{ rank: 1, status: 'completed', displayOrder: 1, parameters: { source: 'run-b-row' }, metrics: {}, objectiveValue: 7 }], total: 201 });
+  resolveRunAPage({ rows: [{ rank: 1, status: 'completed', displayOrder: 1, parameters: { source: 'late-run-a-row' }, metrics: {}, objectiveValue: 8 }], total: 201 });
   await pagerClick;
+  if (selectionFailure) throw selectionFailure;
 
-  assert.deepEqual(requestedPages, ['run-a']);
+  assert.deepEqual(requestedPages, ['run-a', 'run-a']);
   assert.match(descendantText(host), /selected run is unavailable/);
   assert.doesNotMatch(descendantText(host), /run-b-row/);
+  assert.doesNotMatch(descendantText(host), /late-run-a-row/);
 });
 
 test('sorts metrics by their rendered text', async () => {

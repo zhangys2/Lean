@@ -265,11 +265,12 @@ export async function mountOptimizer(host, options = {}) {
     });
   }
 
-  function renderHeatMap(axes) {
+  function renderHeatMap(axes, gridReason) {
     const card = element('section', 'card');
     card.append(element('h2', '', '2-D grid (this page only)'));
+    if (gridReason && axes.length >= 2) card.append(unavailable('Grid metadata', gridReason));
     if (axes.length < 2) {
-      card.append(unavailable('2-D heat map', 'Two numeric axes are required; missing grid values are not plotted as zero.'));
+      card.append(unavailable('2-D heat map', gridReason || 'Two numeric axes are required; missing grid values are not plotted as zero.'));
       return card;
     }
     const first = element('select');
@@ -361,7 +362,7 @@ export async function mountOptimizer(host, options = {}) {
     windows.append(element('h2', '', 'Walk-forward windows (in-sample / out-of-sample)'));
     const rows = documentData?.walkForwardWindows || [];
     if (!rows.length) {
-      windows.append(unavailable('Walk-forward windows', 'No walk-forward summary artifact for this output.'));
+      windows.append(unavailable('Walk-forward windows', documentData?.walkForwardReason || 'No walk-forward summary artifact for this output.'));
     } else {
       const wrap = element('div', 'table-scroll');
       const table = element('table');
@@ -384,7 +385,7 @@ export async function mountOptimizer(host, options = {}) {
       wrap.append(table);
       windows.append(wrap);
     }
-    return [renderHeatMap(documentData?.numericAxes || []), windows, objective];
+    return [renderHeatMap(documentData?.numericAxes || [], documentData?.gridReason), windows, objective];
   }
 
   function render() {
@@ -430,6 +431,11 @@ export async function mountOptimizer(host, options = {}) {
         select.append(option);
       }
       select.value = selectedId;
+      pageRows = [];
+      totalRows = 0;
+      offset = 0;
+      documentData = null;
+      body.replaceChildren();
       const mine = ++generation;
       say("Loading…");
       try {
