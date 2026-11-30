@@ -55,9 +55,11 @@ namespace QuantConnect.Algorithm.WLStyle
     }
 
     /// <summary>
-    /// Snapshot of one intent visible to strategy code. <see cref="CancelPending"/> is true while a
-    /// cancel of the working order awaits Lean's terminal event; its exit quantity stays reserved
-    /// until then, and a failed cancel leaves the intent working.
+    /// Snapshot of one intent visible to strategy code. <see cref="CancelPending"/> is true only
+    /// when Lean has accepted a cancel request; its exit quantity stays reserved until the
+    /// terminal event, and a failed cancel leaves the intent working. A caller's request made
+    /// while the submit call is in flight is held separately and not shown as pending: there is
+    /// no ticket for Lean to acknowledge until the call returns and the parent is bound.
     /// </summary>
     public sealed record WLIntentState(
         WLIntentId Id,
@@ -267,13 +269,23 @@ namespace QuantConnect.Algorithm.WLStyle
                 return true;
             }
 
+            if (intent.SubmitInFlight)
+            {
+                // SubmitOrderRequest has not returned yet. An inline event may already have
+                // moved the intent to Partial (or even a terminal state), but no ticket cancel
+                // belongs to this window: the ticket is not bound until the call returns. Keep
+                // the request separate from CancelRequested so it cannot look like Lean's own
+                // pending cancel, and retain both reservations.
+                _wlIntents[id.Value] = intent with { DeferredCancel = true };
+                return true;
+            }
+
             if (intent.Status == WLIntentStatus.Submitting)
             {
-                // SubmitOrderRequest has not returned yet, so there is no ticket to cancel.
-                // Bind the request to the provisional state and honor it after the call
-                // returns. Keep both reservations: the order may still fill, and a cancel
-                // that fails leaves it working.
-                _wlIntents[id.Value] = intent with { CancelRequested = true };
+                // An uncertain exceptional return can leave Submitting with no live submit
+                // call to drain the request. Keep the reserve and record the request; its
+                // terminal event, when one arrives, decides the disposition.
+                _wlIntents[id.Value] = intent with { DeferredCancel = true };
                 return true;
             }
 
@@ -487,8 +499,10 @@ namespace QuantConnect.Algorithm.WLStyle
 
                 if (intent.Status is WLIntentStatus.Nsf or WLIntentStatus.Invalid or WLIntentStatus.BrokerVeto
                     or WLIntentStatus.Canceled or WLIntentStatus.Expired or WLIntentStatus.Filled
-                    or WLIntentStatus.Submitted or WLIntentStatus.Partial)
+                    or WLIntentStatus.Submitted or WLIntentStatus.Partial or WLIntentStatus.Submitting)
                 {
+                    // Submitting survives only when an exceptional submit left the outcome
+                    // uncertain. Never retry that submission on a later slice.
                     continue;
                 }
 
@@ -1204,10 +1218,24 @@ namespace QuantConnect.Algorithm.WLStyle
             if (_wlIntents.TryGetValue(intent.Id, out var beforeSubmit)
                 && beforeSubmit.Status == WLIntentStatus.Queued)
             {
-                _wlIntents[intent.Id] = beforeSubmit with { Status = WLIntentStatus.Submitting };
+                _wlIntents[intent.Id] = beforeSubmit with
+                {
+                    Status = WLIntentStatus.Submitting,
+                    SubmitInFlight = true
+                };
             }
 
-            var tickets = attached ? Order(request) : new List<OrderTicket> { SubmitOrderRequest(request) };
+            List<OrderTicket> tickets;
+            try
+            {
+                tickets = attached ? Order(request) : new List<OrderTicket> { SubmitOrderRequest(request) };
+            }
+            catch
+            {
+                ReconcileExceptionalSubmit(intent, request);
+                throw;
+            }
+
             var ticket = tickets[0];
             if (ticket.Status == OrderStatus.Invalid)
             {
@@ -1220,6 +1248,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     Status = vetoGate == WLAdmissionGate.BrokerVeto ? WLIntentStatus.BrokerVeto : WLIntentStatus.Invalid,
                     OrderId = ticket.OrderId
                 }, vetoGate == WLAdmissionGate.BrokerVeto ? WLAdmissionReason.BrokerVeto : WLAdmissionReason.Invalid);
+                if (_wlIntents.TryGetValue(intent.Id, out var rejected))
+                {
+                    _wlIntents[intent.Id] = rejected with { SubmitInFlight = false, DeferredCancel = false };
+                }
+
                 return false;
             }
 
@@ -1257,34 +1290,148 @@ namespace QuantConnect.Algorithm.WLStyle
                     ReleaseExitReservation(intent);
                 }
 
-                var filledIntent = intent with { Status = WLIntentStatus.Filled, OrderId = ticket.OrderId };
+                if (!_wlIntents.TryGetValue(intent.Id, out var filledLive))
+                {
+                    filledLive = intent;
+                }
+
+                var filledIntent = filledLive with
+                {
+                    Status = WLIntentStatus.Filled,
+                    OrderId = ticket.OrderId,
+                    SubmitInFlight = false,
+                    DeferredCancel = false
+                };
                 _wlIntents[intent.Id] = filledIntent;
                 if (!attached)
                 {
                     _wlDeferredBrackets.Add((filledIntent, filled, ticket.OrderId));
                 }
             }
-            else if (_wlIntents.TryGetValue(intent.Id, out var live)
-                && live.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting)
+            else if (_wlIntents.TryGetValue(intent.Id, out var live))
             {
-                _wlIntents[intent.Id] = intent with
+                if (IsTerminal(live.Status) || ticket.Status.IsClosed())
                 {
-                    Status = WLIntentStatus.Submitted,
-                    OrderId = ticket.OrderId,
-                    HadExecutablePrice = HasExecutablePrice(intent.Planned.OrderType),
-                    CancelRequested = live.CancelRequested
-                };
-
-                // A cancel delivered inside SubmitOrderRequest had no ticket to act on.
-                // Honor it now against the returned ticket. The reservations stay until
-                // Lean's terminal acknowledgment, as for any other working-order cancel.
-                if (live.CancelRequested && !ticket.Status.IsClosed())
+                    // An inline terminal callback already decided this intent. Send no cancel
+                    // and do not let a stale post-return snapshot relabel it.
+                    _wlIntents[intent.Id] = live with { SubmitInFlight = false, DeferredCancel = false };
+                }
+                else
                 {
-                    ticket.Cancel("WL intent canceled during submission.");
+                    var awaitingBinding = live.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting;
+                    var bound = live with
+                    {
+                        // Preserve Partial (and any other state a callback recorded).
+                        Status = awaitingBinding ? WLIntentStatus.Submitted : live.Status,
+                        OrderId = live.OrderId ?? (ticket.OrderId > 0 ? ticket.OrderId : null),
+                        HadExecutablePrice = live.HadExecutablePrice
+                            || (awaitingBinding && HasExecutablePrice(intent.Planned.OrderType)),
+                        SubmitInFlight = false
+                    };
+                    _wlIntents[intent.Id] = bound;
+                    if (bound.DeferredCancel)
+                    {
+                        DrainDeferredCancel(intent.Id, ticket);
+                    }
                 }
             }
+
             needsScan = intent.Planned.OrderType == OrderType.Market;
             return true;
+        }
+
+        /// <summary>True for dispositions that cannot be re-opened by a later callback.</summary>
+        private static bool IsTerminal(WLIntentStatus status)
+        {
+            return status is WLIntentStatus.Filled or WLIntentStatus.Canceled or WLIntentStatus.Expired
+                or WLIntentStatus.Invalid or WLIntentStatus.BrokerVeto or WLIntentStatus.Nsf;
+        }
+
+        /// <summary>
+        /// Drains a cancel requested while the submit call was in flight, exactly once. The flag
+        /// is cleared before calling Lean because ticket.Cancel can reenter callbacks; a terminal
+        /// callback then wins and no stale snapshot may overwrite it. A refused cancel is shown
+        /// as not pending and keeps the live reserve.
+        /// </summary>
+        private void DrainDeferredCancel(long intentId, OrderTicket ticket)
+        {
+            if (!_wlIntents.TryGetValue(intentId, out var live) || !live.DeferredCancel)
+            {
+                return;
+            }
+
+            _wlIntents[intentId] = live with { DeferredCancel = false };
+            if (IsTerminal(live.Status) || ticket.Status.IsClosed())
+            {
+                return;
+            }
+
+            var response = ticket.Cancel("WL intent canceled during submission.");
+            if (!_wlIntents.TryGetValue(intentId, out var after) || IsTerminal(after.Status))
+            {
+                return;
+            }
+
+            var accepted = !response.IsError || response.ErrorCode == OrderResponseErrorCode.RequestCanceled;
+            _wlIntents[intentId] = after with { CancelRequested = accepted };
+        }
+
+        /// <summary>
+        /// Reconciles an exception thrown by the submit call. Only a discoverable parent ticket,
+        /// or an already-successful request response, counts as an accepted/uncertain order: those
+        /// keep both reservations and their binding. Everything else failed before registration
+        /// and goes to a terminal state with both reservations released. The caller still gets
+        /// the exception, and an already-delivered terminal event is never overwritten.
+        /// </summary>
+        private void ReconcileExceptionalSubmit(WLQueuedIntent intent, SubmitOrderRequest request)
+        {
+            var parent = Transactions.GetOrderTickets().FirstOrDefault(ticket =>
+                ticket.SubmitRequest == request
+                || (ticket.SubmitRequest?.OrderProperties is WLOrderProperties props
+                    && props.IntentId == intent.Id && !props.ProtectiveChild));
+            var acceptedOrUncertain = parent != null || request.Response.IsSuccess;
+
+            if (_wlIntents.TryGetValue(intent.Id, out var live) && IsTerminal(live.Status))
+            {
+                // A terminal event delivered inside the failed submit already released the rows.
+                _wlIntents[intent.Id] = live with { SubmitInFlight = false, DeferredCancel = false };
+                return;
+            }
+
+            if (acceptedOrUncertain)
+            {
+                if (parent != null && parent.OrderId > 0)
+                {
+                    _wlOrderToIntent[parent.OrderId] = intent.Id;
+                }
+
+                if (_wlIntents.TryGetValue(intent.Id, out var working))
+                {
+                    _wlIntents[intent.Id] = working with
+                    {
+                        // An accepted ticket is working; an uncertain response stays Submitting
+                        // and is skipped by dispatch, so the submission is never retried.
+                        Status = parent != null ? WLIntentStatus.Submitted : working.Status,
+                        OrderId = parent != null && parent.OrderId > 0 ? parent.OrderId : working.OrderId,
+                        SubmitInFlight = false
+                    };
+                }
+
+                return;
+            }
+
+            if (_wlIntents.TryGetValue(intent.Id, out var failed))
+            {
+                ReleaseExitReservation(failed);
+                _wlAdmission.Release(intent.Id);
+                _wlIntents[intent.Id] = failed with
+                {
+                    Status = WLIntentStatus.Invalid,
+                    AdmissionReason = WLAdmissionReason.Invalid,
+                    SubmitInFlight = false,
+                    DeferredCancel = false
+                };
+            }
         }
 
         private SubmitOrderRequest BuildSubmitRequest(
@@ -1815,11 +1962,14 @@ namespace QuantConnect.Algorithm.WLStyle
 
             if (intent.OrderId is not int orderId)
             {
-                return true;
+                // A deferred request has no order to be pending against.
+                return false;
             }
 
-            // A failed brokerage cancel reverts the order without an event; only the request records it.
-            return Transactions.GetOrderTicket(orderId)?.CancelRequest?.Status != OrderRequestStatus.Error;
+            // A failed brokerage cancel reverts the order without an event. A missing request is
+            // not pending either: without one there is nothing for Lean to acknowledge, and
+            // treating it as pending would defer expiry forever for a live partial.
+            return Transactions.GetOrderTicket(orderId)?.CancelRequest is { Status: not OrderRequestStatus.Error };
         }
 
         /// <summary>One active exit reservation: the still-reserved remainder and cumulative booked fills.</summary>
@@ -2039,6 +2189,11 @@ namespace QuantConnect.Algorithm.WLStyle
             bool PromotedFromFillForward = false,
             // A cancel of the working order was requested; Lean has not confirmed it yet.
             bool CancelRequested = false,
+            // SubmitOrderRequest is in flight. An inline event can move Status out of
+            // Submitting before the ticket is bound, so this is tracked separately.
+            bool SubmitInFlight = false,
+            // A caller's cancel recorded during that window, drained once after binding.
+            bool DeferredCancel = false,
             // WL expiry requested the cancel. Kept apart from Status so a partial fill
             // or the later Canceled acknowledgment cannot erase the disposition.
             bool ExpiryRequested = false);

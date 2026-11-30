@@ -25,6 +25,8 @@ using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
+using QuantConnect.Lean.Engine.Results;
+using QuantConnect.Lean.Engine.TransactionHandlers;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Fills;
@@ -1457,7 +1459,8 @@ namespace QuantConnect.Tests.Algorithm
                 "the submit is in flight; the cancel is bound provisionally, not as a queued cancel");
             Assert.AreNotEqual(WLIntentStatus.Canceled, duringSubmit.Status,
                 "the intent is not terminal until Lean acknowledges the cancel");
-            Assert.IsTrue(duringSubmit.CancelPending, "the cancel is recorded while submitting");
+            Assert.IsFalse(duringSubmit.CancelPending,
+                "a deferred request is not Lean's pending cancel: there is no ticket to acknowledge it yet");
 
             var ticket = algorithm.TicketFor("cancel-during-submit")!;
             Assert.IsNotNull(ticket.CancelRequest,
@@ -1637,6 +1640,241 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Opening(new DateTime(2013, 10, 7, 9, 36, 0), 100m);
             Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
                 "a late fill on an expired entry must not leave a stale buying-power reservation");
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void DeferredCancelSurvivesAnInlinePartialInEitherOrdering(bool cancelBeforePartial)
+        {
+            // Real-handler order of operations: the order is booked as Submitted before the
+            // brokerage callbacks, so a New-ticket cancel refusal cannot hide the sequence.
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            var tag = cancelBeforePartial ? "cancel-then-partial" : "partial-then-cancel";
+
+            WLIntentState? duringSubmit = null;
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != tag)
+                {
+                    return;
+                }
+
+                if (cancelBeforePartial)
+                {
+                    Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                    duringSubmit = algorithm.Intent(1);
+                }
+
+                var order = Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.PartiallyFilled;
+                algorithm.Processor.AddOrder(order);
+                ticket.SetOrder(order);
+                var fill = new OrderEvent(ticket.OrderId, spy, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Sell, 100m, -4m, OrderFee.Zero);
+                ticket.AddOrderEvent(fill);
+                algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+                algorithm.OnOrderEvent(fill);
+                Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+
+                if (!cancelBeforePartial)
+                {
+                    Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                    Assert.IsNull(ticket.CancelRequest,
+                        "the submit call is still in flight: this cancel is deferred, not sent to Lean");
+                }
+            }, modelEngineSubmission: true);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: tag));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            if (cancelBeforePartial)
+            {
+                Assert.IsFalse(duringSubmit!.CancelPending,
+                    "inside SubmitOrderRequest the request is deferred, not a Lean pending cancel");
+            }
+
+            var ticket = algorithm.TicketFor(tag)!;
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status,
+                "the inline partial's state must survive the drain");
+            Assert.IsNotNull(ticket.CancelRequest, "the deferred cancel is sent after the ticket is bound");
+            Assert.IsTrue(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "16 held, the six-share remainder stays reserved until the ack");
+
+            algorithm.AcknowledgeCancel(ticket);
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+            Assert.IsFalse(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(16m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 35, 0)),
+                "the acknowledgement releases the remainder");
+        }
+
+        [Test]
+        public void RefusedDeferredCancelDoesNotDeferExpiryForever()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 1);
+            var spy = algorithm.Symbol;
+
+            algorithm.EmitEventOnSubmit(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag != "refused-deferred")
+                {
+                    return;
+                }
+
+                Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                var order = Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.PartiallyFilled;
+                algorithm.Processor.AddOrder(order);
+                ticket.SetOrder(order);
+                var fill = new OrderEvent(ticket.OrderId, spy, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 4m, OrderFee.Zero);
+                ticket.AddOrderEvent(fill);
+                algorithm.Portfolio[spy].SetHoldings(100m, 4m);
+                algorithm.OnOrderEvent(fill);
+            }, modelEngineSubmission: true);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
+                LimitPrice: 100m, Tag: "refused-deferred"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+            var ticket = algorithm.TicketFor("refused-deferred")!;
+            Assert.IsNotNull(ticket.CancelRequest, "the deferred request was really sent to Lean");
+            ticket.CancelRequest.SetResponse(OrderResponse.Error(ticket.CancelRequest,
+                OrderResponseErrorCode.BrokerageFailedToCancelOrder, "refused"));
+            Assert.IsFalse(algorithm.Intent(1).CancelPending,
+                "a refused request is not pending, even though the order is still working");
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+
+            // No acknowledgment will arrive. Expiry must proceed instead of deferring on a
+            // cancel request that never existed in the old code path.
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void SubmitExceptionReconcilesOnEitherSideOfRegistration(bool beforeRegistration)
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            var tag = beforeRegistration ? "throw-before" : "throw-after";
+            if (beforeRegistration)
+            {
+                algorithm.EmitBeforeSubmit(request =>
+                {
+                    if (request.Tag == tag)
+                    {
+                        throw new InvalidOperationException("shortable provider failed");
+                    }
+                });
+            }
+            else
+            {
+                algorithm.EmitEventOnSubmit(ticket =>
+                {
+                    if (ticket.SubmitRequest?.Tag == tag)
+                    {
+                        throw new InvalidOperationException("brokerage failed after registration");
+                    }
+                });
+            }
+
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 1000m, Tag: tag));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            Assert.Throws<InvalidOperationException>(() =>
+                algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            if (beforeRegistration)
+            {
+                Assert.AreEqual(WLIntentStatus.Invalid, algorithm.Intent(1).Status);
+                Assert.IsNull(algorithm.Intent(1).OrderId);
+                Assert.AreEqual(0, algorithm.OrdersCount, "no ticket was registered");
+                Assert.AreEqual(20m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                    "no reserve survives a submit that never registered an order");
+                return;
+            }
+
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status,
+                "a discoverable ticket is bound, not stranded in Submitting");
+            Assert.IsNotNull(algorithm.Intent(1).OrderId);
+            Assert.AreEqual(1, algorithm.OrdersCount, "the uncertain submit is never retried");
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "20 held, the bound ticket still reserves ten");
+
+            var ticket = algorithm.TicketFor(tag)!;
+            algorithm.AcknowledgeCancel(ticket);
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status,
+                "the bound ticket's terminal event still releases the row");
+        }
+
+        [Test]
+        public void RealHandlerSubmittedCallbackCancelIsDrainedAfterTheInlinePartial()
+        {
+            // The cancel comes from the real BacktestingBrokerage Submitted event inside
+            // BrokerageTransactionHandler's submit, not from the fake processor's delegate.
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+
+            using var brokerage = new BacktestingBrokerage(algorithm);
+            var handler = new BacktestingTransactionHandler();
+            handler.Initialize(algorithm, brokerage, new BacktestingResultHandler());
+            algorithm.Transactions.SetOrderProcessor(handler);
+
+            OrderTicket? parent = null;
+            WLIntentState? duringSubmit = null;
+            brokerage.OrdersStatusChanged += (_, events) =>
+            {
+                foreach (var submitted in events.Where(e => e.Status == OrderStatus.Submitted))
+                {
+                    parent = handler.GetOrderTicket(submitted.OrderId);
+                    // The real handler has published the order, but SubmitOrderRequest has
+                    // not returned: this cancel can only be deferred.
+                    Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                    duringSubmit = algorithm.Intent(1);
+                    var order = Order.CreateOrder(parent.SubmitRequest);
+                    order.Status = OrderStatus.PartiallyFilled;
+                    parent.SetOrder(order);
+                    var fill = new OrderEvent(parent.OrderId, spy, algorithm.UtcTime,
+                        OrderStatus.PartiallyFilled, OrderDirection.Sell, 100m, -4m, OrderFee.Zero);
+                    parent.AddOrderEvent(fill);
+                    algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+                    algorithm.OnOrderEvent(fill);
+                }
+            };
+
+            try
+            {
+                algorithm.SetNextIntent(new WLTradeIntent(
+                    WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                    LimitPrice: 1000m, Tag: "engine-deferred"));
+                algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+                algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+
+                Assert.IsNotNull(parent);
+                Assert.IsFalse(duringSubmit!.CancelPending);
+                Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+                Assert.IsNotNull(parent.CancelRequest, "the deferred cancel is drained after the real submit returns");
+                Assert.IsTrue(algorithm.Intent(1).CancelPending);
+                algorithm.AcknowledgeCancel(parent);
+                Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+            }
+            finally
+            {
+                handler.Exit();
+            }
         }
 
         /// <summary>A user margin model that runs a callback when sizing asks for one contract.</summary>
@@ -1909,10 +2147,19 @@ namespace QuantConnect.Tests.Algorithm
                 Transactions.SetOrderProcessor(processor);
             }
 
-            public void EmitEventOnSubmit(Action<OrderTicket> submitted)
+            public void EmitEventOnSubmit(Action<OrderTicket> submitted, bool modelEngineSubmission = false)
             {
-                var processor = new HookOrderProcessor(_processor) { Submitted = submitted };
+                var processor = new HookOrderProcessor(_processor)
+                {
+                    Submitted = submitted,
+                    ModelEngineSubmission = modelEngineSubmission
+                };
                 Transactions.SetOrderProcessor(processor);
+            }
+
+            public void EmitBeforeSubmit(Action<SubmitOrderRequest> before)
+            {
+                Transactions.SetOrderProcessor(new HookOrderProcessor(_processor) { BeforeSubmit = before });
             }
 
             public void OnBar(DateTime time, decimal price)
@@ -2084,6 +2331,11 @@ namespace QuantConnect.Tests.Algorithm
 
             public Action<OrderTicket>? Submitted { get; set; }
             public Action<OrderTicket>? Canceled { get; set; }
+            public Action<SubmitOrderRequest>? BeforeSubmit { get; set; }
+            // The real handler publishes the order and sets the ticket to Submitted before
+            // brokerage callbacks, and refuses to cancel a still-New order. Mirror that order
+            // of operations instead of letting the fake accept a cancel on a New ticket.
+            public bool ModelEngineSubmission { get; set; }
 
             public HookOrderProcessor(IOrderProcessor inner)
             {
@@ -2110,13 +2362,33 @@ namespace QuantConnect.Tests.Algorithm
 
             public OrderTicket Process(OrderRequest request)
             {
+                if (request.OrderRequestType == OrderRequestType.Submit)
+                {
+                    BeforeSubmit?.Invoke((SubmitOrderRequest)request);
+                }
+
                 var ticket = _inner.Process(request);
                 if (request.OrderRequestType == OrderRequestType.Submit)
                 {
+                    if (ModelEngineSubmission && ticket.Status == OrderStatus.New)
+                    {
+                        var order = Order.CreateOrder(ticket.SubmitRequest);
+                        order.Status = OrderStatus.Submitted;
+                        (_inner as FakeOrderProcessor)?.AddOrder(order);
+                        ticket.SetOrder(order);
+                    }
+
                     Submitted?.Invoke(ticket);
                 }
                 else if (request.OrderRequestType == OrderRequestType.Cancel)
                 {
+                    if (ModelEngineSubmission && ticket.Status == OrderStatus.New
+                        && ticket.CancelRequest != null)
+                    {
+                        ticket.CancelRequest.SetResponse(OrderResponse.Error(ticket.CancelRequest,
+                            OrderResponseErrorCode.BrokerageFailedToCancelOrder, "New orders cannot be canceled."));
+                    }
+
                     Canceled?.Invoke(ticket);
                 }
 
