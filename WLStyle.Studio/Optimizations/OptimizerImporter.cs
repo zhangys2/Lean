@@ -98,7 +98,12 @@ public sealed class OptimizerImporter
                         run.WalkForwardReason ?? NoArtifacts));
                     continue;
                 }
-                var header = run.Tables.Select(table => ReadTableHeader(table.Path, table.ConfiguredPath)).Aggregate((first, next) => next.HasRows ? first : next);
+                var header = run.Tables
+                    .Select(table => ReadTableHeader(table.Path, table.ConfiguredPath))
+                    .Aggregate((first, next) => new OptimizerTableHeader(
+                        first.ObjectiveName,
+                        first.ObjectiveUnit,
+                        first.HasRows && next.HasRows));
                 if (!header.HasRows)
                 {
                     entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0,
@@ -237,7 +242,8 @@ public sealed class OptimizerImporter
             throw new UnauthorizedAccessException("A symlinked optimizer table is not importable.");
         }
         using var source = ResultFileAccess.OpenRead(path, _resultsRoot);
-        using var bounded = new BoundedReadStream(source, _options.MaxResultJsonBytes, $"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit.");
+        using var bounded = new BoundedReadStream(source, _options.MaxResultJsonBytes,
+            $"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit.");
         var maximum = (int)Math.Clamp(_options.MaxResultJsonBytes, 1, int.MaxValue);
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(8192, maximum));
         try
@@ -250,7 +256,30 @@ public sealed class OptimizerImporter
                 CommentHandling = JsonCommentHandling.Skip
             });
             var rootSeen = false;
-            (bool awaitingRowsArray, bool hasRows) = (false, false);
+            var awaitingRowsArray = false;
+            var hasRows = false;
+            var inRowsArray = false;
+            var rowActive = false;
+            var rowIndex = 0;
+            var pendingRowField = 0;
+            const int rankField = 1;
+            const int rankUpperField = 2;
+            const int processStatusField = 3;
+            const int processStatusUpperField = 4;
+            const int statusField = 5;
+            const int statusUpperField = 6;
+            var rankToken = JsonTokenType.None;
+            var rankUpperToken = JsonTokenType.None;
+            var rankValid = false;
+            var rankUpperValid = false;
+            var processStatusToken = JsonTokenType.None;
+            var processStatusUpperToken = JsonTokenType.None;
+            var processStatusNonBlank = false;
+            var processStatusUpperNonBlank = false;
+            var statusToken = JsonTokenType.None;
+            var statusUpperToken = JsonTokenType.None;
+            var statusNonBlank = false;
+            var statusUpperNonBlank = false;
             string pendingProperty = null;
             string objectiveName = null;
             string objectiveUnit = null;
@@ -258,7 +287,10 @@ public sealed class OptimizerImporter
             {
                 if (buffered == buffer.Length)
                 {
-                    if (buffer.Length >= maximum) { throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit."); }
+                    if (buffer.Length >= maximum)
+                    {
+                        throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxResultJsonBytes} byte limit.");
+                    }
                     var larger = ArrayPool<byte>.Shared.Rent(Math.Min(maximum, Math.Max(buffer.Length + 1, buffer.Length * 2)));
                     buffer.AsSpan(0, buffered).CopyTo(larger);
                     ArrayPool<byte>.Shared.Return(buffer);
@@ -284,7 +316,133 @@ public sealed class OptimizerImporter
                         {
                             throw new JsonException("optimizer table rows is not an array");
                         }
-                        { hasRows = true; awaitingRowsArray = false; pendingProperty = null; }
+                        hasRows = true;
+                        awaitingRowsArray = false;
+                        pendingProperty = null;
+                        inRowsArray = true;
+                        continue;
+                    }
+                    if (inRowsArray)
+                    {
+                        if (reader.TokenType == JsonTokenType.EndArray && reader.CurrentDepth == 1)
+                        {
+                            inRowsArray = false;
+                            continue;
+                        }
+                        if (!rowActive && reader.CurrentDepth == 2)
+                        {
+                            if (reader.TokenType != JsonTokenType.StartObject)
+                            {
+                                throw new OptimizerUnavailableException("optimizerTable", $"row {rowIndex} has a malformed rank");
+                            }
+                            rowActive = true;
+                            pendingRowField = 0;
+                            rankToken = JsonTokenType.None;
+                            rankUpperToken = JsonTokenType.None;
+                            rankValid = false;
+                            rankUpperValid = false;
+                            processStatusToken = JsonTokenType.None;
+                            processStatusUpperToken = JsonTokenType.None;
+                            processStatusNonBlank = false;
+                            processStatusUpperNonBlank = false;
+                            statusToken = JsonTokenType.None;
+                            statusUpperToken = JsonTokenType.None;
+                            statusNonBlank = false;
+                            statusUpperNonBlank = false;
+                            continue;
+                        }
+                        if (rowActive && reader.TokenType == JsonTokenType.EndObject && reader.CurrentDepth == 2)
+                        {
+                            var hasValidRank = rankToken is JsonTokenType.None or JsonTokenType.Null
+                                ? rankUpperValid
+                                : rankValid;
+                            if (!hasValidRank)
+                            {
+                                throw new OptimizerUnavailableException("optimizerTable", $"row {rowIndex} has a malformed rank");
+                            }
+                            var selectedProcessStatusToken = processStatusToken is JsonTokenType.None or JsonTokenType.Null
+                                ? processStatusUpperToken
+                                : processStatusToken;
+                            var selectedProcessStatusNonBlank = processStatusToken is JsonTokenType.None or JsonTokenType.Null
+                                ? processStatusUpperNonBlank
+                                : processStatusNonBlank;
+                            var processStatusHasValue = selectedProcessStatusToken is JsonTokenType.String
+                                or JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False;
+                            var selectedStatusToken = statusToken is JsonTokenType.None or JsonTokenType.Null
+                                ? statusUpperToken
+                                : statusToken;
+                            var selectedStatusNonBlank = statusToken is JsonTokenType.None or JsonTokenType.Null
+                                ? statusUpperNonBlank
+                                : statusNonBlank;
+                            var statusHasValue = selectedStatusToken is JsonTokenType.String
+                                or JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False;
+                            if (!(processStatusHasValue ? selectedProcessStatusNonBlank : statusHasValue && selectedStatusNonBlank))
+                            {
+                                throw new OptimizerUnavailableException("optimizerTable", $"row {rowIndex} has no status");
+                            }
+                            rowIndex++;
+                            rowActive = false;
+                            pendingRowField = 0;
+                            continue;
+                        }
+                        if (rowActive && reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 3)
+                        {
+                            pendingRowField = reader.ValueTextEquals("rank") ? rankField
+                                : reader.ValueTextEquals("Rank") ? rankUpperField
+                                : reader.ValueTextEquals("processStatus") ? processStatusField
+                                : reader.ValueTextEquals("ProcessStatus") ? processStatusUpperField
+                                : reader.ValueTextEquals("status") ? statusField
+                                : reader.ValueTextEquals("Status") ? statusUpperField
+                                : 0;
+                            continue;
+                        }
+                        if (rowActive && pendingRowField != 0 && reader.CurrentDepth == 3)
+                        {
+                            var valueNonBlank = false;
+                            if (pendingRowField is processStatusField or processStatusUpperField or statusField or statusUpperField)
+                            {
+                                valueNonBlank = reader.TokenType switch
+                                {
+                                    JsonTokenType.String => HasNonWhitespaceText(ref reader),
+                                    JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False => true,
+                                    _ => false
+                                };
+                            }
+                            switch (pendingRowField)
+                            {
+                                case rankField:
+                                    rankToken = reader.TokenType;
+                                    rankValid = reader.TokenType == JsonTokenType.Number
+                                        && reader.TryGetInt32(out var rank)
+                                        && rank >= 0;
+                                    break;
+                                case rankUpperField:
+                                    rankUpperToken = reader.TokenType;
+                                    rankUpperValid = reader.TokenType == JsonTokenType.Number
+                                        && reader.TryGetInt32(out var rankUpper)
+                                        && rankUpper >= 0;
+                                    break;
+                                case processStatusField:
+                                    processStatusToken = reader.TokenType;
+                                    processStatusNonBlank = valueNonBlank;
+                                    break;
+                                case processStatusUpperField:
+                                    processStatusUpperToken = reader.TokenType;
+                                    processStatusUpperNonBlank = valueNonBlank;
+                                    break;
+                                case statusField:
+                                    statusToken = reader.TokenType;
+                                    statusNonBlank = valueNonBlank;
+                                    break;
+                                case statusUpperField:
+                                    statusUpperToken = reader.TokenType;
+                                    statusUpperNonBlank = valueNonBlank;
+                                    break;
+                            }
+                            pendingRowField = 0;
+                            continue;
+                        }
+                        continue;
                     }
                     if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1)
                     {
@@ -322,8 +480,21 @@ public sealed class OptimizerImporter
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
-    }
 
+        static bool HasNonWhitespaceText(ref Utf8JsonReader valueReader)
+        {
+            if (valueReader.ValueIsEscaped) return !string.IsNullOrWhiteSpace(valueReader.GetString());
+            var value = valueReader.ValueSpan;
+            while (!value.IsEmpty)
+            {
+                var status = System.Text.Rune.DecodeFromUtf8(value, out var rune, out var consumed);
+                if (status != System.Buffers.OperationStatus.Done) return true;
+                if (!System.Text.Rune.IsWhiteSpace(rune)) return true;
+                value = value[consumed..];
+            }
+            return false;
+        }
+    }
     private sealed record ResolvedRun(string Id, string ConfiguredRun, string RunDirectory,
     string Grid, string ConfiguredGrid, string GridReason,
     string WalkForward, string ConfiguredWalkForward, string WalkForwardReason,
@@ -901,18 +1072,20 @@ public sealed class OptimizerImporter
         var order = classification.OutOfSample ? OutOfSampleOrderBase + rank
             : classification.Failed || classification.Infeasible || nonRanking ? FailedOrderBase + rank
             : rank;
-        return new OptimizerAttempt(rank,
-        classification.Status,
-        ParametersText(parameters),
-        parameters,
-        classification.Objective,
-        ReadStringMap(Property(row, "metrics", "Metrics")),
-        classification.Failed,
-        classification.Infeasible,
-        classification.OutOfSample,
-        nonRanking,
-        reason,
-        order + ordinal, RunId: StringOf(Property(row, "runId", "RunId")));
+        return new OptimizerAttempt(
+            rank,
+            classification.Status,
+            ParametersText(parameters),
+            parameters,
+            classification.Objective,
+            ReadStringMap(Property(row, "metrics", "Metrics")),
+            classification.Failed,
+            classification.Infeasible,
+            classification.OutOfSample,
+            nonRanking,
+            reason,
+            order + ordinal,
+            RunId: StringOf(Property(row, "runId", "RunId")));
     }
     private IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
     {

@@ -278,33 +278,52 @@ public class OptimizerFix4Tests
     public void Fix5ListRejectsTruncatedBodyInLaterWindowWithoutMaterializingAttempts()
     {
         const string id = "fix5-truncated-second-window";
+        const string emptyLaterId = "fix5-empty-later-window";
+        const string missingRowsId = "fix5-missing-later-rows";
         OptimizerFixture.StageRealWalkForward(_scratch, id);
+        OptimizerFixture.StageRealWalkForward(_scratch, emptyLaterId);
+        OptimizerFixture.StageRealWalkForward(_scratch, missingRowsId);
         File.WriteAllText(Path.Combine(_scratch.Results, id, "window-01", "wl-optimization-table.json"),
             "{\"objective\":\"Truncated\",\"rows\":[{\"rank\":1,\"parameters\":{},\"objective\":1}");
+        File.WriteAllText(Path.Combine(_scratch.Results, emptyLaterId, "window-01", "wl-optimization-table.json"),
+            "{\"objective\":\"Empty later window\",\"rows\":[]}");
+        File.WriteAllText(Path.Combine(_scratch.Results, missingRowsId, "window-01", "wl-optimization-table.json"),
+            "{\"objective\":\"Missing rows array\"}");
         var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
 
-        var entry = importer.List().Single(item => item.Id == id);
+        var entries = importer.List();
+        var entry = entries.Single(item => item.Id == id);
+        var emptyLaterEntry = entries.Single(item => item.Id == emptyLaterId);
+        var missingRowsEntry = entries.Single(item => item.Id == missingRowsId);
 
         Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(emptyLaterEntry.Availability, Is.EqualTo("available"));
+        Assert.That(missingRowsEntry.Availability, Is.EqualTo("unavailable"));
         Assert.That(MaterializedAttempts(importer), Is.Zero);
     }
-
     [Test]
     public void Fix5ListRejectsInvalidJsonAfterRowsWithoutMaterializingAttempts()
     {
         const string id = "fix5-invalid-table-body";
+        const string malformedRowId = "fix5-malformed-later-row";
         var run = Path.Combine(_scratch.Results, id);
+        var malformedRun = Path.Combine(_scratch.Results, malformedRowId);
         Directory.CreateDirectory(run);
+        Directory.CreateDirectory(malformedRun);
         File.WriteAllText(Path.Combine(run, "wl-optimization-table.json"),
             "{\"objective\":\"Invalid body\",\"rows\":[{\"rank\":1,\"parameters\":{},\"objective\":1}]} trailing");
+        File.WriteAllText(Path.Combine(malformedRun, "wl-optimization-table.json"),
+            "{\"objective\":\"Bad later row\",\"rows\":[{\"rank\":1,\"status\":\"completed\",\"parameters\":{},\"objective\":1},{\"rank\":\"bad\",\"status\":\"completed\",\"parameters\":{}}]}");
         var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
 
-        var entry = importer.List().Single(item => item.Id == id);
+        var entries = importer.List();
+        var entry = entries.Single(item => item.Id == id);
+        var malformedRowEntry = entries.Single(item => item.Id == malformedRowId);
 
         Assert.That(entry.Availability, Is.EqualTo("unavailable"));
+        Assert.That(malformedRowEntry.Availability, Is.EqualTo("unavailable"));
         Assert.That(MaterializedAttempts(importer), Is.Zero);
     }
-
     [Test]
     public void Fix5ListRejectsOversizedLaterWindowWithoutMaterializingAttempts()
     {
