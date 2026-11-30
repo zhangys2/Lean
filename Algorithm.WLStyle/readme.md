@@ -300,3 +300,78 @@ pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
 `89116a398c2d4a5c9ad345784daed23c`, and a first SPY entry of 465 shares from
 the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
 prints the session date (2010-01-29), not the Friday bar's end timestamp.
+
+## Studio run-setting overrides (P5-G)
+
+`WLStrategyBase` reads optional run settings from Lean's parameter dictionary
+(the values themselves come from `GetParameter`). A key that is absent changes
+nothing and a strategy without overrides keeps its Phase 1–4 behavior and pinned
+hashes. A supplied key with a null, empty or malformed value fails immediately
+and names the key; there is no silent fallback. All keys are backtest-only: if
+`LiveMode` is true and any one is supplied, initialization fails before anything
+is mutated or consumed.
+
+Engine-level settings (dates, cash, margin, commission, slippage) are honoured by
+every strategy. They are applied once from `WLStrategyBase.PostInitialize()`,
+after the engine has applied job dates, job cash and its out-of-sample cap and
+before warmup; a setter is called only when the current value differs. A
+walk-forward child requested with `wl-wf-start`/`wl-wf-end` is (re)applied at
+that same point, intersected with the job window and its cap, so a broader job
+period cannot overwrite it. `wl-cash` compares the account-currency cash-book
+balance, not aggregate converted cash. An override can shorten the window but
+never move `wl-start` before the effective lower bound or `wl-end` past the
+intersection of the engine's allowed end (including its out-of-sample cap) and
+any walk-forward child; the effective pair must still start strictly before it
+ends. Errors name the offending key and the bound. `wl-start`/`wl-end` accept
+ISO `yyyy-MM-dd` only; a present null or empty value is an error. Walk-forward
+dates accept only exact `yyyyMMdd`, with no surrounding whitespace.
+
+`wl-symbols` and the sizer pair are opt-in. A derived strategy declares
+`StudioCapabilities = WLStudioCapabilities.SymbolsAndSizer`, resolves values
+before subscribing/sizing with `WLSymbolsOrDefault(params string[] defaults)` and
+`WLSizeRuleOrDefault(WLSizeRule defaultRule)`, and calls
+`ValidateWLStudioCapabilities()`. Dates and cash may be read with
+`WLStartDateOrDefault`, `WLEndDateOrDefault` and `WLCashOrDefault`, but the
+strategy must not write them to the engine early: the base owns that single
+write. Supplying either opt-in key to a strategy that does not honour it is
+rejected in the `WLStrategyBase` constructor, before the derived `Initialize`
+can subscribe or submit anything; a declaration without helper consumption is
+still rejected at the end of initialization. `StudioSmaCrossWLStyle` is the
+shipped opt-in example: it keeps `SmaCrossWLStyle`'s minute bars and real
+SMA(10/30) crossover, with no synthetic entry. Existing strategies are
+deliberately unchanged.
+
+| Key | Value | Effect |
+| --- | --- | --- |
+| `wl-symbols` | comma-separated tickers matching `^[A-Z0-9][A-Z0-9.\-]{0,15}$`, with no `.`/`..` component | Ordered tickers for `WLSymbolsOrDefault`; the opt-in strategy deduplicates resolved identities and trades the first one. |
+| `wl-start` | ISO `yyyy-MM-dd` | Effective start date; before 1900, future dates, a start before the job's lower bound, and a start at/after the effective end are rejected. |
+| `wl-end` | ISO `yyyy-MM-dd` | Effective end date; cannot extend past the engine's out-of-sample cap or job end. |
+| `wl-cash` | positive decimal | Replaces the account-currency cash-book balance, not aggregate converted cash. |
+| `wl-margin-factor` | decimal at least 1 | Idempotent equity leverage on current and later-added securities; duplicate or removal-only universe notifications are no-ops. Above 1 needs a margin account; a model that ignores `SetLeverage` or a contradictory P4 admission factor is rejected. |
+| `wl-sizer` | exactly `Quantity`, `FixedValue`, `PercentEquity` or `MaxRiskPercent` (case-insensitive; no numbers or composites) | Phase 4 `WLSizeMode`; must be paired with `wl-sizer-amount`. |
+| `wl-sizer-amount` | non-negative decimal | `WLSizeRule.Amount`: a share/contract count for `Quantity`, account currency for `FixedValue`, percentage points for the two percent modes (e.g. `3.5` = 3.5%). Alone it is an error. |
+| `wl-commission` | non-negative decimal | Flat fee per order in the algorithm's account currency via Lean's `ConstantFeeModel`. |
+| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction via Lean's `ConstantSlippageModel`; `0.001` means 0.1%. |
+
+`MaxRiskPercent` needs a stop on the correct side of the basis; the example
+supplies one (5% below the bar close). Commission and slippage are native Lean
+models, not new Phase 4 models. Margin and execution models are also applied to
+genuinely new securities through `OnSecuritiesChanged`, once per security
+instance. Base-managed WL transactions have their `WLPortfolioRules.MarginFactor`
+updated to follow the override. A separately constructed `WLPortfolioAdmission`
+cannot be rewritten from the base: a strategy using one should override
+`WLStudioAdmissionMarginFactor`, and a contradictory factor is rejected rather
+than allowing Lean buying power and P4 admission to disagree.
+
+Each key has a regression that changes execution, asserted with typed fill
+records (symbol, timestamp, quantity, price and fee). The opt-in strategy's
+symbol swap subscribes and fills a real crossover name; a no-crossover window
+does not trade. Dates change the window and the recorded last bar, cash changes
+starting equity and filled quantity, both sizer modes and amounts have distinct
+exact quantities, leverage admits an otherwise rejected order, and fee/slippage
+change the booked fee and fill price. The 13 Phase 1–3
+`WLStyle*RegressionAlgorithm` `OrderListHash` pins remain unchanged with no key
+set. `StudioSmaCrossWLStyle` uses IBM for the symbol-swap execution test because
+this checkout has no QQQ minute data; QQQ remains valid for daily-resolution
+strategies. P5-B runner wiring and the run manifest are separate deferred work;
+this adapter only defines the contract.

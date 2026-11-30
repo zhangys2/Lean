@@ -178,5 +178,6 @@ export async function login(credential) {
   if (!response.ok) {
     throw new Error(body && body.error ? String(body.error) : `Login failed (${response.status}).`);
   }
+  window.dispatchEvent(new CustomEvent('studio:authenticated'));
   return true;
 }

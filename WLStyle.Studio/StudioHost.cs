@@ -3,6 +3,8 @@ using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.OptimizerImport;
 using QuantConnect.WLStyle.Studio.Security;
+using WLStyle.Studio.Api;
+using WLStyle.Studio.Editor;
 
 namespace QuantConnect.WLStyle.Studio;
 
@@ -42,6 +44,24 @@ public static class StudioHost
         }
         builder.Services.AddSingleton<ResultImporter>();
         builder.Services.AddSingleton<OptimizerImporter>();
+        builder.Services.AddEditorServices(
+            new EditorWorkspaceOptions
+            {
+                RootPath = roots.StrategyWorkspace,
+                MaxFiles = 200,
+                MaxFileBytes = 1_048_576,
+                MaxTotalBytes = 8_388_608
+            },
+            new CompileOptions
+            {
+                DotnetPath = string.IsNullOrWhiteSpace(options.Editor.DotnetPath)
+                    ? "dotnet" : options.Editor.DotnetPath,
+                BuildRoot = ResolveEditorBuildRoot(options.Editor.BuildRoot, roots),
+                Configuration = ResolveEditorConfiguration(options.Editor.Configuration),
+                Timeout = TimeSpan.FromSeconds(Math.Clamp(options.Editor.TimeoutSeconds, 1, 3600)),
+                MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8),
+                AssemblyReferences = ResolveLeanAssemblyReferences(roots.LeanCheckout, options.Editor.Configuration)
+            });
 
         var app = builder.Build();
         app.UseStudioSecurity();
@@ -52,8 +72,31 @@ public static class StudioHost
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
         app.MapOptimizationsEndpoints();
+        // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
+        app.MapEditorEndpoints();
         configure?.Invoke(app);
         return app;
+    }
+
+    private static string ResolveEditorConfiguration(string configured) => configured switch
+    {
+        "Debug" => "Debug",
+        "Release" => "Release",
+        _ => throw new InvalidOperationException("Editor build configuration must be Debug or Release.")
+    };
+
+    private static IReadOnlyList<string> ResolveLeanAssemblyReferences(string leanCheckout, string configuration)
+    {
+        var references = new (string Project, string Assembly)[]
+        {
+            ("Algorithm.WLStyle", "QuantConnect.Algorithm.WLStyle.dll"),
+            ("Algorithm.Framework", "QuantConnect.Algorithm.Framework.dll"),
+            ("Algorithm", "QuantConnect.Algorithm.dll"),
+            ("Common", "QuantConnect.Common.dll"),
+            ("Indicators", "QuantConnect.Indicators.dll")
+        };
+        return references.Select(reference => Path.Combine(
+            leanCheckout, reference.Project, "bin", configuration, reference.Assembly)).ToArray();
     }
 
     private static void RejectAlternateBindSources(WebApplicationBuilder builder)
@@ -90,6 +133,59 @@ public static class StudioHost
             Path.GetFullPath(options.StrategyWorkspace),
             Path.GetFullPath(options.Data),
             Path.GetFullPath(options.Results));
+    }
+
+    private static string ResolveEditorBuildRoot(string configured, StudioRootPaths roots)
+    {
+        string buildRoot;
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            if (!Path.IsPathRooted(configured))
+            {
+                throw new InvalidOperationException("The editor build root must be an absolute directory.");
+            }
+
+            buildRoot = Path.GetFullPath(configured);
+        }
+        else
+        {
+            // Generated projects must never live inside the editable workspace: their
+            // obj/ files would otherwise be picked up as user sources. Creation is
+            // deferred to CompileService's descriptor-relative no-follow path handling.
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(roots.StrategyWorkspace));
+            if (string.IsNullOrEmpty(parent))
+            {
+                throw new InvalidOperationException("The strategy workspace needs a parent for editor scratch.");
+            }
+
+            buildRoot = Path.Combine(parent, ".studio-editor-build");
+        }
+
+        buildRoot = Path.GetFullPath(buildRoot);
+        if (roots.All.Any(root => IsWithinOrEqual(buildRoot, root)))
+        {
+            throw new InvalidOperationException("The editor build root must be outside all configured Studio roots.");
+        }
+
+        return buildRoot;
+    }
+
+    private static bool IsWithinOrEqual(string path, string root)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var relative = Path.GetRelativePath(fullRoot, Path.GetFullPath(path));
+        if (relative == ".")
+        {
+            return true;
+        }
+
+        if (Path.IsPathRooted(relative))
+        {
+            return false;
+        }
+
+        var firstSegment = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+        return !string.Equals(firstSegment, "..", StringComparison.Ordinal);
     }
 
     private static string ResolveCredentialPath(string configured, IEnumerable<string> canonicalRoots)

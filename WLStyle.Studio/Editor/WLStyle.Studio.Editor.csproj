@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>WLStyle.Studio.Editor</RootNamespace>
+    <AssemblyName>WLStyle.Studio.Editor</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Include="../Api/Editor*.cs" Link="Api/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

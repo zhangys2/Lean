@@ -76,7 +76,13 @@ namespace QuantConnect.Optimizer.Objectives
                 throw new ArgumentNullException(nameof(jsonBacktestResult), $"Target.MoveAhead(): {Messages.OptimizerObjectivesCommon.NullOrEmptyBacktestResult}");
             }
 
-            var token = GetTokenInJsonBacktest(jsonBacktestResult, Target);
+            var jObject = JObject.Parse(jsonBacktestResult);
+            if (!IsCompleted(jObject))
+            {
+                return false;
+            }
+
+            var token = GetTokenInJsonBacktestCore(jObject, Target);
             if (token == null)
             {
                 return false;
@@ -103,9 +109,55 @@ namespace QuantConnect.Optimizer.Objectives
             }
         }
 
+        /// <summary>
+        /// Returns false when a backtest result explicitly reports a state other than
+        /// <see cref="AlgorithmStatus.Completed"/>, so a failed child cannot move the target.
+        /// A genuinely absent State stays selectable for legacy results; a present but malformed
+        /// State or Status is ineligible.
+        /// </summary>
+        public static bool IsCompletedResult(string jsonBacktestResult)
+        {
+            if (string.IsNullOrEmpty(jsonBacktestResult))
+            {
+                return false;
+            }
+
+            try
+            {
+                return IsCompleted(JObject.Parse(jsonBacktestResult));
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+        }
+
+        private static bool IsCompleted(JObject result)
+        {
+            if (!result.TryGetValue("State", StringComparison.OrdinalIgnoreCase, out var stateToken))
+            {
+                // Legacy results predate State; they remain selectable.
+                return true;
+            }
+
+            if (stateToken is not JObject state
+                || !state.TryGetValue("Status", StringComparison.OrdinalIgnoreCase, out var statusToken)
+                || statusToken is not JValue value
+                || value.Value is not string status)
+            {
+                return false;
+            }
+
+            return string.Equals(status, nameof(AlgorithmStatus.Completed), StringComparison.OrdinalIgnoreCase);
+        }
+
         public static JToken GetTokenInJsonBacktest(string jsonBacktestResult, string target)
         {
-            var jObject = JObject.Parse(jsonBacktestResult);
+            return GetTokenInJsonBacktestCore(JObject.Parse(jsonBacktestResult), target);
+        }
+
+        private static JToken GetTokenInJsonBacktestCore(JObject jObject, string target)
+        {
             var path = target.Replace("[", string.Empty, StringComparison.InvariantCultureIgnoreCase)
                 .Replace("]", string.Empty, StringComparison.InvariantCultureIgnoreCase)
                 .Replace("\'", string.Empty, StringComparison.InvariantCultureIgnoreCase).Split(".");
