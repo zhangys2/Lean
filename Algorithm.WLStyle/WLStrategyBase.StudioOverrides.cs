@@ -370,6 +370,20 @@ namespace QuantConnect.Algorithm.WLStyle
 
             _studioRepairInstalled = true;
             AddSecurityInitializer(new StudioRepairSecurityInitializer(this));
+            // CreateSecurity applies an explicit leverage after the initializer runs, so also
+            // repair when the security joins the collection (the AddEquity path).
+            Securities.CollectionChanged += (object sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs args) =>
+            {
+                if (!_modelsApplied || args.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+                {
+                    return;
+                }
+
+                foreach (Security security in args.NewItems)
+                {
+                    EnsureStudioModels(security);
+                }
+            };
         }
 
         private sealed class StudioRepairSecurityInitializer : ISecurityInitializer
@@ -706,7 +720,9 @@ namespace QuantConnect.Algorithm.WLStyle
                     || (values.Commission.HasValue && !ReferenceEquals(security.FeeModel, state.FeeModel))
                     || (values.Slippage.HasValue && !ReferenceEquals(security.SlippageModel, state.SlippageModel))
                     || (values.MarginFactor.HasValue && security.Type == SecurityType.Equity
-                        && !ReferenceEquals(security.BuyingPowerModel, state.BuyingPowerModel));
+                        && (!ReferenceEquals(security.BuyingPowerModel, state.BuyingPowerModel)
+                            || !LeverageMatches(security.BuyingPowerModel.GetLeverage(security),
+                                values.MarginFactor.Value)));
                 if (!stale)
                 {
                     continue;
@@ -766,6 +782,9 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             security.SetLeverage(factor);
             var original = TimeKeeper.GetLocalTimeKeeper(security.Exchange.TimeZone);
+            // A security created after PostInitialize has no clock of its own yet, so give
+            // it the algorithm clock before the probe reads LocalTime.
+            security.SetLocalTimeKeeper(original);
             try
             {
                 foreach (var utc in SessionSampleTimes(security))

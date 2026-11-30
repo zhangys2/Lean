@@ -1032,7 +1032,7 @@ namespace QuantConnect.Tests.Algorithm
 
             var spy = probe.Spy;
             var fillBar = new TradeBar(new DateTime(2013, 10, 9, 9, 30, 0), spy.Symbol, 100m,
-                101m, 99m, 100m, 1000m, Time.OneMinute);
+                112m, 98m, 110m, 1000m, Time.OneMinute);
             spy.SetMarketPrice(fillBar);
             // A later trade tick becomes GetLastData(), but the adapter fills the TradeBar.
             spy.SetMarketPrice(new Tick(new DateTime(2013, 10, 9, 9, 31, 0), spy.Symbol, "", "EX", 1m, 105m));
@@ -1047,7 +1047,9 @@ namespace QuantConnect.Tests.Algorithm
                 spy, order, null, Time.OneMinute, new Dictionary<Order, Security>());
             var fill = ((QuantConnect.Orders.Fills.IFillModel)spy.FillModel).Fill(parameters).Single();
 
-            Assert.AreEqual(101m, fill.FillPrice, "the transaction fill must reference the filled TradeBar's open");
+            Assert.AreEqual(101m, fill.FillPrice,
+                "the transaction fill must reference the filled TradeBar's open, not the close");
+            Assert.AreNotEqual(111.1m, fill.FillPrice, "close * 1.01 must not be the fill price");
         }
 
         [Test]
