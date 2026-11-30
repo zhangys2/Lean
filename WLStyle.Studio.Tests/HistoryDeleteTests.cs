@@ -174,7 +174,10 @@ public class HistoryDeleteTests
             Parameters: new Dictionary<string, string> { ["Period"] = "10" }, Curve: Curve));
         Stage(host.Scratch, new HistoryRunSpec("immutable-b",
             Parameters: new Dictionary<string, string> { ["Period"] = "20" }, Curve: Curve));
+        Assert.IsTrue(File.Exists(Path.Combine(host.Scratch.Results, ".studio-runner.lock")));
         var before = HashTree(host.Scratch);
+        Assert.IsFalse(before.Keys.Any(key => key.StartsWith('.') || key.Contains("/.")),
+            "reserved results-root entries are outside history artifact identity");
 
         var list = await host.Client.GetAsync("/api/history");
         Assert.AreEqual(HttpStatusCode.OK, list.StatusCode);

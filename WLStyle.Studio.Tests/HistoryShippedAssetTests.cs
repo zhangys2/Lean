@@ -32,7 +32,15 @@ public class HistoryShippedAssetTests
     [Test]
     public void ShippedWebRootHasNoSmokeHooksOrAutoActions()
     {
-        var files = Directory.GetFiles(WebRoot, "*", SearchOption.AllDirectories);
+        // Scope: Studio app modules only. Vendored libraries under wwwroot/vendor/ (Monaco, etc.)
+        // are third-party and are not History smoke surface.
+        var files = Directory.GetFiles(WebRoot, "*", SearchOption.AllDirectories)
+            .Where(path =>
+            {
+                var relative = Path.GetRelativePath(WebRoot, path).Replace('\\', '/');
+                return relative != "vendor" && !relative.StartsWith("vendor/", StringComparison.Ordinal);
+            })
+            .ToArray();
         Assert.IsNotEmpty(files);
         var findings = new List<string>();
         foreach (var file in files)

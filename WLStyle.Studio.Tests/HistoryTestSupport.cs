@@ -135,8 +135,31 @@ internal static class HistoryTestSupport
         }
     }
 
-    public static Dictionary<string, string> HashTree(ScratchRoots scratch) =>
-        ResultsTestSupport.HashTree(scratch.Results);
+    /// <summary>
+    /// Artifact identity under the results root, excluding reserved Studio/P5-B root entries
+    /// (any relative path whose first segment starts with <c>.</c>, including
+    /// <c>.studio-runner.lock</c> and <c>.studio-trash/</c>). Those are not run artifacts and the
+    /// live runner lock is held <c>FileShare.None</c>, so hashing must not open it.
+    /// </summary>
+    public static Dictionary<string, string> HashTree(ScratchRoots scratch)
+    {
+        var root = scratch.Results;
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                     .OrderBy(path => path, StringComparer.Ordinal))
+        {
+            var relative = Path.GetRelativePath(root, path).Replace('\\', '/');
+            var first = relative.Split('/', 2)[0];
+            if (first.StartsWith('.'))
+            {
+                continue;
+            }
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            using var stream = File.OpenRead(path);
+            hashes[relative] = Convert.ToHexString(sha.ComputeHash(stream));
+        }
+        return hashes;
+    }
 
     public static JsonElement Parse(string body) => JsonDocument.Parse(body).RootElement.Clone();
 
@@ -199,6 +222,15 @@ internal static class HistoryTestSupport
             WebApplication app = null;
             try
             {
+                // After P5-B, Studio always loads BacktestRunOptions at host start. History tests
+                // never launch a run; use an executable launcher kind so DotnetPath is not required
+                // on PATH, and still pin an absolute DotnetPath for any code path that reads it.
+                var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+                if (string.IsNullOrWhiteSpace(dotnetRoot))
+                {
+                    dotnetRoot = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet");
+                }
                 var settings = new Dictionary<string, string>
                 {
                     ["Studio:Bind"] = "127.0.0.1",
@@ -207,7 +239,11 @@ internal static class HistoryTestSupport
                     ["Studio:Roots:LeanCheckout"] = scratch.Lean,
                     ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
                     ["Studio:Roots:Data"] = scratch.Data,
-                    ["Studio:Roots:Results"] = scratch.Results
+                    ["Studio:Roots:Results"] = scratch.Results,
+                    ["Studio:Backtests:LauncherKind"] = "executable",
+                    ["Studio:Backtests:LauncherAssembly"] = "fixtures/history-no-launch.py",
+                    ["Studio:Backtests:WorkingDirectory"] = "fixtures",
+                    ["Studio:Backtests:DotnetPath"] = Path.Combine(dotnetRoot, "dotnet")
                 };
                 if (remote)
                 {

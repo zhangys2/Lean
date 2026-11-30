@@ -127,10 +127,18 @@ public class HistorySafetyTests
         Directory.CreateDirectory(Path.Combine(host.Scratch.Results, "staging"));
         Directory.CreateDirectory(Trash(host));
         File.WriteAllText(Path.Combine(Trash(host), "kept.txt"), "operator data");
+        Assert.IsTrue(File.Exists(Path.Combine(host.Scratch.Results, RunEligibilityLockName)),
+            "P5-B's results-root lease file must exist while the host is live");
         var before = HashTree(host.Scratch);
+        Assert.IsFalse(before.ContainsKey(RunEligibilityLockName),
+            "history artifact hashing must not open or include the live runner lock");
         var csrf = await host.CsrfAsync();
 
-        foreach (var id in new[] { "notes", "staging", "failed-import", ".hidden-run", ".studio-trash" })
+        foreach (var id in new[]
+                 {
+                     "notes", "staging", "failed-import", ".hidden-run", ".studio-trash",
+                     RunEligibilityLockName
+                 })
         {
             var refused = await Post(host, id, csrf);
             Assert.AreEqual(HttpStatusCode.NotFound, refused.StatusCode, id);
@@ -149,9 +157,13 @@ public class HistorySafetyTests
         Assert.IsFalse(rows["notes"]);
         Assert.IsFalse(rows["failed-import"]);
         Assert.IsFalse(rows["running-import"]);
-        Assert.IsFalse(rows.ContainsKey(".hidden-run") || rows.ContainsKey(".studio-trash"));
+        Assert.IsFalse(rows.ContainsKey(".hidden-run") || rows.ContainsKey(".studio-trash")
+                       || rows.ContainsKey(RunEligibilityLockName));
         Assert.AreEqual(HttpStatusCode.OK, (await Post(host, "completed", csrf)).StatusCode);
     }
+
+    /// <summary>Matches <c>RunEligibility.RunnerLockFileName</c> / P5-B <c>ResultsRootLease.LockFileName</c>.</summary>
+    private const string RunEligibilityLockName = ".studio-runner.lock";
 
     // ---- Decision 3: delete is one rename and the trash is retained ----------------------------
 

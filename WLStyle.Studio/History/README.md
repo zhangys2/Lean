@@ -17,7 +17,9 @@ Only these folders count as runs:
   name and whose `status` is `completed`, `failed`, `cancelled` or `interrupted`;
 - a folder without a sentinel that A2 imports as a `Completed` Lean result.
 
-Every other folder gives 404 `not-a-run`. This includes hidden folders and `.studio-trash`.
+Every other folder gives 404 `not-a-run`. This includes hidden folders, `.studio-trash`, and
+the P5-B results-root lease file `.studio-runner.lock`. History never lists, compares,
+fingerprints or deletes that lock (or any other `.`-prefixed results-root child).
 
 A delete is **one** `renameat2(RENAME_NOREPLACE)`. It moves the run directory into
 `<results>/.studio-trash/<id>-<utc>-<random>/`, relative to opened handles of the results root and

@@ -79,12 +79,16 @@ public class HistoryListTests
             await using (var first = await Host.StartAsync(scratch))
             {
                 before = await first.Client.GetStringAsync("/api/history");
+                Assert.AreEqual(2, Parse(before).EnumerateArray().Count(),
+                    "the results-root runner lock must not appear as a history row");
             }
             // A fresh host instance (no persisted index, no shared in-memory state) sees the same list.
             await using (var second = await Host.StartAsync(scratch))
             {
                 Assert.AreEqual(before, await second.Client.GetStringAsync("/api/history"));
             }
+            // The lease file may remain on disk after shutdown; it is not a run artifact.
+            Assert.IsTrue(File.Exists(Path.Combine(scratch.Results, ".studio-runner.lock")));
             CollectionAssert.AreEqual(hashesBefore, HashTree(scratch));
         }
         finally

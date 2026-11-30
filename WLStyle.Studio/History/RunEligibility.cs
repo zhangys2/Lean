@@ -22,14 +22,18 @@ internal sealed record EligibilityVerdict(bool Eligible, string Kind, int Status
 /// (completed, failed, cancelled or interrupted, as in P5-B's <c>RunStatus.IsTerminal</c>);</item>
 /// <item>a folder without a sentinel that A2's importer reads as a <c>Completed</c> Lean result.</item>
 /// </list>
-/// Everything else in the results root, including hidden folders and <c>.studio-trash</c>, is
-/// not a run. An owned folder whose manifest is missing, invalid or non-terminal is treated as
+/// Everything else in the results root is not a run. That includes hidden names (any child
+/// whose name starts with <c>.</c>), <c>.studio-trash</c>, and the P5-B results-root lease file
+/// <c>.studio-runner.lock</c>. History never lists, compares, fingerprints or deletes those
+/// entries. An owned folder whose manifest is missing, invalid or non-terminal is treated as
 /// active (fail closed): P5-B creates the sentinel before the first manifest.
 /// </summary>
 internal static class RunEligibility
 {
     public const string OwnedSentinel = ".run-owned";
     public const string ManifestName = "manifest.json";
+    /// <summary>Same name as P5-B <c>ResultsRootLease.LockFileName</c>; kept here so History does not reference Backtests.</summary>
+    public const string RunnerLockFileName = ".studio-runner.lock";
     public const long MaxManifestBytes = 4 * 1024 * 1024;
 
     /// <summary>Matches P5-B <c>RunStatus.IsTerminal</c> exactly (ordinal, lowercase).</summary>
@@ -44,8 +48,14 @@ internal static class RunEligibility
         "Running", "InQueue", "Initializing", "LoggingIn", "History", "NotStarted", "Preparing"
     };
 
+    /// <summary>
+    /// Results-root children History must never treat as runs: empty names, every <c>.</c>-prefixed
+    /// name (trash, the runner lock, hidden folders), and the explicit runner lock constant.
+    /// </summary>
     public static bool IsReservedName(string id) =>
-        string.IsNullOrEmpty(id) || id.StartsWith('.');
+        string.IsNullOrEmpty(id)
+        || id.StartsWith('.')
+        || string.Equals(id, RunnerLockFileName, StringComparison.Ordinal);
 
     /// <summary>Evaluates an already opened run directory. Reads only the sentinel and manifest.</summary>
     public static EligibilityVerdict Evaluate(Fd run, string id, ResultImporter importer)
