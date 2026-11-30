@@ -173,7 +173,16 @@ public sealed class StrategyWorkspace
             foreach (var relative in files)
             {
                 var fullPath = Resolve(relative);
-                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, _options.MaxTotalBytes - totalBytes));
+                var remainingBytes = _options.MaxTotalBytes - totalBytes;
+                EnsureNoLinksAbsolute(fullPath, allowMissing: false);
+                var fileLength = new FileInfo(fullPath).Length;
+                EnsureSize(fileLength);
+                if (fileLength > remainingBytes)
+                {
+                    throw new EditorValidationException("workspace is over the size limit, shrink it.");
+                }
+
+                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, remainingBytes));
                 totalBytes += bytes.LongLength;
                 snapshot.Add(relative, bytes);
             }
