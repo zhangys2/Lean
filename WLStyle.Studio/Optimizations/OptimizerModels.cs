@@ -57,6 +57,7 @@ public sealed record OptimizerMetadata(
     IReadOnlyList<string> ParameterNames,
     IReadOnlyList<string> NumericAxes,
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> AxisValues,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> AxisSortValues,
     int CandidateCount,
     IReadOnlyList<WalkForwardWindow> WalkForwardWindows);
 

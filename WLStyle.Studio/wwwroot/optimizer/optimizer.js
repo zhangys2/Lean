@@ -101,6 +101,7 @@ export async function mountOptimizer(host, options = {}) {
   let documentData = null;
   // A generation counter discards stale responses when the user switches runs.
   let generation = 0;
+  let pagerBusy = false;
   let pageRows = [];
   let totalRows = 0;
   let offset = 0;
@@ -210,16 +211,52 @@ export async function mountOptimizer(host, options = {}) {
   function canonicalAxisValue(axisName, raw) {
     const byValue = documentData?.axisValues?.[axisName];
     if (!byValue || !Object.prototype.hasOwnProperty.call(byValue, raw)) return null;
-    return Number(byValue[raw]);
+    return byValue[raw];
+  }
+
+  function canonicalSortValue(axisName, raw) {
+    const byValue = documentData?.axisSortValues?.[axisName];
+    if (!byValue || !Object.prototype.hasOwnProperty.call(byValue, raw)) return null;
+    return String(byValue[raw]);
+  }
+
+  // Compares canonical invariant decimal strings without converting to Number,
+  // so high-precision decimal values cannot collapse to the same float.
+  function compareDecimalStrings(left, right) {
+    const parse = (value) => {
+      const negative = value.startsWith('-');
+      const body = negative ? value.slice(1) : value;
+      const [integer, fraction = ''] = body.split('.');
+      return {
+        negative,
+        integer: integer.replace(/^0+(?=\d)/, ''),
+        fraction: fraction.replace(/0+$/, '')
+      };
+    };
+    const a = parse(left);
+    const b = parse(right);
+    if (a.negative !== b.negative) return a.negative ? -1 : 1;
+    const integerOrder = a.integer.length === b.integer.length
+      ? (a.integer < b.integer ? -1 : a.integer > b.integer ? 1 : 0)
+      : (a.integer.length < b.integer.length ? -1 : 1);
+    if (integerOrder !== 0) return a.negative ? -integerOrder : integerOrder;
+    const width = Math.max(a.fraction.length, b.fraction.length);
+    const leftFraction = a.fraction.padEnd(width, '0');
+    const rightFraction = b.fraction.padEnd(width, '0');
+    const fractionOrder = leftFraction < rightFraction ? -1 : leftFraction > rightFraction ? 1 : 0;
+    return a.negative ? -fractionOrder : fractionOrder;
   }
 
   function sortedAxisValues(values, axisName) {
     const numeric = (documentData?.numericAxes || []).includes(axisName);
     return [...values].sort((a, b) => {
       if (numeric) {
-        const left = canonicalAxisValue(axisName, a);
-        const right = canonicalAxisValue(axisName, b);
-        if (left !== null && right !== null && left !== right) return left - right;
+        const left = canonicalSortValue(axisName, a);
+        const right = canonicalSortValue(axisName, b);
+        if (left !== null && right !== null) {
+          const order = compareDecimalStrings(left, right);
+          if (order !== 0) return order;
+        }
       }
       return String(a).localeCompare(String(b));
     });
@@ -348,14 +385,21 @@ export async function mountOptimizer(host, options = {}) {
   }
 
   async function loadPage(nextOffset, mine = generation) {
-    const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
-    // stale responses from a previous run must not overwrite the current selection
-    if (mine !== generation) return;
-    pageRows = page.rows;
-    totalRows = page.total;
-    offset = Math.max(0, nextOffset);
-    render();
-    say(`Showing ${pageRows.length} of ${totalRows} attempts`);
+    if (pagerBusy) return;
+    pagerBusy = true;
+    for (const button of body.querySelectorAll('.pager button')) button.disabled = true;
+    try {
+      const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
+      // stale responses from a previous run must not overwrite the current selection
+      if (mine !== generation) return;
+      pageRows = page.rows;
+      totalRows = page.total;
+      offset = Math.max(0, nextOffset);
+      render();
+      say(`Showing ${pageRows.length} of ${totalRows} attempts`);
+    } finally {
+      pagerBusy = false;
+    }
   }
 
   async function choose(id) {
@@ -369,6 +413,8 @@ export async function mountOptimizer(host, options = {}) {
       offset = 0;
       await loadPage(0, mine);
     } catch (error) {
+      // stale errors from an old run must not replace the newer view
+      if (mine !== generation) return;
       body.replaceChildren(unavailable('Optimizer table', error.message));
       say('Load failed');
     }

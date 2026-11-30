@@ -48,6 +48,9 @@ public sealed class OptimizerImporter
     private readonly string _resultsRoot;
     private readonly ResultImportOptions _options;
 
+    /// <summary>Counts attempt objects actually constructed; the run list must leave this at zero.</summary>
+    public int AttemptsMaterialized { get; private set; }
+
     public OptimizerImporter(StudioRootPaths roots, RootedPathResolver resolver)
         : this(roots, resolver, new ResultImportOptions())
     {
@@ -93,12 +96,12 @@ public sealed class OptimizerImporter
             {
                 continue;
             }
-            if (TryImport(id, out var document, out var reason))
+            if (TryImportMetadata(id, out var metadata, out var reason))
             {
                 entries.Add(new OptimizerListEntry(
-                    id, $"{id} · {document.ObjectiveName ?? "objective not recorded"}",
-                    "available", document.ObjectiveName, document.ObjectiveUnit,
-                    document.Attempts.Count, document.WalkForwardWindows.Count, null));
+                    id, $"{id} · {metadata.ObjectiveName ?? "objective not recorded"}",
+                    "available", metadata.ObjectiveName, metadata.ObjectiveUnit,
+                    metadata.CandidateCount, metadata.WalkForwardWindows.Count, null));
             }
             else
             {
@@ -126,6 +129,34 @@ public sealed class OptimizerImporter
                                           or IOException)
         {
             document = null;
+            reason = exception switch
+            {
+                OptimizerUnavailableException unavailable => unavailable.Reason,
+                ResultLimitException limit => limit.Message,
+                _ => "import failed"
+            };
+            return false;
+        }
+    }
+
+    public bool TryImportMetadata(string id, out OptimizerMetadata metadata, out string reason)
+    {
+        try
+        {
+            metadata = ImportMetadata(id);
+            reason = null;
+            return true;
+        }
+        catch (Exception exception) when (exception is OptimizerUnavailableException
+                                          or ResultNotFoundException
+                                          or ResultLimitException
+                                          or UnauthorizedAccessException
+                                          or JsonException
+                                          or FormatException
+                                          or ArgumentException
+                                          or IOException)
+        {
+            metadata = null;
             reason = exception switch
             {
                 OptimizerUnavailableException unavailable => unavailable.Reason,
@@ -267,11 +298,11 @@ public sealed class OptimizerImporter
         using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
         var root = tableDocument.RootElement;
         ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
-        var (candidateCount, axisValues, parameterNames) = ReadMetadataRows(root, gridInfo.gridNames);
+        var (candidateCount, axisValues, axisSortValues, parameterNames) = ReadMetadataRows(root, gridInfo.gridNames);
         return new OptimizerMetadata(
             id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
             parameterNames, axisValues.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray(),
-            axisValues, candidateCount, ReadWindowsOrEmpty(run));
+            axisValues, axisSortValues, candidateCount, ReadWindowsOrEmpty(run));
     }
 
     /// <summary>Parses only the requested page; the full attempt list is never materialized.</summary>
@@ -306,6 +337,7 @@ public sealed class OptimizerImporter
     }
 
     private (int count, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> axisSortValues,
         string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
@@ -319,6 +351,7 @@ public sealed class OptimizerImporter
         }
         var names = new HashSet<string>(gridNames, StringComparer.Ordinal);
         var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         var index = 0;
         foreach (var row in rows.EnumerateArray())
         {
@@ -335,6 +368,12 @@ public sealed class OptimizerImporter
                         values[pair.Key] = byValue;
                     }
                     byValue[pair.Value] = numeric;
+                    if (!sortValues.TryGetValue(pair.Key, out var bySortValue))
+                    {
+                        bySortValue = new Dictionary<string, string>(StringComparer.Ordinal);
+                        sortValues[pair.Key] = bySortValue;
+                    }
+                    bySortValue[pair.Value] = numeric.ToString(CultureInfo.InvariantCulture);
                 }
             }
             index++;
@@ -343,7 +382,11 @@ public sealed class OptimizerImporter
             pair => pair.Key,
             pair => (IReadOnlyDictionary<string, decimal>)pair.Value,
             StringComparer.Ordinal);
-        return (total, axisValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+        var axisSortValues = sortValues.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, string>)pair.Value,
+            StringComparer.Ordinal);
+        return (total, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
 
     private string FindTable(string id, string runDirectory, string configuredRun)
@@ -451,9 +494,10 @@ public sealed class OptimizerImporter
                && KnownStatuses.Contains(status);
     }
 
-    private static OptimizerAttempt ReadAttempt(JsonElement row, int ordinal)
+    private OptimizerAttempt ReadAttempt(JsonElement row, int ordinal)
     {
         ValidateRowShape(row, ordinal);
+        AttemptsMaterialized++;
         var rank = Property(row, "rank", "Rank").GetInt32();
         var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
                      ?? StringOf(Property(row, "status", "Status"));

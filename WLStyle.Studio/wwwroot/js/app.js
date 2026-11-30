@@ -6,11 +6,12 @@ import { renderEquity } from './sections/equity.js';
 import { renderTrades } from './sections/trades.js';
 import { renderNsf } from './sections/nsf.js';
 import { renderReturns } from './sections/returns.js';
-import { renderOptimizer } from './sections/optimizer.js';
+import { mountOptimizer } from '/optimizer/optimizer.js';
 import { renderChart } from './sections/chart.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set() };
+let optimizerController = null;
 const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
 const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
 
@@ -24,6 +25,15 @@ function clearError() {
   const box = document.getElementById('error');
   box.hidden = true;
   box.textContent = '';
+}
+
+async function mountOptimizerTab(panel) {
+  if (optimizerController) optimizerController.destroy();
+  clear(panel);
+  const root = document.createElement('div');
+  root.id = 'optimizer-root';
+  panel.append(root);
+  optimizerController = await mountOptimizer(root);
 }
 
 function activeTab() {
@@ -65,7 +75,7 @@ async function renderTab(tab) {
     else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
-    else if (tab === 'optimizer') renderOptimizer(panels.get(tab), doc);
+    else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
     else if (tab === 'chart') renderChart(panels.get(tab), doc);
     state.rendered.add(key);
   } catch (error) {
