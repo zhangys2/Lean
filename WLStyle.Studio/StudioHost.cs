@@ -47,7 +47,8 @@ public static class StudioHost
             {
                 RootPath = roots.StrategyWorkspace,
                 MaxFiles = 200,
-                MaxFileBytes = 1_048_576
+                MaxFileBytes = 1_048_576,
+                MaxTotalBytes = 8_388_608
             },
             new CompileOptions
             {
@@ -117,22 +118,20 @@ public static class StudioHost
                 throw new InvalidOperationException("The editor build root must be an absolute directory.");
             }
 
-            var explicitRoot = Path.GetFullPath(configured);
-            Directory.CreateDirectory(explicitRoot);
-            return explicitRoot;
+            // CompileService creates this path component-by-component without following links.
+            return Path.GetFullPath(configured);
         }
 
         // Generated projects must never live inside the editable workspace: their
-        // obj/ files would otherwise be picked up as user sources.
+        // obj/ files would otherwise be picked up as user sources. Creation is
+        // deferred to CompileService's descriptor-relative no-follow path handling.
         var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(strategyWorkspace));
         if (string.IsNullOrEmpty(parent))
         {
             throw new InvalidOperationException("The strategy workspace needs a parent for editor scratch.");
         }
 
-        var sibling = Path.Combine(parent, ".studio-editor-build");
-        Directory.CreateDirectory(sibling);
-        return sibling;
+        return Path.Combine(parent, ".studio-editor-build");
     }
 
     private static string ResolveCredentialPath(string configured, IEnumerable<string> canonicalRoots)

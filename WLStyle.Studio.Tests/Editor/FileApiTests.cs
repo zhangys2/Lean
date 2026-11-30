@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using NUnit.Framework;
 using WLStyle.Studio.Editor;
@@ -102,5 +103,56 @@ public class FileApiTests
         var bytes = File.ReadAllBytes(path);
         Assert.That(bytes[7], Is.EqualTo(0xE9));
         Assert.That(saved.SourceHash, Is.EqualTo(SourceHash.Compute(bytes)));
+    }
+
+    [Test]
+    public void PutDoesNotCreateMoreThanTheConfiguredFileCount()
+    {
+        using var harness = new WorkspaceHarness();
+        var workspace = new StrategyWorkspace(new EditorWorkspaceOptions
+        {
+            RootPath = harness.WorkspaceRoot,
+            MaxFiles = 1,
+            MaxFileBytes = 1024
+        });
+
+        Assert.Throws<EditorValidationException>(() => workspace.Write("New.cs",
+            new SaveFileRequest("new", string.Empty)));
+    }
+
+    [Test]
+    public void ListFilesRejectsAggregateBytesAboveTheConfiguredLimit()
+    {
+        using var harness = new WorkspaceHarness();
+        harness.AddSource("Beta.cs", "5678");
+        File.WriteAllText(Path.Combine(harness.WorkspaceRoot, "AlphaOne.cs"), "1234");
+        var workspace = WorkspaceWithAggregateLimit(harness.WorkspaceRoot, 6);
+
+        Assert.Throws<EditorValidationException>(() => workspace.ListFiles());
+    }
+
+    [Test]
+    public void PutRejectsAggregateBytesAboveTheConfiguredLimit()
+    {
+        using var harness = new WorkspaceHarness();
+        File.WriteAllText(Path.Combine(harness.WorkspaceRoot, "AlphaOne.cs"), "1234");
+        var workspace = WorkspaceWithAggregateLimit(harness.WorkspaceRoot, 6);
+
+        Assert.Throws<EditorValidationException>(() => workspace.Write("Beta.cs",
+            new SaveFileRequest("5678", string.Empty)));
+        Assert.That(File.Exists(Path.Combine(harness.WorkspaceRoot, "Beta.cs")), Is.False);
+    }
+
+    private static StrategyWorkspace WorkspaceWithAggregateLimit(string root, long bytes)
+    {
+        var options = new EditorWorkspaceOptions
+        {
+            RootPath = root,
+            MaxFiles = 10,
+            MaxFileBytes = 10
+        };
+        typeof(EditorWorkspaceOptions).GetProperty("MaxTotalBytes", BindingFlags.Instance | BindingFlags.Public)
+            ?.SetValue(options, bytes);
+        return new StrategyWorkspace(options);
     }
 }

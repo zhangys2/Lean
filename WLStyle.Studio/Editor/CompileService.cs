@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
 
@@ -7,87 +8,106 @@ namespace WLStyle.Studio.Editor;
 /// <summary>Configuration of the bounded child `dotnet build`.</summary>
 public sealed class CompileOptions
 {
-    /// <summary>Executable path. Argument lists are always used; no shell string is built.</summary>
     public string DotnetPath { get; set; } = "dotnet";
-
-    /// <summary>Scratch root for generated build projects. Must not be the workspace root.</summary>
     public string BuildRoot { get; set; } = string.Empty;
-
     public string Configuration { get; set; } = "Release";
-
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(90);
-
     public int MaxCpuCount { get; set; } = 2;
-
-    /// <summary>Absolute paths of Lean/reference DLLs to add to the generated project.</summary>
     public IReadOnlyList<string> AssemblyReferences { get; set; } = [];
-
     public int MaxOutputBytes { get; set; } = 262_144;
-
     public bool KeepBuildDirectory { get; set; }
 }
 
 /// <summary>
-/// Compiles a snapshot of the workspace in a generated project. The built
-/// assembly is never loaded into Studio; only text diagnostics are returned.
+/// Compiles a workspace snapshot without loading or executing the output in
+/// Studio. The process runs with the Studio user's OS permissions; this is not
+/// an OS sandbox.
 /// </summary>
 public sealed class CompileService(StrategyWorkspace workspace, CompileOptions options)
 {
+    private static readonly TimeSpan StaleBuildAge = TimeSpan.FromHours(24);
+    private static readonly TimeSpan KillWait = TimeSpan.FromSeconds(3);
+    private readonly SemaphoreSlim _compileGate = new(1, 1);
+
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (!await _compileGate.WaitAsync(0, cancellationToken))
+        {
+            throw new EditorCompileBusyException("Another editor compile is already running.");
+        }
+
+        try
+        {
+            return await CompileExclusiveAsync(request, cancellationToken);
+        }
+        finally
+        {
+            _compileGate.Release();
+        }
+    }
+
+    private async Task<CompileResultDto> CompileExclusiveAsync(CompileRequestDto request, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(options.BuildRoot))
         {
             throw new EditorValidationException("A compile build root must be configured.");
         }
 
+        var buildRoot = BuildRootGuard.Validate(options.BuildRoot);
+        EnsureNoReparsePoints(buildRoot, allowMissing: true);
+        WorkspaceFileSystem.CreateDirectory(buildRoot);
+        EnsureNoReparsePoints(buildRoot, allowMissing: false);
+        RemoveStaleBuildDirectories(buildRoot);
+
         var stopwatch = Stopwatch.StartNew();
         var snapshot = workspace.Snapshot();
         var preHash = workspace.AggregateHash(snapshot);
-
-        if (!string.IsNullOrWhiteSpace(request.SourceHash) &&
-            !SourceHash.Matches(request.SourceHash, preHash))
+        if (!string.IsNullOrWhiteSpace(request.SourceHash) && !SourceHash.Matches(request.SourceHash, preHash))
         {
             return StaleResult(preHash, stopwatch,
                 "Requested source hash does not match the current workspace; nothing was built.");
         }
 
-        var buildDirectory = Path.Combine(Path.GetFullPath(options.BuildRoot),
-            $"studio-compile-{Guid.NewGuid():N}");
+        var buildDirectory = Path.Combine(buildRoot, $"studio-compile-{Guid.NewGuid():N}");
         var srcDirectory = Path.Combine(buildDirectory, "src");
-
         try
         {
-            Directory.CreateDirectory(srcDirectory);
+            EnsureNoReparsePoints(buildDirectory, allowMissing: true);
+            WorkspaceFileSystem.CreateDirectory(srcDirectory);
+            EnsureNoReparsePoints(srcDirectory, allowMissing: false);
             foreach (var (relative, bytes) in snapshot)
             {
                 var destination = Path.Combine(srcDirectory, Path.Combine(relative.Split('/')));
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.WriteAllBytes(destination, bytes);
+                var parent = Path.GetDirectoryName(destination)!;
+                EnsureNoReparsePoints(parent, allowMissing: true);
+                WorkspaceFileSystem.CreateDirectory(parent);
+                EnsureNoReparsePoints(parent, allowMissing: false);
+                EnsureNoReparsePoints(destination, allowMissing: true);
+                using var stream = WorkspaceFileSystem.CreateNewWrite(destination);
+                stream.Write(bytes);
             }
 
             var projectPath = WriteProject(buildDirectory);
+            var nugetConfig = WriteNuGetConfig(buildDirectory);
             var (exitCode, output, timedOut, cancelled) =
-                await RunBuildAsync(projectPath, buildDirectory, cancellationToken);
+                await RunBuildAsync(projectPath, nugetConfig, BuildRootGuard.Validate(buildDirectory), cancellationToken);
 
             var postHash = workspace.AggregateHash(workspace.Snapshot());
             var diagnostics = MsbuildDiagnosticParser.Parse(output)
                 .Select(d => MapDiagnostic(d, srcDirectory))
                 .ToList();
-
             if (cancelled)
             {
-                diagnostics.Add(ServiceDiagnostic("STUDIO003", "Compile was cancelled; process tree terminated."));
+                diagnostics.Add(ServiceDiagnostic("STUDIO003", "Compile was cancelled; process group terminated."));
             }
             else if (timedOut)
             {
                 diagnostics.Add(ServiceDiagnostic("STUDIO002",
-                    $"Compile timed out after {options.Timeout.TotalMilliseconds:0} ms; process tree terminated."));
+                    $"Compile timed out after {options.Timeout.TotalMilliseconds:0} ms; process group terminated."));
             }
             else if (!SourceHash.Matches(preHash, postHash))
             {
-                // The workspace changed while the child was running. The output in
-                // hand belongs to the older snapshot and must not be a success.
                 diagnostics.Add(ServiceDiagnostic("STUDIO001",
                     "Source changed during compile; stale output discarded."));
             }
@@ -101,7 +121,6 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             var success = exitCode == 0 && !timedOut && !cancelled &&
                           SourceHash.Matches(preHash, postHash) &&
                           diagnostics.All(d => d.Severity != "error");
-
             return new CompileResultDto(postHash, success, stopwatch.ElapsedMilliseconds, diagnostics);
         }
         finally
@@ -124,6 +143,10 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         project.AppendLine("    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>");
         project.AppendLine("    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>");
         project.AppendLine("    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>");
+        project.AppendLine("    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>");
+        project.AppendLine("    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>");
+        project.AppendLine("    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>");
+                project.AppendLine("    <NuGetAudit>false</NuGetAudit>");
         project.AppendLine("  </PropertyGroup>");
         project.AppendLine("  <ItemGroup>");
         project.AppendLine("    <Compile Include=\"src/**/*.cs\" />");
@@ -137,24 +160,56 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
         project.AppendLine("  </ItemGroup>");
         project.AppendLine("</Project>");
-
         var path = Path.Combine(buildDirectory, "Workspace.csproj");
-        File.WriteAllText(path, project.ToString(), new UTF8Encoding(false));
+        EnsureNoReparsePoints(path, allowMissing: true);
+        using var stream = WorkspaceFileSystem.CreateNewWrite(path);
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+        writer.Write(project.ToString());
+        return path;
+    }
+
+    private static string WriteNuGetConfig(string buildDirectory)
+    {
+        var path = Path.Combine(buildDirectory, "NuGet.Config");
+        const string content = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+                               "<configuration><packageSources><clear /></packageSources></configuration>\n";
+        EnsureNoReparsePoints(path, allowMissing: true);
+        using var stream = WorkspaceFileSystem.CreateNewWrite(path);
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+        writer.Write(content);
         return path;
     }
 
     private async Task<(int ExitCode, string Output, bool TimedOut, bool Cancelled)> RunBuildAsync(
-        string projectPath, string workingDirectory, CancellationToken cancellationToken)
+        string projectPath, string nugetConfig, string workingDirectory, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo
         {
-            FileName = options.DotnetPath,
             WorkingDirectory = workingDirectory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+
+        if (OperatingSystem.IsLinux())
+        {
+            const string setsid = "/usr/bin/setsid";
+            if (!File.Exists(setsid))
+            {
+                throw new EditorValidationException("Linux compile requires setsid for process-group isolation.");
+            }
+
+            start.FileName = setsid;
+            start.ArgumentList.Add("--");
+            start.ArgumentList.Add(options.DotnetPath);
+        }
+        else
+        {
+            start.FileName = options.DotnetPath;
+        }
 
         start.ArgumentList.Add("build");
         start.ArgumentList.Add(projectPath);
@@ -163,28 +218,37 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         start.ArgumentList.Add("--nologo");
         start.ArgumentList.Add("-v:q");
         start.ArgumentList.Add($"--maxcpucount:{Math.Max(1, options.MaxCpuCount)}");
-        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        start.ArgumentList.Add("-p:ImportDirectoryBuildProps=false");
+        start.ArgumentList.Add("-p:ImportDirectoryBuildTargets=false");
+        start.ArgumentList.Add("-p:ImportDirectoryPackagesProps=false");
+        start.ArgumentList.Add($"-p:RestoreConfigFile={nugetConfig}");
+        start.ArgumentList.Add($"-p:RestorePackagesPath={Path.Combine(workingDirectory, "nuget-cache")}");
+
+        var home = Path.Combine(workingDirectory, "home");
+        var dotnetHome = Path.Combine(workingDirectory, "dotnet-home");
+        WorkspaceFileSystem.CreateDirectory(home);
+        WorkspaceFileSystem.CreateDirectory(dotnetHome);
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        start.Environment.Clear();
+        start.Environment["PATH"] = path;
+        start.Environment["HOME"] = home;
+        start.Environment["DOTNET_CLI_HOME"] = dotnetHome;
         start.Environment["DOTNET_NOLOGO"] = "1";
-        start.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
+        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
 
         using var process = new Process { StartInfo = start };
         var capture = new BoundedCapture(options.MaxOutputBytes);
-        process.OutputDataReceived += (_, e) => capture.Append(e.Data);
-        process.ErrorDataReceived += (_, e) => capture.Append(e.Data);
-
         if (!process.Start())
         {
             throw new EditorValidationException($"Unable to start '{options.DotnetPath}'.");
         }
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-
+        var stdout = DrainAsync(process.StandardOutput, capture);
+        var stderr = DrainAsync(process.StandardError, capture);
         using var timeout = new CancellationTokenSource(options.Timeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellationToken);
         var timedOut = false;
         var cancelled = false;
-
         try
         {
             await process.WaitForExitAsync(linked.Token);
@@ -192,21 +256,67 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
-            KillTree(process);
+            await KillAndWaitAsync(process);
         }
         catch (OperationCanceledException)
         {
             cancelled = true;
-            KillTree(process);
+            await KillAndWaitAsync(process);
         }
 
-        // Ensure async readers are drained before the buffers are read.
-        process.WaitForExit();
+        if (!process.HasExited)
+        {
+            await KillAndWaitAsync(process);
+        }
+
+        if (!process.HasExited)
+        {
+            throw new EditorValidationException("Compile process group did not terminate within the bounded wait.");
+        }
+
+        var drains = Task.WhenAll(stdout, stderr);
+        if (await Task.WhenAny(drains, Task.Delay(KillWait)) != drains)
+        {
+            process.StandardOutput.Close();
+            process.StandardError.Close();
+            _ = await Task.WhenAny(drains, Task.Delay(TimeSpan.FromMilliseconds(250)));
+        }
+
         return (process.ExitCode, capture.ToString(), timedOut, cancelled);
     }
 
-    private static void KillTree(Process process)
+    private static async Task DrainAsync(StreamReader reader, BoundedCapture capture)
     {
+        var buffer = new char[4096];
+        try
+        {
+            while (true)
+            {
+                var count = await reader.ReadAsync(buffer.AsMemory());
+                if (count == 0)
+                {
+                    return;
+                }
+
+                capture.Append(new string(buffer, 0, count));
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static async Task KillAndWaitAsync(Process process)
+    {
+        KillProcessGroup(process);
+        if (await WaitForExitBoundedAsync(process, KillWait))
+        {
+            return;
+        }
+
         try
         {
             if (!process.HasExited)
@@ -216,12 +326,102 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         }
         catch (InvalidOperationException)
         {
-            // Already exited between the check and the kill.
         }
         catch (NotSupportedException)
         {
-            // Some platforms lack tree kill; best effort with the root process.
             try { process.Kill(); } catch (InvalidOperationException) { }
+        }
+
+        _ = await WaitForExitBoundedAsync(process, KillWait);
+    }
+
+    private static void KillProcessGroup(Process process)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            _ = kill(-process.Id, 9);
+            return;
+        }
+
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (NotSupportedException)
+        {
+            try { process.Kill(); } catch (InvalidOperationException) { }
+        }
+    }
+
+    private static async Task<bool> WaitForExitBoundedAsync(Process process, TimeSpan wait)
+    {
+        if (process.HasExited)
+        {
+            return true;
+        }
+
+        var exit = process.WaitForExitAsync();
+        return await Task.WhenAny(exit, Task.Delay(wait)) == exit;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int kill(int pid, int signal);
+
+    private static void RemoveStaleBuildDirectories(string buildRoot)
+    {
+        var cutoff = DateTime.UtcNow - StaleBuildAge;
+        foreach (var directory in Directory.EnumerateDirectories(buildRoot, "studio-compile-*", SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                EnsureNoReparsePoints(directory, allowMissing: false);
+                if (Directory.GetLastWriteTimeUtc(directory) < cutoff)
+                {
+                    EnsureNoReparsePoints(directory, allowMissing: false);
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private static void EnsureNoReparsePoints(string path, bool allowMissing)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(fullPath)!;
+        var current = root;
+        foreach (var segment in Path.GetRelativePath(root, fullPath)
+                     .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                     .Where(segment => segment.Length > 0))
+        {
+            current = Path.Combine(current, segment);
+            try
+            {
+                if (new FileInfo(current).LinkTarget is not null || new DirectoryInfo(current).LinkTarget is not null ||
+                    (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new EditorValidationException("Reparse points are not allowed in compile paths.");
+                }
+            }
+            catch (FileNotFoundException) when (allowMissing)
+            {
+                break;
+            }
+            catch (DirectoryNotFoundException) when (allowMissing)
+            {
+                break;
+            }
         }
     }
 
@@ -260,39 +460,66 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     {
         try
         {
+            EnsureNoReparsePoints(path, allowMissing: true);
             if (Directory.Exists(path))
             {
+                EnsureNoReparsePoints(path, allowMissing: false);
                 Directory.Delete(path, recursive: true);
             }
         }
         catch (IOException)
         {
-            // Scratch is under the configured build root; leave it for manual cleanup.
         }
         catch (UnauthorizedAccessException)
         {
-            // Same.
         }
     }
 
     private sealed class BoundedCapture(int limit)
     {
         private readonly StringBuilder _builder = new();
-        private int _length;
+        private readonly object _sync = new();
+        private int _bytes;
 
-        public void Append(string? line)
+        public void Append(string? text)
         {
-            if (line is null || _length >= limit)
+            if (string.IsNullOrEmpty(text) || limit <= 0)
             {
                 return;
             }
 
-            var remaining = limit - _length;
-            var text = line.Length <= remaining ? line : line[..remaining];
-            _builder.Append(text).Append('\n');
-            _length += text.Length + 1;
+            lock (_sync)
+            {
+                var remaining = limit - _bytes;
+                if (remaining <= 0)
+                {
+                    return;
+                }
+
+                var chars = 0;
+                var bytes = 0;
+                foreach (var rune in text.EnumerateRunes())
+                {
+                    if (rune.Utf8SequenceLength > remaining - bytes)
+                    {
+                        break;
+                    }
+
+                    chars += rune.Utf16SequenceLength;
+                    bytes += rune.Utf8SequenceLength;
+                }
+
+                _builder.Append(text.AsSpan(0, chars));
+                _bytes += bytes;
+            }
         }
 
-        public override string ToString() => _builder.ToString();
+        public override string ToString()
+        {
+            lock (_sync)
+            {
+                return _builder.ToString();
+            }
+        }
     }
 }

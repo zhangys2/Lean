@@ -5,27 +5,19 @@ namespace WLStyle.Studio.Editor;
 /// <summary>Configuration for the Studio-owned strategy workspace.</summary>
 public sealed class EditorWorkspaceOptions
 {
-    /// <summary>Absolute or app-relative path of the strategy workspace root.</summary>
     public string RootPath { get; set; } = string.Empty;
-
-    /// <summary>Only these extensions may be read or written. Defaults to C# sources only.</summary>
     public string[] AllowedExtensions { get; set; } = [".cs"];
-
     public int MaxFiles { get; set; } = 200;
-
     public long MaxFileBytes { get; set; } = 1_048_576;
+    public long MaxTotalBytes { get; set; } = 8_388_608;
 }
 
-/// <summary>
-/// App-managed strategy workspace. All access goes through here: relative paths
-/// are confined to the root, symlinks are rejected, and only allowlisted source
-/// files are visible. Project/package files are never read or written, so a user
-/// cannot add references or build targets through the editor.
-/// </summary>
+/// <summary>Confined, quota-limited access to Studio-managed source files.</summary>
 public sealed class StrategyWorkspace
 {
     private readonly EditorWorkspaceOptions _options;
     private readonly string _root;
+    private readonly object _gate = new();
 
     public StrategyWorkspace(EditorWorkspaceOptions options)
     {
@@ -35,147 +27,192 @@ public sealed class StrategyWorkspace
             throw new EditorValidationException("A strategy workspace root must be configured.");
         }
 
-        _options = options;
-        _root = Path.GetFullPath(options.RootPath);
-
-        Directory.CreateDirectory(_root);
-        var link = new DirectoryInfo(_root).ResolveLinkTarget(returnFinalTarget: true);
-        if (link is not null)
+        if (options.MaxFiles < 1 || options.MaxFileBytes < 1 || options.MaxTotalBytes < 1)
         {
-            _root = Path.GetFullPath(link.FullName);
+            throw new EditorValidationException("Workspace file and byte limits must be positive.");
         }
 
-        _root = Path.TrimEndingDirectorySeparator(_root);
+        _options = options;
+        _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RootPath));
+        EnsureNoLinksAbsolute(_root, allowMissing: true);
+        WorkspaceFileSystem.CreateDirectory(_root);
+        EnsureNoLinksAbsolute(_root, allowMissing: false);
     }
 
     public string RootPath => _root;
 
-    /// <summary>Relative, '/'-separated paths of all allowlisted source files, ordinal sorted.</summary>
     public IReadOnlyList<string> ListFiles()
     {
-        var enumeration = new EnumerationOptions
+        lock (_gate)
         {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            AttributesToSkip = FileAttributes.ReparsePoint,
-            ReturnSpecialDirectories = false
-        };
-
-        var files = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(_root, "*", enumeration))
-        {
-            if (!IsAllowedExtension(file))
+            var files = new List<string>();
+            var pending = new Stack<string>();
+            pending.Push(_root);
+            long totalBytes = 0;
+            while (pending.TryPop(out var directory))
             {
-                continue;
+                EnsureNoLinksAbsolute(directory, allowMissing: false);
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    EnsureNoLinksAbsolute(entry, allowMissing: false);
+                    var attributes = File.GetAttributes(entry);
+                    if ((attributes & FileAttributes.Directory) != 0)
+                    {
+                        pending.Push(entry);
+                        continue;
+                    }
+
+                    if (!IsAllowedExtension(entry))
+                    {
+                        continue;
+                    }
+
+                    if (files.Count >= _options.MaxFiles)
+                    {
+                        throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
+                    }
+
+                    EnsureNoLinksAbsolute(entry, allowMissing: false);
+                    var length = new FileInfo(entry).Length;
+                    EnsureSize(length);
+                    if (length > _options.MaxTotalBytes - totalBytes)
+                    {
+                        throw new EditorValidationException(
+                            $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                    }
+
+                    totalBytes += length;
+                    files.Add(ToRelative(entry));
+                }
             }
 
-            var relative = ToRelative(file);
-            ValidateNoSymlink(relative, fileExists: true, throwIfMissing: false);
-            files.Add(relative);
+            files.Sort(StringComparer.Ordinal);
+            return files;
         }
-
-        files.Sort(StringComparer.Ordinal);
-        if (files.Count > _options.MaxFiles)
-        {
-            throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
-        }
-
-        return files;
     }
 
-    /// <summary>GET shape: {path, text, sourceHash}.</summary>
     public SourceFileDto Read(string relativePath)
     {
-        var fullPath = Resolve(relativePath);
-        if (!File.Exists(fullPath))
+        lock (_gate)
         {
-            throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
-        }
+            var files = ListFiles();
+            var fullPath = Resolve(relativePath);
+            if (!File.Exists(fullPath))
+            {
+                throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
+            }
 
-        var bytes = File.ReadAllBytes(fullPath);
-        EnsureSize(bytes.Length);
-        var format = SourceTextFormat.Detect(bytes);
-        return new SourceFileDto(relativePath, format.Decode(bytes), SourceHash.Compute(bytes));
+            long otherBytes = 0;
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var file in files)
+            {
+                var listedPath = Resolve(file);
+                if (string.Equals(listedPath, fullPath, pathComparison))
+                {
+                    continue;
+                }
+
+                EnsureNoLinksAbsolute(listedPath, allowMissing: false);
+                otherBytes += new FileInfo(listedPath).Length;
+            }
+
+            var available = _options.MaxTotalBytes - otherBytes;
+            if (available < 0) { throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit."); }
+
+            var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, available));
+            return new SourceFileDto(relativePath, SourceTextFormat.Detect(bytes).Decode(bytes), SourceHash.Compute(bytes));
+        }
     }
 
-    /// <summary>
-    /// PUT with optimistic concurrency. A stale baseSourceHash throws
-    /// <see cref="EditorConflictException"/>; the write itself is temp-file plus
-    /// rename so readers never see a partially written source.
-    /// </summary>
     public SourceFileDto Write(string relativePath, SaveFileRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var fullPath = Resolve(relativePath);
-
-        var fileExists = File.Exists(fullPath);
-        var currentBytes = fileExists ? File.ReadAllBytes(fullPath) : [];
-        if (fileExists)
+        lock (_gate)
         {
-            EnsureSize(currentBytes.Length);
-        }
-
-        // A missing file has the empty-string hash, so a client can create one
-        // with baseSourceHash: "" and cannot accidentally overwrite a new file.
-        var currentHash = fileExists ? SourceHash.Compute(currentBytes) : string.Empty;
-        if (!SourceHash.Matches(request.BaseSourceHash ?? string.Empty, currentHash))
-        {
-            throw new EditorConflictException(
-                $"Source file '{relativePath}' changed since it was read.", currentHash);
-        }
-
-        var format = fileExists ? SourceTextFormat.Detect(currentBytes) : SourceTextFormat.Default();
-        var newBytes = format.Encode(SourceTextFormat.NormalizeToLf(request.Text ?? string.Empty));
-        EnsureSize(newBytes.Length);
-
-        var directory = Path.GetDirectoryName(fullPath)!;
-        Directory.CreateDirectory(directory);
-        var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                       4096, FileOptions.WriteThrough))
+            var files = ListFiles();
+            var fullPath = Resolve(relativePath);
+            var fileExists = File.Exists(fullPath);
+            byte[] currentBytes = [];
+            if (fileExists)
             {
-                stream.Write(newBytes);
-                stream.Flush(flushToDisk: true);
+                currentBytes = ReadBounded(fullPath, _options.MaxFileBytes);
+            }
+            else if (files.Count >= _options.MaxFiles)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
             }
 
-            File.Move(tempPath, fullPath, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(tempPath);
-            throw;
-        }
+            var currentHash = fileExists ? SourceHash.Compute(currentBytes) : string.Empty;
+            if (!SourceHash.Matches(request.BaseSourceHash ?? string.Empty, currentHash))
+            {
+                throw new EditorConflictException(
+                    $"Source file '{relativePath}' changed since it was read.", currentHash);
+            }
 
-        return new SourceFileDto(relativePath, SourceTextFormat.NormalizeToLf(request.Text ?? string.Empty),
-            SourceHash.Compute(newBytes));
+            var text = SourceTextFormat.NormalizeToLf(request.Text ?? string.Empty);
+            if (Encoding.UTF8.GetByteCount(text) > _options.MaxFileBytes)
+            {
+                throw new EditorValidationException($"Source file exceeds the {_options.MaxFileBytes}-byte limit.");
+            }
+
+            var format = fileExists ? SourceTextFormat.Detect(currentBytes) : SourceTextFormat.Default();
+            var newBytes = format.Encode(text);
+            EnsureSize(newBytes.Length);
+            var currentTotal = files.Sum(path => new FileInfo(Resolve(path)).Length);
+            if (newBytes.LongLength > _options.MaxTotalBytes - (currentTotal - currentBytes.LongLength))
+            {
+                throw new EditorValidationException(
+                    $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+            }
+
+            var directory = Path.GetDirectoryName(fullPath)!;
+            EnsureNoLinksAbsolute(directory, allowMissing: true);
+            WorkspaceFileSystem.CreateDirectory(directory);
+            EnsureNoLinksAbsolute(directory, allowMissing: false);
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                EnsureNoLinksAbsolute(tempPath, allowMissing: true);
+                using (var stream = WorkspaceFileSystem.CreateNewWrite(tempPath))
+                {
+                    EnsureNoLinksAbsolute(directory, allowMissing: false);
+                    stream.Write(newBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                EnsureNoLinksAbsolute(directory, allowMissing: false);
+                EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+                WorkspaceFileSystem.ReplaceFile(tempPath, fullPath);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+
+            return new SourceFileDto(relativePath, text, SourceHash.Compute(newBytes));
+        }
     }
 
-    /// <summary>Exact bytes of every allowlisted file, keyed by relative path.</summary>
     public IReadOnlyDictionary<string, byte[]> Snapshot()
     {
-        var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var relative in ListFiles())
+        lock (_gate)
         {
-            var fullPath = Resolve(relative);
-            if (!File.Exists(fullPath))
+            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var files = ListFiles();
+            long totalBytes = 0;
+            foreach (var relative in files)
             {
-                throw new EditorNotFoundException($"Source file '{relative}' disappeared while taking a snapshot.");
+                var fullPath = Resolve(relative);
+                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, _options.MaxTotalBytes - totalBytes));
+                totalBytes += bytes.LongLength;
+                snapshot.Add(relative, bytes);
             }
 
-            var bytes = File.ReadAllBytes(fullPath);
-            EnsureSize(bytes.Length);
-            snapshot.Add(relative, bytes);
+            return snapshot;
         }
-
-        return snapshot;
     }
 
-    /// <summary>
-    /// Revision of the whole workspace. Used to detect source changes during a
-    /// build so stale output can never be reported as success for a newer hash.
-    /// </summary>
     public string AggregateHash(IReadOnlyDictionary<string, byte[]>? snapshot = null)
     {
         snapshot ??= Snapshot();
@@ -206,7 +243,7 @@ public sealed class StrategyWorkspace
         }
 
         var segments = relativePath.Split('/');
-        if (segments.Any(s => s.Length == 0 || s is "." or ".."))
+        if (segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
         {
             throw new EditorPathException($"Source path must stay inside the workspace: '{relativePath}'.");
         }
@@ -223,58 +260,15 @@ public sealed class StrategyWorkspace
             throw new EditorPathException($"Source path escapes the workspace: '{relativePath}'.");
         }
 
-        ValidateNoSymlink(relative, File.Exists(fullPath), throwIfMissing: true);
+        EnsureNoLinksAbsolute(fullPath, allowMissing: true);
         return fullPath;
-    }
-
-    private void ValidateNoSymlink(string relative, bool fileExists, bool throwIfMissing)
-    {
-        var current = new DirectoryInfo(_root);
-        var segments = relative.Split('/');
-
-        for (var i = 0; i < segments.Length; i++)
-        {
-            var isLast = i == segments.Length - 1;
-            var candidate = Path.Combine(current.FullName, segments[i]);
-            var info = isLast && fileExists
-                ? new FileInfo(candidate)
-                : (FileSystemInfo)new DirectoryInfo(candidate);
-
-            if (!info.Exists)
-            {
-                if (!isLast && throwIfMissing)
-                {
-                    // A missing intermediate directory will be created by the
-                    // caller; the parent components checked so far are safe.
-                    current = new DirectoryInfo(candidate);
-                    continue;
-                }
-
-                // A new file has no entry to inspect; ResolveLinkTarget on a
-                // missing path throws on some platforms, so stop here.
-                return;
-            }
-
-            var link = isLast && fileExists
-                ? ((FileInfo)info).ResolveLinkTarget(returnFinalTarget: true)
-                : ((DirectoryInfo)info).ResolveLinkTarget(returnFinalTarget: true);
-            if (link is not null)
-            {
-                throw new EditorPathException($"Symlinks are not allowed in source paths: '{relative}'.");
-            }
-
-            if (!isLast)
-            {
-                current = new DirectoryInfo(candidate);
-            }
-        }
     }
 
     private bool IsAllowedExtension(string path)
     {
         var extension = Path.GetExtension(path);
-        return _options.AllowedExtensions.Any(e =>
-            string.Equals(extension, e, StringComparison.OrdinalIgnoreCase));
+        return _options.AllowedExtensions.Any(allowed =>
+            string.Equals(extension, allowed, StringComparison.OrdinalIgnoreCase));
     }
 
     private string ToRelative(string fullPath) =>
@@ -288,18 +282,95 @@ public sealed class StrategyWorkspace
         }
     }
 
+    private static byte[] ReadBounded(string path, long limit)
+    {
+        EnsureNoLinksAbsolute(path, allowMissing: false);
+        using var stream = WorkspaceFileSystem.OpenRead(path);
+        if (stream.Length > limit || stream.Length > int.MaxValue)
+        {
+            throw new EditorValidationException($"Source file exceeds the {limit}-byte read limit.");
+        }
+
+        EnsureNoLinksAbsolute(path, allowMissing: false);
+        using var buffer = new MemoryStream((int)stream.Length);
+        Span<byte> chunk = stackalloc byte[8192];
+        while (true)
+        {
+            EnsureNoLinksAbsolute(path, allowMissing: false);
+            var read = stream.Read(chunk);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (buffer.Length > limit - read)
+            {
+                throw new EditorValidationException($"Source file exceeds the {limit}-byte read limit.");
+            }
+
+            buffer.Write(chunk[..read]);
+        }
+
+        return buffer.ToArray();
+    }
+
+    private static void EnsureNoLinksAbsolute(string path, bool allowMissing)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(fullPath)!;
+        var current = root;
+        EnsureNoLinkAt(current, allowMissing: false);
+        foreach (var segment in Path.GetRelativePath(root, fullPath)
+                     .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                     .Where(segment => segment.Length > 0))
+        {
+            current = Path.Combine(current, segment);
+            EnsureNoLinkAt(current, allowMissing);
+        }
+    }
+
+    private static void EnsureNoLinkAt(string path, bool allowMissing)
+    {
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null || new DirectoryInfo(path).LinkTarget is not null)
+            {
+                throw new EditorPathException("Symlinks and reparse points are not allowed in editor paths.");
+            }
+
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new EditorPathException("Symlinks and reparse points are not allowed in editor paths.");
+            }
+        }
+        catch (FileNotFoundException) when (allowMissing)
+        {
+        }
+        catch (DirectoryNotFoundException) when (allowMissing)
+        {
+        }
+        catch (IOException ex) when (allowMissing && ex is not FileNotFoundException and not DirectoryNotFoundException)
+        {
+            throw new EditorPathException("Unable to verify editor path components.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new EditorPathException("Unable to verify editor path components.");
+        }
+    }
+
     private static void TryDelete(string path)
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            EnsureNoLinksAbsolute(path, allowMissing: true);
+            WorkspaceFileSystem.DeleteFile(path);
         }
         catch (IOException)
         {
-            // Best effort only; the temp name is unique and ends in .tmp.
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 }

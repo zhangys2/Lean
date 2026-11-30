@@ -119,11 +119,11 @@ public class CompileServiceTests
         Assert.That(second.SourceHash, Is.EqualTo(harness.Workspace.AggregateHash()));
     }
 
-    [Test, Explicit("Real dotnet build: queues on ~/tmp/lean-build.lock behind other agents on this box")]
+    [Test, Explicit("Run only inside the prescribed locked build/test command")]
     public async Task RealDotnetBuildProducesSuccessAndLocationDiagnostics()
     {
         using var valid = new WorkspaceHarness();
-        valid.UseRealFlockDotnet();
+        valid.UseRealDotnet();
         var ok = await new CompileService(valid.Workspace, valid.CompileOptions)
             .CompileAsync(new CompileRequestDto(valid.Workspace.AggregateHash()));
         Assert.Multiple(() =>
@@ -133,7 +133,7 @@ public class CompileServiceTests
         });
 
         using var broken = new WorkspaceHarness("SyntaxError.cs");
-        broken.UseRealFlockDotnet();
+        broken.UseRealDotnet();
         var bad = await new CompileService(broken.Workspace, broken.CompileOptions)
             .CompileAsync(new CompileRequestDto(broken.Workspace.AggregateHash()));
         var error = bad.Diagnostics.Single(d => d.Code == "CS1002");

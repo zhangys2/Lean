@@ -45,6 +45,10 @@ public sealed class EditorPathException(string message) : Exception(message);
 
 public sealed class EditorNotFoundException(string message) : Exception(message);
 
+public sealed class EditorRequestTooLargeException(string message) : Exception(message);
+
+public sealed class EditorCompileBusyException(string message) : Exception(message);
+
 public sealed class EditorConflictException(string message, string currentSourceHash) : Exception(message)
 {
     public string CurrentSourceHash { get; } = currentSourceHash;

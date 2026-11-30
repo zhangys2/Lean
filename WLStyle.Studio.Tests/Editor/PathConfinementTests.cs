@@ -29,7 +29,7 @@ public class PathConfinementTests
         File.CreateSymbolicLink(Path.Combine(harness.WorkspaceRoot, "linked.cs"), outside);
 
         Assert.Throws<EditorPathException>(() => harness.Workspace.Read("linked.cs"));
-        Assert.That(harness.Workspace.ListFiles(), Does.Not.Contain("linked.cs"));
+        Assert.Throws<EditorPathException>(() => harness.Workspace.ListFiles());
     }
 
     [Test]
@@ -43,6 +43,62 @@ public class PathConfinementTests
         Directory.CreateSymbolicLink(Path.Combine(harness.WorkspaceRoot, "linkdir"), outside);
 
         Assert.Throws<EditorPathException>(() => harness.Workspace.Read("linkdir/Beta.cs"));
+    }
+
+    [Test]
+    public void ListFilesRejectsSymlinkedDirectoryInsteadOfSkippingIt()
+    {
+        using var harness = new WorkspaceHarness();
+        var outside = Path.Combine(harness.Scratch, "outside");
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(Path.Combine(outside, "Beta.cs"), "outside");
+        Directory.CreateSymbolicLink(Path.Combine(harness.WorkspaceRoot, "linked"), outside);
+
+        Assert.Throws<EditorPathException>(() => harness.Workspace.ListFiles());
+    }
+
+    [Test]
+    public void RejectsDirectoryComponentReplacedWithDanglingLinkAfterListing()
+    {
+        using var harness = new WorkspaceHarness();
+        harness.AddSource("sub/Beta.cs", "inside");
+        Assert.That(harness.Workspace.ListFiles(), Does.Contain("sub/Beta.cs"));
+
+        Directory.Delete(Path.Combine(harness.WorkspaceRoot, "sub"), recursive: true);
+        var outsideParent = Path.Combine(harness.Scratch, "outside");
+        Directory.CreateDirectory(outsideParent);
+        var missingOutside = Path.Combine(outsideParent, "anchor");
+        Directory.CreateSymbolicLink(Path.Combine(harness.WorkspaceRoot, "sub"), missingOutside);
+
+        Assert.Throws<EditorPathException>(() => harness.Workspace.Write("sub/nested/Created.cs",
+            new SaveFileRequest("outside", string.Empty)));
+        Assert.That(Directory.Exists(missingOutside), Is.False);
+    }
+
+    [Test]
+    public void RejectsSymlinkedWorkspaceRootInsteadOfFollowingIt()
+    {
+        using var harness = new WorkspaceHarness();
+        var outside = Path.Combine(harness.Scratch, "outside-root");
+        Directory.CreateDirectory(outside);
+        var linkedRoot = Path.Combine(harness.Scratch, "linked-root");
+        Directory.CreateSymbolicLink(linkedRoot, outside);
+
+        Assert.Throws<EditorPathException>(() => new StrategyWorkspace(
+            new EditorWorkspaceOptions { RootPath = linkedRoot }));
+    }
+
+    [Test]
+    public void RejectsDanglingSymlinkedWorkspaceRoot()
+    {
+        using var harness = new WorkspaceHarness();
+        var missingRoot = Path.Combine(harness.Scratch, "missing-root");
+        var linkedRoot = Path.Combine(harness.Scratch, "dangling-root");
+        Directory.CreateSymbolicLink(linkedRoot, missingRoot);
+
+        Assert.Throws<EditorPathException>(() => new StrategyWorkspace(
+            new EditorWorkspaceOptions { RootPath = linkedRoot }));
+        Assert.That(Directory.Exists(missingRoot), Is.False);
     }
 
     [Test]

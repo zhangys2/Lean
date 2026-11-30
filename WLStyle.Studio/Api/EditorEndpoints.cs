@@ -16,11 +16,9 @@ public static class EditorEndpoints
     {
         var group = endpoints.MapGroup("/api/editor");
 
-        // GET /api/editor/files -> { "files": ["AlphaOne.cs", ...] }
         group.MapGet("/files", (StrategyWorkspace workspace) =>
             Results.Ok(new EditorFileListDto(workspace.ListFiles())));
 
-        // GET /api/editor/files/{path} -> { path, text, sourceHash }
         group.MapGet("/files/{*path}", (HttpContext context, StrategyWorkspace workspace, string path) =>
         {
             try
@@ -33,13 +31,12 @@ public static class EditorEndpoints
             }
         });
 
-        // PUT /api/editor/files/{path} with {text, baseSourceHash}; 409 on mismatch.
         group.MapPut("/files/{*path}", async (HttpContext context, StrategyWorkspace workspace, string path,
             CancellationToken cancellationToken) =>
         {
             try
             {
-                var request = await context.Request.ReadFromJsonAsync<SaveFileRequest>(cancellationToken);
+                var request = await EditorRequestBodyReader.ReadSaveRequestAsync(context.Request, cancellationToken);
                 if (request is null)
                 {
                     return Results.BadRequest(new { error = "A JSON body with text and baseSourceHash is required." });
@@ -58,7 +55,6 @@ public static class EditorEndpoints
             }
         });
 
-        // POST /api/editor/compile -> {sourceHash, success, durationMs, diagnostics:[...]}
         group.MapPost("/compile", async (HttpContext context, CompileService compile,
             CancellationToken cancellationToken) =>
         {
@@ -90,6 +86,8 @@ public static class EditorEndpoints
 
         status = exception switch
         {
+            EditorRequestTooLargeException => StatusCodes.Status413PayloadTooLarge,
+            EditorCompileBusyException => StatusCodes.Status429TooManyRequests,
             EditorNotFoundException => StatusCodes.Status404NotFound,
             EditorPathException or EditorValidationException => StatusCodes.Status400BadRequest,
             _ => 0

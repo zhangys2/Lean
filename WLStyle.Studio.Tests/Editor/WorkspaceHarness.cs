@@ -33,21 +33,15 @@ public sealed class WorkspaceHarness : IDisposable
         {
             DotnetPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "dotnet-flock.sh"),
             BuildRoot = BuildRoot,
-            // Routine tests use a deterministic fake dotnet. The opt-in real-build
-            // test raises this to 30 minutes to wait out the shared build lock.
             Timeout = TimeSpan.FromSeconds(30),
             MaxCpuCount = 2
         };
     }
 
     public string Scratch { get; }
-
     public string WorkspaceRoot { get; }
-
     public string BuildRoot { get; }
-
     public StrategyWorkspace Workspace { get; }
-
     public CompileOptions CompileOptions { get; }
 
     public string AddSource(string relativePath, string text)
@@ -58,9 +52,11 @@ public sealed class WorkspaceHarness : IDisposable
         return path;
     }
 
-    public void UseRealFlockDotnet()
+    public void UseRealDotnet()
     {
-        CompileOptions.DotnetPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "dotnet-flock.sh");
+        var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? Path.Combine(userHome, ".dotnet");
+        CompileOptions.DotnetPath = Path.Combine(dotnetRoot, "dotnet");
         CompileOptions.Timeout = TimeSpan.FromMinutes(30);
     }
 
