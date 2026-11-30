@@ -21,6 +21,8 @@ if [[ ! -x "$CHROME" || ! -f "$DLL" || -z "$NODE" ]]; then
   echo "chromium, node or Studio build output missing" >&2
   exit 2
 fi
+# Run snapshots (build/) are read-only by design; make them removable first.
+[[ -d "$OUT" ]] && chmod -R u+w "$OUT"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 ROOT="$OUT/host"
