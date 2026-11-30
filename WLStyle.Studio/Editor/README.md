@@ -16,7 +16,8 @@ behind its login/CSRF middleware. Generated build projects live in the configure
 Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
 visible. Traversal, absolute paths, links/reparse points, dangling links and
 out-of-root components are rejected. File reads and writes revalidate every
-path component before filesystem access. The workspace defaults to at most 200
+path component before filesystem access. The non-Linux filesystem fallback is
+best effort; race protection is Linux only. The workspace defaults to at most 200
 files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
 at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
 temporary file followed by an atomic rename.

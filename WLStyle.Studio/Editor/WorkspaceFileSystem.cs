@@ -9,11 +9,6 @@ internal static class WorkspaceFileSystem
 {
     private const int O_RDONLY = 0;
     private const int O_WRONLY = 1;
-    private const int O_CREAT = 0x40;
-    private const int O_EXCL = 0x80;
-    private const int O_DIRECTORY = 0x10000;
-    private const int O_NOFOLLOW = 0x20000;
-    private const int O_CLOEXEC = 0x80000;
     private const int EEXIST = 17;
     private const uint S_IRUSR = 0x100;
     private const uint S_IWUSR = 0x80;
@@ -26,7 +21,8 @@ internal static class WorkspaceFileSystem
             return;
         }
 
-        using var directory = OpenDirectory(path, createMissing: true);
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
+        using var directory = OpenDirectory(path, createMissing: true, flags);
     }
 
     public static FileStream OpenRead(string path)
@@ -37,8 +33,9 @@ internal static class WorkspaceFileSystem
                 FileOptions.SequentialScan);
         }
 
-        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false);
-        var fd = openat(parent, Path.GetFileName(path), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
+        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false, flags);
+        var fd = openat(parent, Path.GetFileName(path), O_RDONLY | flags.NoFollow | flags.CloseOnExec, 0);
         if (fd < 0)
         {
             ThrowPathError(path);
@@ -55,9 +52,10 @@ internal static class WorkspaceFileSystem
                 FileOptions.WriteThrough);
         }
 
-        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false);
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
+        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false, flags);
         var fd = openat(parent, Path.GetFileName(path),
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+            O_WRONLY | flags.Create | flags.Exclusive | flags.NoFollow | flags.CloseOnExec, S_IRUSR | S_IWUSR);
         if (fd < 0)
         {
             ThrowPathError(path);
@@ -74,6 +72,7 @@ internal static class WorkspaceFileSystem
             return;
         }
 
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
         var sourceDirectory = Path.GetDirectoryName(source)!;
         var destinationDirectory = Path.GetDirectoryName(destination)!;
         if (!string.Equals(Path.GetFullPath(sourceDirectory), Path.GetFullPath(destinationDirectory), StringComparison.Ordinal))
@@ -81,7 +80,7 @@ internal static class WorkspaceFileSystem
             throw new EditorPathException("Atomic editor saves must stay in one directory.");
         }
 
-        using var parent = OpenDirectory(sourceDirectory, createMissing: false);
+        using var parent = OpenDirectory(sourceDirectory, createMissing: false, flags);
         if (renameat(parent, Path.GetFileName(source), parent, Path.GetFileName(destination)) != 0)
         {
             ThrowPathError(destination);
@@ -99,7 +98,8 @@ internal static class WorkspaceFileSystem
             return;
         }
 
-        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false);
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
+        using var parent = OpenDirectory(Path.GetDirectoryName(path)!, createMissing: false, flags);
         if (unlinkat(parent, Path.GetFileName(path), 0) != 0)
         {
             var error = Marshal.GetLastPInvokeError();
@@ -110,11 +110,11 @@ internal static class WorkspaceFileSystem
         }
     }
 
-    private static SafeFileHandle OpenDirectory(string path, bool createMissing)
+    private static SafeFileHandle OpenDirectory(string path, bool createMissing, WorkspaceLinuxOpenFlags.Values flags)
     {
         var fullPath = Path.GetFullPath(path);
         var root = Path.GetPathRoot(fullPath)!;
-        var rootFd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        var rootFd = open(root, O_RDONLY | flags.Directory | flags.NoFollow | flags.CloseOnExec, 0);
         if (rootFd < 0)
         {
             ThrowPathError(root);
@@ -125,7 +125,7 @@ internal static class WorkspaceFileSystem
                      .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                      .Where(item => item.Length > 0))
         {
-            var nextFd = openat(current, segment, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            var nextFd = openat(current, segment, O_RDONLY | flags.Directory | flags.NoFollow | flags.CloseOnExec, 0);
             if (nextFd < 0 && createMissing && Marshal.GetLastPInvokeError() == 2)
             {
                 if (mkdirat(current, segment, S_IRUSR | S_IWUSR | 0x40) != 0 && Marshal.GetLastPInvokeError() != EEXIST)
@@ -134,7 +134,7 @@ internal static class WorkspaceFileSystem
                     ThrowPathError(Path.Combine(fullPath, segment));
                 }
 
-                nextFd = openat(current, segment, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+                nextFd = openat(current, segment, O_RDONLY | flags.Directory | flags.NoFollow | flags.CloseOnExec, 0);
             }
 
             if (nextFd < 0)
