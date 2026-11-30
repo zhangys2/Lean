@@ -1340,10 +1340,13 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             needsScan = intent.Planned.OrderType == OrderType.Market;
-            // A cancel honored during submission leaves no working order to scan and must not
-            // spend the dispatch bar's signal slot: the caller was told the cancel succeeded.
+            // A cancel already honored during submission closes the order (Canceled, Expired or
+            // another closed disposition): there is no working order to scan, so it must not
+            // spend the dispatch bar's signal slot, and the caller was told the cancel succeeded.
+            // A merely pending cancel leaves the order CancelPending until the next queue pump,
+            // so the conservative choice is to keep the slot: MaxSignalsPerBar is never exceeded.
             return !_wlIntents.TryGetValue(intent.Id, out var final)
-                || (final.Status != WLIntentStatus.Canceled && !final.CancelRequested);
+                || final.Status is not (WLIntentStatus.Canceled or WLIntentStatus.Expired);
         }
 
         /// <summary>True for dispositions that cannot be re-opened by a later callback.</summary>

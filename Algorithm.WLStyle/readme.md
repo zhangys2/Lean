@@ -388,3 +388,7 @@ the exit reservation is only released by a terminal acknowledgment.
 - **Exception after the ticket is registered (item 4):** exception-only — no live guarantee that an exceptional submit drains a deferred cancel or installs expiry; the intent can stay `Submitted` with `DeferredCancel` set and no pending cancel.
 - **Exceptional binding with a partial and deferred cancel (pi M1):** exception-only — a recovered ticket is not guaranteed to preserve `Partial`, drain the pending cancel, or register its expiry row.
 - **Uncertain submit at the processor boundary (pi M2):** exception-only — a hand-off with no successful response, or a failed ticket lookup, can be treated as pre-acceptance `Invalid` and release both reservations even if the order is live.
+
+One reachable transient state is a deliberate choice rather than a limit:
+
+- **Pending cancel during submission keeps the signal slot (item 5):** a promoted entry whose cancel is only `CancelPending` when `SubmitOrderRequest` returns still holds the dispatch bar's signal slot, so a second promoted entry in the same dispatch is rejected with `MaxSignals` and the order is `Canceled` before the next scan; the slot is left free only when the cancel is already terminal (`Canceled`/`Expired`) at return, so `MaxSignalsPerBar` is never exceeded.

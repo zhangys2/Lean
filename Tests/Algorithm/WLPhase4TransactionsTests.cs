@@ -2147,6 +2147,22 @@ namespace QuantConnect.Tests.Algorithm
                 Transactions.SetOrderProcessor(processor);
             }
 
+            /// <summary>
+            /// Forced inline Canceled delivery on the deferred cancel, together with a submit
+            /// callback: the promoted entry is already Canceled when the submit call returns.
+            /// </summary>
+            public void EmitSubmitAndCancelInline(Action<OrderTicket> submitted)
+            {
+                var processor = new HookOrderProcessor(_processor)
+                {
+                    Submitted = submitted,
+                    Canceled = ticket => OnOrderEvent(new OrderEvent(
+                        ticket.OrderId, ticket.Symbol, UtcTime, OrderStatus.Canceled,
+                        OrderDirection.Sell, 0m, 0m, OrderFee.Zero))
+                };
+                Transactions.SetOrderProcessor(processor);
+            }
+
             public void EmitEventOnSubmit(Action<OrderTicket> submitted, bool modelEngineSubmission = false)
             {
                 var processor = new HookOrderProcessor(_processor)
@@ -2427,9 +2443,51 @@ namespace QuantConnect.Tests.Algorithm
             var spy = algorithm.Symbol;
             var ibm = algorithm.AddSymbol("IBM");
 
+            // The Submitted callback asks for a cancel while the submit is in flight; the
+            // deferred request is drained after binding and acknowledged inline, so the promoted
+            // entry is already Canceled when dispatch reads the submit result. Forced inline
+            // delivery: the real handler's CancelPending/Canceled order is the Fix6 test.
+            var cancelRequested = false;
+            algorithm.EmitSubmitAndCancelInline(ticket =>
+            {
+                if (ticket.SubmitRequest?.Tag == "fix5-cancel-promoted")
+                {
+                    cancelRequested = algorithm.Cancel(new WLIntentId(1));
+                }
+            });
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
+                    LimitPrice: 50m, Weight: 10m, Tag: "fix5-cancel-promoted")),
+                (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
+                    LimitPrice: 50m, Weight: 1m, Tag: "fix5-keeps-slot")));
+            algorithm.OnFillForwardBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+            algorithm.OpeningBars(
+                ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+
+            Assert.IsTrue(cancelRequested, "the deferred cancel was requested");
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status,
+                "the deferred cancel is acknowledged before the submit call returns");
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
+                "a promoted entry canceled during submit must not take the signal slot");
+            Assert.IsNotNull(algorithm.TicketFor("fix5-keeps-slot"));
+        }
+
+        [Test]
+        public void Fix6_PendingCancelDuringSubmitKeepsTheSignalSlot()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxSignalsPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+
             // Real handler: the Submitted callback asks for a cancel while the submit is in
-            // flight; the deferred request is drained after binding and acknowledged on the
-            // next synchronous-event pump, as in a backtest time step.
+            // flight. The deferred request is drained after binding and only queued, so no pump
+            // runs inside this dispatch and the ticket is still CancelPending when dispatch
+            // moves on, exactly the transient state a backtest time step produces.
             using var brokerage = new BacktestingBrokerage(algorithm);
             var handler = new BacktestingTransactionHandler();
             handler.Initialize(algorithm, brokerage, new BacktestingResultHandler());
@@ -2440,7 +2498,7 @@ namespace QuantConnect.Tests.Algorithm
                 foreach (var submitted in events.Where(e => e.Status == OrderStatus.Submitted))
                 {
                     var parent = handler.GetOrderTicket(submitted.OrderId);
-                    if (parent?.SubmitRequest?.Tag != "fix5-cancel-promoted")
+                    if (parent?.SubmitRequest?.Tag != "fix6-pending-cancel")
                     {
                         continue;
                     }
@@ -2452,23 +2510,33 @@ namespace QuantConnect.Tests.Algorithm
             {
                 algorithm.SetSignals(
                     (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
-                        LimitPrice: 50m, Weight: 10m, Tag: "fix5-cancel-promoted")),
+                        LimitPrice: 50m, Weight: 10m, Tag: "fix6-pending-cancel")),
                     (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
-                        LimitPrice: 50m, Weight: 1m, Tag: "fix5-keeps-slot")));
+                        LimitPrice: 50m, Weight: 1m, Tag: "fix6-keeps-slot")));
                 algorithm.OnFillForwardBars(
                     ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
                     ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
                 algorithm.OpeningBars(
                     ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
                     ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
-                handler.ProcessSynchronousEvents();
 
                 Assert.IsTrue(cancelRequested, "the deferred cancel was requested");
-                Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status,
-                    "the real handler acknowledges the deferred cancel inside submit");
-                Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
-                    "a promoted entry canceled during submit must not take the signal slot");
-                Assert.IsNotNull(algorithm.TicketFor("fix5-keeps-slot"));
+                // The second promoted entry must not be submitted in this dispatch. Pre-fix it is:
+                // its own submission wait pumps the queued cancel, so the first ticket is already
+                // Canceled by the time dispatch moves on and the slot looks free.
+                Assert.IsNull(algorithm.TicketFor("fix6-keeps-slot"),
+                    "a promoted entry whose cancel is only pending keeps the bar's only signal slot");
+                Assert.AreEqual(WLIntentStatus.Invalid, algorithm.Intent(2).Status);
+                Assert.AreEqual(WLAdmissionReason.MaxSignals, algorithm.Intent(2).AdmissionReason);
+                Assert.AreEqual(OrderStatus.CancelPending, algorithm.TicketFor("fix6-pending-cancel")!.Status,
+                    "the promoted order is still working: Lean has only accepted the cancel");
+                Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+                Assert.IsTrue(algorithm.Intent(1).CancelPending);
+
+                // The acknowledgment lands on the next pump; the slot decision is not revisited.
+                handler.ProcessSynchronousEvents();
+                Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+                Assert.IsNull(algorithm.TicketFor("fix6-keeps-slot"));
             }
             finally
             {
