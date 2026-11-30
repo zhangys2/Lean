@@ -308,7 +308,7 @@ namespace QuantConnect.Tests.Algorithm
             var probe = (FixtureProbe)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
             var fill = Fills(ProbeName).First(row => row.Status == "filled");
 
-            Assert.AreEqual(probe.LastBarTime.Date, probe.LastBarTime.Date);
+            Assert.AreEqual(CrossEnd, probe.LastBarTime.Date);
             Assert.GreaterOrEqual(FromUnix(fill.Time).Date, new DateTime(2013, 10, 9));
             Assert.Greater(fill.Time, baseline.Time);
             Assert.AreEqual(AlgorithmStatus.Completed, results.AlgorithmManager.State);
@@ -374,6 +374,45 @@ namespace QuantConnect.Tests.Algorithm
             var results = RunProbe(parameters, AlgorithmStatus.Running, useWalkForward: true);
 
             StringAssert.Contains("lower bound", Log(results));
+        }
+
+        [Test]
+        public void WalkForwardEndPastOutOfSampleCapFailsInitialization()
+        {
+            var results = Run(
+                ProbeName,
+                new Dictionary<string, string>
+                {
+                    ["wl-wf-start"] = "20131009",
+                    ["wl-wf-end"] = "20131012"
+                },
+                AlgorithmStatus.Running,
+                CrossStart,
+                CrossEnd,
+                extraConfig: new Dictionary<string, string>
+                {
+                    ["wl-test-walk-forward"] = "true",
+                    ["out-of-sample-max-end-date"] = "20131008"
+                },
+                algorithmLocation: "QuantConnect.Tests.dll");
+
+            StringAssert.Contains("wl-wf-end", Log(results));
+            StringAssert.Contains("2013-10-08", Log(results));
+        }
+
+        [TestCase("10/09/2013")]
+        [TestCase("2013-10-09")]
+        [TestCase("2013.10.09")]
+        public void WalkForwardDatesRejectNonCanonicalForms(string endText)
+        {
+            var probe = new WalkForwardDateProbe();
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                ["wl-wf-start"] = "20130101",
+                ["wl-wf-end"] = endText
+            });
+
+            Assert.Throws<InvalidOperationException>(() => probe.Initialize());
         }
 
         [Test]
@@ -804,6 +843,19 @@ namespace QuantConnect.Tests.Algorithm
         private sealed class StandaloneAdmissionProbe : FixtureProbe
         {
             private readonly WLPortfolioAdmission _admission = new(new WLPortfolioRules(MarginFactor: 1m));
+        }
+
+        private sealed class WalkForwardDateProbe : WLStrategyBase
+        {
+            public override void Initialize() => UseWLWalkForwardDates();
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+            }
         }
     }
 }

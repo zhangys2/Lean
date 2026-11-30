@@ -100,6 +100,14 @@ namespace QuantConnect.Algorithm.WLStyle
         private bool _sizerResolved;
         private bool _modelsApplied;
 
+        // Immutable engine bounds. Captured once before any override writes a date, so a
+        // walk-forward child cannot make its own window the allowed job window.
+        private DateTime? _engineJobStart;
+        private DateTime? _engineJobEnd;
+        private DateTime? _engineOosCutoff;
+        private DateTime? _walkForwardStart;
+        private DateTime? _walkForwardEnd;
+
         /// <summary>
         /// Earliest available hook: parameters are in config before Lean creates the algorithm,
         /// so unsupported strategy-level keys can be rejected before derived Initialize runs.
@@ -210,8 +218,10 @@ namespace QuantConnect.Algorithm.WLStyle
         protected partial void ApplyStudioOverrides()
         {
             var values = StudioOverrides;
+            CaptureEngineWindow();
             ValidateWLStudioCapabilities();
             ValidateEffectiveWindow(values);
+            ValidateWalkForwardWindow();
 
             if (values.StartDate.HasValue && StartDate.Date != values.StartDate.Value)
             {
@@ -255,6 +265,67 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
+        /// <summary>
+        /// Reads the out-of-sample cutoff the engine applies to its end date. Parsing here as
+        /// well as in the walk-forward helper keeps the cap authoritative even when dates
+        /// have already been rewritten by a child window.
+        /// </summary>
+        private static DateTime? ConfiguredOutOfSampleCutoff()
+        {
+            var text = Config.Get("out-of-sample-max-end-date");
+            if (DateTime.TryParseExact(text, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var cutoff)
+                || DateTime.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out cutoff))
+            {
+                return cutoff.Date;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Snapshots the engine job window and the out-of-sample cap before any override
+        /// applies a date. The snapshot is taken once; later validations never re-read the
+        /// mutable StartDate/EndDate as bounds.
+        /// </summary>
+        private void CaptureEngineWindow()
+        {
+            if (_engineJobStart.HasValue)
+            {
+                return;
+            }
+            _engineJobStart = StartDate.Date;
+            _engineJobEnd = EndDate.Date;
+            _engineOosCutoff = ConfiguredOutOfSampleCutoff();
+        }
+
+        private DateTime ImmutableJobStart => _engineJobStart ?? StartDate.Date;
+
+        private DateTime ImmutableAllowedEnd
+        {
+            get
+            {
+                var end = _engineJobEnd ?? EndDate.Date;
+                return _engineOosCutoff.HasValue && _engineOosCutoff.Value < end
+                    ? _engineOosCutoff.Value
+                    : end;
+            }
+        }
+
+        /// <summary>Every window, walk-forward included, stays inside the captured bounds.</summary>
+        private void ValidateWalkForwardWindow()
+        {
+            if (!_walkForwardStart.HasValue || !_walkForwardEnd.HasValue)
+            {
+                return;
+            }
+            if (_walkForwardStart.Value < ImmutableJobStart || _walkForwardEnd.Value > ImmutableAllowedEnd)
+            {
+                throw new ArgumentException(
+                    $"Walk-forward window ({_walkForwardStart.Value:yyyy-MM-dd} to {_walkForwardEnd.Value:yyyy-MM-dd}) "
+                    + $"is outside the engine's immutable bounds "
+                    + $"({ImmutableJobStart:yyyy-MM-dd} to {ImmutableAllowedEnd:yyyy-MM-dd}).");
+            }
+        }
+
         private void ValidateEffectiveWindow(StudioOverrideValues values)
         {
             // With no date override the engine's own (possibly single-day) window stands unchanged.
@@ -263,9 +334,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
-            // These are already job-period adjusted; the end is also out-of-sample capped.
-            var jobStart = StartDate.Date;
-            var allowedEnd = EndDate.Date;
+            // Immutable, job-period adjusted bounds; the end is also out-of-sample capped.
+            var jobStart = ImmutableJobStart;
+            var allowedEnd = ImmutableAllowedEnd;
             if (values.StartDate.HasValue && values.StartDate.Value < jobStart)
             {
                 throw new ArgumentException(
