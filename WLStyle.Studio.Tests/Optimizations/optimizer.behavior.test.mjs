@@ -267,6 +267,7 @@ test('walk-forward rows do not color in-sample cells as out-of-sample', async ()
       inSampleLeanEnd: '2024-01-31', outOfSampleStart: '2024-02-01',
       outOfSampleEndExclusive: '2024-03-01', outOfSampleLeanEnd: '2024-02-29',
       selectedParameters: {}, inSampleAnnualReturn: 1, outOfSampleAnnualReturn: 2,
+      efficiencyRatio: 0.75, nativeSelectionWarning: 'native selected failed child',
     }] }),
     table: async () => ({ rows: [], total: 0 }),
   };
@@ -276,6 +277,8 @@ test('walk-forward rows do not color in-sample cells as out-of-sample', async ()
   assert.equal(windowRow.children[0].textContent, "0");
 
   assert.notEqual(windowRow.className, 'opt-oos-row');
+  assert.equal(windowRow.children[10].textContent, '0.75');
+  assert.equal(windowRow.children[11].textContent, 'native selected failed child');
 });
 
 test('preserves selected heat-map axes across table renders', async () => {

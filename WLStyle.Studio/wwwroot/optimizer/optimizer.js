@@ -368,7 +368,8 @@ export async function mountOptimizer(host, options = {}) {
       const table = element('table');
       const head = element('tr');
       for (const label of ['Window', 'IS start', 'IS end excl.', 'IS Lean end', 'OOS start',
-        'OOS end excl.', 'OOS Lean end', 'Selected parameters', 'IS annual', 'OOS annual']) {
+        'OOS end excl.', 'OOS Lean end', 'Selected parameters', 'IS annual', 'OOS annual',
+        'Efficiency ratio', 'Native selection warning']) {
         head.append(element('th', '', label));
       }
       table.append(head);
@@ -377,7 +378,8 @@ export async function mountOptimizer(host, options = {}) {
         for (const value of [window.index, window.inSampleStart, window.inSampleEndExclusive,
           window.inSampleLeanEnd, window.outOfSampleStart, window.outOfSampleEndExclusive,
           window.outOfSampleLeanEnd, parameterText({ parameters: window.selectedParameters }),
-          num(window.inSampleAnnualReturn), num(window.outOfSampleAnnualReturn)]) {
+          num(window.inSampleAnnualReturn), num(window.outOfSampleAnnualReturn),
+          num(window.efficiencyRatio), window.nativeSelectionWarning]) {
           row.append(element('td', 'opt-mono', text(value)));
         }
         table.append(row);
