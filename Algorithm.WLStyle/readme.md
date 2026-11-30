@@ -410,11 +410,14 @@ separate deferred work; this adapter only defines the contract.
 
 ### Known limits
 
-- Stale override detection compares model references. A strategy that mutates
-  the installed buying-power model in place (for example an in-place
-  `SetLeverage` on the same `IBuyingPowerModel` instance) is invisible to that
-  check, so the override is not reapplied. Re-adding the security or replacing
-  the model instance restores the override.
+- Stale override detection compares the fee and slippage models by reference and
+  the buying-power model by reference and by value (`GetLeverage`). A strategy that
+  mutates the installed buying-power model in place (for example an in-place
+  `SetLeverage` on the same `IBuyingPowerModel` instance) is therefore detected and
+  the override is reapplied; a model that still returns the requested factor has
+  nothing to reapply, and one that ignores `SetLeverage` is rejected when the factor
+  is applied. Re-adding the security or replacing the model instance also restores
+  the override.
 - Leverage verification needs a closed instant in the exchange's published
   regular session. An always-open (24/7) exchange has none, so
   `wl-margin-factor` is rejected for such a security.

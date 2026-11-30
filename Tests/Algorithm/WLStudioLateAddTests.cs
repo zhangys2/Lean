@@ -68,6 +68,10 @@ namespace QuantConnect.Tests.Algorithm
                 "a late-added equity must carry the studio commission");
             Assert.IsInstanceOf<ConstantSlippageModel>(observed.SlippageModel,
                 "a late-added equity must carry the studio slippage");
+            // The fraction, not just the type: a market-on-open order references the bar
+            // open (100), so the studio 0.01 must show up as 1.
+            Assert.That(observed.Slippage, Is.EqualTo(1.0m).Within(1e-9m),
+                "a late-added equity must apply the studio slippage fraction");
         }
 
         [Test]
@@ -109,7 +113,8 @@ namespace QuantConnect.Tests.Algorithm
         private static string Log(AlgorithmRunnerResults results) =>
             string.Join(Environment.NewLine, results.Logs);
 
-        public sealed record ObservedLateAdd(double Leverage, decimal Fee, ISlippageModel SlippageModel);
+        public sealed record ObservedLateAdd(double Leverage, decimal Fee, ISlippageModel SlippageModel,
+            decimal Slippage);
     }
 
     /// <summary>Adds a second equity from <c>Execute</c>, after <c>PostInitialize</c>.</summary>
@@ -144,14 +149,20 @@ namespace QuantConnect.Tests.Algorithm
             var late = AddEquity("AAPL", Resolution.Daily, leverage: CreationLeverage);
             if (late == null)
             {
-                Observed = new WLStudioLateAddTests.ObservedLateAdd(-1d, -1m, null);
+                Observed = new WLStudioLateAddTests.ObservedLateAdd(-1d, -1m, null, -1m);
                 return;
             }
 
             var fee = late.FeeModel.GetOrderFee(
                 new OrderFeeParameters(late, new MarketOrder(late.Symbol, 1m, UtcTime))).Amount;
+            // A market-on-open order fills at the bar open, which is the reference price
+            // ConstantSlippageModel uses for it.
+            late.SetMarketPrice(new TradeBar(UtcTime, late.Symbol, 100m, 105m, 95m, 100m, 1000,
+                TimeSpan.FromDays(1)));
+            var slippage = late.SlippageModel.GetSlippageApproximation(
+                late, new MarketOnOpenOrder(late.Symbol, 1m, UtcTime));
             Observed = new WLStudioLateAddTests.ObservedLateAdd(
-                (double)late.BuyingPowerModel.GetLeverage(late), fee, late.SlippageModel);
+                (double)late.BuyingPowerModel.GetLeverage(late), fee, late.SlippageModel, slippage);
         }
     }
 }

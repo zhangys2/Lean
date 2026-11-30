@@ -715,7 +715,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
                 // The brokerage initializer replaces these instances on every real reset/re-add.
                 // Reference identity, not symbol or a "seen" set, decides whether the override is
-                // still attached. A removal that did not reset changes nothing and stays a no-op.
+                // still attached, and the buying-power model is also compared by value: an in-place
+                // SetLeverage that changes GetLeverage makes the security stale. A removal that did
+                // not reset changes nothing and stays a no-op.
                 var stale = !state.Configured
                     || (values.Commission.HasValue && !ReferenceEquals(security.FeeModel, state.FeeModel))
                     || (values.Slippage.HasValue && !ReferenceEquals(security.SlippageModel, state.SlippageModel))

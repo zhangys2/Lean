@@ -2424,21 +2424,43 @@ namespace QuantConnect.Tests.Algorithm
         {
             var algorithm = new ReservationProbe();
             algorithm.InitializeAlgorithm(2000m, expiryBars: 0);
-            algorithm.SetNextIntent(new WLTradeIntent(
-                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
-                LimitPrice: 100m, Tag: "fix5-replayed-entry"));
-            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
-            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
-            var ticket = algorithm.TicketFor("fix5-replayed-entry")!;
-            algorithm.BookFill(ticket, 4m);
-            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
 
-            // A replayed or out-of-order event can carry more than the admission row still
-            // holds. It must be ignored, not fault the algorithm through NotePartialFill.
-            var replay = new OrderEvent(ticket.OrderId, algorithm.Symbol, algorithm.UtcTime,
-                OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 10m, OrderFee.Zero);
-            Assert.DoesNotThrow(() => algorithm.OnOrderEvent(replay));
-            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+            // Real host: BacktestingBrokerage/BacktestingTransactionHandler submit the entry, and
+            // the fill plus its replay arrive through the same OrderTicket and algorithm callback
+            // the handler uses.
+            using var brokerage = new BacktestingBrokerage(algorithm);
+            var handler = new BacktestingTransactionHandler();
+            handler.Initialize(algorithm, brokerage, new BacktestingResultHandler());
+            algorithm.Transactions.SetOrderProcessor(handler);
+            try
+            {
+                algorithm.SetNextIntent(new WLTradeIntent(
+                    WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
+                    LimitPrice: 100m, Tag: "fix5-replayed-entry"));
+                algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+                algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+                var ticket = algorithm.TicketFor("fix5-replayed-entry")!;
+                algorithm.BookFill(ticket, 4m);
+                Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+                Assert.AreEqual(6m, algorithm.AdmissionRemaining(1), "a partial of 4 leaves 6 reserved");
+
+                // A replayed or out-of-order event can carry more than the admission row still
+                // holds. Delivered through the ticket, the cumulative fill (14) overshoots the
+                // 10-share reservation: book the remainder, do not fault the algorithm.
+                var replay = new OrderEvent(ticket.OrderId, algorithm.Symbol, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 10m, OrderFee.Zero);
+                ticket.AddOrderEvent(replay);
+                Assert.DoesNotThrow(() => algorithm.OnOrderEvent(replay));
+                Assert.AreEqual(14m, ticket.QuantityFilled, "the ticket booked the overshoot");
+                Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+                Assert.AreEqual(0m, algorithm.AdmissionRemaining(1),
+                    "the overshoot consumes the remainder instead of dropping the whole delta");
+                Assert.AreEqual(0m, algorithm.AdmissionReserved, "the admission row is gone");
+            }
+            finally
+            {
+                handler.Exit();
+            }
         }
 
         [Test]
