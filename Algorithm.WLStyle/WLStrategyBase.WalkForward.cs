@@ -15,6 +15,7 @@
 
 using System;
 using System.Globalization;
+using QuantConnect.Configuration;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
@@ -55,6 +56,33 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var leanEnd = endExclusive.AddDays(-1);
+
+            // Read the engine-provided window and its out-of-sample cap before writing any
+            // date. A child window may only shorten this immutable range, never widen it.
+            var lowerBound = StartDate.Date;
+            var upperBound = EndDate.Date;
+            var cutoff = ConfiguredOutOfSampleCutoff();
+            if (cutoff.HasValue && cutoff.Value < upperBound)
+            {
+                upperBound = cutoff.Value;
+            }
+            if (start < lowerBound)
+            {
+                throw new InvalidOperationException(
+                    $"Walk-forward override start {start:yyyy-MM-dd} is before "
+                    + $"the engine's lower bound {lowerBound:yyyy-MM-dd}.");
+            }
+            if (leanEnd > upperBound)
+            {
+                throw new InvalidOperationException(
+                    $"'{WalkForwardEndParameter}' value {endExclusive:yyyy-MM-dd} cannot extend past "
+                    + $"the engine's allowed end date {upperBound:yyyy-MM-dd}.");
+            }
+
+            // Keep the requested child window for the authoritative PostInitialize check.
+            _walkForwardStart = start;
+            _walkForwardEnd = leanEnd;
+
             SetStartDate(start);
             SetEndDate(leanEnd);
 
@@ -69,12 +97,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private static bool TryParseWalkForwardDate(string text, out DateTime date)
         {
-            if (DateTime.TryParseExact(text.Trim(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
-            {
-                return true;
-            }
-
-            return DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+            // Walk-forward dates are a protocol field, not user prose: only exact yyyyMMdd
+            // in the invariant culture is accepted, with no surrounding whitespace and no
+            // fallback to DateTime.TryParse.
+            return DateTime.TryParseExact(
+                text, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
         }
     }
 }
