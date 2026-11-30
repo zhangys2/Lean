@@ -1,0 +1,91 @@
+# Editor workspace and compile service
+
+The Studio host owns the configured strategy workspace and exposes the editor API
+behind its login/CSRF middleware. Generated build projects live in the configured
+`Studio:Editor:BuildRoot`, or in `.studio-editor-build` beside the workspace.
+The editor keeps one in-memory model and saved base hash per file, marks drafts
+with `*`, and refuses to compile while any loaded file is dirty. A successful save
+clears that file's marker; switching files and refreshing do not discard drafts.
+The New File action creates an empty `.cs` file through PUT with an empty base hash.
+A conflict reload explicitly replaces the active buffer and its base hash with the
+server version; ordinary file switches preserve unsaved edits.
+
+## HTTP API
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/editor/files` | – | `{ "files": ["AlphaOne.cs", "sub/Beta.cs"] }`; client errors are JSON 400s |
+| GET | `/api/editor/files/{path}` | – | `{ "path", "text", "sourceHash" }` |
+| PUT | `/api/editor/files/{path}` | `{ "text", "baseSourceHash" }` | same shape as GET; **409** on hash mismatch |
+| POST | `/api/editor/compile` | `{ "sourceHash": "<optional sha256 hex>" }` | `{ "sourceHash", "success", "durationMs", "diagnostics" }` |
+
+Mutating editor requests use same-origin credentials and send the `studio-csrf`
+cookie value in `X-CSRF-Token`. Save requires non-null `text`; an empty string is
+valid. Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
+visible. Traversal, absolute paths, links/reparse points, dangling links and
+out-of-root components are rejected. File reads and writes revalidate every
+path component before filesystem access. The non-Linux filesystem fallback is
+best effort; race protection is Linux only. The workspace defaults to at most 200
+files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
+at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
+temporary file followed by an atomic rename. Existing-file saves enforce the
+per-file limit without a workspace listing; aggregate limits are applied to new
+files and list/snapshot operations. There is no delete API; remove offending files
+outside Studio if a tree exceeds its traversal or file-count budget.
+
+Hashes are lowercase SHA-256 of exact on-disk bytes. Text is presented with LF
+newlines. Saves preserve encoding and BOM. The detected newline sequence is used
+uniformly on output; mixed line endings normalize to the first detected CRLF, or
+to CR when there is no CRLF but at least one CR, otherwise LF. Legacy Latin-1
+files reject edits containing characters outside that encoding instead of
+silently replacing them. Malformed UTF-8/UTF-16 BOM files may be displayed with
+replacement characters, but saves are rejected and leave the original bytes intact.
+
+## Compile boundary
+
+- A snapshot is copied into a generated project. Only the configured build root
+  itself is checked for `Directory.Build.*` and `Directory.Packages.props`; the
+  generated project and command-line properties disable imports, so ancestor
+  configuration cannot affect the build. A config file inside the build root
+  refuses the build and reports its path.
+- Strategy references are taken from the configured Lean checkout's
+  `Algorithm.WLStyle`, `Algorithm.Framework`, `Algorithm`, `Common`, and
+  `Indicators` `bin/<configuration>` outputs, matching the project references in
+  `Algorithm.CSharp.csproj`. `Studio:Editor:Configuration` accepts `Debug` or
+  `Release` and defaults to `Debug`, matching the normal `dotnet build` configuration.
+  Missing references return one `STUDIO004` diagnostic containing the configuration
+  and assembly filename before the child build starts. Build the five Lean projects
+  in the selected configuration before compiling workspace strategies.
+- Restore uses a per-build NuGet configuration with all package sources cleared,
+  a local scratch package cache and vulnerability auditing disabled. The
+  generated project has no package references and restore is offline.
+- The child environment is cleared and rebuilt with `PATH`, scratch `HOME`,
+  scratch `DOTNET_CLI_HOME`, `DOTNET_NOLOGO` and
+  `DOTNET_CLI_TELEMETRY_OPTOUT`. On Windows only, `SystemRoot`, `WINDIR`,
+  `TEMP`, `TMP`, `USERPROFILE` and `ComSpec` are copied from the parent.
+- A single compile runs per Studio service instance. Concurrent compile requests
+  receive 429. Stale scratch directories older than 24 hours are removed.
+- On Linux the child starts in a new process group; timeout/cancellation kills
+  that group and uses bounded waits. Captured stdout/stderr are synchronized and
+  capped by UTF-8 bytes, including line separators. Diagnostic messages scrub
+  build and reference directories; fallback diagnostics omit lines containing
+  absolute paths.
+- The compile process runs as the Studio operating-system user. This boundary
+  does not provide an OS sandbox; untrusted source compilation retains that
+  user's filesystem permissions. No compiled assembly is loaded or executed by
+  Studio.
+
+Routine tests use fake `dotnet` scripts. The ancestor-import sentinel test
+verifies that parent MSBuild files are ignored, while a build-root sentinel is
+rejected with its path. The opt-in real-build test uses the configured SDK and
+Lean references and must run inside the repository's prescribed locked test
+wrapper. The host integration test compiles a small `QCAlgorithm` through the
+real API without external network access; it uses the same `Debug`/`Release`
+configuration as the Lean project outputs built by the test run.
+
+## Licences
+
+No third-party libraries. System.* / Microsoft.AspNetCore.* are part of the
+.NET 10 SDK (MIT licence). Tests use NUnit 4.2.2 (MIT), NUnit3TestAdapter 4.6.0
+(MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT), already available in the local
+NuGet cache.

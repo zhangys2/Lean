@@ -514,6 +514,69 @@ public class StudioHostTests
     }
 
     [Test]
+    public async Task EditorEndpointsRequireLoginAndCsrfInRemoteMode()
+    {
+        await using var host = await HostFixture.StartAsync(remote: true);
+        var csrf = await host.CsrfAsync("/api/health");
+        const string savePath = "/api/editor/files/TrustedStrategy.cs";
+        const string saveBody = "{\"text\":\"public class TrustedStrategy { }\",\"baseSourceHash\":\"\"}";
+
+        // Before login every editor endpoint is gated by A1's session check.
+        Assert.AreEqual(HttpStatusCode.Unauthorized,
+            (await host.GetAsync("/api/editor/files", null)).StatusCode, "files list before login");
+        Assert.AreEqual(HttpStatusCode.Unauthorized,
+            (await host.MutateAsync(HttpMethod.Put, csrf, host.Origin, null, savePath, body: saveBody)).StatusCode,
+            "file save before login");
+        Assert.AreEqual(HttpStatusCode.Unauthorized,
+            (await host.MutateAsync(HttpMethod.Post, csrf, host.Origin, null, "/api/editor/compile", body: "{}")).StatusCode,
+            "compile before login");
+
+        var login = await host.LoginAsync(csrf, host.Credential, host.Origin, csrf);
+        Assert.AreEqual(HttpStatusCode.NoContent, login.StatusCode);
+        var session = Cookies.Value(login, StudioSecurityMiddleware.SessionCookie);
+        var rotated = Uri.UnescapeDataString(
+            Cookies.Value(login, StudioSecurityMiddleware.CsrfCookie).Split(';')[0].Split('=', 2)[1]);
+
+        // Logged in but without a matching CSRF header: both mutating endpoints are 403.
+        Assert.AreEqual(HttpStatusCode.Forbidden,
+            (await host.MutateAsync(HttpMethod.Put, rotated, host.Origin, session, savePath,
+                headerToken: "wrong-csrf", body: saveBody)).StatusCode, "file save without CSRF");
+        Assert.AreEqual(HttpStatusCode.Forbidden,
+            (await host.MutateAsync(HttpMethod.Post, rotated, host.Origin, session, "/api/editor/compile",
+                headerToken: "wrong-csrf", body: "{}")).StatusCode, "compile without CSRF");
+        Assert.AreEqual(HttpStatusCode.Forbidden,
+            (await host.MutateAsync(HttpMethod.Put, rotated, origin: null, session: session,
+                path: savePath, body: saveBody)).StatusCode, "file save without origin");
+
+        // With the session cookie and CSRF header, the wired service answers normally.
+        var list = await host.GetAsync("/api/editor/files", session);
+        Assert.AreEqual(HttpStatusCode.OK, list.StatusCode,
+            "files list: " + await list.Content.ReadAsStringAsync());
+        var saved = await host.MutateAsync(HttpMethod.Put, rotated, host.Origin, session, savePath, body: saveBody);
+        Assert.AreEqual(HttpStatusCode.OK, saved.StatusCode,
+            "file save: " + await saved.Content.ReadAsStringAsync()
+            + " | logs: " + string.Join(" ;; ", host.Logs.Snapshot()));
+        var file = await host.GetAsync("/api/editor/files/TrustedStrategy.cs", session);
+        Assert.AreEqual(HttpStatusCode.OK, file.StatusCode);
+        StringAssert.Contains("sourceHash", await file.Content.ReadAsStringAsync());
+    }
+
+    [Test]
+    public async Task EditorMutatingEndpointsRequireCsrfInLocalModeToo()
+    {
+        await using var host = await HostFixture.StartAsync(remote: false);
+        var csrf = await host.CsrfAsync();
+        const string savePath = "/api/editor/files/TrustedStrategy.cs";
+
+        Assert.AreEqual(HttpStatusCode.Forbidden,
+            (await host.MutateAsync(HttpMethod.Put, csrf, host.Origin, null, savePath,
+                headerToken: "wrong-csrf", body: "{}")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden,
+            (await host.MutateAsync(HttpMethod.Post, csrf, host.Origin, null, "/api/editor/compile",
+                headerToken: "wrong-csrf", body: "{}")).StatusCode);
+    }
+
+    [Test]
     public async Task DefaultOriginsIncludeTheRemoteBind()
     {
         await using var host = await HostFixture.StartAsync(remote: true, useDefaultOrigins: true);
@@ -1037,13 +1100,18 @@ public class StudioHostTests
             return Client.SendAsync(request);
         }
 
-        public Task<HttpResponseMessage> MutateAsync(HttpMethod method, string csrf, string origin, string session)
+        public Task<HttpResponseMessage> MutateAsync(HttpMethod method, string csrf, string origin, string session,
+            string path = "/api/probe-mutate", string headerToken = null, string body = null)
         {
-            var request = new HttpRequestMessage(method, "/api/probe-mutate");
+            var request = new HttpRequestMessage(method, path);
+            if (body != null)
+            {
+                request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            }
             request.Headers.Add("Cookie",
                 StudioSecurityMiddleware.CsrfCookie + "=" + csrf
                 + (session == null ? string.Empty : "; " + StudioSecurityMiddleware.SessionCookie + "=" + SessionValue(session)));
-            request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
+            request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, headerToken ?? csrf);
             if (!string.IsNullOrEmpty(origin))
             {
                 request.Headers.Add("Origin", origin);

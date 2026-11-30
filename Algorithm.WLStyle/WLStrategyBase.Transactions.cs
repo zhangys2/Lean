@@ -149,7 +149,6 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<Symbol, decimal> _wlExitReservedBySymbol = new();
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime, int BarsSeen, int ExpiryBars)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
-        private readonly HashSet<Symbol> _wlFillWrapped = new();
         private readonly List<int> _wlDeferredCancels = new();
         private readonly List<(WLQueuedIntent Parent, decimal FillQuantity, int OrderId)> _wlDeferredBrackets = new();
         private long _wlSignalSliceId = long.MinValue;
@@ -1884,6 +1883,9 @@ namespace QuantConnect.Algorithm.WLStyle
             WLAdmissionGate gate,
             long? executionSliceId = null)
         {
+            // Repair studio models before any WL admission evaluation: a rejected admission
+            // must never be the first code to observe reset brokerage models.
+            EnsureStudioModels(security);
             var holdings = new List<Symbol>();
             var filled = 0m;
             foreach (var position in Securities.Values)
@@ -2153,13 +2155,16 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private void EnsureWlFillModel(Symbol symbol)
         {
-            if (!_wlFillWrapped.Add(symbol))
-            {
-                return;
-            }
-
             var security = Securities[symbol];
-            security.SetFillModel(new WLTransactionFillModel(security.FillModel));
+            EnsureStudioModels(security);
+
+            // Inspect the attached chain instead of a symbol set: universe churn can report a
+            // removal without resetting the security, and a repeated install would stack wrappers.
+            if (FindFillWrapper<WLTransactionFillModel>(security.FillModel) == null)
+            {
+                security.SetFillModel(new WLTransactionFillModel(security.FillModel));
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).TransactionFillRequested = true;
         }
 
         private sealed class WLTransactionFillModel : FillModel
@@ -2170,6 +2175,9 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 _inner = inner;
             }
+
+            /// <summary>The model this wrapper delegates to, used to detect an already attached chain.</summary>
+            internal IFillModel Inner => _inner;
 
             public override Fill Fill(FillModelParameters parameters)
             {
@@ -2193,7 +2201,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
 
                     fill.FillPrice = tradeBar.Open;
-                    var slippage = parameters.Security.SlippageModel.GetSlippageApproximation(parameters.Security, parameters.Order);
+                    var slippage = OpenFillSlippage(parameters.Security, parameters.Order, tradeBar);
                     if (parameters.Order.Direction == OrderDirection.Buy)
                     {
                         fill.FillPrice += slippage;

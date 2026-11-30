@@ -1,0 +1,20 @@
+[
+  {
+    "Index": 0,
+    "inSample": { "start": "2024-01-02", "endExclusive": "2024-02-01", "leanEnd": "2024-01-31" },
+    "outOfSample": { "start": "2024-02-01", "endExclusive": "2024-02-15", "leanEnd": "2024-02-14" },
+    "selectedParameters": { "Period": "1", "FastPeriod": "2" },
+    "inSampleAnnualReturn": 0.12,
+    "outOfSampleAnnualReturn": 0.04,
+    "efficiencyRatio": 0.33
+  },
+  {
+    "Index": 1,
+    "inSample": { "start": "2024-01-02", "endExclusive": "2024-03-01", "leanEnd": "2024-02-29" },
+    "outOfSample": { "start": "2024-03-01", "endExclusive": "2024-03-15", "leanEnd": "2024-03-14" },
+    "selectedParameters": { "Period": "1", "FastPeriod": "2" },
+    "inSampleAnnualReturn": 0.09,
+    "outOfSampleAnnualReturn": -0.02,
+    "efficiencyRatio": null
+  }
+]

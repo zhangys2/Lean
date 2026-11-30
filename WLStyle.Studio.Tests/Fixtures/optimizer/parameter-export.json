@@ -1,0 +1,30 @@
+{
+  "optimization-criterion": {
+    "extremum": "max",
+    "target": "Statistics.Net Profit"
+  },
+  "optimization-strategy": "QuantConnect.Optimizer.Strategies.GridSearchOptimizationStrategy",
+  "parameters": [
+    {
+      "max": 40.0,
+      "min": 10.0,
+      "minStep": 10.0,
+      "name": "lookback",
+      "step": 10.0
+    },
+    {
+      "max": 3.0,
+      "min": 1.0,
+      "minStep": 1.0,
+      "name": "riskPct",
+      "step": 1.0
+    },
+    {
+      "max": 7.0,
+      "min": 3.0,
+      "minStep": 2.0,
+      "name": "stopPct",
+      "step": 2.0
+    }
+  ]
+}
