@@ -29,9 +29,12 @@ best effort; race protection is Linux only. The workspace defaults to at most 20
 files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
 at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
 temporary file followed by an atomic rename. Existing-file saves enforce the
-per-file limit without a workspace listing; aggregate limits are applied to new
-files and list/snapshot operations. There is no delete API; remove offending files
-outside Studio if a tree exceeds its traversal or file-count budget.
+per-file limit; same-size and shrinking saves are not rejected by the aggregate
+limit, even when the workspace is already over 8 MiB. Growth is measured from
+file sizes and rejected when the projected total would exceed 8 MiB. New-file
+saves, reads, listings and snapshots enforce the aggregate limit. There is no
+delete API; remove offending files outside Studio if a tree exceeds its traversal
+or file-count budget.
 
 Hashes are lowercase SHA-256 of exact on-disk bytes. Text is presented with LF
 newlines. Saves preserve encoding and BOM. The detected newline sequence is used

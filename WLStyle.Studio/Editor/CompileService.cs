@@ -473,8 +473,16 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 .Replace(slash, string.Empty, comparison)
                 .Replace(backslash, string.Empty, comparison);
         }
-        return sanitized;
+        return ScrubAbsolutePaths(sanitized);
     }
+
+    private static string ScrubAbsolutePaths(string message) => AbsolutePathPattern.Replace(message, match =>
+    {
+        var path = match.Value.TrimEnd('.', ',', ';', ':', ')', ']');
+        var suffix = match.Value[path.Length..];
+        var fileName = Path.GetFileName(path.Replace('\\', '/'));
+        return string.IsNullOrEmpty(fileName) ? "[path]" + suffix : fileName + suffix;
+    });
 
     private CompileResultDto StaleResult(string currentHash, Stopwatch stopwatch, string message) =>
         new(currentHash, false, stopwatch.ElapsedMilliseconds,

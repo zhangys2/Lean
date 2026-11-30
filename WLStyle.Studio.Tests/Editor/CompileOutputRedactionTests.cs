@@ -39,4 +39,25 @@ public sealed class CompileOutputRedactionTests
         Assert.That(diagnostic.Message, Does.Contain("safe build failure"));
         Assert.That(diagnostic.Message, Does.Not.Contain("/private/build/agent/trace.log"));
     }
+
+    [Test]
+    public async Task DiagnosticMessageRedactsSharedFrameworkAndNuGetCachePaths()
+    {
+        using var harness = new WorkspaceHarness();
+        var sharedDirectory = Path.Combine(harness.Scratch, "dotnet", "shared", "Microsoft.NETCore.App", "10.0.0");
+        var nugetDirectory = Path.Combine(harness.Scratch, "nuget-cache", "packages", "example", "1.0.0", "lib", "net10.0");
+        var sharedAssembly = Path.Combine(sharedDirectory, "System.Private.CoreLib.dll");
+        var nugetAssembly = Path.Combine(nugetDirectory, "Example.Dependency.dll");
+        harness.SetFakeDotnet(
+            $"echo \"$(pwd)/src/AlphaOne.cs(4,2): error CS0246: Shared framework '{sharedAssembly}' and NuGet cache '{nugetAssembly}'\"\nexit 1");
+
+        var result = await new CompileService(harness.Workspace, harness.CompileOptions)
+            .CompileAsync(new CompileRequestDto(harness.Workspace.AggregateHash()));
+
+        var diagnostic = result.Diagnostics.Single(item => item.Code == "CS0246");
+        Assert.That(diagnostic.Message, Does.Contain("System.Private.CoreLib.dll"));
+        Assert.That(diagnostic.Message, Does.Contain("Example.Dependency.dll"));
+        Assert.That(diagnostic.Message, Does.Not.Contain(sharedDirectory));
+        Assert.That(diagnostic.Message, Does.Not.Contain(nugetDirectory));
+    }
 }

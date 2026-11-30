@@ -18,6 +18,10 @@ public sealed class EditorClientBufferTests
     public Task EditorReloadReplacesConflictedBufferAndHash() => RunBehaviorTest(
         "editor-client-conflict-reload-smoke.mjs", "reload-conflict");
 
+    [Test]
+    public Task EditorReselectingConflictedFileKeepsBannerAndStaleHash() => RunBehaviorTest(
+        "editor-client-conflict-reload-smoke.mjs", "reselect-conflict");
+
     private static async Task RunBehaviorTest(string scriptName, string scenario)
     {
         if (!OperatingSystem.IsLinux())

@@ -269,6 +269,7 @@ export async function mountEditor(host, options = {}) {
   const baseSourceHashes = new Map();
   const savedTexts = new Map();
   const fileButtons = new Map();
+  const conflictsByPath = new Map();
   const state = { files: [], activePath: null, destroyed: false };
   const markersByPath = new Map();
 
@@ -336,10 +337,11 @@ export async function mountEditor(host, options = {}) {
       baseSourceHashes.set(loadedPath, file.sourceHash);
       savedTexts.set(loadedPath, text);
       if (model.getValue() !== text) model.setValue(text);
+      conflictsByPath.delete(loadedPath);
     }
     editor.setModel(model);
     state.activePath = loadedPath;
-    setConflict('');
+    setConflict(conflictsByPath.get(loadedPath) || '');
     updateFileButton(loadedPath);
     applyMarkers();
     for (const node of filesList.querySelectorAll('button')) {
@@ -414,6 +416,7 @@ export async function mountEditor(host, options = {}) {
       const result = await api.putFile(savePath, submittedText, baseSourceHashes.get(savePath));
       baseSourceHashes.set(savePath, result.sourceHash);
       savedTexts.set(savePath, result.text ?? submittedText);
+      conflictsByPath.delete(savePath);
       updateFileButton(savePath);
       if (state.activePath === savePath) {
         setConflict('');
@@ -424,8 +427,10 @@ export async function mountEditor(host, options = {}) {
         const server = error.currentSourceHash
           ? ` Server revision ${String(error.currentSourceHash).slice(0, 12)}.`
           : '';
+        const message = `This file changed on the server.${server} Your local edits are kept; reload before saving again.`;
+        conflictsByPath.set(savePath, message);
         if (state.activePath === savePath) {
-          setConflict(`This file changed on the server.${server} Your local edits are kept; reload before saving again.`);
+          setConflict(message);
           say('Save blocked: conflict.');
         }
       } else if (state.activePath === savePath) {
