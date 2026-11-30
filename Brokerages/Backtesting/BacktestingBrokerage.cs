@@ -279,7 +279,8 @@ namespace QuantConnect.Brokerages.Backtesting
                     }
 
                     // all order fills are processed on the next bar (except for market orders).
-                    // Opted-in protective children may fill on the bar their parent opens, after IsWorking checks the parent fill.
+                    // A WL protective child with a parent id but no native Child link is not
+                    // covered by the trigger check below; keep its original scan eligibility.
                     if (order.Time == Algorithm.UtcTime && order.Type != OrderType.Market && order.Type != OrderType.ComboMarket && order.Type != OrderType.OptionExercise
                         && order.Properties is not IWLTransactionOrderMarker { ProtectiveChild: true, ParentOrderId: > 0 })
                     {
@@ -602,22 +603,6 @@ namespace QuantConnect.Brokerages.Backtesting
             if (dataUtc > triggeredTime)
             {
                 return true;
-            }
-
-            if (order.Properties is IWLTransactionOrderMarker wl
-                && wl.ProtectiveChild
-                && wl.ParentOrderId > 0
-                && algorithm != null)
-            {
-                var parentTicket = algorithm.Transactions.GetOrderTicket(wl.ParentOrderId);
-                var parent = algorithm.Transactions.GetOrderById(wl.ParentOrderId);
-                if (parentTicket != null
-                    && parent != null
-                    && parentTicket.QuantityFilled != 0m
-                    && parent.LastFillTime == utcTime)
-                {
-                    return true;
-                }
             }
 
             return false;

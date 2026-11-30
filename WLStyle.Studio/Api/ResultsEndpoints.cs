@@ -36,6 +36,10 @@ public static class ResultsEndpoints
                 var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
                 try
                 {
+                    if (!importer.IsPublishedResult(id))
+                    {
+                        return NotFound(id);
+                    }
                     return Results.Json(importer.Import(id), json);
                 }
                 catch (UnauthorizedAccessException)
@@ -208,6 +212,12 @@ public static class ResultsEndpoints
         string id, ResultImporter importer, ILogger logger,
         out Contract.StudioResultDocument document, out IResult error)
     {
+        if (!importer.IsPublishedResult(id))
+        {
+            document = null;
+            error = NotFound(id);
+            return false;
+        }
         try
         {
             document = importer.Import(id);

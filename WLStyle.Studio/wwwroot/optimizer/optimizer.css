@@ -1,0 +1,39 @@
+.opt-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.opt-status { color: var(--muted); overflow-wrap: anywhere; }
+.opt-body { display: grid; gap: 14px; }
+.opt-mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.opt-muted { color: var(--muted); }
+.opt-flag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--bad);
+  border-radius: 3px;
+  color: var(--bad);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+.opt-reason {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.opt-warning {
+  border-left: 3px solid var(--accent);
+  padding-left: 8px;
+  color: var(--text);
+}
+.opt-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+.opt-oos td, .opt-oos-cell { opacity: 0.85; }
+.opt-flagged td:first-child { color: var(--bad); }
+
+.opt-heat td, .opt-heat th { text-align: center; }
+.opt-heat th:first-child { text-align: left; }

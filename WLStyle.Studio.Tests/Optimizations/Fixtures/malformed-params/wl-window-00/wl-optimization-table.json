@@ -1,0 +1,13 @@
+{
+  "objective": "Statistics.Net Profit",
+  "rows": [
+    {
+      "rank": 1,
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": true,
+      "metrics": {},
+      "objective": 5.0
+    }
+  ]
+}

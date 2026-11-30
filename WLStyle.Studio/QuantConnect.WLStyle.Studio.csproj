@@ -12,7 +12,10 @@
        default glob and reference the project instead (otherwise the same types compile twice). -->
   <ItemGroup>
     <Compile Remove="Contracts/**/*.cs" />
+    <Compile Remove="Editor/**/*.cs" />
+    <Compile Remove="Api/Editor*.cs" />
     <ProjectReference Include="Contracts/WLStyle.Studio.Contracts.csproj" />
+    <ProjectReference Include="Editor/WLStyle.Studio.Editor.csproj" />
   </ItemGroup>
   <!-- Uses the ASP.NET Core shared framework: no new NuGet runtime packages. -->
 </Project>
