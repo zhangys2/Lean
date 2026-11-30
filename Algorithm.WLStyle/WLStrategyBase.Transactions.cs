@@ -333,6 +333,23 @@ namespace QuantConnect.Algorithm.WLStyle
             return true;
         }
 
+        /// <summary>Quantity still reserved for one intent; zero when it has no live row.</summary>
+        protected decimal WlRemainingQuantity(WLIntentId id)
+        {
+            EnsureTransactionsEnabled();
+            return _wlAdmission.RemainingQuantity(id.Value);
+        }
+
+        /// <summary>Exposure still reserved across every pending entry, including fee estimates.</summary>
+        protected decimal WlReservedExposure
+        {
+            get
+            {
+                EnsureTransactionsEnabled();
+                return _wlAdmission.ReservedExposure;
+            }
+        }
+
         /// <summary>Returns retained NSF hypotheticals for a symbol. Empty when retention is off.</summary>
         protected IReadOnlyList<WLNsfPosition> OpenWLNsfPositions(BarHistory bars)
         {
@@ -659,25 +676,34 @@ namespace QuantConnect.Algorithm.WLStyle
             var protective = Transactions.GetOrderById(orderEvent.OrderId)?.Properties is WLOrderProperties { ProtectiveChild: true };
             if (orderEvent.Status == OrderStatus.Filled || orderEvent.Status == OrderStatus.PartiallyFilled)
             {
+                var live = intent;
                 // Bracket children share the parent intent, whose reservation was already released.
                 if (!protective && orderEvent.FillQuantity != 0m)
                 {
-                    if (intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting or WLIntentStatus.Submitted
+                    if (live.Status is WLIntentStatus.Queued or WLIntentStatus.Submitting or WLIntentStatus.Submitted
                         or WLIntentStatus.Partial or WLIntentStatus.Expired)
                     {
                         // A released or terminal reservation has no remainder to consume; the base
                         // lifecycle can still deliver fills after a veto or bracket close.
                         // Expired entries are re-admitted by AdmitFill on a late fill: consume
                         // that freshly booked capacity so it cannot survive the cancel ack.
-                        try
+                        // Book the ticket's cumulative fill, not the event increment: an increment
+                        // delivered twice still fits the remainder and would be booked twice.
+                        var cumulative = CumulativeFill(orderEvent);
+                        var newlyBooked = cumulative - live.BookedQuantity;
+                        if (newlyBooked > 0m)
                         {
-                            _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
-                        }
-                        catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
-                        {
-                            // No live reservation, or a replay/out-of-order fill already booked
-                            // against it. NotePartialFill throws ArgumentOutOfRangeException when
-                            // the event's fill exceeds what the admission row still holds.
+                            try
+                            {
+                                _wlAdmission.NotePartialFill(intentId, newlyBooked);
+                                live = live with { BookedQuantity = cumulative };
+                            }
+                            catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
+                            {
+                                // No live reservation, or a cumulative total that overshoots what
+                                // the admission row still holds. NotePartialFill throws
+                                // ArgumentOutOfRangeException in that case.
+                            }
                         }
                     }
 
@@ -695,22 +721,22 @@ namespace QuantConnect.Algorithm.WLStyle
                 {
                     _wlAdmission.Release(intentId);
                     ReleaseExitReservation(intent);
-                    _wlIntents[intentId] = intent with
+                    live = live with
                     {
                         Status = WLIntentStatus.Filled,
                         OrderId = orderEvent.OrderId
                     };
+                    _wlIntents[intentId] = live;
                     _wlParentFilledThisScan.Add(orderEvent.OrderId);
                     var parentOrder = Transactions.GetOrderById(orderEvent.OrderId);
                     if (parentOrder?.Contingency == null)
                     {
-                        _wlDeferredBrackets.Add((intent with { Status = WLIntentStatus.Filled, OrderId = orderEvent.OrderId },
-                            orderEvent.FillQuantity, orderEvent.OrderId));
+                        _wlDeferredBrackets.Add((live, orderEvent.FillQuantity, orderEvent.OrderId));
                     }
                 }
                 else
                 {
-                    _wlIntents[intentId] = intent with
+                    _wlIntents[intentId] = live with
                     {
                         Status = WLIntentStatus.Partial,
                         OrderId = orderEvent.OrderId
@@ -791,6 +817,16 @@ namespace QuantConnect.Algorithm.WLStyle
                     OrderId = orderEvent.OrderId
                 };
             }
+        }
+
+        /// <summary>
+        /// The order's cumulative filled quantity, or the event increment while no ticket is
+        /// bound. Entry fills are booked against this total, so a replayed event is a no-op.
+        /// </summary>
+        private decimal CumulativeFill(OrderEvent orderEvent)
+        {
+            var ticket = Transactions.GetOrderTicket(orderEvent.OrderId);
+            return ticket != null ? Math.Abs(ticket.QuantityFilled) : Math.Abs(orderEvent.FillQuantity);
         }
 
         /// <summary>
@@ -1340,11 +1376,11 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             needsScan = intent.Planned.OrderType == OrderType.Market;
-            // A cancel already honored during submission closes the order (Canceled, Expired or
-            // another closed disposition): there is no working order to scan, so it must not
-            // spend the dispatch bar's signal slot, and the caller was told the cancel succeeded.
-            // A merely pending cancel leaves the order CancelPending until the next queue pump,
-            // so the conservative choice is to keep the slot: MaxSignalsPerBar is never exceeded.
+            // Only a terminal cancel (Canceled or Expired) closes the order during submission: it
+            // leaves no working order to scan, so it must not spend the dispatch bar's signal slot,
+            // and the caller was told the cancel succeeded. A merely pending cancel leaves the
+            // order CancelPending until the next queue pump, and a Filled entry did use the signal,
+            // so both keep the slot: MaxSignalsPerBar is never exceeded.
             return !_wlIntents.TryGetValue(intent.Id, out var final)
                 || final.Status is not (WLIntentStatus.Canceled or WLIntentStatus.Expired);
         }
@@ -2205,6 +2241,9 @@ namespace QuantConnect.Algorithm.WLStyle
             bool DeferredCancel = false,
             // WL expiry requested the cancel. Kept apart from Status so a partial fill
             // or the later Canceled acknowledgment cannot erase the disposition.
-            bool ExpiryRequested = false);
+            bool ExpiryRequested = false,
+            // Cumulative ticket fill already booked against the admission row. A replayed
+            // event carries an increment, so the total is what makes the booking idempotent.
+            decimal BookedQuantity = 0m);
     }
 }

@@ -2133,6 +2133,13 @@ namespace QuantConnect.Tests.Algorithm
                 return CancelWLIntent(id);
             }
 
+            public decimal AdmissionRemaining(long id)
+            {
+                return WlRemainingQuantity(new WLIntentId(id));
+            }
+
+            public decimal AdmissionReserved => WlReservedExposure;
+
             /// <summary>
             /// Forced inline Canceled delivery, not engine evidence: the real handler emits
             /// CancelPending on ticket.Cancel and drains Canceled after OnData. Other tests
@@ -2537,6 +2544,58 @@ namespace QuantConnect.Tests.Algorithm
                 handler.ProcessSynchronousEvents();
                 Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
                 Assert.IsNull(algorithm.TicketFor("fix6-keeps-slot"));
+            }
+            finally
+            {
+                handler.Exit();
+            }
+        }
+
+        [Test]
+        public void Fix7_ReplayedEntryPartialThatStillFitsIsBookedOnce()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(2000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+
+            // Real host: BacktestingBrokerage/BacktestingTransactionHandler submit the entry, and
+            // the partial plus its replay arrive through the same OrderTicket and algorithm
+            // callback the handler uses.
+            using var brokerage = new BacktestingBrokerage(algorithm);
+            var handler = new BacktestingTransactionHandler();
+            handler.Initialize(algorithm, brokerage, new BacktestingResultHandler());
+            algorithm.Transactions.SetOrderProcessor(handler);
+            try
+            {
+                algorithm.SetNextIntent(new WLTradeIntent(
+                    WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
+                    LimitPrice: 100m, Tag: "fix7-replayed-entry"));
+                algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+                algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+                var ticket = algorithm.TicketFor("fix7-replayed-entry")!;
+                Assert.AreEqual(10m, algorithm.AdmissionRemaining(1), "the whole entry is reserved");
+
+                var partial = new OrderEvent(ticket.OrderId, ticket.Symbol, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 4m, OrderFee.Zero);
+                ticket.AddOrderEvent(partial);
+                algorithm.OnOrderEvent(partial);
+                Assert.AreEqual(6m, algorithm.AdmissionRemaining(1), "a partial of 4 leaves 6 reserved");
+
+                // The same increment delivered again still fits the remainder (4 <= 6). Booking the
+                // ticket's cumulative total is what makes the replay a no-op.
+                algorithm.OnOrderEvent(partial);
+                Assert.AreEqual(4m, ticket.QuantityFilled, "the ticket is still filled 4");
+                Assert.AreEqual(6m, algorithm.AdmissionRemaining(1),
+                    "a replayed increment must not shrink the reservation a second time");
+                Assert.AreEqual(600m, algorithm.AdmissionReserved, "the admission row did not shrink");
+
+                var next = new OrderEvent(ticket.OrderId, ticket.Symbol, algorithm.UtcTime,
+                    OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 3m, OrderFee.Zero);
+                ticket.AddOrderEvent(next);
+                algorithm.OnOrderEvent(next);
+                Assert.AreEqual(7m, ticket.QuantityFilled);
+                Assert.AreEqual(3m, algorithm.AdmissionRemaining(1), "the further partial of 3 books once");
+                Assert.AreEqual(300m, algorithm.AdmissionReserved, "one booking for the new increment");
             }
             finally
             {
