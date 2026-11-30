@@ -293,7 +293,12 @@ test('walk-forward rows do not color in-sample cells as out-of-sample', async ()
   const windowRow = host.children[1].children[2].children[1].children[0].children[1];
   assert.equal(windowRow.children[0].textContent, "0");
 
-  assert.notEqual(windowRow.className, 'opt-oos-row');
+  for (const index of [4, 5, 6, 9]) {
+    assert.match(windowRow.children[index].className, /opt-oos-cell/);
+  }
+  for (const index of [1, 2, 3, 8, 10, 11]) {
+    assert.doesNotMatch(windowRow.children[index].className, /opt-oos-cell/);
+  }
   assert.equal(windowRow.children[10].textContent, '0.75');
   assert.equal(windowRow.children[11].textContent, 'native selected failed child');
 });

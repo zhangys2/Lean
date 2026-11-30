@@ -334,7 +334,6 @@ public sealed class OptimizerImporter
     }
 
     private sealed record ResolvedRun(string Id, string ConfiguredRun, string RunDirectory,
-    string Table, string ConfiguredTable,
     string Grid, string ConfiguredGrid,
     string WalkForward, string ConfiguredWalkForward,
     IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> Tables);
@@ -366,13 +365,11 @@ public sealed class OptimizerImporter
         {
             throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
         }
-        var table = tables[0];
         var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json")
                    ?? FindOptional(id, runDirectory, configuredRun, "parameter-export.json");
         var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
         return new ResolvedRun(
             id, configuredRun, runDirectory,
-            table.Path, table.ConfiguredPath,
             grid, grid == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, grid)),
             walkForward,
             walkForward == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)),

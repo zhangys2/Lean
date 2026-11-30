@@ -375,12 +375,14 @@ export async function mountOptimizer(host, options = {}) {
       table.append(head);
       for (const window of rows) {
         const row = element('tr');
-        for (const value of [window.index, window.inSampleStart, window.inSampleEndExclusive,
+        const values = [window.index, window.inSampleStart, window.inSampleEndExclusive,
           window.inSampleLeanEnd, window.outOfSampleStart, window.outOfSampleEndExclusive,
           window.outOfSampleLeanEnd, parameterText({ parameters: window.selectedParameters }),
           num(window.inSampleAnnualReturn), num(window.outOfSampleAnnualReturn),
-          num(window.efficiencyRatio), window.nativeSelectionWarning]) {
-          row.append(element('td', 'opt-mono', text(value)));
+          num(window.efficiencyRatio), window.nativeSelectionWarning];
+        for (const [index, value] of values.entries()) {
+          const isOutOfSample = index === 4 || index === 5 || index === 6 || index === 9;
+          row.append(element('td', isOutOfSample ? 'opt-oos-cell opt-mono' : 'opt-mono', text(value)));
         }
         table.append(row);
       }
