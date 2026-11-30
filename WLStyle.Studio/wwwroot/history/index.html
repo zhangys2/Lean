@@ -38,6 +38,8 @@
         <button type="submit">Apply</button>
       </form>
       <p class="hint">History is derived from imported result folders. No copy of a result file is made and completed runs stay immutable until you explicitly delete one.</p>
+      <p class="hint">Dates are UTC. A run matches when its recorded start–end interval overlaps the filter. A bare <em>From</em> day starts at its midnight; a bare <em>To</em> day includes that whole day. Exact timestamps (API only) are inclusive at both ends. Runs without recorded dates never match a date filter.</p>
+      <p class="hint">Delete is offered only for completed runs. It moves the run folder into <code>.studio-trash</code> inside the results root; Studio never lists, compares or empties the trash, so an operator purges it by hand.</p>
       <div class="table-scroll">
         <table id="run-table">
           <thead><tr>
@@ -58,9 +60,11 @@
       <h2>Comparison</h2>
       <div class="compare-actions">
         <button id="compare" type="button" disabled>Compare selected runs</button>
-        <label>Window from <input id="compare-from" type="date"></label>
-        <label>Window to <input id="compare-to" type="date"></label>
+        <label>Window from (UTC) <input id="compare-from" type="date"></label>
+        <label>Window to (UTC, whole day) <input id="compare-to" type="date"></label>
         <label>Points <input id="compare-limit" type="number" min="1" max="5000" value="1000"></label>
+        <button id="compare-previous" type="button" disabled>Previous points</button>
+        <button id="compare-next" type="button" disabled>Next points</button>
         <span id="compare-selection" class="status"></span>
       </div>
       <div id="error" class="error" hidden></div>

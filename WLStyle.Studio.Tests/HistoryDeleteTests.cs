@@ -126,15 +126,44 @@ public class HistoryDeleteTests
             HttpMethod.Post, "/api/history/secure/delete-token", csrf));
         Assert.AreEqual(HttpStatusCode.OK, allowedPost.StatusCode,
             "a valid CSRF/origin must reach the history endpoint, not the framework 404");
+        var token = Parse(await allowedPost.Content.ReadAsStringAsync()).Get("token").GetString();
 
         var noCsrfDelete = await host.Client.SendAsync(host.Mutate(
-            HttpMethod.Delete, "/api/history/secure", null, confirmToken: "anything"));
+            HttpMethod.Delete, "/api/history/secure", null, confirmToken: token));
         Assert.AreEqual(HttpStatusCode.Forbidden, noCsrfDelete.StatusCode);
         var wrongOriginDelete = await host.Client.SendAsync(host.Mutate(
             HttpMethod.Delete, "/api/history/secure", csrf, origin: "http://evil.example",
-            confirmToken: "anything"));
+            confirmToken: token));
         Assert.AreEqual(HttpStatusCode.Forbidden, wrongOriginDelete.StatusCode);
         Assert.IsTrue(Directory.Exists(Path.Combine(host.Scratch.Results, "secure")));
+
+        // The same valid token then succeeds when CSRF and origin are correct.
+        var deleted = await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Delete, "/api/history/secure", csrf, confirmToken: token));
+        Assert.AreEqual(HttpStatusCode.OK, deleted.StatusCode, await deleted.Content.ReadAsStringAsync());
+        Assert.IsFalse(Directory.Exists(Path.Combine(host.Scratch.Results, "secure")));
+    }
+
+    [Test]
+    public async Task HistoryMutationsRequireSessionInRemoteMode()
+    {
+        await using var host = await Host.StartAsync(remote: true);
+        Stage(host.Scratch, new HistoryRunSpec("remote-secure", Curve: Curve));
+        var csrf = await host.CsrfAsync();
+        var blocked = await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Post, "/api/history/remote-secure/delete-token", csrf));
+        Assert.AreEqual(HttpStatusCode.Unauthorized, blocked.StatusCode);
+
+        var login = await host.LoginAsync();
+        Assert.IsTrue(login is HttpStatusCode.OK or HttpStatusCode.NoContent, login.ToString());
+        csrf = await host.CsrfAsync();
+        var issued = await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Post, "/api/history/remote-secure/delete-token", csrf));
+        Assert.AreEqual(HttpStatusCode.OK, issued.StatusCode, await issued.Content.ReadAsStringAsync());
+        var token = Parse(await issued.Content.ReadAsStringAsync()).Get("token").GetString();
+        var deleted = await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Delete, "/api/history/remote-secure", csrf, confirmToken: token));
+        Assert.AreEqual(HttpStatusCode.OK, deleted.StatusCode, await deleted.Content.ReadAsStringAsync());
     }
 
     [Test]
@@ -147,20 +176,27 @@ public class HistoryDeleteTests
             Parameters: new Dictionary<string, string> { ["Period"] = "20" }, Curve: Curve));
         var before = HashTree(host.Scratch);
 
-        await host.Client.GetAsync("/api/history");
-        await host.Client.GetAsync("/api/history/compare?a=immutable-a&b=immutable-b");
+        var list = await host.Client.GetAsync("/api/history");
+        Assert.AreEqual(HttpStatusCode.OK, list.StatusCode);
+        var listed = Parse(await list.Content.ReadAsStringAsync()).EnumerateArray()
+            .First(row => row.Get("id").GetString() == "immutable-a");
+        Assert.AreEqual(64, listed.Get("resultHash").GetString().Length);
+
+        var compare = await host.Client.GetAsync("/api/history/compare?a=immutable-a&b=immutable-b");
+        Assert.AreEqual(HttpStatusCode.OK, compare.StatusCode);
         var csrf = await host.CsrfAsync();
         var issued = await host.Client.SendAsync(host.Mutate(
             HttpMethod.Post, "/api/history/immutable-a/delete-token", csrf, body: new { }));
+        Assert.AreEqual(HttpStatusCode.OK, issued.StatusCode);
         var token = Parse(await issued.Content.ReadAsStringAsync()).Get("token").GetString();
-        await host.Client.SendAsync(host.Mutate(
-            HttpMethod.Delete, "/api/history/immutable-a", csrf, confirmToken: "not-the-token"));
-        await host.Client.SendAsync(host.Mutate(
-            HttpMethod.Delete, "/api/history/immutable-a", null, confirmToken: token));
-        await host.Client.SendAsync(host.Mutate(
-            HttpMethod.Delete, "/api/history/immutable-a", csrf, confirmToken: token + "x"));
-        await host.Client.SendAsync(host.Mutate(
-            HttpMethod.Post, "/api/history/%2e%2e/delete-token", csrf, body: new { }));
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Delete, "/api/history/immutable-a", csrf, confirmToken: "not-the-token"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Delete, "/api/history/immutable-a", null, confirmToken: token))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await host.Client.SendAsync(host.Mutate(
+            HttpMethod.Delete, "/api/history/immutable-a", csrf, confirmToken: token + "x"))).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, await host.SendRawPostAsync(
+            "/api/history/%2e%2e/delete-token", csrf));
 
         CollectionAssert.AreEqual(before, HashTree(host.Scratch),
             "list, compare and refused deletes must be byte-identical to the sources");

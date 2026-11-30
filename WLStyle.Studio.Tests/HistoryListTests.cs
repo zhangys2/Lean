@@ -70,18 +70,17 @@ public class HistoryListTests
     public async Task RestartPreservesTheRunListAndArtifactIdentity()
     {
         var scratch = HistoryTestSupport.NewScratch();
-        Stage(scratch, new HistoryRunSpec("persisted", "local", "Completed"));
-        Stage(scratch, new HistoryRunSpec("persisted-2", "local", "Failed"));
-
-        string before;
-        var hashesBefore = HashTree(scratch);
-        await using (var first = await Host.StartAsync(scratch))
-        {
-            before = await first.Client.GetStringAsync("/api/history");
-        }
-        // A fresh host instance (no persisted index, no shared in-memory state) sees the same list.
         try
         {
+            Stage(scratch, new HistoryRunSpec("persisted", "local", "Completed"));
+            Stage(scratch, new HistoryRunSpec("persisted-2", "local", "Failed"));
+            var hashesBefore = HashTree(scratch);
+            string before;
+            await using (var first = await Host.StartAsync(scratch))
+            {
+                before = await first.Client.GetStringAsync("/api/history");
+            }
+            // A fresh host instance (no persisted index, no shared in-memory state) sees the same list.
             await using (var second = await Host.StartAsync(scratch))
             {
                 Assert.AreEqual(before, await second.Client.GetStringAsync("/api/history"));
@@ -90,7 +89,10 @@ public class HistoryListTests
         }
         finally
         {
-            Directory.Delete(scratch.Parent, recursive: true);
+            if (Directory.Exists(scratch.Parent))
+            {
+                Directory.Delete(scratch.Parent, recursive: true);
+            }
         }
     }
 

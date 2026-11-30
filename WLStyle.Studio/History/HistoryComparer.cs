@@ -21,15 +21,15 @@ public sealed class HistoryComparer
     public HistoryCompareResponse Compare(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b,
         int pointOffset = 0, int pointLimit = HistoryBounds.DefaultComparePoints,
-        DateTime? windowStartUtc = null, DateTime? windowEndUtc = null)
+        DateBound? windowStart = null, DateBound? windowEnd = null)
     {
         var warnings = new List<string>();
         var metrics = CompareMetrics(a, b, warnings, out var metricsTruncated);
-        var parameters = CompareParameters(a, b, warnings);
+        var parameters = CompareParameters(a, b, warnings, out var parametersTruncated);
         var configuration = CompareConfiguration(a, b, warnings);
         var alignment = AlignCurves(a, b);
         var coverage = BuildCoverage(a, b, alignment);
-        var curves = PageCurves(alignment, pointOffset, pointLimit, windowStartUtc, windowEndUtc,
+        var curves = PageCurves(alignment, pointOffset, pointLimit, windowStart, windowEnd,
             out var curveTruncated);
         var trades = CompareTrades(a, b, out var tradeTruncated);
 
@@ -42,7 +42,7 @@ public sealed class HistoryComparer
             curves with { Truncated = curves.Truncated || curveTruncated },
             trades with { Truncated = trades.Truncated || tradeTruncated },
             truncatedWarnings ? all.Take(HistoryBounds.MaxWarnings).ToArray() : all,
-            truncatedWarnings);
+            truncatedWarnings, parametersTruncated);
     }
 
     // ---- metrics ---------------------------------------------------------------------------
@@ -57,6 +57,7 @@ public sealed class HistoryComparer
         var right = FlattenMetrics(b);
         var keys = left.Keys.Concat(right.Keys).Distinct(StringComparer.Ordinal)
             .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        // Keys are source names; very long ones are shown capped, never rewritten at the source.
         var totalKeys = keys.Length;
         truncated = totalKeys > HistoryBounds.MaxMetricRows;
         keys = keys.Take(HistoryBounds.MaxMetricRows).ToArray();
@@ -97,7 +98,8 @@ public sealed class HistoryComparer
                                     + $"{unitB} in run {b.Run.Id}; values were not converted or compared.");
                 }
                 else if (string.Equals(unitA, "currency", StringComparison.Ordinal)
-                         && !string.Equals(factA.Currency, factB.Currency, StringComparison.Ordinal))
+                         && (string.IsNullOrEmpty(factA.Currency) || string.IsNullOrEmpty(factB.Currency)
+                             || !string.Equals(factA.Currency, factB.Currency, StringComparison.Ordinal)))
                 {
                     reason = string.IsNullOrEmpty(factA.Currency) || string.IsNullOrEmpty(factB.Currency)
                         ? "currency-unknown" : "currency-mismatch";
@@ -136,8 +138,8 @@ public sealed class HistoryComparer
             rows.Add(new MetricComparison(
                 key,
                 hasA ? factA.Source : hasB ? factB.Source : "unknown",
-                hasA ? factA.Raw : null, hasA ? factA.Unit : null, hasA ? factA.Number : null,
-                hasB ? factB.Raw : null, hasB ? factB.Unit : null, hasB ? factB.Number : null,
+                hasA ? HistoryCatalog.Cap(factA.Raw) : null, hasA ? factA.Unit : null, hasA ? factA.Number : null,
+                hasB ? HistoryCatalog.Cap(factB.Raw) : null, hasB ? factB.Unit : null, hasB ? factB.Number : null,
                 delta, deltaUnit, comparable, reason, rowWarnings,
                 hasA ? factA.Currency : null, hasB ? factB.Currency : null));
         }
@@ -195,7 +197,8 @@ public sealed class HistoryComparer
         if (string.Equals(unit, "percent", StringComparison.Ordinal))
         {
             var match = PercentPattern.Match(text);
-            return match.Success && decimal.TryParse(text[..^1], NumberStyles.AllowLeadingSign,
+            return match.Success && decimal.TryParse(text[..^1],
+                NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
                 CultureInfo.InvariantCulture, out var percent) ? percent : null;
         }
         if (string.Equals(unit, "currency", StringComparison.Ordinal))
@@ -222,23 +225,40 @@ public sealed class HistoryComparer
     // ---- parameters and configuration -------------------------------------------------------
 
     private static IReadOnlyList<ParameterDifference> CompareParameters(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings)
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b, List<string> warnings,
+        out bool truncated)
     {
         var rows = new List<ParameterDifference>();
-        foreach (var key in a.Strategy.Parameters.Keys.Concat(b.Strategy.Parameters.Keys)
-                     .Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal)
-                     .Take(HistoryBounds.MaxMetricRows))
+        var keys = a.Strategy.Parameters.Keys.Concat(b.Strategy.Parameters.Keys)
+            .Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        truncated = keys.Length > HistoryBounds.MaxMetricRows;
+        if (truncated)
+        {
+            warnings.Add($"PARAMETERS_TRUNCATED: showing {HistoryBounds.MaxMetricRows} of {keys.Length} parameters.");
+        }
+        var textCapped = false;
+        foreach (var key in keys.Take(HistoryBounds.MaxMetricRows))
         {
             var hasA = a.Strategy.Parameters.TryGetValue(key, out var valueA);
             var hasB = b.Strategy.Parameters.TryGetValue(key, out var valueB);
             var status = !hasA ? "only-in-b" : !hasB ? "only-in-a"
                 : string.Equals(valueA, valueB, StringComparison.Ordinal) ? "same" : "changed";
+            var shownKey = HistoryCatalog.Cap(key);
+            var shownA = hasA ? HistoryCatalog.Cap(valueA) : null;
+            var shownB = hasB ? HistoryCatalog.Cap(valueB) : null;
+            textCapped |= !ReferenceEquals(shownKey, key) || !ReferenceEquals(shownA, hasA ? valueA : null)
+                          || !ReferenceEquals(shownB, hasB ? valueB : null);
             if (status == "changed")
             {
-                warnings.Add($"PARAMETER_CHANGED: '{key}' is '{valueA}' in run {a.Run.Id} and "
-                             + $"'{valueB}' in run {b.Run.Id} (values are raw text).");
+                warnings.Add($"PARAMETER_CHANGED: '{shownKey}' is '{shownA}' in run {a.Run.Id} and "
+                             + $"'{shownB}' in run {b.Run.Id} (values are raw text).");
             }
-            rows.Add(new ParameterDifference(key, hasA ? valueA : null, hasB ? valueB : null, status));
+            rows.Add(new ParameterDifference(shownKey, shownA, shownB, status));
+        }
+        if (textCapped)
+        {
+            truncated = true;
+            warnings.Add($"PARAMETER_TEXT_TRUNCATED: values longer than {HistoryBounds.MaxTextLength} characters are shown shortened; the comparison used the full values.");
         }
         return rows;
     }
@@ -282,7 +302,7 @@ public sealed class HistoryComparer
                 warnings.Add($"CONFIGURATION_CHANGED: '{field}' differs between run {a.Run.Id} "
                              + $"and run {b.Run.Id}; neither source file was modified.");
             }
-            rows.Add(new ConfigurationDifference(field, factA?.Value, factB?.Value, status, reason));
+            rows.Add(new ConfigurationDifference(field, HistoryCatalog.Cap(factA?.Value), HistoryCatalog.Cap(factB?.Value), status, reason));
         }
         return rows;
     }
@@ -328,11 +348,15 @@ public sealed class HistoryComparer
 
     // ---- curve alignment (the single source of coverage truth) ------------------------------
 
+    /// <summary>
+    /// The exact join, held as the merged distinct timestamps plus each side's index. Counts and
+    /// gap totals cover the whole join; points and gap segments are materialized only per page.
+    /// </summary>
     private sealed record Alignment(
-        IReadOnlyList<CurvePoint> AllPoints,
-        IReadOnlyList<CurveGapSegment> Gaps,
+        DateTime[] Times, IndexedSeries A, IndexedSeries B, string CurrencyA, string CurrencyB,
+        IReadOnlyList<CurveGapSegment> FirstGaps, int TotalGaps,
         int Common, int OnlyA, int OnlyB, int Ambiguous, bool AAvailable, bool BAvailable,
-        DateTime? First, DateTime? Last, int ACount, int BCount, bool Comparable);
+        int ACount, int BCount, bool Comparable);
 
     private static Alignment AlignCurves(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b)
@@ -345,37 +369,58 @@ public sealed class HistoryComparer
             ? null : a.Configuration.AccountCurrency;
         var currencyB = string.IsNullOrEmpty(b.Configuration.AccountCurrency)
             ? null : b.Configuration.AccountCurrency;
-        var mapA = Index(sectionA.Value, availableA, currencyA);
-        var mapB = Index(sectionB.Value, availableB, currencyB);
-        var points = new List<CurvePoint>();
-        var gaps = new List<CurveGapSegment>();
+        var mapA = Index(sectionA.Value, availableA);
+        var mapB = Index(sectionB.Value, availableB);
+        var times = mapA.Keys.Concat(mapB.Keys).Distinct().ToArray();
+        Array.Sort(times);
+
         var common = 0;
         var onlyA = 0;
         var onlyB = 0;
+        var gaps = Gaps(times, mapA, mapB, 3, out var totalGaps);
+        foreach (var time in times)
+        {
+            var hasA = mapA.Points.ContainsKey(time);
+            var hasB = mapB.Points.ContainsKey(time);
+            if (hasA && hasB) common++;
+            else if (hasA) onlyA++;
+            else onlyB++;
+        }
+        var ambiguous = mapA.Ambiguous + mapB.Ambiguous;
+        var comparable = availableA && availableB && common > 0 && totalGaps == 0 && ambiguous == 0;
+        return new Alignment(times, mapA, mapB, currencyA, currencyB, gaps, totalGaps,
+            common, onlyA, onlyB, ambiguous, availableA, availableB, mapA.Count, mapB.Count, comparable);
+    }
+
+    /// <summary>Runs of consecutive one-sided timestamps; keeps at most <paramref name="keep"/> segments.</summary>
+    private static List<CurveGapSegment> Gaps(
+        IEnumerable<DateTime> times, IndexedSeries a, IndexedSeries b, int keep, out int total)
+    {
+        var kept = new List<CurveGapSegment>();
+        var count = 0;
         string openSide = null;
         var openStart = default(DateTime);
         var openEnd = default(DateTime);
         var openCount = 0;
-
-        void CloseGap()
+        void Close()
         {
-            if (openSide != null)
+            if (openSide == null) return;
+            count++;
+            if (kept.Count < keep)
             {
-                gaps.Add(new CurveGapSegment(openSide, openStart, openEnd, openCount));
-                openSide = null;
-                openCount = 0;
+                kept.Add(new CurveGapSegment(openSide, openStart, openEnd, openCount));
             }
+            openSide = null;
+            openCount = 0;
         }
-
-        foreach (var time in mapA.Keys.Concat(mapB.Keys).Distinct().OrderBy(value => value))
+        foreach (var time in times)
         {
-            var hasA = mapA.TryGetValue(time, out var pointA);
-            var hasB = mapB.TryGetValue(time, out var pointB);
+            var hasA = a.Points.ContainsKey(time);
+            var hasB = b.Points.ContainsKey(time);
             var gap = !hasA ? "missing-in-a" : !hasB ? "missing-in-b" : "none";
             if (gap == "none")
             {
-                common++;
-                CloseGap();
+                Close();
             }
             else if (openSide == gap)
             {
@@ -384,29 +429,16 @@ public sealed class HistoryComparer
             }
             else
             {
-                CloseGap();
+                Close();
                 openSide = gap;
                 openStart = time;
                 openEnd = time;
                 openCount = 1;
             }
-            if (gap == "missing-in-b") onlyA++;
-            if (gap == "missing-in-a") onlyB++;
-            points.Add(new CurvePoint(time,
-                hasA ? new CurveValue(pointA.Equity, pointA.Drawdown, pointA.DrawdownPercent, currencyA) : null,
-                hasB ? new CurveValue(pointB.Equity, pointB.Drawdown, pointB.DrawdownPercent, currencyB) : null,
-                gap));
         }
-        CloseGap();
-
-        var ambiguous = mapA.Ambiguous + mapB.Ambiguous;
-        var comparable = availableA && availableB && common > 0 && gaps.Count == 0 && ambiguous == 0;
-        return new Alignment(
-            points, gaps, common, onlyA, onlyB, ambiguous,
-            availableA, availableB,
-            points.Count == 0 ? null : points[0].TimeUtc,
-            points.Count == 0 ? null : points[^1].TimeUtc,
-            mapA.Count, mapB.Count, comparable);
+        Close();
+        total = count;
+        return kept;
     }
 
     private sealed class IndexedSeries
@@ -419,7 +451,7 @@ public sealed class HistoryComparer
     }
 
     private static IndexedSeries Index(
-        IReadOnlyList<Contract.EquityPoint> points, bool available, string currency)
+        IReadOnlyList<Contract.EquityPoint> points, bool available)
     {
         var result = new IndexedSeries();
         if (!available)
@@ -498,18 +530,19 @@ public sealed class HistoryComparer
             warnings.Add($"DUPLICATE_TIMESTAMPS: {alignment.Ambiguous} duplicate time(s) are ambiguous; "
                          + "no value was averaged and alignment is not comparable.");
         }
-        if (alignment.AllPoints.Count > 0 && alignment.Common == 0)
+        if (alignment.Times.Length > 0 && alignment.Common == 0)
         {
             warnings.Add("NO_COMMON_TIMESTAMPS: the two curves cannot be overlaid on a shared time axis.");
         }
-        foreach (var gap in alignment.Gaps.Take(3))
+        foreach (var gap in alignment.FirstGaps)
         {
             warnings.Add($"MISSING_SAMPLES: {gap.MissingSamples} aligned time(s) from {FormatTime(gap.StartUtc)} "
                          + $"to {FormatTime(gap.EndUtc)} are {gap.Side}; the missing side is null, not zero.");
         }
-        if (alignment.Gaps.Count > 3)
+        if (alignment.TotalGaps > alignment.FirstGaps.Count)
         {
-            warnings.Add($"MISSING_SAMPLES: {alignment.Gaps.Count - 3} further gap(s) are in the curve payload.");
+            warnings.Add($"MISSING_SAMPLES: {alignment.TotalGaps - alignment.FirstGaps.Count} further gap(s); "
+                         + "page the curve to see them.");
         }
         if (!alignment.AAvailable || !alignment.BAvailable)
         {
@@ -547,13 +580,38 @@ public sealed class HistoryComparer
     }
 
     private static CurveComparison PageCurves(
-        Alignment alignment, int offset, int limit, DateTime? start, DateTime? end, out bool truncated)
+        Alignment alignment, int offset, int limit, DateBound? start, DateBound? end, out bool truncated)
     {
-        var filtered = alignment.AllPoints.Where(point =>
-            (!start.HasValue || point.TimeUtc >= start.Value)
-            && (!end.HasValue || point.TimeUtc < end.Value)).ToArray();
-        var page = filtered.Skip(offset).Take(limit).ToArray();
-        truncated = filtered.Length > offset + page.Length;
+        // Binary search for the window; nothing outside the requested page is materialized.
+        var first = 0;
+        var last = alignment.Times.Length;
+        if (start.HasValue)
+        {
+            first = LowerBound(alignment.Times, start.Value.Instant.UtcDateTime);
+        }
+        if (end.HasValue)
+        {
+            var bound = end.Value.Instant.UtcDateTime;
+            last = end.Value.Inclusive ? UpperBound(alignment.Times, bound) : LowerBound(alignment.Times, bound);
+        }
+        var windowCount = Math.Max(0, last - first);
+        var pageStart = first + Math.Min(offset, windowCount);
+        var pageEnd = Math.Min(last, pageStart + limit);
+        var page = new List<CurvePoint>(Math.Max(0, pageEnd - pageStart));
+        for (var index = pageStart; index < pageEnd; index++)
+        {
+            var time = alignment.Times[index];
+            var hasA = alignment.A.TryGetValue(time, out var pointA);
+            var hasB = alignment.B.TryGetValue(time, out var pointB);
+            page.Add(new CurvePoint(time,
+                hasA ? new CurveValue(pointA.Equity, pointA.Drawdown, pointA.DrawdownPercent, alignment.CurrencyA) : null,
+                hasB ? new CurveValue(pointB.Equity, pointB.Drawdown, pointB.DrawdownPercent, alignment.CurrencyB) : null,
+                !hasA ? "missing-in-a" : !hasB ? "missing-in-b" : "none"));
+        }
+        truncated = windowCount > (pageStart - first) + page.Count;
+        var gaps = Gaps(new ArraySegment<DateTime>(alignment.Times, first, windowCount), alignment.A, alignment.B,
+            HistoryBounds.MaxGapSegments, out var windowGaps);
+        var gapsTruncated = windowGaps > gaps.Count;
         var warnings = new List<string>
         {
             $"ALIGNED: {alignment.Common} shared timestamps; {alignment.OnlyA} one-sided in A, "
@@ -561,26 +619,47 @@ public sealed class HistoryComparer
         };
         if (truncated)
         {
-            warnings.Add($"CURVE_TRUNCATED: showing {page.Length} of {filtered.Length} aligned points; "
+            warnings.Add($"CURVE_TRUNCATED: showing {page.Count} of {windowCount} aligned points; "
                          + "request a window or a later offset. No downsampling was applied.");
+        }
+        if (gapsTruncated)
+        {
+            warnings.Add($"GAPS_TRUNCATED: showing {gaps.Count} of {windowGaps} gap segments in this window.");
         }
         if (!alignment.Comparable)
         {
             warnings.Add("CURVES_NOT_ALIGNED: coverage differs, duplicates exist, or a series is unavailable.");
         }
-        return new CurveComparison(alignment.Comparable, filtered.Length, offset,
-            limit, truncated, alignment.Ambiguous, warnings, alignment.Gaps, page);
+        return new CurveComparison(alignment.Comparable, windowCount, offset,
+            limit, truncated, alignment.Ambiguous, warnings, gaps, page, windowGaps, gapsTruncated);
+    }
+
+    private static int LowerBound(DateTime[] times, DateTime value)
+    {
+        var index = Array.BinarySearch(times, value);
+        return index >= 0 ? index : ~index;
+    }
+
+    private static int UpperBound(DateTime[] times, DateTime value)
+    {
+        var index = Array.BinarySearch(times, value);
+        return index >= 0 ? index + 1 : ~index;
     }
 
     // ---- trades -----------------------------------------------------------------------------
 
-    private sealed record TradeKey(string Symbol, string Entry, string Exit, string Direction)
-    {
-        public string Detail(decimal quantity, decimal profit, decimal fees, decimal? ret) =>
-            string.Join("\u0002", quantity.ToString(CultureInfo.InvariantCulture),
-                profit.ToString(CultureInfo.InvariantCulture), fees.ToString(CultureInfo.InvariantCulture),
-                ret?.ToString(CultureInfo.InvariantCulture) ?? "none");
-    }
+    private sealed record TradeKey(string Symbol, string Entry, string Exit, string Direction);
+
+    /// <summary>Every recorded field of a closed trade that is not part of its key.</summary>
+    private static string Detail(Contract.ClosedTrade trade) => string.Join("\u0002",
+        trade.Quantity.ToString(CultureInfo.InvariantCulture),
+        trade.EntryPrice.ToString(CultureInfo.InvariantCulture),
+        trade.ExitPrice.ToString(CultureInfo.InvariantCulture),
+        trade.EntryBasis.ToString(CultureInfo.InvariantCulture),
+        trade.Fees.ToString(CultureInfo.InvariantCulture),
+        trade.NetProfit.ToString(CultureInfo.InvariantCulture),
+        trade.ReturnPercent?.ToString(CultureInfo.InvariantCulture) ?? "none",
+        trade.BarsHeld.ToString(CultureInfo.InvariantCulture));
 
     private static TradeComparison CompareTrades(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b, out bool truncated)
@@ -593,9 +672,18 @@ public sealed class HistoryComparer
             new TradeCoverage(a.Run.Id, sectionA.Availability, sectionA.Reason, sectionA.Value?.Count),
             new TradeCoverage(b.Run.Id, sectionB.Availability, sectionB.Reason, sectionB.Value?.Count)
         };
-        if (sectionA.Value == null || sectionB.Value == null)
+        var reasons = new List<string>();
+        if (sectionA.Value == null)
         {
-            return new TradeComparison(rows, null, null, null, null, null, false, false);
+            reasons.Add($"closed trades unavailable in run {a.Run.Id}: {sectionA.Reason ?? "no artifact"}");
+        }
+        if (sectionB.Value == null)
+        {
+            reasons.Add($"closed trades unavailable in run {b.Run.Id}: {sectionB.Reason ?? "no artifact"}");
+        }
+        if (reasons.Count > 0)
+        {
+            return new TradeComparison(rows, null, null, null, null, null, false, false, null, reasons);
         }
 
         var left = Bucket(sectionA.Value, out var truncA);
@@ -604,39 +692,65 @@ public sealed class HistoryComparer
         var common = 0;
         var onlyA = 0;
         var onlyB = 0;
-        var differing = 0;
+        var differingKeys = 0;
+        var differingDetails = 0;
         var ambiguous = 0;
         foreach (var key in left.Keys.Concat(right.Keys).Distinct())
         {
-            var aCount = left.TryGetValue(key, out var aBucket) ? aBucket.Count : 0;
-            var bCount = right.TryGetValue(key, out var bBucket) ? bBucket.Count : 0;
+            left.TryGetValue(key, out var aBucket);
+            right.TryGetValue(key, out var bBucket);
+            var aCount = aBucket?.Count ?? 0;
+            var bCount = bBucket?.Count ?? 0;
             var overlap = Math.Min(aCount, bCount);
             common += overlap;
-            onlyA += Math.Max(0, aCount - overlap);
-            onlyB += Math.Max(0, bCount - overlap);
-            if (aCount > 1) ambiguous++;
-            if (bCount > 1) ambiguous++;
-            if (overlap > 0 && !aBucket.Details.SetEquals(bBucket.Details)) differing++;
+            onlyA += aCount - overlap;
+            onlyB += bCount - overlap;
+            if (aCount > 1 || bCount > 1)
+            {
+                ambiguous++;
+            }
+            if (overlap == 0)
+            {
+                continue;
+            }
+            // Multiset difference of recorded details: the number of trades under this key whose
+            // details have no equal counterpart on the other side. No pairing is chosen.
+            var unmatched = 0;
+            foreach (var detail in aBucket.Details.Keys.Concat(bBucket.Details.Keys).Distinct(StringComparer.Ordinal))
+            {
+                aBucket.Details.TryGetValue(detail, out var inA);
+                bBucket.Details.TryGetValue(detail, out var inB);
+                unmatched += Math.Abs(inA - inB);
+            }
+            if (unmatched > 0)
+            {
+                differingKeys++;
+                differingDetails += unmatched;
+            }
         }
-        return new TradeComparison(rows, common, onlyA, onlyB, differing, ambiguous,
-            truncated, !truncated && ambiguous == 0);
+        if (truncated)
+        {
+            reasons.Add($"more than {HistoryBounds.MaxTradeKeys} trades; only the first {HistoryBounds.MaxTradeKeys} of each run were compared");
+        }
+        if (ambiguous > 0)
+        {
+            reasons.Add($"{ambiguous} trade key(s) hold several trades; their details are compared as multisets and no unique pairing was inferred");
+        }
+        return new TradeComparison(rows, common, onlyA, onlyB, differingKeys, ambiguous,
+            truncated, !truncated && ambiguous == 0, differingDetails, reasons);
     }
 
     private sealed class TradeBucket
     {
         public int Count;
-        public HashSet<string> Details { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> Details { get; } = new(StringComparer.Ordinal);
     }
 
     private static Dictionary<TradeKey, TradeBucket> Bucket(
         IReadOnlyList<Contract.ClosedTrade> trades, out bool truncated)
     {
         var result = new Dictionary<TradeKey, TradeBucket>();
-        truncated = false;
-        if (trades.Count > HistoryBounds.MaxTradeKeys)
-        {
-            truncated = true;
-        }
+        truncated = trades.Count > HistoryBounds.MaxTradeKeys;
         foreach (var trade in trades.Take(HistoryBounds.MaxTradeKeys))
         {
             var key = new TradeKey(
@@ -650,7 +764,8 @@ public sealed class HistoryComparer
                 result[key] = bucket;
             }
             bucket.Count++;
-            bucket.Details.Add(key.Detail(trade.Quantity, trade.NetProfit, trade.Fees, trade.ReturnPercent));
+            var detail = Detail(trade);
+            bucket.Details[detail] = bucket.Details.TryGetValue(detail, out var seen) ? seen + 1 : 1;
         }
         return result;
     }

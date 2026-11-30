@@ -39,7 +39,8 @@ internal sealed record HistoryCurveSpec(
 
 internal sealed record HistoryTradeSpec(
     string Symbol, string Entry, string Exit, decimal Quantity,
-    decimal NetProfit, decimal Fees, int BarsHeld = 1, decimal? ReturnPercent = null);
+    decimal NetProfit, decimal Fees, int BarsHeld = 1, decimal? ReturnPercent = null,
+    decimal EntryPrice = 1m, decimal ExitPrice = 1m, decimal EntryBasis = 1m);
 
 internal static class HistoryTestSupport
 {
@@ -73,7 +74,7 @@ internal static class HistoryTestSupport
             {
                 ["Name"] = spec.Strategy, ["Parameters"] = parameters,
                 ["StartDate"] = spec.ConfigStart, ["EndDate"] = spec.ConfigEnd,
-                ["AccountCurrency"] = spec.AccountCurrency
+                ["AccountCurrency"] = spec.AccountCurrency ?? string.Empty
             },
             ["Statistics"] = statistics,
             ["RuntimeStatistics"] = new Dictionary<string, object>(StringComparer.Ordinal),
@@ -85,8 +86,7 @@ internal static class HistoryTestSupport
         File.WriteAllText(Path.Combine(run, "result.json"), Serialize(result));
         if (spec.ManifestStatus != null)
         {
-            File.WriteAllText(Path.Combine(run, ".run-owned"),
-                "{\"status\":\"" + spec.ManifestStatus + "\"}");
+            WriteOwnership(run, spec.Id, spec.ManifestStatus);
         }
 
         if (spec.Curve != null)
@@ -105,15 +105,34 @@ internal static class HistoryTestSupport
             {
                 ["Symbol"] = trade.Symbol, ["EntryTimeUtc"] = trade.Entry,
                 ["ExitTimeUtc"] = trade.Exit, ["Quantity"] = trade.Quantity,
-                ["EntryPrice"] = 1m, ["ExitPrice"] = 1m, ["Fees"] = trade.Fees,
-                ["EntryBasis"] = 1m, ["NetProfit"] = trade.NetProfit,
-                ["BarsHeld"] = trade.BarsHeld, ["ReturnPercent"] = trade.ReturnPercent,
-                ["Direction"] = "Long"
+                ["EntryPrice"] = trade.EntryPrice, ["ExitPrice"] = trade.ExitPrice,
+                ["Fees"] = trade.Fees, ["EntryBasis"] = trade.EntryBasis,
+                ["NetProfit"] = trade.NetProfit, ["BarsHeld"] = trade.BarsHeld,
+                ["ReturnPercent"] = trade.ReturnPercent, ["Direction"] = "Long"
             }).ToArray() ?? Array.Empty<object>();
             File.WriteAllText(Path.Combine(storage, "closed-trades.json"), Serialize(trades));
             File.WriteAllText(Path.Combine(storage, "nsf-positions.json"), "[]");
         }
         return run;
+    }
+
+    /// <summary>
+    /// The P5-B on-disk contract (RunStore): an empty <c>.run-owned</c> sentinel and a separate
+    /// web-cased <c>manifest.json</c> whose lowercase status uses RunStatus's values.
+    /// </summary>
+    public static void WriteOwnership(string run, string id, string status, bool writeManifest = true)
+    {
+        File.WriteAllBytes(Path.Combine(run, ".run-owned"), Array.Empty<byte>());
+        if (writeManifest)
+        {
+            File.WriteAllText(Path.Combine(run, "manifest.json"), JsonSerializer.Serialize(
+                new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["schemaVersion"] = 2, ["id"] = id, ["status"] = status, ["phase"] = status,
+                    ["strategy"] = "local", ["resultId"] = status == "completed" ? id : string.Empty,
+                    ["failureCode"] = "none", ["events"] = Array.Empty<object>()
+                }, new JsonSerializerOptions { WriteIndented = true }));
+        }
     }
 
     public static Dictionary<string, string> HashTree(ScratchRoots scratch) =>
@@ -171,30 +190,77 @@ internal static class HistoryTestSupport
         /// <summary>A1's local-mode default origin for port 0; deterministic with an OS-assigned port.</summary>
         public string Origin => "http://localhost:0";
 
-        public static async Task<Host> StartAsync(ScratchRoots scratch = null, string contentRoot = null)
+        public static async Task<Host> StartAsync(ScratchRoots scratch = null, string contentRoot = null,
+            bool remote = false)
         {
             var owns = scratch == null;
             scratch ??= NewScratch();
-            var builder = StudioHost.CreateBuilder(Array.Empty<string>(), contentRoot ?? scratch.ContentRoot);
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
+            var previousHook = StudioBinding.AllowLoopbackInRemoteMode;
+            WebApplication app = null;
+            try
             {
-                ["Studio:Bind"] = "127.0.0.1",
-                ["Studio:Port"] = "0",
-                ["Studio:RemoteAccessEnabled"] = "false",
-                ["Studio:Roots:LeanCheckout"] = scratch.Lean,
-                ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
-                ["Studio:Roots:Data"] = scratch.Data,
-                ["Studio:Roots:Results"] = scratch.Results
-            });
-            var app = StudioHost.Build(builder);
-            await app.StartAsync();
-            // Port 0 is OS-assigned. A1's default local origins include http://localhost:0,
-            // which tests send explicitly, so no port reservation race is needed.
-            var handler = new HttpClientHandler { CookieContainer = new CookieContainer(), UseCookies = true };
-            var client = new HttpClient(handler) { BaseAddress = new Uri(app.Urls.First()) };
-            var host = new Host(app, client, scratch, owns);
-            host._cookies = handler.CookieContainer;
-            return host;
+                var settings = new Dictionary<string, string>
+                {
+                    ["Studio:Bind"] = "127.0.0.1",
+                    ["Studio:Port"] = "0",
+                    ["Studio:RemoteAccessEnabled"] = remote ? "true" : "false",
+                    ["Studio:Roots:LeanCheckout"] = scratch.Lean,
+                    ["Studio:Roots:StrategyWorkspace"] = scratch.Strategy,
+                    ["Studio:Roots:Data"] = scratch.Data,
+                    ["Studio:Roots:Results"] = scratch.Results
+                };
+                if (remote)
+                {
+                    // A1's remote mode on loopback, through its own test hook. The credential sits
+                    // outside every root and outside the content root.
+                    StudioBinding.AllowLoopbackInRemoteMode = true;
+                    contentRoot ??= Directory.CreateDirectory(Path.Combine(scratch.Parent, "content")).FullName;
+                    settings["Studio:RemoteBind"] = "127.0.0.1";
+                    settings["Studio:CredentialPath"] = Path.Combine(scratch.Parent, "state", "credential");
+                    settings["Studio:AllowedOrigins:0"] = "http://localhost:0";
+                }
+                var builder = StudioHost.CreateBuilder(Array.Empty<string>(), contentRoot ?? scratch.ContentRoot);
+                builder.Configuration.AddInMemoryCollection(settings);
+                app = StudioHost.Build(builder);
+                await app.StartAsync();
+                // Port 0 is OS-assigned. A1's default local origins include http://localhost:0,
+                // which tests send explicitly, so no port reservation race is needed.
+                var handler = new HttpClientHandler { CookieContainer = new CookieContainer(), UseCookies = true };
+                var client = new HttpClient(handler) { BaseAddress = new Uri(app.Urls.First()) };
+                var host = new Host(app, client, scratch, owns)
+                {
+                    _remote = remote,
+                    _previousRemoteHook = previousHook
+                };
+                host._cookies = handler.CookieContainer;
+                return host;
+            }
+            catch
+            {
+                StudioBinding.AllowLoopbackInRemoteMode = previousHook;
+                if (app != null)
+                {
+                    await app.DisposeAsync();
+                }
+                if (owns && Directory.Exists(scratch.Parent))
+                {
+                    Directory.Delete(scratch.Parent, recursive: true);
+                }
+                throw;
+            }
+        }
+
+        private bool _remote;
+        private bool _previousRemoteHook;
+
+        /// <summary>Remote mode only: signs in with the generated credential; the cookie jar keeps the session.</summary>
+        public async Task<HttpStatusCode> LoginAsync()
+        {
+            var credential = _app.Services.GetRequiredService<RemoteCredentialStore>().Credential;
+            var csrf = await CsrfAsync();
+            using var request = Mutate(HttpMethod.Post, "/api/auth/login", csrf, body: new { credential });
+            var response = await Client.SendAsync(request);
+            return response.StatusCode;
         }
 
         /// <summary>Sends an unnormalized request target so A1's raw guard can be exercised.</summary>
@@ -273,8 +339,18 @@ internal static class HistoryTestSupport
         public async ValueTask DisposeAsync()
         {
             Client.Dispose();
-            await _app.StopAsync();
-            await _app.DisposeAsync();
+            try
+            {
+                await _app.StopAsync();
+                await _app.DisposeAsync();
+            }
+            finally
+            {
+                if (_remote)
+                {
+                    StudioBinding.AllowLoopbackInRemoteMode = _previousRemoteHook;
+                }
+            }
             if (_ownsScratch)
             {
                 Directory.Delete(Scratch.Parent, recursive: true);

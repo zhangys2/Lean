@@ -19,10 +19,15 @@ public static class HistoryArtifactHash
 
     public static string Compute(
         StudioRootPaths roots, string id, Contract.StudioResultDocument document,
+        long byteLimit = ResultImportOptions.DefaultMaxResultJsonBytes) =>
+        Compute(roots, id, document.Artifacts, byteLimit);
+
+    public static string Compute(
+        StudioRootPaths roots, string id, IReadOnlyList<Contract.ArtifactReference> artifacts,
         long byteLimit = ResultImportOptions.DefaultMaxResultJsonBytes)
     {
-        var artifact = document.Artifacts.FirstOrDefault(item => item.Kind == "result-json")
-                       ?? document.Artifacts.FirstOrDefault(item => item.Kind == "result-summary");
+        var artifact = artifacts.FirstOrDefault(item => item.Kind == "result-json")
+                       ?? artifacts.FirstOrDefault(item => item.Kind == "result-summary");
         if (artifact == null || artifact.Availability != "available"
                              || string.IsNullOrWhiteSpace(artifact.Path))
         {

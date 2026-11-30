@@ -17,7 +17,10 @@ public sealed record HistoryRunSummary(
     string? SourceHash,
     string? SourceHashReason,
     string ScoreCardAvailability,
-    string? AvailabilityReason);
+    string? AvailabilityReason,
+    bool Deletable = false,
+    string? DeleteUnavailableReason = null,
+    bool ParametersTruncated = false);
 
 /// <summary>One alignment row of two imported metric sections.</summary>
 public sealed record MetricComparison(
@@ -77,6 +80,11 @@ public sealed record CurvePoint(DateTime TimeUtc, CurveValue? A, CurveValue? B, 
 
 public sealed record CurveGapSegment(string Side, DateTime StartUtc, DateTime EndUtc, int MissingSamples);
 
+/// <summary>
+/// One page of the exact join. <see cref="TotalPoints"/> and <see cref="TotalGaps"/> describe the
+/// whole requested window; <see cref="Points"/> and <see cref="Gaps"/> are capped and each cap is
+/// marked (<see cref="Truncated"/>, <see cref="GapsTruncated"/>).
+/// </summary>
 public sealed record CurveComparison(
     bool Comparable,
     int TotalPoints,
@@ -86,10 +94,19 @@ public sealed record CurveComparison(
     int AmbiguousTimes,
     IReadOnlyList<string> Warnings,
     IReadOnlyList<CurveGapSegment> Gaps,
-    IReadOnlyList<CurvePoint> Points);
+    IReadOnlyList<CurvePoint> Points,
+    int TotalGaps = 0,
+    bool GapsTruncated = false);
 
 public sealed record TradeCoverage(string RunId, string Availability, string? Reason, int? Count);
 
+/// <summary>
+/// Trades are bucketed by (symbol, entry, exit, direction). Within a key, the recorded details
+/// (quantity, entry/exit price, entry basis, fees, net profit, return, bars held) are compared as
+/// multisets; no unique pairing is invented for a key with several trades. Null counts mean
+/// unknown, never zero. <see cref="UnavailableReasons"/> lists every reason a comparison is
+/// incomplete (missing artifact, key budget, ambiguous keys).
+/// </summary>
 public sealed record TradeComparison(
     IReadOnlyList<TradeCoverage> Runs,
     int? CommonKeys,
@@ -98,7 +115,9 @@ public sealed record TradeComparison(
     int? DifferingFields,
     int? AmbiguousMatches,
     bool Truncated,
-    bool Comparable);
+    bool Comparable,
+    int? DifferingDetails = null,
+    IReadOnlyList<string>? UnavailableReasons = null);
 
 public sealed record HistoryCompareResponse(
     string A,
@@ -111,12 +130,14 @@ public sealed record HistoryCompareResponse(
     CurveComparison Curves,
     TradeComparison Trades,
     IReadOnlyList<string> Warnings,
-    bool WarningsTruncated);
+    bool WarningsTruncated,
+    bool ParametersTruncated = false);
 
 public sealed record DeleteTokenResponse(
     string Id, string Token, DateTimeOffset ExpiresUtc, string Warning);
 
-public sealed record DeleteResult(string Id, bool Deleted);
+/// <summary>The run left the results root by one rename; <see cref="TrashEntry"/> is root-relative.</summary>
+public sealed record DeleteResult(string Id, bool Deleted, string TrashEntry);
 
 public static class HistoryFieldNames
 {

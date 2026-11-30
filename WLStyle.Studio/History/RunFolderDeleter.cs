@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
@@ -9,255 +8,304 @@ using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.History;
 
-public sealed class RunActiveException : InvalidOperationException
-{
-    public RunActiveException(string reason) : base(reason) => Reason = reason;
-    public string Reason { get; }
-}
-
-public sealed class RunChangedException : InvalidOperationException
-{
-    public RunChangedException() : base("The run inventory changed after confirmation.") { }
-}
-
 /// <summary>
-/// Destructive custody of one run: refuse busy runs, serialize per run, rename the whole folder
-/// atomically into a same-filesystem trash, then purge that trash in a separate bounded pass.
-/// Every mutation boundary is re-verified with no-follow checks.
+/// Destructive custody of one run. A delete is exactly one <c>renameat2(RENAME_NOREPLACE)</c> of
+/// the pinned run directory into <c>&lt;results&gt;/.studio-trash/&lt;id&gt;-&lt;utc&gt;-&lt;random&gt;</c>,
+/// relative to opened handles of the results root and the trash. Studio never purges, copies or
+/// recursively removes anything: the trash is kept until an operator empties it by hand.
+///
+/// Both steps run under the per-run gate and re-establish eligibility, the whole-run fingerprint
+/// and process activity. The final identity check is immediately before the rename, and the moved
+/// object is verified afterwards.
 /// </summary>
 public sealed class RunFolderDeleter
 {
-    public const string OwnershipSentinel = ".run-owned";
-    private static readonly HashSet<string> TerminalStatuses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Completed", "Failed", "Canceled", "Cancelled", "Error", "Stopped", "Deleted"
-    };
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>
-        Locks = new(StringComparer.Ordinal);
+    public const string TrashName = ".studio-trash";
 
-    /// <summary>Test seams. They are invoked only after validation, before the mutation boundary.</summary>
+    /// <summary>Test seams; production never sets them.</summary>
     internal static Action<string> BeforeRenameHook { get; set; }
-    internal static Action<string> BeforePurgeHook { get; set; }
+    internal static Action<string> AtRenameBoundaryHook { get; set; }
     internal static Func<string, bool?> LeaseActive { get; set; }
+    internal static Func<int> RenameErrnoOverride { get; set; }
 
-    public string Validate(RootedPathResolver resolver, StudioRootPaths roots, string id) =>
-        HistoryPathGuard.ValidateRun(resolver, roots, id);
+    private readonly ResultImporter _importer;
+    private readonly StudioRootPaths _roots;
+    private readonly ILogger _logger;
 
-    /// <summary>Returns null when the run is inert, otherwise the reason it is busy.</summary>
-    public string CheckActive(string runDirectory)
+    public RunFolderDeleter(ResultImporter importer, StudioRootPaths roots, ILogger logger)
     {
-        var manifest = Path.Combine(runDirectory, OwnershipSentinel);
-        if (File.Exists(manifest))
-        {
-            if (ResultFileAccess.IsLink(manifest))
-            {
-                return "ownership sentinel is a symlink";
-            }
-            string status;
-            try
-            {
-                if (new FileInfo(manifest).Length > 8192)
-                {
-                    return "ownership manifest exceeds its size budget";
-                }
-                using var document = JsonDocument.Parse(File.ReadAllText(manifest));
-                status = FindStatus(document.RootElement);
-            }
-            catch (Exception exception) when (exception is JsonException or IOException
-                                              or UnauthorizedAccessException)
-            {
-                return "ownership manifest is unreadable";
-            }
-            if (string.IsNullOrEmpty(status) || !TerminalStatuses.Contains(status))
-            {
-                return "non-terminal run manifest";
-            }
-        }
-        if (LeaseActive?.Invoke(runDirectory) == true)
-        {
-            return "run held by results-root lease";
-        }
-        return ProcessInside(runDirectory) ? "process has an open handle in the run" : null;
+        _importer = importer ?? throw new ArgumentNullException(nameof(importer));
+        _roots = roots ?? throw new ArgumentNullException(nameof(roots));
+        _logger = logger;
     }
 
-    public SemaphoreSlim Acquire(string runDirectory)
+    public DeleteTokenResponse IssueToken(string id)
     {
-        var gate = Locks.GetOrAdd(runDirectory, _ => new SemaphoreSlim(1, 1));
-        if (!gate.Wait(0))
+        CheckId(id);
+        var root = CanonicalRoot();
+        var runPath = root + "/" + id;
+        RequireSupportedPlatform();
+        using var rootFd = OpenRoot(root);
+        using var gate = RunGate.TryAcquire(runPath)
+                         ?? throw DeleteRefusedException.Active("a delete of this run is already in progress");
+        var snapshot = Inspect(rootFd, id, runPath);
+        return DeleteConfirmationStore.ForRoot(root).Issue(id, runPath, snapshot.Fingerprint);
+    }
+
+    public DeleteResult Delete(string id, string token)
+    {
+        CheckId(id);
+        var root = CanonicalRoot();
+        var runPath = root + "/" + id;
+        var store = DeleteConfirmationStore.ForRoot(root);
+        // Unknown, malformed, expired or mismatched tokens are refused before any run I/O.
+        var precheck = store.Precheck(token, id, runPath);
+        if (precheck != null)
         {
-            throw new RunActiveException("delete already in progress");
+            throw new DeleteRefusedException(403, "invalid confirmation token", precheck);
         }
-        return gate;
-    }
+        RequireSupportedPlatform();
+        using var rootFd = OpenRoot(root);
+        using var gate = RunGate.TryAcquire(runPath)
+                         ?? throw DeleteRefusedException.Active("a delete of this run is already in progress");
 
-    public static void Release(string runDirectory, SemaphoreSlim gate)
-    {
-        gate.Release();
-        Locks.TryRemove(runDirectory, out _);
-    }
-
-    /// <summary>One rename(2) on the same filesystem. The run is gone from the list at this point.</summary>
-    public string RenameToTrash(string runDirectory, string trash, string id)
-    {
-        HistoryPathGuard.ValidateRunIdentity(runDirectory, trash);
-        var target = Path.Combine(trash, id + "-" + DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ",
-                                      CultureInfo.InvariantCulture) + "-"
-                                  + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant());
-        if (Directory.Exists(target))
+        var snapshot = Inspect(rootFd, id, runPath);
+        var verdict = store.Check(token, id, runPath, snapshot.Fingerprint);
+        if (verdict == "changed")
         {
-            throw new IOException("Trash target already exists.");
+            throw DeleteRefusedException.Changed("the run changed after it was confirmed");
         }
-        BeforeRenameHook?.Invoke(runDirectory);
-        // Revalidate after the seam: a swap here must not change what gets renamed.
-        HistoryPathGuard.ValidateRunIdentity(runDirectory, trash);
-        Directory.Move(runDirectory, target);
-        return target;
+        if (verdict != null)
+        {
+            throw new DeleteRefusedException(403, "invalid confirmation token", verdict);
+        }
+        // Single use from here on: a refusal below needs a fresh confirmation.
+        if (!store.Consume(token))
+        {
+            throw new DeleteRefusedException(403, "invalid confirmation token", "already used");
+        }
+
+        using var trash = PrepareTrash(rootFd, snapshot.Run);
+        BeforeRenameHook?.Invoke(runPath);
+        FsStat current;
+        try
+        {
+            current = NativeRunFs.StatAt(rootFd, id);
+        }
+        catch (NativeFsException exception) when (exception.Errno == NativeRunFs.ENOENT)
+        {
+            throw DeleteRefusedException.Changed("the run folder is no longer present");
+        }
+        if (!current.IsDirectory || !current.SameVersion(snapshot.Run))
+        {
+            throw DeleteRefusedException.Changed("the run folder was replaced or modified before the move");
+        }
+
+        var entry = id + "-" + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture)
+                    + "-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        AtRenameBoundaryHook?.Invoke(runPath);
+        var errno = RenameErrnoOverride?.Invoke() ?? NativeRunFs.RenameNoReplace(rootFd, id, trash, entry);
+        if (errno != 0)
+        {
+            throw errno switch
+            {
+                NativeRunFs.EXDEV => DeleteRefusedException.TrashUnavailable(
+                    "the trash is on a different filesystem; nothing was moved or copied"),
+                NativeRunFs.EBUSY => DeleteRefusedException.TrashUnavailable(
+                    "the run is a mount point or busy; nothing was moved"),
+                NativeRunFs.ENOENT => DeleteRefusedException.Changed("the run folder is no longer present"),
+                _ => DeleteRefusedException.TrashUnavailable("the move into the trash was refused; nothing was moved")
+            };
+        }
+        store.InvalidateRun(id, runPath);
+
+        var moved = NativeRunFs.StatAt(trash, entry);
+        if (!moved.SameObject(snapshot.Run))
+        {
+            // Something else was swapped in at the last instant. It is never deleted: put it back
+            // if its name is still free, otherwise leave it in the trash for the operator.
+            var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
+            _logger?.LogWarning("Run {RunId} changed at the rename boundary; restored={Restored}", id, restored);
+            throw DeleteRefusedException.Changed(restored
+                ? "the run changed at the move boundary; the moved folder was put back"
+                : "the run changed at the move boundary; the moved folder is retained in the trash");
+        }
+        _logger?.LogInformation("Run {RunId} moved to the Studio trash as {Entry}", id, entry);
+        return new DeleteResult(id, true, TrashName + "/" + entry);
     }
 
-    /// <summary>Best effort. A doubtful entry stays in the trash and is logged server-side only.</summary>
-    public bool Purge(string trashEntry, string trash, ILogger logger)
+    /// <summary>Eligibility, whole-run fingerprint and activity, all under the caller's gate.</summary>
+    private RunSnapshot Inspect(Fd rootFd, string id, string runPath)
+    {
+        FsStat named;
+        try
+        {
+            named = NativeRunFs.StatAt(rootFd, id);
+        }
+        catch (NativeFsException exception) when (exception.Errno == NativeRunFs.ENOENT)
+        {
+            throw new ResultNotFoundException($"Result folder '{id}' does not exist.");
+        }
+        if (named.IsLink)
+        {
+            throw new UnauthorizedAccessException("A symlinked result folder is not a deletable run.");
+        }
+        if (!named.IsDirectory)
+        {
+            throw DeleteRefusedException.NotARun("only folders are runs");
+        }
+        using (var run = OpenRunDirectory(rootFd, id, named))
+        {
+            var verdict = RunEligibility.Evaluate(run, id, _importer);
+            if (!verdict.Eligible)
+            {
+                throw verdict.ToException();
+            }
+        }
+
+        var first = RunFingerprint.Capture(rootFd, id);
+        if (!first.Run.SameObject(named))
+        {
+            throw DeleteRefusedException.Changed("the run folder was replaced during inspection");
+        }
+        var rootStat = NativeRunFs.Stat(rootFd);
+        if (!first.Run.SameDevice(rootStat))
+        {
+            throw DeleteRefusedException.TrashUnavailable("the run is a mount point on another filesystem");
+        }
+
+        var scan = ProcScan.Scan(runPath);
+        if (scan.Status == ProcScanStatus.Active)
+        {
+            throw DeleteRefusedException.Active(scan.Reason);
+        }
+        if (scan.Status == ProcScanStatus.Incomplete)
+        {
+            throw DeleteRefusedException.ActiveUnknown(scan.Reason);
+        }
+        if (scan.Uninspectable > 0)
+        {
+            _logger?.LogInformation("Process scan for {RunId}: {Uninspectable} process(es) not inspectable by this user",
+                id, scan.Uninspectable);
+        }
+        if (LeaseActive?.Invoke(runPath) == true)
+        {
+            throw DeleteRefusedException.Active("the run is held by the results-root lease");
+        }
+
+        // A write that landed while the activity checks ran changes the inventory.
+        var second = RunFingerprint.Capture(rootFd, id);
+        if (!string.Equals(first.Fingerprint, second.Fingerprint, StringComparison.Ordinal))
+        {
+            throw DeleteRefusedException.Changed("the run changed while it was inspected");
+        }
+        return second;
+    }
+
+    private static Fd OpenRunDirectory(Fd rootFd, string id, FsStat expected)
+    {
+        Fd run;
+        try
+        {
+            run = NativeRunFs.OpenDirectoryAt(rootFd, id);
+        }
+        catch (NativeFsException exception) when (exception.Errno is NativeRunFs.ELOOP or NativeRunFs.ENOTDIR)
+        {
+            throw new UnauthorizedAccessException("The run folder was replaced by a link.");
+        }
+        catch (NativeFsException exception) when (exception.Errno == NativeRunFs.ENOENT)
+        {
+            throw new ResultNotFoundException($"Result folder '{id}' does not exist.");
+        }
+        if (!NativeRunFs.Stat(run).SameObject(expected))
+        {
+            run.Dispose();
+            throw DeleteRefusedException.Changed("the run folder was replaced during inspection");
+        }
+        return run;
+    }
+
+    /// <summary>
+    /// The trash must be a real, private (no group/other write), user-owned directory directly
+    /// inside the results root and on the same filesystem as the run. Anything else is refused.
+    /// </summary>
+    private static Fd PrepareTrash(Fd rootFd, FsStat run)
+    {
+        var made = NativeRunFs.MakeDirectoryAt(rootFd, TrashName, Convert.ToUInt32("700", 8));
+        if (made != 0 && made != NativeRunFs.EEXIST)
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash directory could not be created");
+        }
+        FsStat stat;
+        try
+        {
+            stat = NativeRunFs.StatAt(rootFd, TrashName);
+        }
+        catch (NativeFsException)
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash directory is unavailable");
+        }
+        if (!stat.IsDirectory)
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash is not a real directory");
+        }
+        if (stat.Uid != NativeRunFs.EffectiveUid || (stat.Mode & Convert.ToUInt32("022", 8)) != 0)
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash directory is not private to this user");
+        }
+        if (!stat.SameDevice(run))
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash is on a different filesystem from the run");
+        }
+        Fd trash;
+        try
+        {
+            trash = NativeRunFs.OpenDirectoryAt(rootFd, TrashName);
+        }
+        catch (NativeFsException)
+        {
+            throw DeleteRefusedException.TrashUnavailable("the trash directory is unavailable");
+        }
+        if (!NativeRunFs.Stat(trash).SameObject(stat))
+        {
+            trash.Dispose();
+            throw DeleteRefusedException.TrashUnavailable("the trash directory changed while it was opened");
+        }
+        return trash;
+    }
+
+    private static void CheckId(string id)
+    {
+        if (!ResultsEndpoints.IsSafeId(id))
+        {
+            throw new UnauthorizedAccessException("A run id must be a single result folder name.");
+        }
+        if (RunEligibility.IsReservedName(id))
+        {
+            throw DeleteRefusedException.NotARun("hidden and reserved folders are not runs");
+        }
+    }
+
+    private static void RequireSupportedPlatform()
+    {
+        if (!NativeRunFs.Supported)
+        {
+            throw DeleteRefusedException.TrashUnavailable(
+                "delete needs Linux handle-relative renames; it is disabled on this platform");
+        }
+    }
+
+    private string CanonicalRoot() => RootedPathResolver.Canonicalize(_roots.Results).TrimEnd('/');
+
+    private static Fd OpenRoot(string root)
     {
         try
         {
-            Reverify(trashEntry, trash);
-            BeforePurgeHook?.Invoke(trashEntry);
-            Reverify(trashEntry, trash);
-
-            var files = new List<string>();
-            var directories = new List<string>();
-            Collect(trashEntry, trash, string.Empty, 0, files, directories);
-            foreach (var file in files)
-            {
-                CheckTarget(file, trash);
-                File.Delete(file);
-            }
-            for (var index = directories.Count - 1; index >= 0; index--)
-            {
-                CheckTarget(directories[index], trash);
-                Directory.Delete(directories[index], recursive: false);
-            }
-            return true;
+            return NativeRunFs.OpenDirectory(root);
         }
-        catch (Exception exception) when (exception is UnauthorizedAccessException
-                                          or IOException
-                                          or ResultImportException)
+        catch (NativeFsException)
         {
-            logger.LogWarning(exception, "Trash purge left an entry in place for later review");
-            return false;
+            throw DeleteRefusedException.TrashUnavailable("the results root cannot be opened");
         }
-    }
-
-    private static void Reverify(string entry, string trash)
-    {
-        HistoryPathGuard.EnsureNoLinks(trash, entry);
-        var relative = Path.GetRelativePath(trash, entry);
-        if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-            || !Directory.Exists(entry))
-        {
-            throw new UnauthorizedAccessException("The trash entry is no longer a real directory.");
-        }
-    }
-
-    private static void CheckTarget(string path, string trash)
-    {
-        HistoryPathGuard.EnsureNoLinks(trash, path);
-        if (!ResultFileAccess.IsInside(trash, path))
-        {
-            throw new UnauthorizedAccessException("A purge target escaped the trash directory.");
-        }
-    }
-
-    private static void Collect(string directory, string trash, string relative, int depth,
-        List<string> files, List<string> directories)
-    {
-        if (depth > HistoryBounds.MaxFingerprintDepth
-            || files.Count + directories.Count > HistoryBounds.MaxFingerprintEntries)
-        {
-            throw new ResultImportException("Trash entry exceeds the purge budget.");
-        }
-        directories.Add(directory);
-        foreach (var path in Directory.EnumerateFileSystemEntries(directory)
-                     .OrderBy(value => value, StringComparer.Ordinal))
-        {
-            HistoryPathGuard.EnsureNoLinks(trash, path);
-            var name = string.IsNullOrEmpty(relative)
-                ? Path.GetFileName(path)
-                : relative + "/" + Path.GetFileName(path);
-            if (Directory.Exists(path))
-            {
-                Collect(path, trash, name, depth + 1, files, directories);
-            }
-            else
-            {
-                files.Add(path);
-            }
-        }
-    }
-
-    private static string FindStatus(JsonElement root)
-    {
-        foreach (var name in new[] { "status", "Status", "state", "State" })
-        {
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value))
-            {
-                if (value.ValueKind == JsonValueKind.String)
-                {
-                    return value.GetString();
-                }
-                if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("Status", out var nested)
-                                                          && nested.ValueKind == JsonValueKind.String)
-                {
-                    return nested.GetString();
-                }
-            }
-        }
-        return null;
-    }
-
-    private static bool ProcessInside(string runDirectory)
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return false;
-        }
-        var prefix = Path.GetFullPath(runDirectory).TrimEnd(Path.DirectorySeparatorChar)
-                     + Path.DirectorySeparatorChar;
-        try
-        {
-            var processes = Directory.EnumerateDirectories("/proc")
-                .Where(path => Path.GetFileName(path).All(char.IsDigit))
-                .Take(2048)
-                .ToArray();
-            foreach (var process in processes)
-            {
-                try
-                {
-                    var cwd = new DirectoryInfo(Path.Combine(process, "cwd")).LinkTarget;
-                    if (cwd != null && Path.GetFullPath(cwd).StartsWith(prefix, StringComparison.Ordinal))
-                    {
-                        return true;
-                    }
-                    var handles = Directory.EnumerateFileSystemEntries(Path.Combine(process, "fd"))
-                        .Take(64);
-                    foreach (var handle in handles)
-                    {
-                        var target = new FileInfo(handle).LinkTarget;
-                        if (target != null && Path.GetFullPath(target).StartsWith(prefix, StringComparison.Ordinal))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    // Process churn is expected; this scan is best-effort, never fatal.
-                }
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            // No /proc access: fall back to the manifest decision above.
-        }
-        return false;
     }
 }

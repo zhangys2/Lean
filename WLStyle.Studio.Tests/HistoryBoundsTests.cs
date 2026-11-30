@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.History;
 using static QuantConnect.WLStyle.Studio.Tests.HistoryTestSupport;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
@@ -22,11 +23,13 @@ public class HistoryBoundsTests
         {
             Stage(host.Scratch, new HistoryRunSpec(id));
         }
+        SetImportCalls(0);
         var page = await host.Client.GetAsync("/api/history?offset=0&limit=2&sort=id-asc");
         Assert.AreEqual(HttpStatusCode.OK, page.StatusCode);
         Assert.AreEqual("5", page.Headers.GetValues("X-Total-Count").Single());
         Assert.AreEqual("2", page.Headers.GetValues("X-Limit").Single());
         CollectionAssert.AreEqual(new[] { "r1", "r2" }, Ids(Parse(await page.Content.ReadAsStringAsync())));
+        Assert.AreEqual(5, GetImportCalls(), "each visible run is imported once per list");
 
         var second = await host.Client.GetAsync("/api/history?offset=2&limit=2&sort=id-asc");
         CollectionAssert.AreEqual(new[] { "r3", "r4" }, Ids(Parse(await second.Content.ReadAsStringAsync())));
@@ -36,14 +39,34 @@ public class HistoryBoundsTests
                      "/api/history?limit=0", "/api/history?limit=201", "/api/history?offset=-1",
                      "/api/history?from=10/07/2013", "/api/history?from=2013-10-09&to=2013-10-07",
                      "/api/history?sort=unknown", "/api/history?parameter=bad",
-                     "/api/history?resultHash=xyz", "/api/history?limit=2&limit=3"
+                     "/api/history?resultHash=xyz", "/api/history?limit=2&limit=3",
+                     "/api/history?from=", "/api/history?status=", "/api/history?to=9999-12-31"
                  })
         {
             var response = await host.Client.GetAsync(bad);
             Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, bad);
-            Assert.AreEqual("invalid filter",
-                Parse(await response.Content.ReadAsStringAsync()).Get("error").GetString(), bad);
+            var body = Parse(await response.Content.ReadAsStringAsync());
+            Assert.AreEqual("invalid filter", body.Get("error").GetString(), bad);
+            Assert.IsTrue(body.TryGetProperty("field", out _), bad);
         }
+    }
+
+    [Test]
+    public async Task AnOverBudgetResultsRootIsRefusedBeforeImport()
+    {
+        await using var host = await Host.StartAsync();
+        for (var index = 0; index < MaxScannedRunsBudget + 1; index++)
+        {
+            Directory.CreateDirectory(Path.Combine(host.Scratch.Results, "bulk-" + index.ToString("D4")));
+        }
+        SetImportCalls(0);
+        var refused = await host.Client.GetAsync("/api/history");
+        Assert.AreEqual(HttpStatusCode.BadRequest, refused.StatusCode, await refused.Content.ReadAsStringAsync());
+        var body = Parse(await refused.Content.ReadAsStringAsync());
+        Assert.AreEqual("invalid filter", body.Get("error").GetString());
+        Assert.AreEqual("filter", body.Get("field").GetString());
+        StringAssert.Contains("too broad", body.Get("reason").GetString());
+        Assert.AreEqual(0, GetImportCalls(), "an over-budget root never imports");
     }
 
     [Test]
@@ -53,10 +76,17 @@ public class HistoryBoundsTests
         Stage(host.Scratch, new HistoryRunSpec("on-the-day", Start: "2013-10-07T12:00:00Z"));
         Stage(host.Scratch, new HistoryRunSpec("next-midnight", Start: "2013-10-08T00:00:00Z"));
         Stage(host.Scratch, new HistoryRunSpec("unknown-date", Start: "not-a-date", End: "not-a-date"));
+        Stage(host.Scratch, new HistoryRunSpec("exact-instant",
+            Start: "2013-10-07T12:00:00Z", End: "2013-10-07T12:00:00Z"));
 
         var rows = Ids(Parse(await host.Client.GetStringAsync(
             "/api/history?from=2013-10-07&to=2013-10-07&sort=id-asc")));
-        CollectionAssert.AreEqual(new[] { "on-the-day" }, rows);
+        CollectionAssert.AreEqual(new[] { "exact-instant", "on-the-day" }, rows);
+
+        // Exact timestamps are inclusive at both ends; equal bounds are a valid one-instant window.
+        var exact = Ids(Parse(await host.Client.GetStringAsync(
+            "/api/history?from=2013-10-07T12:00:00Z&to=2013-10-07T12:00:00Z&sort=id-asc")));
+        CollectionAssert.AreEqual(new[] { "exact-instant", "on-the-day" }, exact);
     }
 
     [Test]
@@ -83,6 +113,31 @@ public class HistoryBoundsTests
     }
 
     [Test]
+    public async Task DenseAlternatingGapsAreCappedAndStillCounted()
+    {
+        await using var host = await Host.StartAsync();
+        // Alternating one-sided samples create one gap per point; paging must not drop the total.
+        var left = Enumerable.Range(0, 120).Where(index => index % 2 == 0)
+            .Select(index => new HistoryCurveSpec(
+                "2013-10-07T10:" + (index / 2).ToString("00") + ":00Z", 100m + index, 0m, 0m)).ToArray();
+        var right = Enumerable.Range(0, 120).Where(index => index % 2 == 1)
+            .Select(index => new HistoryCurveSpec(
+                "2013-10-07T10:" + (index / 2).ToString("00") + ":30Z", 200m + index, 0m, 0m)).ToArray();
+        Stage(host.Scratch, new HistoryRunSpec("gap-a", Curve: left));
+        Stage(host.Scratch, new HistoryRunSpec("gap-b", Curve: right));
+
+        var data = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=gap-a&b=gap-b&offset=0&limit=1"));
+        var curves = data.Get("curves");
+        Assert.AreEqual(1, curves.Get("points").EnumerateArray().Count());
+        Assert.IsTrue(curves.Get("truncated").GetBoolean());
+        Assert.AreEqual(120, curves.Get("totalGaps").GetInt32());
+        Assert.AreEqual(MaxGapSegments, curves.Get("gaps").EnumerateArray().Count());
+        Assert.IsTrue(curves.Get("gapsTruncated").GetBoolean());
+        Assert.IsTrue(curves.Get("warnings").Strings().Any(w => w.Contains("GAPS_TRUNCATED")));
+    }
+
+    [Test]
     public async Task StrictUnitsMalformedValuesAndCurrencyIdentityControlDeltas()
     {
         await using var host = await Host.StartAsync();
@@ -100,6 +155,18 @@ public class HistoryBoundsTests
         }, Curve: Two));
         Stage(host.Scratch, new HistoryRunSpec("other-currency", AccountCurrency: "EUR",
             Statistics: new Dictionary<string, string> { ["Total Fees"] = "$9.00" }, Curve: Two));
+        Stage(host.Scratch, new HistoryRunSpec("unknown-currency-a", AccountCurrency: "",
+            Statistics: new Dictionary<string, string> { ["Total Fees"] = "$1.00" }, Curve: Two));
+        Stage(host.Scratch, new HistoryRunSpec("unknown-currency-b", AccountCurrency: "",
+            Statistics: new Dictionary<string, string> { ["Total Fees"] = "$2.00" }, Curve: Two));
+        Stage(host.Scratch, new HistoryRunSpec("overflow-a", Statistics: new Dictionary<string, string>
+        {
+            ["WL_WinRatePct"] = "79228162514264337593543950335%"
+        }, Curve: Two));
+        Stage(host.Scratch, new HistoryRunSpec("overflow-b", Statistics: new Dictionary<string, string>
+        {
+            ["WL_WinRatePct"] = "-1%"
+        }, Curve: Two));
 
         var metrics = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=money-a&b=money-b")).Get("metrics").EnumerateArray()
@@ -120,6 +187,18 @@ public class HistoryBoundsTests
             .Single(item => item.Get("key").GetString() == "lean:Total Fees");
         Assert.AreEqual("currency-mismatch", crossCurrency.Get("reason").GetString());
         Assert.IsTrue(crossCurrency.Get("delta").ValueKind == JsonValueKind.Null);
+
+        var bothUnknown = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=unknown-currency-a&b=unknown-currency-b")).Get("metrics")
+            .EnumerateArray().Single(item => item.Get("key").GetString() == "lean:Total Fees");
+        Assert.AreEqual("currency-unknown", bothUnknown.Get("reason").GetString());
+        Assert.IsTrue(bothUnknown.Get("delta").ValueKind == JsonValueKind.Null);
+
+        var overflow = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=overflow-a&b=overflow-b")).Get("metrics")
+            .EnumerateArray().Single(item => item.Get("key").GetString() == "wl:WL_WinRatePct");
+        Assert.AreEqual("overflow", overflow.Get("reason").GetString());
+        Assert.IsTrue(overflow.Get("delta").ValueKind == JsonValueKind.Null);
     }
 
     [Test]
@@ -157,6 +236,8 @@ public class HistoryBoundsTests
             Trades: new[] { trade, trade }));
         Stage(host.Scratch, new HistoryRunSpec("trade-b", Curve: Two,
             Trades: new[] { trade with { NetProfit = 9m } }));
+        Stage(host.Scratch, new HistoryRunSpec("price-only", Curve: Two,
+            Trades: new[] { trade with { EntryPrice = 10m, ExitPrice = 11m } }));
         Stage(host.Scratch, new HistoryRunSpec("no-trades", Curve: null));
 
         var diff = Parse(await host.Client.GetStringAsync(
@@ -164,13 +245,25 @@ public class HistoryBoundsTests
         Assert.AreEqual(1, diff.Get("commonKeys").GetInt32());
         Assert.AreEqual(1, diff.Get("onlyInA").GetInt32());
         Assert.AreEqual(1, diff.Get("differingFields").GetInt32());
+        Assert.AreEqual(3, diff.Get("differingDetails").GetInt32(),
+            "two A copies of detail X vs one B copy of detail Y is three unmatched multiset rows");
         Assert.AreEqual(1, diff.Get("ambiguousMatches").GetInt32());
+        Assert.IsTrue(diff.Get("unavailableReasons").Strings()
+            .Any(reason => reason.Contains("several trades")));
+
+        var priceOnly = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=trade-b&b=price-only")).Get("trades");
+        Assert.AreEqual(1, priceOnly.Get("differingFields").GetInt32(),
+            "a price-only change is still a differing detail, not zero");
+        Assert.AreEqual(2, priceOnly.Get("differingDetails").GetInt32());
 
         var unknown = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=no-trades&b=trade-a")).Get("trades");
         Assert.IsTrue(unknown.Get("commonKeys").ValueKind == JsonValueKind.Null);
         Assert.IsTrue(unknown.Get("onlyInA").ValueKind == JsonValueKind.Null);
         Assert.IsFalse(unknown.Get("comparable").GetBoolean());
+        Assert.IsTrue(unknown.Get("unavailableReasons").Strings()
+            .Any(reason => reason.Contains("unavailable")));
     }
 
     [Test]
@@ -206,4 +299,26 @@ public class HistoryBoundsTests
 
     private static string[] Ids(JsonElement list) =>
         list.EnumerateArray().Select(item => item.Get("id").GetString()).ToArray();
+
+    /// <summary>Reflective seams keep this file compilable against the reviewed commit.</summary>
+    private const int MaxGapSegments = 100;
+    private const int MaxScannedRunsBudget = 2000;
+
+    private static void SetImportCalls(int value)
+    {
+        var property = typeof(HistoryCatalog).GetProperty("ImportCalls",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Public);
+        Assert.IsNotNull(property, "HistoryCatalog.ImportCalls seam is absent from this build.");
+        property!.SetValue(null, value);
+    }
+
+    private static int GetImportCalls()
+    {
+        var property = typeof(HistoryCatalog).GetProperty("ImportCalls",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Public);
+        Assert.IsNotNull(property, "HistoryCatalog.ImportCalls seam is absent from this build.");
+        return (int)property!.GetValue(null)!;
+    }
 }

@@ -57,6 +57,29 @@ public class HistoryCompareTests
     }
 
     [Test]
+    public async Task FractionalPercentagesProduceAPercentagePointDelta()
+    {
+        await using var host = await Host.StartAsync();
+        Stage(host.Scratch, new HistoryRunSpec("pct-a", Statistics: new Dictionary<string, string>
+        {
+            ["WL_WinRatePct"] = "12.5%"
+        }, Curve: SharedCurve));
+        Stage(host.Scratch, new HistoryRunSpec("pct-b", Statistics: new Dictionary<string, string>
+        {
+            ["WL_WinRatePct"] = "13.0%"
+        }, Curve: SharedCurve));
+
+        var row = Parse(await host.Client.GetStringAsync("/api/history/compare?a=pct-a&b=pct-b"))
+            .Get("metrics").EnumerateArray()
+            .Single(item => item.Get("key").GetString() == "wl:WL_WinRatePct");
+        Assert.IsTrue(row.Get("comparable").GetBoolean());
+        Assert.AreEqual(0.5m, row.Get("delta").GetDecimal());
+        Assert.AreEqual("percentage points", row.Get("deltaUnit").GetString());
+        Assert.AreEqual("12.5%", row.Get("aValue").GetString());
+        Assert.AreEqual("13.0%", row.Get("bValue").GetString());
+    }
+
+    [Test]
     public async Task CompareAlignsCurvesByTimeAndShowsGapsExplicitly()
     {
         await using var host = await Host.StartAsync();

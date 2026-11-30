@@ -28,7 +28,7 @@ public static class HistoryEndpoints
 
         endpoints.MapGet("/api/history", (
             HttpContext context, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots, IConfiguration configuration) =>
+            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
         {
             try
             {
@@ -45,10 +45,7 @@ public static class HistoryEndpoints
                     HistoryQuery.Offset(HistoryQuery.Single(query, "offset")),
                     HistoryQuery.Limit(HistoryQuery.Single(query, "limit"),
                         HistoryBounds.DefaultLimit, HistoryBounds.MaxLimit));
-                if (filters.From.HasValue && filters.To.HasValue && filters.From.Value >= filters.To.Value)
-                {
-                    throw new HistoryQueryException("filter", "inverted date interval");
-                }
+                HistoryQuery.ValidateInterval(filters.From, filters.To);
                 HistoryCatalog.ValidateSort(filters.Sort);
                 var page = new HistoryCatalog(importer, resolver, roots, configuration).List(filters);
                 context.Response.Headers["X-Total-Count"] =
@@ -65,6 +62,7 @@ public static class HistoryEndpoints
             }
             catch (Exception exception) when (IsExpected(exception))
             {
+                loggerFactory.CreateLogger(nameof(HistoryEndpoints)).LogError(exception, "History list failed");
                 return Error(StatusCodes.Status400BadRequest, "Unable to list history.", "import failed");
             }
         });
@@ -89,12 +87,9 @@ public static class HistoryEndpoints
                 var offset = HistoryQuery.Offset(HistoryQuery.Single(query, "offset"));
                 var limit = HistoryQuery.Limit(HistoryQuery.Single(query, "limit"),
                     HistoryBounds.DefaultComparePoints, HistoryBounds.MaxComparePoints);
-                var from = HistoryQuery.Date("from", HistoryQuery.Single(query, "from"), false)?.UtcDateTime;
-                var to = HistoryQuery.Date("to", HistoryQuery.Single(query, "to"), true)?.UtcDateTime;
-                if (from.HasValue && to.HasValue && from.Value >= to.Value)
-                {
-                    throw new HistoryQueryException("filter", "inverted date interval");
-                }
+                var from = HistoryQuery.Date("from", HistoryQuery.Single(query, "from"), false);
+                var to = HistoryQuery.Date("to", HistoryQuery.Single(query, "to"), true);
+                HistoryQuery.ValidateInterval(from, to);
 
                 var catalog = new HistoryCatalog(importer, resolver, roots, configuration);
                 if (!TryLoad(catalog, a, loggerFactory, out var left, out var error))
@@ -120,148 +115,71 @@ public static class HistoryEndpoints
         });
 
         endpoints.MapPost("/api/history/{id}/delete-token", (
-            string id, HttpContext context, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
+            string id, HttpContext context, ResultImporter importer, StudioRootPaths roots,
+            ILoggerFactory loggerFactory) =>
         {
-            var deleter = new RunFolderDeleter();
-            SemaphoreSlim gate = null;
-            string run = null;
-            try
+            var logger = loggerFactory.CreateLogger(nameof(HistoryEndpoints));
+            return Guarded(id, logger, "Delete confirmation failed", () =>
             {
-                run = deleter.Validate(resolver, roots, id);
-                var busy = deleter.CheckActive(run);
-                if (busy != null)
-                {
-                    return Error(StatusCodes.Status409Conflict, "run-active", busy, id: id);
-                }
-                gate = deleter.Acquire(run);
-                var root = HistoryPathGuard.CanonicalRoot(roots);
-                var fingerprint = RunFingerprint.Capture(run, root, configuration);
-                var store = DeleteConfirmationStore.ForRoot(root);
+                var issued = new RunFolderDeleter(importer, roots, logger).IssueToken(id);
                 context.Response.Headers["Cache-Control"] = "no-store";
-                return Results.Json(store.Issue(id, run, fingerprint), json);
-            }
-            catch (RunActiveException exception)
-            {
-                return Error(StatusCodes.Status409Conflict, "run-active", exception.Reason, id: id);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return Rejected(id);
-            }
-            catch (ResultNotFoundException)
-            {
-                return NotFound(id);
-            }
-            catch (Exception exception) when (IsExpected(exception))
-            {
-                loggerFactory.CreateLogger(nameof(HistoryEndpoints))
-                    .LogError(exception, "Delete confirmation failed");
-                return Error(StatusCodes.Status400BadRequest, "Unable to import result.", "import failed", id: id);
-            }
-            finally
-            {
-                if (gate != null && run != null)
-                {
-                    RunFolderDeleter.Release(run, gate);
-                }
-            }
+                return Results.Json(issued, json);
+            });
         });
 
         endpoints.MapDelete("/api/history/{id}", (
-            string id, HttpContext context, ResultImporter importer, RootedPathResolver resolver,
-            StudioRootPaths roots, IConfiguration configuration, ILoggerFactory loggerFactory) =>
+            string id, HttpContext context, ResultImporter importer, StudioRootPaths roots,
+            ILoggerFactory loggerFactory) =>
         {
             var logger = loggerFactory.CreateLogger(nameof(HistoryEndpoints));
-            var token = context.Request.Headers["X-Confirm-Token"].ToString();
             if (context.Request.Query.ContainsKey("token"))
             {
                 return Error(StatusCodes.Status400BadRequest, "invalid confirmation token",
                     "token must be in the X-Confirm-Token header", id: id);
             }
-            if (string.IsNullOrWhiteSpace(token))
+            var headers = context.Request.Headers["X-Confirm-Token"];
+            if (headers.Count == 0 || string.IsNullOrWhiteSpace(headers.ToString()))
             {
                 return Error(StatusCodes.Status400BadRequest, "confirmation token required",
                     "header required", id: id);
             }
-
-            var deleter = new RunFolderDeleter();
-            SemaphoreSlim gate = null;
-            string run = null;
-            try
+            if (headers.Count != 1)
             {
-                run = deleter.Validate(resolver, roots, id);
-                var root = HistoryPathGuard.CanonicalRoot(roots);
-                var store = DeleteConfirmationStore.ForRoot(root);
-                var verdict = store.Check(token, id, run, RunFingerprint.Capture(run, root, configuration));
-                if (verdict == "changed")
-                {
-                    return Error(StatusCodes.Status409Conflict, "run-changed", "run inventory changed", id: id);
-                }
-                if (verdict != null)
-                {
-                    return Error(StatusCodes.Status403Forbidden, "invalid confirmation token", verdict, id: id);
-                }
-
-                var busy = deleter.CheckActive(run);
-                if (busy != null)
-                {
-                    return Error(StatusCodes.Status409Conflict, "run-active", busy, id: id);
-                }
-                gate = deleter.Acquire(run);
-                // Re-pin and re-check identity under the lock, then rename exactly once.
-                var trash = HistoryPathGuard.PrepareTrash(roots);
-                HistoryPathGuard.ValidateRunIdentity(run, trash);
-                var finalVerdict = store.Check(token, id, run, RunFingerprint.Capture(run, root, configuration));
-                if (finalVerdict != null)
-                {
-                    return finalVerdict == "changed"
-                        ? Error(StatusCodes.Status409Conflict, "run-changed", "run inventory changed", id: id)
-                        : Error(StatusCodes.Status403Forbidden, "invalid confirmation token", finalVerdict, id: id);
-                }
-                if (!store.Consume(token))
-                {
-                    return Error(StatusCodes.Status403Forbidden, "invalid confirmation token", "already used", id: id);
-                }
-                var retired = deleter.RenameToTrash(run, trash, id);
-                store.InvalidateRun(id, run);
-                try
-                {
-                    deleter.Purge(retired, trash, logger);
-                }
-                catch (Exception purgeException) when (IsExpected(purgeException))
-                {
-                    logger.LogWarning(purgeException, "Trash purge deferred");
-                }
-                return Results.Json(new DeleteResult(id, true), json);
+                return Error(StatusCodes.Status400BadRequest, "invalid confirmation token",
+                    "exactly one X-Confirm-Token header is allowed", id: id);
             }
-            catch (RunActiveException exception)
-            {
-                return Error(StatusCodes.Status409Conflict, "run-active", exception.Reason, id: id);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return Rejected(id);
-            }
-            catch (ResultNotFoundException)
-            {
-                return NotFound(id);
-            }
-            catch (Exception exception) when (IsExpected(exception))
-            {
-                logger.LogError(exception, "History delete failed");
-                return Error(StatusCodes.Status400BadRequest, "Unable to delete run.", "import failed", id: id);
-            }
-            finally
-            {
-                if (gate != null && run != null)
-                {
-                    RunFolderDeleter.Release(run, gate);
-                }
-            }
+            var token = headers[0];
+            return Guarded(id, logger, "History delete failed",
+                () => Results.Json(new RunFolderDeleter(importer, roots, logger).Delete(id, token), json));
         });
 
         return endpoints;
+    }
+
+    /// <summary>Maps every delete refusal to the one JSON error shape with a fixed code.</summary>
+    private static IResult Guarded(string id, ILogger logger, string failure, Func<IResult> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (DeleteRefusedException refusal)
+        {
+            return Error(refusal.Status, refusal.Code, refusal.Reason, id: id);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Rejected(id);
+        }
+        catch (ResultNotFoundException)
+        {
+            return NotFound(id);
+        }
+        catch (Exception exception) when (IsExpected(exception))
+        {
+            logger.LogError(exception, failure);
+            return Error(StatusCodes.Status400BadRequest, "Unable to delete run.", "delete failed", id: id);
+        }
     }
 
     private static bool TryLoad(HistoryCatalog catalog, string id, ILoggerFactory logs,

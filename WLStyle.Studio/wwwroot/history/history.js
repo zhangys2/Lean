@@ -1,8 +1,9 @@
 // Minimal ES module for /history/. Shares the main UI's CSS and frozen auth/CSRF interface.
-// All deletion confirmations travel in X-Confirm-Token; never in a URL.
+// All deletion confirmations travel in X-Confirm-Token; never in a URL. Nothing here mutates
+// on load, from the URL, or without a user's click plus two confirmations.
 
 const $ = (id) => document.getElementById(id);
-const state = { offset: 0, limit: 100, total: 0, compareOffset: 0, busy: false };
+const state = { offset: 0, limit: 100, total: 0, compareOffset: 0, compareLimit: 1000, compareTotal: 0, busy: false };
 
 function csrfToken() {
   const found = document.cookie.split('; ')
@@ -99,6 +100,7 @@ function selectedIds() {
   document.querySelectorAll('input[name="run-a"]:checked').forEach((node) => { picked.a = node.value; });
   document.querySelectorAll('input[name="run-b"]:checked').forEach((node) => { picked.b = node.value; });
   $('compare').disabled = !picked.a || !picked.b || picked.a === picked.b;
+  if ($('compare').disabled) { $('compare-previous').disabled = true; $('compare-next').disabled = true; }
   $('compare-selection').textContent = picked.a && picked.b
     ? `A=${picked.a} · B=${picked.b}` : 'Select two different runs to compare.';
   return picked;
@@ -142,14 +144,19 @@ async function renderList() {
     tr.appendChild(textCell(run.resultHash ? run.resultHash.slice(0, 12) + '…' : null));
     tr.appendChild(textCell(run.sourceHash ? run.sourceHash.slice(0, 12) + '…'
       : `unavailable (${run.sourceHashReason || 'not recorded'})`, 'muted'));
-    const del = el('button', { type: 'button', class: 'delete-run' }, 'Delete');
+    if (!run.deletable) {
+      tr.appendChild(textCell(`not deletable: ${run.deleteUnavailableReason || 'not a completed run'}`, 'muted'));
+      body.appendChild(tr);
+      continue;
+    }
+    const del = el('button', { type: 'button', class: 'delete-run', 'data-run': run.id }, 'Delete');
     del.addEventListener('click', async () => {
       if (state.busy) return;
       state.busy = true;
       del.disabled = true;
       try {
         clearError();
-        if (!confirm(`Delete run ${run.id}? This moves its folder to Studio trash.`)) return;
+        if (!confirm(`Delete run ${run.id}? Its folder is moved into the Studio trash (.studio-trash), which Studio never empties.`)) return;
         const issued = await request(`/api/history/${encodeURIComponent(run.id)}/delete-token`, 'POST', {});
         if (!confirm(`Confirm deletion of ${run.id}?`)) return;
         // Token travels only in the header. It is never placed in the URL or a dialog.
@@ -240,7 +247,12 @@ async function renderCompare() {
   const curves = el('section');
   curves.appendChild(el('h3', {}, `Equity / drawdown aligned by time — ${data.curves.comparable ? 'comparable' : 'coverage differs'}`));
   curves.appendChild(el('p', { class: data.curves.truncated ? 'warning' : 'muted' },
-    `Showing ${data.curves.points.length} of ${data.curves.totalPoints} aligned points at offset ${data.curves.offset}${data.curves.truncated ? ' (truncated)' : ''}.`));
+    `Showing ${data.curves.points.length} of ${data.curves.totalPoints} aligned points at offset ${data.curves.offset}${data.curves.truncated ? ' (truncated)' : ''}; ` +
+    `${data.curves.gaps.length} of ${data.curves.totalGaps} gap segment(s) in this window${data.curves.gapsTruncated ? ' (truncated)' : ''}.`));
+  state.compareTotal = data.curves.totalPoints;
+  state.compareLimit = data.curves.limit;
+  $('compare-previous').disabled = state.compareOffset === 0;
+  $('compare-next').disabled = state.compareOffset + data.curves.points.length >= data.curves.totalPoints;
   curves.appendChild(table(
     ['Time (UTC)', `A equity (${a})`, `B equity (${b})`, 'A drawdown', 'B drawdown', 'Currency', 'Gap'],
     data.curves.points.map((p) => row([
@@ -255,9 +267,17 @@ async function renderCompare() {
   trades.appendChild(el('h3', {}, 'Trade coverage (keyed sets)'));
   trades.appendChild(table(['Run', 'Availability', 'Reason', 'Rows'],
     data.trades.runs.map((t) => row([t.runId, t.availability, t.reason, t.count ?? 'unavailable']))));
-  trades.appendChild(el('p', {}, data.trades.comparable
-    ? `Common ${data.trades.commonKeys}; only in A ${data.trades.onlyInA}; only in B ${data.trades.onlyInB}; differing fields ${data.trades.differingFields}; ambiguous ${data.trades.ambiguousMatches}.`
-    : 'Trade differences unavailable (one or both artifacts missing, or key budget exceeded).'));
+  const counts = (value) => (value === null || value === undefined ? 'unknown' : value);
+  if (data.trades.commonKeys !== null && data.trades.commonKeys !== undefined) {
+    trades.appendChild(el('p', { class: data.trades.comparable ? '' : 'warning' },
+      `Common ${data.trades.commonKeys}; only in A ${data.trades.onlyInA}; only in B ${data.trades.onlyInB}; ` +
+      `keys with differing details ${counts(data.trades.differingFields)} (${counts(data.trades.differingDetails)} trade(s)); ` +
+      `ambiguous keys ${data.trades.ambiguousMatches}${data.trades.truncated ? '; truncated' : ''}.`));
+  }
+  if (!data.trades.comparable) {
+    trades.appendChild(el('p', { class: 'warning' }, 'Trade comparison is incomplete: ' +
+      ((data.trades.unavailableReasons || []).join('; ') || 'reason not reported') + '.'));
+  }
   host.appendChild(trades);
 }
 
@@ -281,6 +301,14 @@ $('compare').addEventListener('click', async () => {
   state.compareOffset = 0;
   try { await renderCompare(); } catch (error) { showError(error); }
 });
+$('compare-previous').addEventListener('click', async () => {
+  state.compareOffset = Math.max(0, state.compareOffset - (state.compareLimit || 1000));
+  try { await renderCompare(); } catch (error) { showError(error); }
+});
+$('compare-next').addEventListener('click', async () => {
+  state.compareOffset += state.compareLimit || 1000;
+  try { await renderCompare(); } catch (error) { showError(error); }
+});
 $('login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   try {
@@ -294,6 +322,3 @@ $('login-form').addEventListener('submit', async (event) => {
 });
 
 renderList().catch(showError);
-
-// Small deterministic hook for the local headless smoke harness; no mutation on load.
-window.__historySmoke = { selectedIds, renderList, renderCompare, state };

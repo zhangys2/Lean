@@ -10,8 +10,8 @@ namespace QuantConnect.WLStyle.Studio.History;
 /// <summary>Normalized filter values. All validation happens before any disk I/O.</summary>
 public sealed record HistoryListFilters(
     IReadOnlyList<string> Strategies,
-    DateTimeOffset? From,
-    DateTimeOffset? To,
+    DateBound? From,
+    DateBound? To,
     IReadOnlyList<string> Statuses,
     string ResultHash,
     string SourceHash,
@@ -66,51 +66,94 @@ public sealed class HistoryCatalog
         }
     }
 
+    private static int _importCalls;
+
+    /// <summary>Test seam: imports performed by catalog listings, so bounded work is observable.</summary>
+    internal static int ImportCalls
+    {
+        get => Volatile.Read(ref _importCalls);
+        set => Volatile.Write(ref _importCalls, value);
+    }
+
+    /// <summary>
+    /// Lists one page. Child folders are counted while they are enumerated and an over-budget root
+    /// is refused before anything is imported; each run is then imported once. Result hashes are
+    /// computed only for the returned page (or for every row when filtering by result hash).
+    /// </summary>
     public HistoryListPage List(HistoryListFilters filters)
     {
-        var rows = new List<HistoryRunSummary>();
-        var scanned = 0;
-        foreach (var entry in _importer.List())
+        var root = RootedPathResolver.Canonicalize(_roots.Results);
+        var ids = new List<string>();
+        foreach (var directory in ResultFileAccess.EnumerateDirectories(root))
         {
-            if (++scanned > HistoryBounds.MaxScannedRuns)
+            var id = Path.GetFileName(directory);
+            if (RunEligibility.IsReservedName(id) || !ResultsEndpoints.IsSafeId(id))
             {
-                throw new HistoryQueryException("filter", "too many runs; narrow the filters");
+                continue;
             }
+            if (ids.Count >= HistoryBounds.MaxScannedRuns)
+            {
+                throw new HistoryQueryException("filter",
+                    $"the results root holds more than {HistoryBounds.MaxScannedRuns} runs; it is too broad to list");
+            }
+            ids.Add(id);
+        }
+
+        using var rootFd = NativeRunFs.Supported ? TryOpenRoot(root) : null;
+        var rows = new List<HistoryRunSummary>();
+        var artifacts = new Dictionary<string, IReadOnlyList<Contract.ArtifactReference>>(StringComparer.Ordinal);
+        foreach (var id in ids)
+        {
             try
             {
-                _resolver.Resolve(StudioRootPaths.NameOfResults, entry.Id);
+                _resolver.Resolve(StudioRootPaths.NameOfResults, id);
             }
             catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException)
             {
                 continue;
             }
 
-            if (!_importer.TryImport(entry.Id, out var document) || document == null)
+            Interlocked.Increment(ref _importCalls);
+            var imported = _importer.TryImport(id, out var document) && document != null;
+            var ownership = Ownership(rootFd, id);
+            var (deletable, deleteReason) = DeleteOffer(ownership, imported ? document : null);
+            HistoryRunSummary row;
+            if (!imported)
             {
-                var unavailable = new HistoryRunSummary(
-                    entry.Id, null, "unavailable", entry.StartedUtc, entry.CompletedUtc,
+                row = new HistoryRunSummary(
+                    id, null, "unavailable", null, null,
                     null, null, new Dictionary<string, string>(StringComparer.Ordinal),
                     null, null, ResultImporter.NotRecorded, "unavailable",
-                    "The result document could not be imported; no source file was changed.");
-                if (Matches(unavailable, filters))
+                    "The result document could not be imported; no source file was changed.",
+                    deletable, deleteReason);
+                if (filters.Parameter.HasValue)
                 {
-                    rows.Add(unavailable);
+                    continue;
                 }
-                continue;
             }
-
-            var revision = document.Strategy.SourceRevision;
-            var row = new HistoryRunSummary(
-                entry.Id, document.Strategy.Name, document.Run.Status,
-                document.Run.StartedUtc, document.Run.CompletedUtc,
-                document.Configuration.StartDate, document.Configuration.EndDate,
-                document.Strategy.Parameters,
-                filters.ResultHash == null
-                    ? null
-                    : HistoryArtifactHash.Compute(_roots, entry.Id, document, _hashLimit),
-                revision?.Value,
-                string.IsNullOrEmpty(revision?.Reason) ? ResultImporter.NotRecorded : revision.Reason,
-                document.ScoreCard.Availability, document.ScoreCard.Reason);
+            else
+            {
+                artifacts[id] = document.Artifacts;
+                var revision = document.Strategy.SourceRevision;
+                var (parameters, parametersTruncated) = CapParameters(document.Strategy.Parameters);
+                row = new HistoryRunSummary(
+                    id, Cap(document.Strategy.Name), document.Run.Status,
+                    document.Run.StartedUtc, document.Run.CompletedUtc,
+                    document.Configuration.StartDate, document.Configuration.EndDate,
+                    parameters,
+                    filters.ResultHash == null
+                        ? null
+                        : HistoryArtifactHash.Compute(_roots, id, document.Artifacts, _hashLimit),
+                    revision?.Value,
+                    string.IsNullOrEmpty(revision?.Reason) ? ResultImporter.NotRecorded : revision.Reason,
+                    document.ScoreCard.Availability, document.ScoreCard.Reason,
+                    deletable, deleteReason, parametersTruncated);
+                // Parameter filters match the recorded value, not the display copy.
+                if (filters.Parameter.HasValue && !MatchesParameter(document.Strategy.Parameters, filters.Parameter.Value))
+                {
+                    continue;
+                }
+            }
             if (Matches(row, filters))
             {
                 rows.Add(row);
@@ -118,30 +161,99 @@ public sealed class HistoryCatalog
         }
 
         var sorted = ApplySort(rows, filters.Sort ?? DefaultSort);
-        var page = sorted.Skip(filters.Offset).Take(filters.Limit);
         var materialized = new List<HistoryRunSummary>();
-        foreach (var row in page)
+        foreach (var row in sorted.Skip(filters.Offset).Take(filters.Limit))
         {
-            if (row.ResultHash != null)
-            {
-                materialized.Add(row);
-                continue;
-            }
-            string hash = null;
-            if (_importer.TryImport(row.Id, out var document) && document != null)
-            {
-                hash = HistoryArtifactHash.Compute(_roots, row.Id, document, _hashLimit);
-            }
-            materialized.Add(row with { ResultHash = hash });
+            materialized.Add(row.ResultHash != null || !artifacts.TryGetValue(row.Id, out var references)
+                ? row
+                : row with { ResultHash = HistoryArtifactHash.Compute(_roots, row.Id, references, _hashLimit) });
         }
         return new HistoryListPage(materialized, sorted.Count, filters.Offset, filters.Limit);
     }
+
+    private static Fd TryOpenRoot(string root)
+    {
+        try
+        {
+            return NativeRunFs.OpenDirectory(root);
+        }
+        catch (NativeFsException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Null when the folder has no ownership sentinel (or delete is unsupported here).</summary>
+    private static EligibilityVerdict Ownership(Fd rootFd, string id)
+    {
+        if (rootFd == null)
+        {
+            return EligibilityVerdict.NotARun("delete is unavailable on this platform");
+        }
+        try
+        {
+            using var run = NativeRunFs.OpenDirectoryAt(rootFd, id);
+            return RunEligibility.ReadOwnership(run, id);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return EligibilityVerdict.NotARun("the folder could not be inspected");
+        }
+    }
+
+    /// <summary>The UI offers Delete only where the server would accept a confirmation request.</summary>
+    private static (bool, string) DeleteOffer(EligibilityVerdict ownership, Contract.StudioResultDocument document)
+    {
+        if (ownership != null)
+        {
+            return ownership.Eligible ? (true, null) : (false, ownership.Reason);
+        }
+        if (document == null)
+        {
+            return (false, "the folder is not an importable Lean result");
+        }
+        return string.Equals(document.Run.Status, "Completed", StringComparison.Ordinal)
+            ? (true, null)
+            : (false, "only completed results can be deleted");
+    }
+
+    private static (IReadOnlyDictionary<string, string>, bool) CapParameters(IReadOnlyDictionary<string, string> source)
+    {
+        var capped = new Dictionary<string, string>(StringComparer.Ordinal);
+        var truncated = false;
+        foreach (var pair in source.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            if (capped.Count >= HistoryBounds.MaxListParameters)
+            {
+                truncated = true;
+                break;
+            }
+            var key = Cap(pair.Key);
+            var value = Cap(pair.Value);
+            truncated |= !ReferenceEquals(key, pair.Key) || !ReferenceEquals(value, pair.Value);
+            capped[key] = value;
+        }
+        return (capped, truncated);
+    }
+
+    /// <summary>Bounded display text; the original is never rewritten.</summary>
+    internal static string Cap(string value) =>
+        value == null || value.Length <= HistoryBounds.MaxTextLength
+            ? value
+            : value[..HistoryBounds.MaxTextLength] + "…";
+
+    private static bool MatchesParameter(IReadOnlyDictionary<string, string> parameters, KeyValuePair<string, string> wanted) =>
+        parameters.TryGetValue(wanted.Key, out var actual) && string.Equals(actual, wanted.Value, StringComparison.Ordinal);
 
     public Contract.StudioResultDocument Load(string id)
     {
         if (!ResultsEndpoints.IsSafeId(id))
         {
             throw new UnauthorizedAccessException("A run id must be a single result folder name.");
+        }
+        if (RunEligibility.IsReservedName(id))
+        {
+            throw new ResultNotFoundException($"Result folder '{id}' is not a run.");
         }
         _resolver.Resolve(StudioRootPaths.NameOfResults, id);
         return _importer.Import(id);
@@ -160,15 +272,6 @@ public sealed class HistoryCatalog
         {
             return false;
         }
-        if (filters.Parameter.HasValue)
-        {
-            var wanted = filters.Parameter.Value;
-            if (!row.Parameters.TryGetValue(wanted.Key, out var actual)
-                || !string.Equals(actual, wanted.Value, StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
         if (filters.ResultHash != null && (row.ResultHash == null
             || !row.ResultHash.StartsWith(filters.ResultHash, StringComparison.Ordinal)))
         {
@@ -181,28 +284,19 @@ public sealed class HistoryCatalog
         }
         if (filters.HasDateFilter)
         {
-            // Unknown dates never satisfy a bounded date filter.
-            // Date filters apply to recorded run timestamps; a config interval is not a substitute
-            // for an unknown run date.
-            var start = row.StartedUtc;
-            var end = row.CompletedUtc;
-            if (!start.HasValue && !end.HasValue)
+            // A run matches when its recorded [start, end] interval overlaps the filter. A run with
+            // only one recorded timestamp is treated as that instant; unknown dates never match.
+            var start = row.StartedUtc ?? row.CompletedUtc;
+            var end = row.CompletedUtc ?? row.StartedUtc;
+            if (!start.HasValue || !end.HasValue)
             {
                 return false;
             }
-            if (filters.From.HasValue && end.HasValue && end.Value < filters.From.Value)
+            if (filters.From.HasValue && !filters.From.Value.AdmitsAtOrAfter(end.Value))
             {
                 return false;
             }
-            if (filters.To.HasValue && start.HasValue && start.Value >= filters.To.Value)
-            {
-                return false;
-            }
-            if (filters.From.HasValue && !end.HasValue && start.HasValue && start.Value < filters.From.Value)
-            {
-                return false;
-            }
-            if (filters.To.HasValue && !start.HasValue && end.HasValue && end.Value >= filters.To.Value)
+            if (filters.To.HasValue && !filters.To.Value.AdmitsAtOrBefore(start.Value))
             {
                 return false;
             }

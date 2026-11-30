@@ -41,15 +41,15 @@ public sealed class DeleteConfirmationStore
             _tokens[token] = new IssuedToken(id, canonicalPath, fingerprint, expires);
             return new DeleteTokenResponse(
                 id, token, expires,
-                "This token confirms deletion of one run. The result files are immutable until this exact run is deleted.");
+                "This token confirms moving one run into the Studio trash. Studio never purges the trash.");
         }
     }
 
     /// <summary>
-    /// Non-consuming check. Returns null when valid, otherwise "format", "missing", "invalid",
-    /// "expired" or "changed" (the token exists but the run no longer matches it).
+    /// Pre-I/O check of the token alone: null when it is a live token issued for exactly this run
+    /// id and canonical path, otherwise "missing", "format", "invalid", "expired" or "wrong run".
     /// </summary>
-    public string Check(string token, string id, string canonicalPath, string fingerprint)
+    public string Precheck(string token, string id, string canonicalPath)
     {
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -69,13 +69,31 @@ public sealed class DeleteConfirmationStore
             {
                 return "expired";
             }
-            if (!string.Equals(issued.Id, id, StringComparison.Ordinal)
-                || !string.Equals(issued.CanonicalPath, canonicalPath, StringComparison.Ordinal)
-                || !string.Equals(issued.Fingerprint, fingerprint, StringComparison.Ordinal))
+            return string.Equals(issued.Id, id, StringComparison.Ordinal)
+                   && string.Equals(issued.CanonicalPath, canonicalPath, StringComparison.Ordinal)
+                ? null
+                : "wrong run";
+        }
+    }
+
+    /// <summary>
+    /// Non-consuming check under the run gate: the precheck, then "changed" when the run's
+    /// whole-inventory fingerprint no longer matches the confirmed one.
+    /// </summary>
+    public string Check(string token, string id, string canonicalPath, string fingerprint)
+    {
+        var precheck = Precheck(token, id, canonicalPath);
+        if (precheck != null)
+        {
+            return precheck;
+        }
+        lock (_gate)
+        {
+            if (!_tokens.TryGetValue(token, out var issued))
             {
-                return "changed";
+                return "invalid";
             }
-            return null;
+            return string.Equals(issued.Fingerprint, fingerprint, StringComparison.Ordinal) ? null : "changed";
         }
     }
 
