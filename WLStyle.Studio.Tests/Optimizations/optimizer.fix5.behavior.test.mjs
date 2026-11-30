@@ -193,3 +193,53 @@ test('sorts objectives by canonical decimal strings without Number precision los
 
   assert.deepEqual(parametersInOrder(host), ['source=lower', 'source=higher']);
 });
+
+test('renders canonical objectives in attempt and heat-map cells', async () => {
+  const higher = '9007199254740993.123456789123456789';
+  const lower = '9007199254740992.123456789123456789';
+  const roundedObjective = 9007199254740992;
+  const rows = [
+    { rank: 1, displayOrder: 1, status: 'completed', parameters: { X: 'A', Y: '1' }, metrics: {}, objectiveValue: roundedObjective, objectiveSortValue: higher },
+    { rank: 2, displayOrder: 2, status: 'completed', parameters: { X: 'B', Y: '1' }, metrics: {}, objectiveValue: roundedObjective, objectiveSortValue: lower },
+  ];
+  const api = apiWithRows(rows);
+  api.get = async (id) => ({ id, maximize: true, numericAxes: ['X', 'Y'], walkForwardWindows: [] });
+  const host = new Element('div');
+
+  await mountOptimizer(host, { api, id: 'run' });
+
+  assert.deepEqual(attemptRows(host).map((row) => cell(host, row, 'Objective').textContent), [higher, lower]);
+  const heatMap = findElement(host, (node) => node.tagName === 'table' && node.className.split(/\s+/).includes('opt-heat'));
+  assert.ok(heatMap, 'numeric axes should render a heat map');
+  assert.deepEqual(findElements(heatMap, (node) => node.tagName === 'td').map((node) => node.textContent), [higher, lower]);
+});
+
+test('retry after failed Next requests the failed offset', async () => {
+  const offsets = [];
+  let failedNext = false;
+  const api = {
+    list: async () => [{ id: 'run', label: 'run', availability: 'available' }],
+    get: async (id) => ({ id, maximize: true, numericAxes: [], walkForwardWindows: [] }),
+    table: async (id, offset) => {
+      offsets.push(offset);
+      if (offset === 100 && !failedNext) {
+        failedNext = true;
+        throw new Error('temporary next-page failure');
+      }
+      return {
+        rows: [{ rank: 1, displayOrder: 1, status: 'completed', parameters: { page: String(offset) }, metrics: {}, objectiveValue: 1 }],
+        total: 201,
+      };
+    },
+  };
+  const host = new Element('div');
+  await mountOptimizer(host, { api, id: 'run' });
+
+  const next = findElements(host, (node) => node.tagName === 'button' && node.textContent === 'Next')[0];
+  await next.listeners.get('click')();
+  const retry = findElements(host, (node) => node.tagName === 'button' && node.textContent === 'Retry')[0];
+  assert.ok(retry, 'a failed Next request should offer Retry');
+  await retry.listeners.get('click')();
+
+  assert.deepEqual(offsets, [0, 100, 100]);
+});

@@ -80,6 +80,12 @@ function metricsText(row) {
   return entries.length ? entries.map(([key, value]) => `${key}=${value}`).join(', ') : '—';
 }
 
+function objectiveText(row) {
+  return row.objectiveSortValue === null || row.objectiveSortValue === undefined
+    ? num(row.objectiveValue)
+    : String(row.objectiveSortValue);
+}
+
 export function createOptimizerApi(baseUrl = DEFAULT_API) {
   const root = baseUrl.replace(/\/$/, '');
   return {
@@ -111,6 +117,7 @@ export async function mountOptimizer(host, options = {}) {
   let pageRows = [];
   let totalRows = 0;
   let offset = 0;
+  let retryOffset = null;
   let activeId = '';
   let sortKey = 'displayOrder';
   let ascending = true;
@@ -214,7 +221,7 @@ export async function mountOptimizer(host, options = {}) {
         }
         tr.append(statusCell);
         tr.append(element('td', 'opt-mono', parameterText(row)));
-        tr.append(element('td', 'opt-mono', num(row.objectiveValue)));
+        tr.append(element('td', 'opt-mono', objectiveText(row)));
         tr.append(element('td', 'opt-mono', metricsText(row)));
         tbody.append(tr);
       }
@@ -235,7 +242,7 @@ export async function mountOptimizer(host, options = {}) {
       if (pageError) {
         const retry = element('button', '', 'Retry');
         retry.type = 'button';
-        retry.addEventListener('click', () => loadPage(activeId, offset, generation, true));
+        retry.addEventListener('click', () => loadPage(activeId, retryOffset ?? offset, generation, true));
         pager.append(retry);
       }
       card.append(pager);
@@ -358,7 +365,7 @@ export async function mountOptimizer(host, options = {}) {
             cell.textContent = 'not on this page';
             cell.title = 'No successful attempt on this page for this grid cell; not zero.';
           } else {
-            cell.textContent = matches.map((match) => num(match.objectiveValue)).join(', ');
+            cell.textContent = matches.map(objectiveText).join(', ');
           }
           tr.append(cell);
         }
@@ -433,13 +440,14 @@ export async function mountOptimizer(host, options = {}) {
         try {
           page = await api.table(runId, Math.max(0, nextOffset), PAGE_SIZE);
         } catch (error) {
-          if (ticket === pageRequest && mine === generation) { pageError = error?.message || String(error); render(); body.prepend(unavailable("Optimizer table", pageError)); say("Page load failed"); }
+          if (ticket === pageRequest && mine === generation) { retryOffset = Math.max(0, nextOffset); pageError = error?.message || String(error); render(); body.prepend(unavailable("Optimizer table", pageError)); say("Page load failed"); }
           return;
         }
         if (ticket !== pageRequest || mine !== generation) return;
         pageRows = page.rows;
         totalRows = page.total;
         offset = Math.max(0, nextOffset);
+        retryOffset = null;
         render();
         say(`Showing ${pageRows.length} of ${totalRows} attempts`);
       } finally {
@@ -460,6 +468,7 @@ export async function mountOptimizer(host, options = {}) {
       pageRows = [];
       totalRows = 0;
       offset = 0;
+      retryOffset = null;
       documentData = null;
       sortKey = 'displayOrder';
       ascending = true;

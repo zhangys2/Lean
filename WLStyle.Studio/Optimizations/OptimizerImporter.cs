@@ -98,12 +98,36 @@ public sealed class OptimizerImporter
                         run.WalkForwardReason ?? NoArtifacts));
                     continue;
                 }
-                var header = run.Tables
-                    .Select(table => ReadTableHeader(table.Path, table.ConfiguredPath))
-                    .Aggregate((first, next) => new OptimizerTableHeader(
-                        first.ObjectiveName,
-                        first.ObjectiveUnit,
-                        first.HasRows && next.HasRows));
+                var objectiveName = (string)null;
+                var objectiveUnit = (string)null;
+                var hasRows = true;
+                var rowCount = 0;
+                var objectiveNameConflict = false;
+                var objectiveUnitConflict = false;
+                foreach (var table in run.Tables)
+                {
+                    var currentHeader = ReadTableHeader(table.Path, table.ConfiguredPath);
+                    if (currentHeader.RowCount > _options.MaxRows - rowCount)
+                    {
+                        throw new ResultLimitException(
+                            $"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+                    }
+                    rowCount += currentHeader.RowCount;
+                    if (currentHeader.ObjectiveName != null)
+                    {
+                        if (objectiveName == null) objectiveName = currentHeader.ObjectiveName;
+                        else if (!string.Equals(objectiveName, currentHeader.ObjectiveName, StringComparison.Ordinal))
+                            objectiveNameConflict = true;
+                    }
+                    if (currentHeader.ObjectiveUnit != null)
+                    {
+                        if (objectiveUnit == null) objectiveUnit = currentHeader.ObjectiveUnit;
+                        else if (!string.Equals(objectiveUnit, currentHeader.ObjectiveUnit, StringComparison.Ordinal))
+                            objectiveUnitConflict = true;
+                    }
+                    hasRows &= currentHeader.HasRows;
+                }
+                var header = new OptimizerTableHeader(objectiveName, objectiveUnit, hasRows, rowCount);
                 if (!header.HasRows)
                 {
                     entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0,
@@ -112,10 +136,15 @@ public sealed class OptimizerImporter
                 }
                 var grid = ReadGridInfo(run);
                 var windows = ReadWindowsOrEmpty(run).Windows;
-                var objectiveName = header.ObjectiveName ?? grid.objectiveName;
-                var objectiveUnit = header.ObjectiveUnit ?? grid.objectiveUnit;
+                objectiveName ??= grid.objectiveName;
+                objectiveUnit ??= grid.objectiveUnit;
+                var objectiveLabel = objectiveName ?? "objective not recorded";
+                if (objectiveNameConflict || objectiveUnitConflict)
+                {
+                    objectiveLabel += " (window metadata conflict)";
+                }
                 entries.Add(new OptimizerListEntry(
-                    id, $"{id} · {objectiveName ?? "objective not recorded"}",
+                    id, $"{id} · {objectiveLabel}",
                     "available", objectiveName, objectiveUnit, null, windows.Count, null));
             }
             catch (Exception exception) when (exception is UnauthorizedAccessException or ResultNotFoundException)
@@ -201,7 +230,7 @@ public sealed class OptimizerImporter
     private sealed record ResolvedTable(int? WindowIndex, string Path, string ConfiguredPath, DateTime LastWriteTimeUtc, long Length);
     private sealed record CachedTable(ResolvedTable Source, JsonElement Root);
     private sealed record CachedRun(string Id, string RunDirectory, IReadOnlyList<CachedTable> Tables);
-    private sealed record OptimizerTableHeader(string ObjectiveName, string ObjectiveUnit, bool HasRows);
+    private sealed record OptimizerTableHeader(string ObjectiveName, string ObjectiveUnit, bool HasRows, int RowCount);
 
     private bool IsCachedRun(CachedRun cached, ResolvedRun run)
     {
@@ -473,7 +502,7 @@ public sealed class OptimizerImporter
                 var remaining = buffered + bytesRead - consumed;
                 if (remaining > 0) Buffer.BlockCopy(buffer, consumed, buffer, 0, remaining);
                 buffered = remaining;
-                if (finalBlock) return new OptimizerTableHeader(objectiveName, objectiveUnit, hasRows);
+                if (finalBlock) return new OptimizerTableHeader(objectiveName, objectiveUnit, hasRows, rowIndex);
             }
         }
         finally
@@ -1069,9 +1098,9 @@ public sealed class OptimizerImporter
         if (classification.UnknownStatus) reasons.Add($"unrecognized status: {classification.Status}");
         var nonRanking = reasons.Count > 0;
         var reason = nonRanking ? string.Join("; ", reasons) : null;
-        var order = classification.OutOfSample ? OutOfSampleOrderBase + rank
-            : classification.Failed || classification.Infeasible || nonRanking ? FailedOrderBase + rank
-            : rank;
+        var order = classification.OutOfSample ? OutOfSampleOrderBase
+            : classification.Failed || classification.Infeasible || nonRanking ? FailedOrderBase
+            : 0L;
         return new OptimizerAttempt(
             rank,
             classification.Status,
