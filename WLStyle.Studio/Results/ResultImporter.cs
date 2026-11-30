@@ -107,7 +107,12 @@ public sealed class ResultImporter
         _options = options ?? new ResultImportOptions();
     }
 
-    /// <summary>Lists result-folder ids. Unparseable folders are listed with status "unavailable".</summary>
+    /// <summary>
+    /// Lists result-folder ids. Unparseable folders are listed with status "unavailable".
+    /// Studio-owned run folders (sentinel + manifest) appear only when the runner has committed
+    /// <c>completed</c>; failed, cancelled, in-progress and interrupted runs stay on /api/runs.
+    /// Folders without a Studio manifest (imported results) are unchanged.
+    /// </summary>
     public IReadOnlyList<ResultListEntry> List()
     {
         // A1's hardened resolver rejects "." and excludes the root itself, so enumerate the
@@ -128,6 +133,10 @@ public sealed class ResultImporter
             {
                 continue;
             }
+            if (!IsPublishedResult(id))
+            {
+                continue;
+            }
             if (!TryImport(id, out var document))
             {
                 entries.Add(new ResultListEntry(id, id, "unavailable", null, null, "unavailable"));
@@ -142,6 +151,41 @@ public sealed class ResultImporter
                 document.ScoreCard.Availability));
         }
         return entries;
+    }
+
+    /// <summary>
+    /// True when this folder may be served as a results document. The coordinator still calls
+    /// <see cref="Import"/> / <see cref="TryImport"/> during finalization without this gate.
+    /// </summary>
+    public bool IsPublishedResult(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)
+            || id.Contains('/') || id.Contains('\\') || id.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var runDirectory = Path.Combine(_resultsRoot, id);
+        var sentinel = Path.Combine(runDirectory, ".run-owned");
+        var manifestPath = Path.Combine(runDirectory, "manifest.json");
+        if (!File.Exists(sentinel) || !File.Exists(manifestPath))
+        {
+            // Not a Studio-owned run folder: imported / foreign results stay visible.
+            return true;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            if (!document.RootElement.TryGetProperty("status", out var statusProperty)
+                || statusProperty.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+            return string.Equals(statusProperty.GetString(), "completed", StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     public bool TryImport(string id, out Contract.StudioResultDocument document)

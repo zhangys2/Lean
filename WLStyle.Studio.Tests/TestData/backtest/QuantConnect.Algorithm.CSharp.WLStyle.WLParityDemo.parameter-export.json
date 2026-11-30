@@ -1,0 +1,10 @@
+{
+  "strategy": "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo",
+  "optimization-strategy": "QuantConnect.Optimizer.Strategies.GridSearchOptimizationStrategy",
+  "optimization-criterion": { "target": "Statistics.Net Profit", "extremum": "max" },
+  "parameters": [
+    { "name": "lookback", "type": "decimal", "default": 20, "min": 10.0, "max": 40.0, "step": 10.0 },
+    { "name": "riskPct", "type": "decimal", "default": 2, "min": 1.0, "max": 3.0, "step": 1.0 },
+    { "name": "stopPct", "type": "decimal", "default": 5, "min": 3.0, "max": 7.0, "step": 2.0 }
+  ]
+}
