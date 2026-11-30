@@ -99,6 +99,8 @@ export async function mountOptimizer(host, options = {}) {
   host.append(toolbar, body);
 
   let documentData = null;
+  // A generation counter discards stale responses when the user switches runs.
+  let generation = 0;
   let pageRows = [];
   let totalRows = 0;
   let offset = 0;
@@ -145,7 +147,7 @@ export async function mountOptimizer(host, options = {}) {
 
   function renderTable() {
     const card = element('section', 'card');
-    card.append(element('h2', '', `Attempts ${totalRows ? `${offset + 1}–${Math.min(offset + pageRows.length, totalRows)} of ${totalRows}` : '(none)'}`));
+    card.append(element('h2', '', `Attempts (this page only) ${totalRows ? `${offset + 1}–${Math.min(offset + pageRows.length, totalRows)} of ${totalRows}` : '(none)'}`));
     const columns = [
       ['rank', 'Producer rank'],
       ['status', 'Status'],
@@ -177,6 +179,9 @@ export async function mountOptimizer(host, options = {}) {
       if (isFlagged(row)) {
         statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
       }
+      if (row.nonRankingReason) {
+        statusCell.append(element('span', 'opt-reason', row.nonRankingReason));
+      }
       tr.append(statusCell);
       tr.append(element('td', 'opt-mono', parameterText(row)));
       tr.append(element('td', 'opt-mono', num(row.objectiveValue)));
@@ -198,15 +203,23 @@ export async function mountOptimizer(host, options = {}) {
     next.addEventListener('click', () => loadPage(offset + PAGE_SIZE));
     pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
     card.append(pager);
+    card.append(element('p', 'opt-muted', 'Sort applies to this page only; global server-side sorting is not available in this bounded preview.'));
     return card;
+  }
+
+  function canonicalAxisValue(axisName, raw) {
+    const byValue = documentData?.axisValues?.[axisName];
+    if (!byValue || !Object.prototype.hasOwnProperty.call(byValue, raw)) return null;
+    return Number(byValue[raw]);
   }
 
   function sortedAxisValues(values, axisName) {
     const numeric = (documentData?.numericAxes || []).includes(axisName);
     return [...values].sort((a, b) => {
       if (numeric) {
-        const parsed = parseFloat(a) - parseFloat(b);
-        if (Number.isFinite(parsed) && parsed !== 0) return parsed;
+        const left = canonicalAxisValue(axisName, a);
+        const right = canonicalAxisValue(axisName, b);
+        if (left !== null && right !== null && left !== right) return left - right;
       }
       return String(a).localeCompare(String(b));
     });
@@ -273,7 +286,7 @@ export async function mountOptimizer(host, options = {}) {
           const matches = cellMap.get(`${columnValue}\u0000${rowValue}`);
           if (!matches || !matches.length) {
             cell.textContent = 'missing';
-            cell.title = 'No successful attempt for this grid cell; not zero.';
+            cell.title = 'No successful attempt on this page for this grid cell; not zero.';
           } else {
             cell.textContent = matches.map((match) => num(match.objectiveValue)).join(', ');
           }
@@ -334,8 +347,10 @@ export async function mountOptimizer(host, options = {}) {
     body.replaceChildren(renderTable(), ...otherCards());
   }
 
-  async function loadPage(nextOffset) {
+  async function loadPage(nextOffset, mine = generation) {
     const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
+    // stale responses from a previous run must not overwrite the current selection
+    if (mine !== generation) return;
     pageRows = page.rows;
     totalRows = page.total;
     offset = Math.max(0, nextOffset);
@@ -344,12 +359,15 @@ export async function mountOptimizer(host, options = {}) {
   }
 
   async function choose(id) {
+    const mine = ++generation;
     say('Loading…');
     try {
       activeId = id;
-      documentData = await api.get(id);
+      const metadata = await api.get(id);
+      if (mine !== generation) return;
+      documentData = metadata;
       offset = 0;
-      await loadPage(0);
+      await loadPage(0, mine);
     } catch (error) {
       body.replaceChildren(unavailable('Optimizer table', error.message));
       say('Load failed');

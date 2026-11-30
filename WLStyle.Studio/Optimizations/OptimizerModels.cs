@@ -46,6 +46,27 @@ public sealed record OptimizerAttempt(
     public bool IsFlagged => IsFailed || IsInfeasible || IsOutOfSample || IsNonRanking;
 }
 
+/// <summary>Metadata only: GET /{id} never carries the attempt list.</summary>
+public sealed record OptimizerMetadata(
+    string Id,
+    string Availability,
+    string ContractStatus,
+    string ObjectiveName,
+    string ObjectiveUnit,
+    string NativeSelectionWarning,
+    IReadOnlyList<string> ParameterNames,
+    IReadOnlyList<string> NumericAxes,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> AxisValues,
+    int CandidateCount,
+    IReadOnlyList<WalkForwardWindow> WalkForwardWindows);
+
+/// <summary>One bounded page from GET /{id}/table.</summary>
+public sealed record OptimizerPage(
+    IReadOnlyList<OptimizerAttempt> Rows,
+    int Total,
+    int Offset,
+    int Limit);
+
 /// <summary>A walk-forward window; both the exclusive end and the Lean end are retained.</summary>
 public sealed record WalkForwardWindow(
     int Index,

@@ -37,6 +37,11 @@ public sealed class OptimizerImporter
     public const int MaxIdLength = 128;
 
     private const long FailedOrderBase = 1_000_000L;
+    private static readonly HashSet<string> KnownStatuses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "completed", "failed", "infeasible", "out-of-sample", "holdout",
+        "error", "canceled", "cancelled", "skipped", "notstarted", "running", "queued"
+    };
     private const long OutOfSampleOrderBase = 2_000_000L;
 
     private readonly RootedPathResolver _resolver;
@@ -131,7 +136,13 @@ public sealed class OptimizerImporter
         }
     }
 
-    public OptimizerDocument Import(string id)
+    private sealed record ResolvedRun(
+        string Id, string ConfiguredRun, string RunDirectory,
+        string Table, string ConfiguredTable,
+        string Grid, string ConfiguredGrid,
+        string WalkForward, string ConfiguredWalkForward);
+
+    private ResolvedRun Resolve(string id)
     {
         if (string.IsNullOrWhiteSpace(id))
         {
@@ -157,25 +168,28 @@ public sealed class OptimizerImporter
         {
             throw new ResultNotFoundException($"Optimizer folder '{id}' does not exist.");
         }
-
-        var table = FindTable(id, runDirectory, configuredRun);
-        if (table == null)
-        {
-            throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
-        }
-        var configuredTable = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, table));
+        var table = FindTable(id, runDirectory, configuredRun)
+                    ?? throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
         var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json")
                    ?? FindOptional(id, runDirectory, configuredRun, "parameter-export.json");
         var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
+        return new ResolvedRun(
+            id, configuredRun, runDirectory,
+            table, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, table)),
+            grid, grid == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, grid)),
+            walkForward,
+            walkForward == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)));
+    }
 
+    private (string objectiveName, string objectiveUnit, string warning, string[] gridNames) ReadGridInfo(ResolvedRun run)
+    {
         string objectiveName = null;
         string objectiveUnit = null;
         string warning = null;
         var gridNames = Array.Empty<string>();
-        if (grid != null)
+        if (run.Grid != null)
         {
-            using var gridDocument = LoadJson(grid, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, grid)),
-                _options.MaxCandidateProbeBytes, "optimizer grid");
+            using var gridDocument = LoadJson(run.Grid, run.ConfiguredGrid, _options.MaxCandidateProbeBytes, "optimizer grid");
             var criterion = Property(gridDocument.RootElement, "optimization-criterion", "optimizationCriterion");
             if (criterion.ValueKind == JsonValueKind.Object)
             {
@@ -196,36 +210,140 @@ public sealed class OptimizerImporter
                     .ToArray();
             }
         }
+        return (objectiveName, objectiveUnit, warning, gridNames);
+    }
 
-        using var tableDocument = LoadJson(table, configuredTable, _options.MaxResultJsonBytes, "optimizer table");
-        var root = tableDocument.RootElement;
+    private static void ApplyTableMetadata(JsonElement root, ref string objectiveName,
+        ref string objectiveUnit, ref string warning)
+    {
         objectiveName ??= StringOf(Property(root, "objective", "Objective"));
         objectiveUnit ??= StringOf(Property(root, "objectiveUnit", "ObjectiveUnit"))
                           ?? StringOf(Property(root, "unit", "Unit"));
         warning ??= StringOf(Property(root, "nativeSelectionWarning", "NativeSelectionWarning"))
                     ?? StringOf(Property(root, "selectionWarning", "SelectionWarning"));
+    }
 
-        var attempts = ReadAttempts(root);
-        var windows = walkForward == null
+    private IReadOnlyList<WalkForwardWindow> ReadWindowsOrEmpty(ResolvedRun run) =>
+        run.WalkForward == null
             ? Array.Empty<WalkForwardWindow>()
-            : ReadWindows(walkForward, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)));
+            : ReadWindows(run.WalkForward, run.ConfiguredWalkForward);
 
-        var parameterNames = gridNames
+    public OptimizerDocument Import(string id)
+    {
+        var run = Resolve(id);
+        var gridInfo = ReadGridInfo(run);
+        var objectiveName = gridInfo.objectiveName;
+        var objectiveUnit = gridInfo.objectiveUnit;
+        var warning = gridInfo.warning;
+        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
+        var root = tableDocument.RootElement;
+        ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
+        var attempts = ReadAttempts(root);
+        var windows = ReadWindowsOrEmpty(run);
+        var parameterNames = gridInfo.gridNames
             .Concat(attempts.SelectMany(attempt => attempt.Parameters.Keys))
             .Concat(windows.SelectMany(window => window.SelectedParameters.Keys))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
-
         var ranked = attempts.Where(attempt => !attempt.IsFlagged).ToArray();
         var numericAxes = parameterNames.Where(name =>
             ranked.Length > 0 && ranked.All(attempt =>
                 attempt.Parameters.TryGetValue(name, out var raw) && TryNumeric(raw, out _)))
             .ToArray();
-
         return new OptimizerDocument(
             id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
             parameterNames, numericAxes, attempts, windows);
+    }
+
+    /// <summary>Metadata only: no attempt list is parsed or returned.</summary>
+    public OptimizerMetadata ImportMetadata(string id)
+    {
+        var run = Resolve(id);
+        var gridInfo = ReadGridInfo(run);
+        var objectiveName = gridInfo.objectiveName;
+        var objectiveUnit = gridInfo.objectiveUnit;
+        var warning = gridInfo.warning;
+        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
+        var root = tableDocument.RootElement;
+        ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
+        var (candidateCount, axisValues, parameterNames) = ReadMetadataRows(root, gridInfo.gridNames);
+        return new OptimizerMetadata(
+            id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
+            parameterNames, axisValues.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray(),
+            axisValues, candidateCount, ReadWindowsOrEmpty(run));
+    }
+
+    /// <summary>Parses only the requested page; the full attempt list is never materialized.</summary>
+    public OptimizerPage ImportPage(string id, int offset, int limit)
+    {
+        var run = Resolve(id);
+        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
+        var root = tableDocument.RootElement;
+        if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
+        {
+            throw new OptimizerUnavailableException("optimizerTable", "optimizer table has no rows array");
+        }
+        var total = rows.GetArrayLength();
+        if (total > _options.MaxRows)
+        {
+            throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+        }
+        var start = Math.Clamp(offset, 0, total);
+        var count = Math.Clamp(limit, 1, Math.Max(1, _options.MaxRows));
+        var page = new List<OptimizerAttempt>();
+        var index = 0;
+        foreach (var row in rows.EnumerateArray())
+        {
+            ValidateRowShape(row, index);
+            if (index >= start && index < start + count)
+            {
+                page.Add(ReadAttempt(row, index));
+            }
+            index++;
+        }
+        return new OptimizerPage(page, total, start, count);
+    }
+
+    private (int count, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues,
+        string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
+    {
+        if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
+        {
+            throw new OptimizerUnavailableException("optimizerTable", "optimizer table has no rows array");
+        }
+        var total = rows.GetArrayLength();
+        if (total > _options.MaxRows)
+        {
+            throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+        }
+        var names = new HashSet<string>(gridNames, StringComparer.Ordinal);
+        var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        var index = 0;
+        foreach (var row in rows.EnumerateArray())
+        {
+            ValidateRowShape(row, index);
+            var parameters = ReadStringMap(Property(row, "parameters", "Parameters"));
+            foreach (var pair in parameters)
+            {
+                names.Add(pair.Key);
+                if (IsUsableRow(row) && TryNumeric(pair.Value, out var numeric))
+                {
+                    if (!values.TryGetValue(pair.Key, out var byValue))
+                    {
+                        byValue = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                        values[pair.Key] = byValue;
+                    }
+                    byValue[pair.Value] = numeric;
+                }
+            }
+            index++;
+        }
+        var axisValues = values.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, decimal>)pair.Value,
+            StringComparer.Ordinal);
+        return (total, axisValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
 
     private string FindTable(string id, string runDirectory, string configuredRun)
@@ -300,6 +418,83 @@ public sealed class OptimizerImporter
         }
     }
 
+    private static void ValidateRowShape(JsonElement row, int index)
+    {
+        if (row.ValueKind != JsonValueKind.Object
+            || !TryInt(Property(row, "rank", "Rank"), out var rank)
+            || rank < 0)
+        {
+            throw new OptimizerUnavailableException("optimizerTable", $"row {index} has a malformed rank");
+        }
+        var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
+                     ?? StringOf(Property(row, "status", "Status"));
+        if (string.IsNullOrWhiteSpace(status))
+        {
+            throw new OptimizerUnavailableException("optimizerTable", $"row {index} has no status");
+        }
+    }
+
+    private static bool IsUsableRow(JsonElement row)
+    {
+        var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
+                     ?? StringOf(Property(row, "status", "Status")) ?? string.Empty;
+        var lowered = status.ToLowerInvariant();
+        var failed = BoolOf(Property(row, "failed", "Failed")) == true
+                     || lowered.Contains(FailedStatus, StringComparison.Ordinal)
+                     || lowered.Contains("error", StringComparison.Ordinal);
+        var infeasible = BoolOf(Property(row, "feasible", "Feasible")) == false
+                         || lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
+        var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
+                          || lowered.Contains("holdout", StringComparison.Ordinal);
+        var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
+        return !failed && !infeasible && !outOfSample && objective != null
+               && KnownStatuses.Contains(status);
+    }
+
+    private static OptimizerAttempt ReadAttempt(JsonElement row, int ordinal)
+    {
+        ValidateRowShape(row, ordinal);
+        var rank = Property(row, "rank", "Rank").GetInt32();
+        var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
+                     ?? StringOf(Property(row, "status", "Status"));
+        var lowered = status.ToLowerInvariant();
+        var failedFlag = BoolOf(Property(row, "failed", "Failed"));
+        var feasibleFlag = BoolOf(Property(row, "feasible", "Feasible"));
+        var failed = failedFlag == true || lowered.Contains(FailedStatus, StringComparison.Ordinal)
+                     || lowered.Contains("error", StringComparison.Ordinal);
+        var infeasible = feasibleFlag == false || lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
+        var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
+                          || lowered.Contains("holdout", StringComparison.Ordinal);
+        var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
+        var parametersElement = Property(row, "parameters", "Parameters");
+        var malformedParameters = parametersElement.ValueKind != JsonValueKind.Object;
+        var parameters = ReadStringMap(parametersElement);
+        var unknownStatus = !KnownStatuses.Contains(status);
+
+        var reasons = new List<string>();
+        if (objective == null) reasons.Add("objective not recorded by source");
+        if (malformedParameters) reasons.Add("parameter map missing or malformed");
+        if (unknownStatus) reasons.Add($"unrecognized status: {status}");
+        var nonRanking = reasons.Count > 0;
+        var reason = nonRanking ? string.Join("; ", reasons) : null;
+        var order = outOfSample ? OutOfSampleOrderBase + rank
+            : failed || infeasible || nonRanking ? FailedOrderBase + rank
+            : rank;
+        return new OptimizerAttempt(
+            rank,
+            status,
+            ParametersText(parameters),
+            parameters,
+            objective,
+            ReadStringMap(Property(row, "metrics", "Metrics")),
+            failed,
+            infeasible,
+            outOfSample,
+            nonRanking,
+            reason,
+            order + ordinal);
+    }
+
     private IReadOnlyList<OptimizerAttempt> ReadAttempts(JsonElement root)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
@@ -311,51 +506,11 @@ public sealed class OptimizerImporter
             throw new ResultLimitException(
                 $"optimizer table exceeds the configured {_options.MaxRows} row limit.");
         }
-
         var attempts = new List<OptimizerAttempt>();
         var ordinal = 0;
         foreach (var row in rows.EnumerateArray())
         {
-            if (row.ValueKind != JsonValueKind.Object
-                || !TryInt(Property(row, "rank", "Rank"), out var rank)
-                || rank < 0)
-            {
-                throw new OptimizerUnavailableException("optimizerTable", "optimizer table has a malformed row");
-            }
-            var status = StringOf(Property(row, "processStatus", "ProcessStatus"))
-                         ?? StringOf(Property(row, "status", "Status"));
-            if (string.IsNullOrWhiteSpace(status))
-            {
-                throw new OptimizerUnavailableException("optimizerTable", "optimizer row has no status");
-            }
-
-            var lowered = status.ToLowerInvariant();
-            var failedFlag = BoolOf(Property(row, "failed", "Failed"));
-            var feasibleFlag = BoolOf(Property(row, "feasible", "Feasible"));
-            var failed = failedFlag == true || lowered.Contains(FailedStatus, StringComparison.Ordinal)
-                         || lowered.Contains("error", StringComparison.Ordinal);
-            var infeasible = feasibleFlag == false || lowered.Contains(InfeasibleStatus, StringComparison.Ordinal);
-            var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
-                              || lowered.Contains("holdout", StringComparison.Ordinal);
-            var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
-            var nonRanking = objective == null;
-            var reason = nonRanking ? "objective not recorded by source" : null;
-            var order = outOfSample ? OutOfSampleOrderBase + rank
-                : failed || infeasible || nonRanking ? FailedOrderBase + rank
-                : rank;
-            attempts.Add(new OptimizerAttempt(
-                rank,
-                status,
-                ParametersText(ReadStringMap(Property(row, "parameters", "Parameters"))),
-                ReadStringMap(Property(row, "parameters", "Parameters")),
-                objective,
-                ReadStringMap(Property(row, "metrics", "Metrics")),
-                failed,
-                infeasible,
-                outOfSample,
-                nonRanking,
-                reason,
-                order + ordinal++));
+            attempts.Add(ReadAttempt(row, ordinal++));
         }
         return attempts.OrderBy(attempt => attempt.DisplayOrder).ToArray();
     }

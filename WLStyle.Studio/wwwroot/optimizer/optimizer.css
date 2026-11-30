@@ -20,6 +20,12 @@
   font-size: 10px;
   letter-spacing: 0.06em;
 }
+.opt-reason {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
 .opt-warning {
   border-left: 3px solid var(--accent);
   padding-left: 8px;

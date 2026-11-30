@@ -42,9 +42,12 @@ public class OptimizerApiTests
         Assert.AreEqual(JsonValueKind.Null, root.GetProperty("objectiveUnit").ValueKind);
         Assert.AreEqual("provisional-pr-9", root.GetProperty("contractStatus").GetString());
         Assert.AreEqual(0, root.GetProperty("walkForwardWindows").GetArrayLength());
-        Assert.AreEqual(6, root.GetProperty("attempts").GetArrayLength());
+        Assert.AreEqual(6, root.GetProperty("candidateCount").GetInt32());
+        Assert.IsFalse(root.TryGetProperty("attempts", out _));
         Assert.AreEqual(3, root.GetProperty("numericAxes").GetArrayLength());
-        var metrics = root.GetProperty("attempts")[0].GetProperty("metrics");
+        var table = await host.Client.GetAsync("/api/optimizations/real-grid-run/table?offset=0&limit=1");
+        using var page = JsonDocument.Parse(await table.Content.ReadAsStringAsync());
+        var metrics = page.RootElement[0].GetProperty("metrics");
         Assert.AreEqual("0.586", metrics.GetProperty("Statistics.Sharpe Ratio").GetString());
     }
 

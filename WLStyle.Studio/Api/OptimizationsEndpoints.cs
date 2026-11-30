@@ -43,7 +43,7 @@ public static class OptimizationsEndpoints
             var importer = Create(roots, resolver, configuration);
             try
             {
-                return Results.Json(importer.Import(id), json);
+                return Results.Json(importer.ImportMetadata(id), json);
             }
             catch (UnauthorizedAccessException)
             {
@@ -76,10 +76,14 @@ public static class OptimizationsEndpoints
             string offset = null, string limit = null) =>
         {
             var importer = Create(roots, resolver, configuration);
-            OptimizerDocument document;
+            if (!TryPaging(offset, limit, out var start, out var count, out var rangeError))
+            {
+                return rangeError;
+            }
+            OptimizerPage page;
             try
             {
-                document = importer.Import(id);
+                page = importer.ImportPage(id, start, count);
             }
             catch (UnauthorizedAccessException)
             {
@@ -106,14 +110,10 @@ public static class OptimizationsEndpoints
                 return BadImport(id);
             }
 
-            if (!TryRange(offset, limit, document.Attempts.Count, out var start, out var count, out var rangeError))
-            {
-                return rangeError;
-            }
-            context.Response.Headers["X-Total-Count"] = document.Attempts.Count.ToString(CultureInfo.InvariantCulture);
-            context.Response.Headers["X-Limit"] = count.ToString(CultureInfo.InvariantCulture);
-            context.Response.Headers["X-Offset"] = start.ToString(CultureInfo.InvariantCulture);
-            return Results.Json(document.Attempts.Skip(start).Take(count).ToArray(), json);
+            context.Response.Headers["X-Total-Count"] = page.Total.ToString(CultureInfo.InvariantCulture);
+            context.Response.Headers["X-Limit"] = page.Limit.ToString(CultureInfo.InvariantCulture);
+            context.Response.Headers["X-Offset"] = page.Offset.ToString(CultureInfo.InvariantCulture);
+            return Results.Json(page.Rows, json);
         });
 
         return endpoints;
@@ -152,8 +152,7 @@ public static class OptimizationsEndpoints
         return body;
     }
 
-    private static bool TryRange(string offset, string limit, int total, out int start, out int count,
-        out IResult error)
+    private static bool TryPaging(string offset, string limit, out int start, out int count, out IResult error)
     {
         start = 0;
         count = DefaultLimit;
@@ -174,7 +173,6 @@ public static class OptimizationsEndpoints
             count = Math.Clamp(requested, 1, MaxLimit);
         }
         count = Math.Clamp(count, 1, MaxLimit);
-        start = Math.Min(start, total);
         return true;
     }
 }
