@@ -49,7 +49,7 @@ public sealed class OptimizerImporter
     private readonly ResultImportOptions _options;
 
     /// <summary>Counts attempt objects actually constructed; the run list must leave this at zero.</summary>
-    public int AttemptsMaterialized { get; private set; }
+    internal int AttemptsMaterialized { get; private set; }
 
     public OptimizerImporter(StudioRootPaths roots, RootedPathResolver resolver)
         : this(roots, resolver, new ResultImportOptions())

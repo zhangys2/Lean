@@ -102,6 +102,7 @@ export async function mountOptimizer(host, options = {}) {
   // A generation counter discards stale responses when the user switches runs.
   let generation = 0;
   let pagerBusy = false;
+  let pageRequest = 0;
   let pageRows = [];
   let totalRows = 0;
   let offset = 0;
@@ -197,21 +198,15 @@ export async function mountOptimizer(host, options = {}) {
     const previous = element('button', '', 'Previous');
     previous.type = 'button';
     previous.disabled = offset === 0;
-    previous.addEventListener('click', () => loadPage(offset - PAGE_SIZE));
+    previous.addEventListener('click', () => loadPage(offset - PAGE_SIZE, generation, true));
     const next = element('button', '', 'Next');
     next.type = 'button';
     next.disabled = offset + pageRows.length >= totalRows;
-    next.addEventListener('click', () => loadPage(offset + PAGE_SIZE));
+    next.addEventListener('click', () => loadPage(offset + PAGE_SIZE, generation, true));
     pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
     card.append(pager);
     card.append(element('p', 'opt-muted', 'Sort applies to this page only; global server-side sorting is not available in this bounded preview.'));
     return card;
-  }
-
-  function canonicalAxisValue(axisName, raw) {
-    const byValue = documentData?.axisValues?.[axisName];
-    if (!byValue || !Object.prototype.hasOwnProperty.call(byValue, raw)) return null;
-    return byValue[raw];
   }
 
   function canonicalSortValue(axisName, raw) {
@@ -384,21 +379,23 @@ export async function mountOptimizer(host, options = {}) {
     body.replaceChildren(renderTable(), ...otherCards());
   }
 
-  async function loadPage(nextOffset, mine = generation) {
-    if (pagerBusy) return;
+  async function loadPage(nextOffset, mine = generation, fromPager = false) {
+    // Only pager clicks are dropped while busy; a run switch must always start its load.
+    if (fromPager && pagerBusy) return;
+    const ticket = ++pageRequest;
     pagerBusy = true;
     for (const button of body.querySelectorAll('.pager button')) button.disabled = true;
     try {
       const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
-      // stale responses from a previous run must not overwrite the current selection
-      if (mine !== generation) return;
+      // stale responses from an old run or an earlier page request must not overwrite the current view
+      if (ticket !== pageRequest || mine !== generation) return;
       pageRows = page.rows;
       totalRows = page.total;
       offset = Math.max(0, nextOffset);
       render();
       say(`Showing ${pageRows.length} of ${totalRows} attempts`);
     } finally {
-      pagerBusy = false;
+      if (ticket === pageRequest) pagerBusy = false;
     }
   }
 
@@ -411,7 +408,7 @@ export async function mountOptimizer(host, options = {}) {
       if (mine !== generation) return;
       documentData = metadata;
       offset = 0;
-      await loadPage(0, mine);
+      await loadPage(0, mine, false);
     } catch (error) {
       // stale errors from an old run must not replace the newer view
       if (mine !== generation) return;

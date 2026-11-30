@@ -117,8 +117,8 @@ public class OptimizerFix1Tests
     {
         var js = OptimizerJs();
         StringAssert.Contains("numericAxes", js);
-        StringAssert.Contains("canonicalAxisValue", js);
-        StringAssert.Contains("axisValues", js);
+        StringAssert.Contains("canonicalSortValue", js);
+        StringAssert.Contains("axisSortValues", js);
     }
 
     [Test]

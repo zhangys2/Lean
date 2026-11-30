@@ -82,7 +82,7 @@ public class OptimizerFix3Tests
     {
         await StartHost(OptimizerFixture.Synthetic, OptimizerFixture.MissingAxis);
         var property = typeof(OptimizerImporter).GetProperty("AttemptsMaterialized",
-            BindingFlags.Instance | BindingFlags.Public);
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         Assert.IsNotNull(property, "the importer must expose an attempt-materialization counter");
         var importer = new OptimizerImporter(_scratch.Paths,
             new RootedPathResolver(_scratch.Paths), new ConfigurationBuilder().Build());
@@ -123,6 +123,20 @@ public class OptimizerFix3Tests
         StringAssert.Contains("compareDecimalStrings", js);
         StringAssert.Contains("axisSortValues", js);
         Assert.IsFalse(js.Contains("parseFloat"));
+    }
+
+    [Test]
+    public void Fix3b_PagerGuardDoesNotBlockRunSwitch()
+    {
+        var js = File.ReadAllText(WwwrootPath("optimizer", "optimizer.js"));
+        StringAssert.Contains("async function loadPage(nextOffset, mine = generation, fromPager = false)", js);
+        StringAssert.Contains("if (fromPager && pagerBusy) return;", js);
+        StringAssert.Contains("const ticket = ++pageRequest;", js);
+        StringAssert.Contains("ticket !== pageRequest", js);
+        StringAssert.Contains("await loadPage(0, mine, false);", js);
+        StringAssert.Contains("loadPage(offset - PAGE_SIZE, generation, true)", js);
+        StringAssert.Contains("loadPage(offset + PAGE_SIZE, generation, true)", js);
+        Assert.IsFalse(js.Contains("canonicalAxisValue"), "the dead helper must be removed");
     }
 
     private static void CopyDirectory(string source, string destination)
