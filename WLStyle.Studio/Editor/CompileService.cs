@@ -94,6 +94,12 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 await RunBuildAsync(projectPath, nugetConfig, BuildRootGuard.Validate(buildDirectory), cancellationToken);
 
             var postHash = workspace.AggregateHash(workspace.Snapshot());
+            if (!SourceHash.Matches(preHash, postHash))
+            {
+                return StaleResult(postHash, stopwatch,
+                    "Source changed during compile; stale output discarded.");
+            }
+
             var diagnostics = MsbuildDiagnosticParser.Parse(output)
                 .Select(d => MapDiagnostic(d, srcDirectory))
                 .ToList();
@@ -106,11 +112,6 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 diagnostics.Add(ServiceDiagnostic("STUDIO002",
                     $"Compile timed out after {options.Timeout.TotalMilliseconds:0} ms; process group terminated."));
             }
-            else if (!SourceHash.Matches(preHash, postHash))
-            {
-                diagnostics.Add(ServiceDiagnostic("STUDIO001",
-                    "Source changed during compile; stale output discarded."));
-            }
 
             if (exitCode != 0 && diagnostics.All(d => d.Severity != "error"))
             {
@@ -119,7 +120,6 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             }
 
             var success = exitCode == 0 && !timedOut && !cancelled &&
-                          SourceHash.Matches(preHash, postHash) &&
                           diagnostics.All(d => d.Severity != "error");
             return new CompileResultDto(postHash, success, stopwatch.ElapsedMilliseconds, diagnostics);
         }
@@ -146,7 +146,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         project.AppendLine("    <ImportDirectoryBuildProps>false</ImportDirectoryBuildProps>");
         project.AppendLine("    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>");
         project.AppendLine("    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>");
-                project.AppendLine("    <NuGetAudit>false</NuGetAudit>");
+        project.AppendLine("    <NuGetAudit>false</NuGetAudit>");
         project.AppendLine("  </PropertyGroup>");
         project.AppendLine("  <ItemGroup>");
         project.AppendLine("    <Compile Include=\"src/**/*.cs\" />");
@@ -218,6 +218,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         start.ArgumentList.Add("--nologo");
         start.ArgumentList.Add("-v:q");
         start.ArgumentList.Add($"--maxcpucount:{Math.Max(1, options.MaxCpuCount)}");
+        start.ArgumentList.Add("-p:UseSharedCompilation=false");
         start.ArgumentList.Add("-p:ImportDirectoryBuildProps=false");
         start.ArgumentList.Add("-p:ImportDirectoryBuildTargets=false");
         start.ArgumentList.Add("-p:ImportDirectoryPackagesProps=false");
@@ -230,11 +231,11 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         WorkspaceFileSystem.CreateDirectory(dotnetHome);
         var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         start.Environment.Clear();
-        start.Environment["PATH"] = path;
-        start.Environment["HOME"] = home;
-        start.Environment["DOTNET_CLI_HOME"] = dotnetHome;
-        start.Environment["DOTNET_NOLOGO"] = "1";
-        start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        foreach (var (name, value) in CreateChildEnvironment(
+                     OperatingSystem.IsWindows(), path, home, dotnetHome, Environment.GetEnvironmentVariable))
+        {
+            start.Environment[name] = value;
+        }
 
         using var process = new Process { StartInfo = start };
         var capture = new BoundedCapture(options.MaxOutputBytes);
@@ -283,6 +284,32 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         }
 
         return (process.ExitCode, capture.ToString(), timedOut, cancelled);
+    }
+
+    internal static IReadOnlyDictionary<string, string> CreateChildEnvironment(
+        bool isWindows,
+        string path,
+        string home,
+        string dotnetHome,
+        Func<string, string?> readVariable)
+    {
+        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["PATH"] = path,
+            ["HOME"] = home,
+            ["DOTNET_CLI_HOME"] = dotnetHome,
+            ["DOTNET_NOLOGO"] = "1",
+            ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
+        };
+        if (isWindows)
+        {
+            foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "ComSpec" })
+            {
+                var value = readVariable(name);
+                if (!string.IsNullOrEmpty(value)) environment[name] = value;
+            }
+        }
+        return environment;
     }
 
     private static async Task DrainAsync(StreamReader reader, BoundedCapture capture)
@@ -339,7 +366,10 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     {
         if (OperatingSystem.IsLinux())
         {
-            _ = kill(-process.Id, 9);
+            if (!process.HasExited)
+            {
+                _ = kill(-process.Id, 9);
+            }
             return;
         }
 
@@ -393,6 +423,12 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             catch (UnauthorizedAccessException)
             {
             }
+            catch (EditorValidationException)
+            {
+            }
+            catch (EditorPathException)
+            {
+            }
         }
     }
 
@@ -433,13 +469,13 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         }
 
         var prefix = Path.TrimEndingDirectorySeparator(srcDirectory) + Path.DirectorySeparatorChar;
-        if (!diagnostic.File.StartsWith(prefix, StringComparison.Ordinal))
+        if (diagnostic.File.StartsWith(prefix, StringComparison.Ordinal))
         {
-            return diagnostic;
+            var relative = Path.GetRelativePath(srcDirectory, diagnostic.File).Replace('\\', '/');
+            return diagnostic with { File = relative };
         }
 
-        var relative = Path.GetRelativePath(srcDirectory, diagnostic.File).Replace('\\', '/');
-        return diagnostic with { File = relative };
+        return diagnostic with { File = Path.GetFileName(diagnostic.File) };
     }
 
     private CompileResultDto StaleResult(string currentHash, Stopwatch stopwatch, string message) =>
@@ -471,6 +507,12 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         {
         }
         catch (UnauthorizedAccessException)
+        {
+        }
+        catch (EditorValidationException)
+        {
+        }
+        catch (EditorPathException)
         {
         }
     }

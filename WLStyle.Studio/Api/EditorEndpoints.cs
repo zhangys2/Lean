@@ -17,7 +17,16 @@ public static class EditorEndpoints
         var group = endpoints.MapGroup("/api/editor");
 
         group.MapGet("/files", (StrategyWorkspace workspace) =>
-            Results.Ok(new EditorFileListDto(workspace.ListFiles())));
+        {
+            try
+            {
+                return Results.Ok(new EditorFileListDto(workspace.ListFiles()));
+            }
+            catch (Exception ex) when (TryClientError(ex, out var status))
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: status);
+            }
+        });
 
         group.MapGet("/files/{*path}", (HttpContext context, StrategyWorkspace workspace, string path) =>
         {
@@ -37,9 +46,9 @@ public static class EditorEndpoints
             try
             {
                 var request = await EditorRequestBodyReader.ReadSaveRequestAsync(context.Request, cancellationToken);
-                if (request is null)
+                if (request is null || request.Text is null)
                 {
-                    return Results.BadRequest(new { error = "A JSON body with text and baseSourceHash is required." });
+                    return Results.BadRequest(new { error = "A JSON body with a non-null text value and baseSourceHash is required." });
                 }
 
                 return Results.Ok(workspace.Write(NormalizePath(path), request));

@@ -40,20 +40,40 @@ function apiError(status, message) {
   return error;
 }
 
+function csrfToken() {
+  const prefix = 'studio-csrf=';
+  const entry = (globalThis.document?.cookie || '').split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(prefix));
+  return entry ? decodeURIComponent(entry.slice(prefix.length)) : '';
+}
+
 export function createApi(baseUrl = '/api/editor') {
   const root = baseUrl.replace(/\/$/, '');
 
-  async function request(path, init) {
-    const response = await fetch(`${root}${path}`, init);
-    if (response.status === 409) {
-      // P5-D1 conflict body: { error, currentSourceHash }.
-      let detail = null;
-      try { detail = await response.json(); } catch { /* non-JSON conflict */ }
-      const conflict = apiError(409, detail?.error || 'Conflict');
-      conflict.currentSourceHash = detail?.currentSourceHash || null;
-      throw conflict;
+  async function request(path, init = {}) {
+    const method = String(init.method || 'GET').toUpperCase();
+    const headers = new Headers(init.headers || {});
+    if (method === 'PUT' || method === 'POST') headers.set('X-CSRF-Token', csrfToken());
+    const url = `${root}${path}`;
+    const response = await fetch(url, { ...init, headers, credentials: 'same-origin' });
+    if (response.status === 401 && typeof globalThis.CustomEvent === 'function') {
+      globalThis.window?.dispatchEvent?.(
+        new globalThis.CustomEvent('studio:auth-required', { detail: { url } }),
+      );
     }
-    if (!response.ok) throw apiError(response.status, `HTTP ${response.status}`);
+
+    if (!response.ok) {
+      let detail = null;
+      try { detail = await response.json(); } catch { /* non-JSON error */ }
+      if (response.status === 409) {
+        const conflict = apiError(409, detail?.error || 'Conflict');
+        conflict.currentSourceHash = detail?.currentSourceHash || null;
+        throw conflict;
+      }
+      throw apiError(response.status, detail?.error || `HTTP ${response.status}`);
+    }
+
     const contentType = response.headers.get('content-type') || '';
     return contentType.includes('json') ? response.json() : null;
   }
@@ -178,6 +198,7 @@ function makeShell() {
     <div class="studio-editor__layout">
       <aside class="studio-editor__files" aria-label="Strategy files">
         <div class="studio-editor__heading">Files</div>
+        <button type="button" data-role="new-file">New file</button>
         <ul data-role="files"></ul>
       </aside>
       <main class="studio-editor__main">
@@ -220,6 +241,7 @@ export async function mountEditor(host, options = {}) {
   const conflictText = part('conflict-text');
   const editingToggle = part('editing');
   const monacoHost = part('monaco');
+  const newFileButton = part('new-file');
 
   const smallScreen = globalThis.matchMedia?.('(max-width: 700px)').matches ?? false;
   if (smallScreen) editingToggle.checked = false;
@@ -227,6 +249,7 @@ export async function mountEditor(host, options = {}) {
     const badge = part('mode');
     badge.hidden = false;
     badge.textContent = 'Fixture mode: in-browser mock API, no server calls.';
+    newFileButton.hidden = true;
   }
 
   const monaco = await loadMonaco();
@@ -242,7 +265,11 @@ export async function mountEditor(host, options = {}) {
   });
 
   const models = new Map();
-  const state = { files: [], activePath: null, baseSourceHash: null, destroyed: false };
+  const modelSubscriptions = new Map();
+  const baseSourceHashes = new Map();
+  const savedTexts = new Map();
+  const fileButtons = new Map();
+  const state = { files: [], activePath: null, destroyed: false };
   const markersByPath = new Map();
 
   function say(message) {
@@ -254,16 +281,38 @@ export async function mountEditor(host, options = {}) {
     conflictBox.hidden = !message;
   }
 
+  function isDirty(path) {
+    const model = models.get(path);
+    return Boolean(model && model.getValue() !== savedTexts.get(path));
+  }
+
+  function hasDirtyFiles() {
+    return [...models.keys()].some(isDirty);
+  }
+
+  function updateFileButton(path) {
+    const button = fileButtons.get(path);
+    if (!button) return;
+    const file = state.files.find((item) => item.path === path);
+    if (!file) return;
+    const dirty = isDirty(path);
+    button.textContent = `${file.label || file.path}${dirty ? ' *' : ''}`;
+    button.dataset.dirty = dirty ? 'true' : 'false';
+    button.setAttribute('aria-label', `${file.label || file.path}${dirty ? ', unsaved changes' : ''}`);
+  }
+
   function modelUri(path) {
     return monaco.Uri.parse(`inmemory://studio/${encodeURIComponent(path)}`);
   }
 
-  function applyMarkers(path) {
+  function applyMarkers() {
+    for (const model of models.values()) {
+      monaco.editor.setModelMarkers(model, 'studio-compile', []);
+    }
     for (const [modelPath, markers] of markersByPath) {
       const model = models.get(modelPath);
       if (model) monaco.editor.setModelMarkers(model, 'studio-compile', markers);
     }
-    void path;
   }
 
   function modelFor(path, text) {
@@ -271,6 +320,7 @@ export async function mountEditor(host, options = {}) {
     if (!model) {
       model = monaco.editor.getModel(modelUri(path)) || monaco.editor.createModel(text, 'csharp', modelUri(path));
       models.set(path, model);
+      modelSubscriptions.set(path, model.onDidChangeContent(() => updateFileButton(path)));
     }
     return model;
   }
@@ -279,13 +329,22 @@ export async function mountEditor(host, options = {}) {
     say('Loading…');
     const file = await api.getFile(path);
     const loadedPath = file.path || path;
-    const model = modelFor(loadedPath, file.text || '');
-    if (model.getValue() !== file.text) model.setValue(file.text || '');
+    const text = file.text || '';
+    const existingModel = models.get(loadedPath);
+    const model = modelFor(loadedPath, text);
+    if (!existingModel) {
+      baseSourceHashes.set(loadedPath, file.sourceHash);
+      savedTexts.set(loadedPath, text);
+    } else if (!isDirty(loadedPath)) {
+      baseSourceHashes.set(loadedPath, file.sourceHash);
+      savedTexts.set(loadedPath, text);
+      if (model.getValue() !== text) model.setValue(text);
+    }
     editor.setModel(model);
     state.activePath = loadedPath;
-    state.baseSourceHash = file.sourceHash;
     setConflict('');
-    applyMarkers(loadedPath);
+    updateFileButton(loadedPath);
+    applyMarkers();
     for (const node of filesList.querySelectorAll('button')) {
       node.classList.toggle('is-active', node.dataset.path === loadedPath);
     }
@@ -295,23 +354,25 @@ export async function mountEditor(host, options = {}) {
   async function refreshFiles() {
     state.files = await api.listFiles();
     filesList.replaceChildren();
+    fileButtons.clear();
     for (const file of state.files) {
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = file.label || file.path;
       button.dataset.path = file.path;
       button.addEventListener('click', () => {
         loadFile(file.path).catch((error) => say(`Could not open file: ${error.message}`));
       });
+      fileButtons.set(file.path, button);
       const item = document.createElement('li');
       item.appendChild(button);
       filesList.appendChild(item);
+      updateFileButton(file.path);
     }
     return state.files;
   }
 
   function jumpTo(diagnostic) {
-    const target = diagnostic.file || state.activePath;
+    const target = diagnostic.file;
     if (!target) return;
     const line = Math.max(1, Number(diagnostic.line) || 1);
     const column = Math.max(1, Number(diagnostic.column) || 1);
@@ -346,34 +407,49 @@ export async function mountEditor(host, options = {}) {
   }
 
   async function save() {
-    if (!state.activePath) return say('Open a file first.');
+    const savePath = state.activePath;
+    if (!savePath) return say('Open a file first.');
+    const model = models.get(savePath);
+    if (!model) return say('Open a file first.');
+    const submittedText = model.getValue();
     try {
       say('Saving…');
-      const result = await api.putFile(state.activePath, editor.getValue(), state.baseSourceHash);
-      state.baseSourceHash = result.sourceHash;
-      setConflict('');
-      say('Saved.');
+      const result = await api.putFile(savePath, submittedText, baseSourceHashes.get(savePath));
+      baseSourceHashes.set(savePath, result.sourceHash);
+      savedTexts.set(savePath, result.text ?? submittedText);
+      updateFileButton(savePath);
+      if (state.activePath === savePath) {
+        setConflict('');
+        say('Saved.');
+      }
     } catch (error) {
       if (error.status === 409) {
         const server = error.currentSourceHash
           ? ` Server revision ${String(error.currentSourceHash).slice(0, 12)}.`
           : '';
-        setConflict(`This file changed on the server.${server} Your local edits were not sent; reload before saving again.`);
-        say('Save blocked: conflict.');
-      } else {
+        if (state.activePath === savePath) {
+          setConflict(`This file changed on the server.${server} Your local edits are kept; reload before saving again.`);
+          say('Save blocked: conflict.');
+        }
+      } else if (state.activePath === savePath) {
         say(`Save failed: ${error.message}`);
       }
     }
   }
 
   async function compile() {
+    if (hasDirtyFiles()) {
+      say('Save or discard unsaved edits before compiling.');
+      return;
+    }
     try {
       say('Compiling…');
       const result = await api.compile();
       const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
       markersByPath.clear();
       for (const diagnostic of diagnostics) {
-        const path = diagnostic.file || state.activePath;
+        const path = diagnostic.file;
+        if (!path) continue;
         const line = Math.max(1, Number(diagnostic.line) || 1);
         const column = Math.max(1, Number(diagnostic.column) || 1);
         const endLine = Math.max(line, Number(diagnostic.endLine) || line);
@@ -401,11 +477,32 @@ export async function mountEditor(host, options = {}) {
     }
   }
 
+  async function createFile() {
+    const requestedPath = globalThis.prompt?.('New C# file path, relative to the workspace:', 'NewStrategy.cs');
+    if (requestedPath == null) return;
+    const path = String(requestedPath).trim();
+    if (!path) {
+      say('Enter a relative .cs path.');
+      return;
+    }
+    try {
+      await api.putFile(path, '', '');
+      await refreshFiles();
+      await loadFile(path);
+      say(`Created ${path}`);
+    } catch (error) {
+      say(`Could not create file: ${error.message}`);
+    }
+  }
+
   part('save').addEventListener('click', () => {
     save().catch((error) => say(`Save failed: ${error.message}`));
   });
   part('compile').addEventListener('click', () => {
     compile().catch((error) => say(`Compile failed: ${error.message}`));
+  });
+  newFileButton.addEventListener('click', () => {
+    createFile().catch((error) => say(`Could not create file: ${error.message}`));
   });
   part('reload').addEventListener('click', () => {
     if (state.activePath) {
@@ -429,10 +526,11 @@ export async function mountEditor(host, options = {}) {
     destroy: () => {
       state.destroyed = true;
       editor.dispose();
+      for (const subscription of modelSubscriptions.values()) subscription.dispose();
       for (const model of models.values()) model.dispose();
       host.replaceChildren();
     },
-    getSourceHash: () => state.baseSourceHash,
+    getSourceHash: () => baseSourceHashes.get(state.activePath) || null,
   };
 }
 

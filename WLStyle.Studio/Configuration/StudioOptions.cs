@@ -43,6 +43,9 @@ public sealed class StudioEditorOptions
 
     public string DotnetPath { get; init; } = "dotnet";
 
+    /// <summary>Lean output configuration used to reference the runner's strategy assemblies.</summary>
+    public string Configuration { get; init; } = "Release";
+
     public int TimeoutSeconds { get; init; } = 90;
 
     public int MaxCpuCount { get; init; } = 2;

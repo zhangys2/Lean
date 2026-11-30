@@ -5,7 +5,7 @@ namespace WLStyle.Studio.Editor;
 /// <summary>
 /// Encoding and newline style detected from the bytes currently on disk. The API
 /// exposes text normalized to LF, and writes it back with the original encoding,
-/// BOM and newline style so a read/modify/write round trip preserves the file.
+/// BOM and detected newline sequence.
 /// </summary>
 internal sealed class SourceTextFormat
 {
@@ -54,10 +54,12 @@ internal sealed class SourceTextFormat
         }
         catch (DecoderFallbackException)
         {
-            // Latin-1 maps every byte to the same code point, so arbitrary legacy
-            // bytes survive an edit without being rewritten as replacement chars.
-            var text = Encoding.Latin1.GetString(bytes);
-            return new SourceTextFormat(Encoding.Latin1, [], DetectNewline(text));
+            // Latin-1 maps every byte to the same code point. Use an encoder that
+            // rejects characters outside that range instead of replacing them.
+            var latin1 = Encoding.GetEncoding(28591,
+                EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+            var text = latin1.GetString(bytes);
+            return new SourceTextFormat(latin1, [], DetectNewline(text));
         }
     }
 
@@ -73,7 +75,17 @@ internal sealed class SourceTextFormat
     public byte[] Encode(string lfText)
     {
         var text = Newline == "\n" ? lfText : lfText.Replace("\n", Newline);
-        var body = Encoding.GetBytes(text);
+        byte[] body;
+        try
+        {
+            body = Encoding.GetBytes(text);
+        }
+        catch (EncoderFallbackException)
+        {
+            throw new EditorValidationException(
+                "Text contains characters that cannot be represented by the file's existing encoding.");
+        }
+
         if (Bom.Length == 0)
         {
             return body;

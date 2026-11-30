@@ -3,17 +3,23 @@
 The Studio host owns the configured strategy workspace and exposes the editor API
 behind its login/CSRF middleware. Generated build projects live in the configured
 `Studio:Editor:BuildRoot`, or in `.studio-editor-build` beside the workspace.
+The editor keeps one in-memory model and saved base hash per file, marks drafts
+with `*`, and refuses to compile while any loaded file is dirty. A successful save
+clears that file's marker; switching files and refreshing do not discard drafts.
+The New File action creates an empty `.cs` file through PUT with an empty base hash.
 
 ## HTTP API
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/editor/files` | – | `{ "files": ["AlphaOne.cs", "sub/Beta.cs"] }` |
+| GET | `/api/editor/files` | – | `{ "files": ["AlphaOne.cs", "sub/Beta.cs"] }`; client errors are JSON 400s |
 | GET | `/api/editor/files/{path}` | – | `{ "path", "text", "sourceHash" }` |
 | PUT | `/api/editor/files/{path}` | `{ "text", "baseSourceHash" }` | same shape as GET; **409** on hash mismatch |
 | POST | `/api/editor/compile` | `{ "sourceHash": "<optional sha256 hex>" }` | `{ "sourceHash", "success", "durationMs", "diagnostics" }` |
 
-Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
+Mutating editor requests use same-origin credentials and send the `studio-csrf`
+cookie value in `X-CSRF-Token`. Save requires non-null `text`; an empty string is
+valid. Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
 visible. Traversal, absolute paths, links/reparse points, dangling links and
 out-of-root components are rejected. File reads and writes revalidate every
 path component before filesystem access. The non-Linux filesystem fallback is
@@ -23,18 +29,32 @@ at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
 temporary file followed by an atomic rename.
 
 Hashes are lowercase SHA-256 of exact on-disk bytes. Text is presented with LF
-newlines; save preserves the existing encoding, BOM and newline style.
+newlines. Saves preserve encoding and BOM. The detected newline sequence is used
+uniformly on output; mixed line endings normalize to the first detected CRLF, or
+to CR when there is no CRLF but at least one CR, otherwise LF. Legacy Latin-1
+files reject edits containing characters outside that encoding instead of
+silently replacing them.
 
 ## Compile boundary
 
-- A snapshot is copied into a generated project. Compile refuses a build root
-  beneath any ancestor containing `Directory.Build.*` or
-  `Directory.Packages.props`. Generated projects also disable those imports, and
-  restore uses a per-build NuGet configuration with all package sources cleared,
-  a local scratch package cache and vulnerability auditing disabled.
-- The child environment is cleared and rebuilt with only `PATH`, scratch `HOME`,
+- A snapshot is copied into a generated project. Only the configured build root
+  itself is checked for `Directory.Build.*` and `Directory.Packages.props`; the
+  generated project and command-line properties disable imports, so ancestor
+  configuration cannot affect the build. A config file inside the build root
+  refuses the build and reports its path.
+- Strategy references are taken from the configured Lean checkout's
+  `Algorithm.WLStyle`, `Algorithm.Framework`, `Algorithm`, `Common`, and
+  `Indicators` `bin/<configuration>` outputs, matching the project references in
+  `Algorithm.CSharp.csproj`. `Studio:Editor:Configuration` accepts `Debug` or
+  `Release` and defaults to `Release`; build those Lean projects before compiling
+  workspace strategies.
+- Restore uses a per-build NuGet configuration with all package sources cleared,
+  a local scratch package cache and vulnerability auditing disabled. The
+  generated project has no package references and restore is offline.
+- The child environment is cleared and rebuilt with `PATH`, scratch `HOME`,
   scratch `DOTNET_CLI_HOME`, `DOTNET_NOLOGO` and
-  `DOTNET_CLI_TELEMETRY_OPTOUT`.
+  `DOTNET_CLI_TELEMETRY_OPTOUT`. On Windows only, `SystemRoot`, `WINDIR`,
+  `TEMP`, `TMP`, `USERPROFILE` and `ComSpec` are copied from the parent.
 - A single compile runs per Studio service instance. Concurrent compile requests
   receive 429. Stale scratch directories older than 24 hours are removed.
 - On Linux the child starts in a new process group; timeout/cancellation kills
@@ -46,9 +66,11 @@ newlines; save preserves the existing encoding, BOM and newline style.
   Studio.
 
 Routine tests use fake `dotnet` scripts. The ancestor-import sentinel test
-verifies that compilation is refused when a parent contains synthetic MSBuild
-files. The opt-in real-build test uses the configured SDK directly and must run
-inside the repository's prescribed `flock`/systemd test wrapper.
+verifies that parent MSBuild files are ignored, while a build-root sentinel is
+rejected with its path. The opt-in real-build test uses the configured SDK and
+Lean references and must run inside the repository's prescribed locked test
+wrapper. The host integration test compiles a small `QCAlgorithm` through the
+real API without external network access.
 
 ## Licences
 

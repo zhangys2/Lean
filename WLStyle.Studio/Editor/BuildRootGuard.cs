@@ -6,26 +6,55 @@ internal static class BuildRootGuard
     public static string Validate(string path)
     {
         var fullPath = Path.GetFullPath(path);
-        EnsureNoLinks(fullPath);
-
-        var current = fullPath;
-        while (true)
+        try
         {
-            if (Directory.Exists(current) &&
-                (Directory.EnumerateFileSystemEntries(current, "Directory.Build.*", SearchOption.TopDirectoryOnly).Any() ||
-                 Directory.EnumerateFileSystemEntries(current, "Directory.Packages.props", SearchOption.TopDirectoryOnly).Any()))
-            {
-                throw new EditorValidationException(
-                    "Editor compile was refused because an ancestor directory contains MSBuild configuration.");
-            }
-
-            var parent = Directory.GetParent(current)?.FullName;
-            if (parent is null || string.Equals(parent, current, StringComparison.Ordinal))
+            EnsureNoLinks(fullPath);
+            if (!DirectoryExists(fullPath))
             {
                 return fullPath;
             }
 
-            current = parent;
+            var configuration = Directory.EnumerateFileSystemEntries(
+                    fullPath, "Directory.Build.*", SearchOption.TopDirectoryOnly)
+                .Concat(Directory.EnumerateFileSystemEntries(
+                    fullPath, "Directory.Packages.props", SearchOption.TopDirectoryOnly))
+                .FirstOrDefault();
+            if (configuration is not null)
+            {
+                throw new EditorValidationException(
+                    $"Editor compile was refused because the build root contains MSBuild configuration at '{configuration}'.");
+            }
+
+            return fullPath;
+        }
+        catch (EditorValidationException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            throw new EditorValidationException(
+                $"Unable to inspect editor build root '{fullPath}': {ex.Message}");
+        }
+    }
+
+    private static bool DirectoryExists(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.Directory) == 0)
+            {
+                throw new EditorValidationException($"Editor build root '{path}' is not a directory.");
+            }
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
         }
     }
 

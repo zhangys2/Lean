@@ -7,6 +7,7 @@ const panels = new Map(viewNames.map((name) => [name, document.getElementById(`v
 const status = document.getElementById('editor-view-status');
 let editorController = null;
 let editorPromise = null;
+let editorRequested = false;
 
 function setUrl(view) {
   const url = new URL(window.location.href);
@@ -16,11 +17,12 @@ function setUrl(view) {
 }
 
 async function ensureEditor() {
+  editorRequested = true;
   if (editorController) return;
   if (editorPromise) return editorPromise;
   editorPromise = (async () => {
     const { mountEditor } = await import('../editor/editor.js');
-    editorController = await mountEditor(document.getElementById('editor-root'));
+    editorController = await mountEditor(document.getElementById('editor-root'), { fixture: false });
     status.textContent = '';
   })();
   try {
@@ -45,5 +47,9 @@ function activate(view) {
 for (const name of viewNames) {
   tabs.get(name).addEventListener('click', () => activate(name));
 }
+
+window.addEventListener('studio:authenticated', () => {
+  if (editorRequested) ensureEditor();
+});
 
 activate(new URL(window.location.href).searchParams.get('view') === 'editor' ? 'editor' : 'results');

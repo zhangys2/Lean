@@ -64,7 +64,7 @@ public class SecurityRegressionTests
     }
 
     [Test]
-    public void AncestorMsbuildImportsCannotAffectCompile()
+    public async Task AncestorMsbuildImportsCannotAffectCompile()
     {
         using var harness = new WorkspaceHarness();
         File.WriteAllText(Path.Combine(harness.Scratch, "Directory.Build.props"),
@@ -73,11 +73,14 @@ public class SecurityRegressionTests
             "<Project><Target Name=\"P5Sentinel\" BeforeTargets=\"Build\" Condition=\"'$(P5SentinelImported)' == 'true'\"><Error Text=\"ancestor Directory.Build.targets executed\" /></Target></Project>");
         File.WriteAllText(Path.Combine(harness.Scratch, "Directory.Packages.props"),
             "<Project><Target Name=\"P5PackageSentinel\" BeforeTargets=\"Build\"><Error Text=\"ancestor Directory.Packages.props executed\" /></Target></Project>");
+        harness.UseRealDotnet();
+        harness.CompileOptions.Timeout = TimeSpan.FromMinutes(5);
 
-        var error = Assert.ThrowsAsync<EditorValidationException>(async () =>
-            await new CompileService(harness.Workspace, harness.CompileOptions)
-                .CompileAsync(new CompileRequestDto(harness.Workspace.AggregateHash())));
-        Assert.That(error!.Message, Does.Contain("ancestor directory contains MSBuild configuration"));
+        var result = await new CompileService(harness.Workspace, harness.CompileOptions)
+            .CompileAsync(new CompileRequestDto(harness.Workspace.AggregateHash()));
+
+        Assert.That(result.Success, Is.True, string.Join("\n", result.Diagnostics.Select(d => d.Message)));
+        Assert.That(result.Diagnostics, Is.Empty);
     }
 
     [Test]

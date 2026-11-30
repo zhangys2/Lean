@@ -14,11 +14,13 @@
     <Using Include="NUnit.Framework.Legacy.CollectionAssert" Alias="CollectionAssert" />
   </ItemGroup>
   <ItemGroup>
-    <!-- The editor has its own standalone test project; keep its sources out of this glob. -->
+    <!-- Editor tests are a separate solution project; editor sources stay out of this project. -->
     <Compile Remove="Editor/**/*.cs" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../WLStyle.Studio/QuantConnect.WLStyle.Studio.csproj" />
     <ProjectReference Include="../WLStyle.Studio/Editor/WLStyle.Studio.Editor.csproj" />
+    <ProjectReference Include="../Algorithm.WLStyle/QuantConnect.Algorithm.WLStyle.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../Algorithm.Framework/QuantConnect.Algorithm.Framework.csproj" ReferenceOutputAssembly="false" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="16.9.4" />
     <PackageReference Include="NUnit" Version="4.2.2" />
     <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" PrivateAssets="all" />

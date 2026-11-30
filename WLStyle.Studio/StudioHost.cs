@@ -55,8 +55,10 @@ public static class StudioHost
                 DotnetPath = string.IsNullOrWhiteSpace(options.Editor.DotnetPath)
                     ? "dotnet" : options.Editor.DotnetPath,
                 BuildRoot = ResolveEditorBuildRoot(options.Editor.BuildRoot, roots),
+                Configuration = ResolveEditorConfiguration(options.Editor.Configuration),
                 Timeout = TimeSpan.FromSeconds(Math.Clamp(options.Editor.TimeoutSeconds, 1, 3600)),
-                MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8)
+                MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8),
+                AssemblyReferences = ResolveLeanAssemblyReferences(roots.LeanCheckout, options.Editor.Configuration)
             });
 
         var app = builder.Build();
@@ -71,6 +73,27 @@ public static class StudioHost
         app.MapEditorEndpoints();
         configure?.Invoke(app);
         return app;
+    }
+
+    private static string ResolveEditorConfiguration(string configured) => configured switch
+    {
+        "Debug" => "Debug",
+        "Release" => "Release",
+        _ => throw new InvalidOperationException("Editor build configuration must be Debug or Release.")
+    };
+
+    private static IReadOnlyList<string> ResolveLeanAssemblyReferences(string leanCheckout, string configuration)
+    {
+        var references = new (string Project, string Assembly)[]
+        {
+            ("Algorithm.WLStyle", "QuantConnect.Algorithm.WLStyle.dll"),
+            ("Algorithm.Framework", "QuantConnect.Algorithm.Framework.dll"),
+            ("Algorithm", "QuantConnect.Algorithm.dll"),
+            ("Common", "QuantConnect.Common.dll"),
+            ("Indicators", "QuantConnect.Indicators.dll")
+        };
+        return references.Select(reference => Path.Combine(
+            leanCheckout, reference.Project, "bin", configuration, reference.Assembly)).ToArray();
     }
 
     private static void RejectAlternateBindSources(WebApplicationBuilder builder)
