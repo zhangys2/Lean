@@ -1,0 +1,30 @@
+{
+  "objective": "Statistics.Net Profit",
+  "objectiveUnit": "USD",
+  "rows": [
+    {
+      "rank": 1,
+      "runId": "fixture-run-11",
+      "processStatus": "completed",
+      "parameters": { "Period": "1" },
+      "metrics": {},
+      "objective": 50.0
+    },
+    {
+      "rank": 2,
+      "runId": "fixture-run-12",
+      "processStatus": "completed",
+      "parameters": { "Period": "2", "FastPeriod": "n/a" },
+      "metrics": {},
+      "objective": 40.0
+    },
+    {
+      "rank": 3,
+      "runId": "fixture-run-13",
+      "processStatus": "failed",
+      "parameters": { "Period": "3", "FastPeriod": "4" },
+      "metrics": {},
+      "objective": null
+    }
+  ]
+}

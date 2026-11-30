@@ -1,0 +1,7 @@
+rank,run_id,process_status,order_list_hash,param_lookback,param_riskPct,param_stopPct,objective,metric_Statistics_Sharpe Ratio,metric_Statistics_Drawdown,feasible,failed
+1,cc340c29-29b5-4474-a1c1-e71ac1ebaeb5,completed,89116a398c2d4a5c9ad345784daed23c,20,2,5,110.376,0.586,12.700,true,false
+2,c44cd545-a2db-4ba0-9c70-c29fca73571d,failed,,20,1,3,,,,false,true
+3,0633164a-7a35-4aad-a4e1-0bdeaa008bf5,failed,,20,1,5,,,,false,true
+4,a48380df-5621-4fb9-8140-bba3a9c7e8e6,failed,,20,2,3,,,,false,true
+5,aee70d46-8180-4536-8f15-72581e560064,failed,,20,3,3,,,,false,true
+6,971971c2-e14c-42f3-a7c7-1d96583f57db,failed,,20,3,5,,,,false,true

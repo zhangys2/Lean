@@ -1,0 +1,55 @@
+{
+  "objective": "Statistics.Net Profit",
+  "objectiveUnit": "USD",
+  "metricColumns": ["SharpeRatio"],
+  "rows": [
+    {
+      "rank": 1,
+      "runId": "fixture-run-01",
+      "processStatus": "completed",
+      "parameters": { "Period": "1", "FastPeriod": "2" },
+      "metrics": { "SharpeRatio": "1.2" },
+      "objective": 100.0
+    },
+    {
+      "rank": 1,
+      "runId": "fixture-run-02",
+      "processStatus": "completed",
+      "parameters": { "Period": "1", "FastPeriod": "4" },
+      "metrics": { "SharpeRatio": "1.2" },
+      "objective": 100.0
+    },
+    {
+      "rank": 2,
+      "runId": "fixture-run-03",
+      "processStatus": "completed",
+      "parameters": { "Period": "2", "FastPeriod": "2" },
+      "metrics": { "SharpeRatio": "0.8" },
+      "objective": 80.0
+    },
+    {
+      "rank": 3,
+      "runId": "fixture-run-04",
+      "processStatus": "failed",
+      "parameters": { "Period": "3", "FastPeriod": "4" },
+      "metrics": {},
+      "objective": null
+    },
+    {
+      "rank": 4,
+      "runId": "fixture-run-05",
+      "processStatus": "infeasible",
+      "parameters": { "Period": "3", "FastPeriod": "2" },
+      "metrics": {},
+      "objective": null
+    },
+    {
+      "rank": 0,
+      "runId": "fixture-oos-00",
+      "processStatus": "out-of-sample",
+      "parameters": { "Period": "1", "FastPeriod": "2" },
+      "metrics": {},
+      "objective": 60.0
+    }
+  ]
+}

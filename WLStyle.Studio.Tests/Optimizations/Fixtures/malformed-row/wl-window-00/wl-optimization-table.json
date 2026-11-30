@@ -1,0 +1,14 @@
+{
+  "objective": "Statistics.Net Profit",
+  "rows": [
+    {
+      "runId": "fixture-run-30",
+      "processStatus": "completed",
+      "failed": false,
+      "feasible": true,
+      "parameters": { "Period": "1" },
+      "metrics": {},
+      "objective": 5.0
+    }
+  ]
+}
