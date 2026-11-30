@@ -50,12 +50,17 @@ namespace QuantConnect.Algorithm.WLStyle
         Exit
     }
 
-    /// <summary>Snapshot of one intent visible to strategy code.</summary>
+    /// <summary>
+    /// Snapshot of one intent visible to strategy code. <see cref="CancelPending"/> is true while a
+    /// cancel of the working order awaits Lean's terminal event; its exit quantity stays reserved
+    /// until then, and a failed cancel leaves the intent working.
+    /// </summary>
     public sealed record WLIntentState(
         WLIntentId Id,
         WLIntentStatus Status,
         int? OrderId,
-        WLAdmissionReason? AdmissionReason);
+        WLAdmissionReason? AdmissionReason,
+        bool CancelPending = false);
 
     /// <summary>Opt-in transaction configuration. Defaults keep native <c>PlaceTrade</c> behavior.</summary>
     public sealed record WLTransactionOptions(
@@ -133,6 +138,9 @@ namespace QuantConnect.Algorithm.WLStyle
         // repeated or late event for an id already gone is a no-op. Booked cumulative fills
         // are kept on the row so a duplicate partial event cannot consume quantity twice.
         private readonly Dictionary<long, WLExitReservation> _wlExitLedger = new();
+        // Sum of the active ledger rows per symbol, maintained by the same reserve, consume
+        // and release operations, so per-exit sizing does not scan every reservation.
+        private readonly Dictionary<Symbol, decimal> _wlExitReservedBySymbol = new();
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime, int BarsSeen, int ExpiryBars)>> _wlExpiring = new();
         private readonly HashSet<int> _wlParentFilledThisScan = new();
         private readonly HashSet<Symbol> _wlFillWrapped = new();
@@ -255,18 +263,47 @@ namespace QuantConnect.Algorithm.WLStyle
                 return true;
             }
 
-            if (intent.OrderId is int orderId)
+            var ticket = intent.OrderId is int orderId ? Transactions.GetOrderTicket(orderId) : null;
+            if (ticket == null)
             {
-                var ticket = Transactions.GetOrderTicket(orderId);
-                if (ticket != null && !ticket.Status.IsClosed())
-                {
-                    ticket.Cancel("WL intent canceled.");
-                }
+                // No order exists, so no terminal event will ever release the reservation.
+                ReleaseExitReservation(intent);
+                _wlAdmission.Release(id.Value);
+                _wlIntents[id.Value] = intent with { Status = WLIntentStatus.Canceled };
+                return true;
             }
 
-            ReleaseExitReservation(intent);
+            if (ticket.Status.IsClosed())
+            {
+                // Lean has closed the order; its terminal event releases the reservation.
+                return false;
+            }
+
+            // A working order is canceled only when Lean says so. The exit row stays reserved
+            // until the terminal Canceled event: the cancel can still fail, or a fill can beat
+            // the acknowledgment, and a replacement sized against freed capacity could reverse.
+            var response = ticket.Cancel("WL intent canceled.");
+            // A cancel already in flight (an expiry's, or an earlier request) is the same request.
+            var accepted = !response.IsError || response.ErrorCode == OrderResponseErrorCode.RequestCanceled;
+
+            // ticket.Cancel can deliver CancelPending, Canceled or a fill before it returns.
+            // Work from the live state so this stale snapshot cannot overwrite a newer one.
+            if (!_wlIntents.TryGetValue(id.Value, out var live)
+                || live.Status is not (WLIntentStatus.Submitted or WLIntentStatus.Partial))
+            {
+                return accepted;
+            }
+
+            if (!accepted)
+            {
+                // Lean refused (for example the order is still New): it stays working and reserved.
+                return false;
+            }
+
+            // Buying power is released at the request, as expiry does: an entry fill that beats
+            // the acknowledgment is re-checked by AdmitFill. Exit quantity has no such gate.
             _wlAdmission.Release(id.Value);
-            _wlIntents[id.Value] = intent with { Status = WLIntentStatus.Canceled };
+            _wlIntents[id.Value] = live with { CancelRequested = true };
             return true;
         }
 
@@ -497,6 +534,13 @@ namespace QuantConnect.Algorithm.WLStyle
                         WLAdmissionPhase.Execution,
                         WLAdmissionGate.Entry,
                         slice.Time.Ticks));
+                    // The admission context can run a futures margin model, which can cancel.
+                    if (!StillQueued(current.Id))
+                    {
+                        AbandonCanceledDuringSizing(current);
+                        continue;
+                    }
+
                     if (!promotedDecision.Admitted)
                     {
                         MarkIntent(current with
@@ -588,21 +632,25 @@ namespace QuantConnect.Algorithm.WLStyle
             if (orderEvent.Status == OrderStatus.Filled || orderEvent.Status == OrderStatus.PartiallyFilled)
             {
                 // Bracket children share the parent intent, whose reservation was already released.
-                if (!protective && orderEvent.FillQuantity != 0m
-                    && intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitted or WLIntentStatus.Partial)
+                if (!protective && orderEvent.FillQuantity != 0m)
                 {
-                    // A released or terminal reservation has no remainder to consume; the base
-                    // lifecycle can still deliver fills after a veto or bracket close.
-                    try
+                    if (intent.Status is WLIntentStatus.Queued or WLIntentStatus.Submitted or WLIntentStatus.Partial)
                     {
-                        _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        // No live reservation for this intent.
+                        // A released or terminal reservation has no remainder to consume; the base
+                        // lifecycle can still deliver fills after a veto or bracket close.
+                        try
+                        {
+                            _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // No live reservation for this intent.
+                        }
                     }
 
-                    ConsumeExitFill(intentId, orderEvent.OrderId, orderEvent.FillQuantity);
+                    // A live exit row consumes booked fills whatever the displayed disposition:
+                    // after a failed expiry cancel the order is still working and filling.
+                    ConsumeExitFill(intentId, orderEvent.OrderId);
                 }
 
                 if (protective)
@@ -639,6 +687,18 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
+            if (orderEvent.Status == OrderStatus.CancelPending)
+            {
+                // A native ticket.Cancel is pending too. Mark it; the row stays reserved.
+                if (!protective && !intent.CancelRequested
+                    && intent.Status is WLIntentStatus.Submitted or WLIntentStatus.Partial)
+                {
+                    _wlIntents[intentId] = intent with { CancelRequested = true };
+                }
+
+                return;
+            }
+
             if (intent.Status == WLIntentStatus.Partial
                 && intent.AdmissionReason is WLAdmissionReason.BuyingPower or WLAdmissionReason.MaxOpen or WLAdmissionReason.BrokerVeto
                 && orderEvent.Status is OrderStatus.Canceled or OrderStatus.Invalid)
@@ -649,7 +709,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
             if (orderEvent.Status == OrderStatus.Canceled)
             {
-                var terminalDisposition = intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto
+                // An expiry whose order filled partly before this acknowledgment is still an
+                // expiry. A terminal Filled reports the fill instead and is not reached here.
+                var expired = intent.ExpiryRequested
+                    && intent.Status is WLIntentStatus.Expired or WLIntentStatus.Partial;
+                var terminalDisposition = expired || intent.Status is WLIntentStatus.Nsf or WLIntentStatus.BrokerVeto
                     or WLIntentStatus.Invalid or WLIntentStatus.Expired;
                 if (!terminalDisposition)
                 {
@@ -657,10 +721,15 @@ namespace QuantConnect.Algorithm.WLStyle
                         0m, 0m, WLAdmissionPhase.Execution, WLAdmissionGate.Canceled));
                 }
 
-                // Expiry records its disposition before Lean drains the cancel request. The
-                // later Canceled acknowledgment still has to release the live remainder;
-                // ReleaseExitReservation is a no-op once the row is gone.
+                // Expiry and CancelWLIntent record their request before Lean drains it. This
+                // acknowledgment releases the live remainder; a no-op once the row is gone.
                 ReleaseExitReservation(intent);
+                if (expired && intent.Status != WLIntentStatus.Expired)
+                {
+                    _wlIntents[intentId] = intent with { Status = WLIntentStatus.Expired, OrderId = orderEvent.OrderId };
+                    return;
+                }
+
                 if (terminalDisposition)
                 {
                     return;
@@ -802,9 +871,17 @@ namespace QuantConnect.Algorithm.WLStyle
                     sized.EstimatedFee,
                     WLAdmissionPhase.Signal,
                     signalGate));
+                // Sizing and the admission context can run user models (fees, futures margin)
+                // that cancel this intent. The cancel wins; nothing it released is re-reserved.
+                if (!StillQueued(sized.Id))
+                {
+                    AbandonCanceledDuringSizing(sized);
+                    continue;
+                }
 
                 if (!decision.Admitted)
                 {
+                    ReleaseExitReservation(sized);
                     MarkIntent(sized with { Status = decision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid }, decision.Reason);
                     continue;
                 }
@@ -938,6 +1015,14 @@ namespace QuantConnect.Algorithm.WLStyle
 
             if (item.Planned.Side == WLIntentSide.Exit)
             {
+                // The size context above can call a user buying-power model (futures margin),
+                // which can cancel this very intent. Its cancel found no row to release, so
+                // commit one only while the intent is still live; otherwise it is stranded.
+                if (!StillQueued(item.Id))
+                {
+                    return false;
+                }
+
                 quantity = ClipExitQuantity(item.Symbol, item.Planned.TransactionType, quantity);
                 if (quantity == 0m)
                 {
@@ -954,15 +1039,37 @@ namespace QuantConnect.Algorithm.WLStyle
                     sizedSecurity, SignedQuantity(item.Planned.TransactionType, quantity)))
                 : quantity * basis * sizedSecurity.QuoteCurrency.ConversionRate
                     * sizedSecurity.SymbolProperties.ContractMultiplier;
+            var fee = EstimateFee(item.Symbol, quantity, basis);
+            // The margin and fee models above run after the row is committed. A cancel from
+            // them released it; drop anything left so the canceled intent ends with no row.
+            if (!StillQueued(item.Id))
+            {
+                AbandonCanceledDuringSizing(item);
+                return false;
+            }
+
             sized = item with
             {
                 SizedQuantity = quantity,
                 Exposure = exposure,
                 BasisPrice = basis,
                 FrozenEquity = item.FrozenEquity ?? Portfolio.TotalPortfolioValue,
-                EstimatedFee = EstimateFee(item.Symbol, quantity, basis)
+                EstimatedFee = fee
             };
             return true;
+        }
+
+        /// <summary>True while the live intent is still queued, i.e. no callback canceled or resolved it.</summary>
+        private bool StillQueued(long intentId)
+        {
+            return _wlIntents.TryGetValue(intentId, out var live) && live.Status == WLIntentStatus.Queued;
+        }
+
+        /// <summary>Drops whatever sizing or admission committed for an intent a callback canceled.</summary>
+        private void AbandonCanceledDuringSizing(WLQueuedIntent intent)
+        {
+            ReleaseExitReservation(intent);
+            _wlAdmission.Release(intent.Id);
         }
 
         private void SubmitSessionOrders(Slice slice)
@@ -999,8 +1106,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 intent = resized;
                 // Sizing can run user callbacks (fees, fill model). A cancel from one of them
                 // must not be overwritten by the resized snapshot.
-                if (!_wlIntents.TryGetValue(intent.Id, out var current) || current.Status != WLIntentStatus.Queued)
+                if (!StillQueued(intent.Id))
                 {
+                    AbandonCanceledDuringSizing(intent);
                     return false;
                 }
 
@@ -1040,6 +1148,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 // MaxEntriesPerBar is an execution-slice cap: every ticket admitted in this
                 // dispatch shares the dispatch bar, regardless of its original signal slice.
                 slice.Time.Ticks));
+            // The admission context can run a futures margin model that cancels this intent.
+            if (!StillQueued(intent.Id))
+            {
+                AbandonCanceledDuringSizing(intent);
+                return false;
+            }
+
             if (!decision.Admitted)
             {
                 MarkIntent(intent with { Status = decision.IsNsf ? WLIntentStatus.Nsf : WLIntentStatus.Invalid }, decision.Reason);
@@ -1473,6 +1588,15 @@ namespace QuantConnect.Algorithm.WLStyle
                     continue;
                 }
 
+                if (_wlOrderToIntent.TryGetValue(tracked.Ticket.OrderId, out var pendingId)
+                    && _wlIntents.TryGetValue(pendingId, out var pending) && IsCancelPending(pending))
+                {
+                    // A strategy cancel is already pending: its acknowledgment decides. Keep
+                    // tracking, so a cancel that fails still expires on a later bar.
+                    orders[index] = (tracked.Ticket, tracked.SubmittedLocalTime, seen, tracked.ExpiryBars);
+                    continue;
+                }
+
                 tracked.Ticket.Cancel($"WL conditional not filled within {tracked.ExpiryBars} real bar(s).");
                 orders.RemoveAt(index);
                 if (_wlOrderToIntent.TryGetValue(tracked.Ticket.OrderId, out var intentId)
@@ -1480,7 +1604,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 {
                     _wlAdmission.Evaluate(BuildAdmissionContext(intent, Securities[intent.Symbol], intent.SizedQuantity,
                         0m, 0m, WLAdmissionPhase.Execution, WLAdmissionGate.Expired));
-                    _wlIntents[intentId] = intent with { Status = WLIntentStatus.Expired };
+                    _wlIntents[intentId] = intent with { Status = WLIntentStatus.Expired, ExpiryRequested = true };
                 }
             }
 
@@ -1637,21 +1761,43 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
+        /// <summary>A requested cancel Lean has neither confirmed nor refused.</summary>
+        private bool IsCancelPending(WLQueuedIntent intent)
+        {
+            if (!intent.CancelRequested || intent.Status is not (WLIntentStatus.Submitted or WLIntentStatus.Partial))
+            {
+                return false;
+            }
+
+            if (intent.OrderId is not int orderId)
+            {
+                return true;
+            }
+
+            // A failed brokerage cancel reverts the order without an event; only the request records it.
+            return Transactions.GetOrderTicket(orderId)?.CancelRequest?.Status != OrderRequestStatus.Error;
+        }
+
         /// <summary>One active exit reservation: the still-reserved remainder and cumulative booked fills.</summary>
         private sealed record WLExitReservation(Symbol Symbol, decimal Remaining, decimal Booked);
 
         private decimal ExitReserved(Symbol symbol)
         {
-            var reserved = 0m;
-            foreach (var row in _wlExitLedger.Values)
-            {
-                if (row.Symbol == symbol)
-                {
-                    reserved += row.Remaining;
-                }
-            }
+            return _wlExitReservedBySymbol.GetValueOrDefault(symbol);
+        }
 
-            return reserved;
+        /// <summary>Moves a symbol total by a row change. A total back at zero drops its key.</summary>
+        private void AdjustExitReserved(Symbol symbol, decimal delta)
+        {
+            var total = _wlExitReservedBySymbol.GetValueOrDefault(symbol) + delta;
+            if (total <= 0m)
+            {
+                _wlExitReservedBySymbol.Remove(symbol);
+            }
+            else
+            {
+                _wlExitReservedBySymbol[symbol] = total;
+            }
         }
 
         private void ReserveExitQuantity(WLQueuedIntent intent, decimal quantity)
@@ -1661,13 +1807,17 @@ namespace QuantConnect.Algorithm.WLStyle
                 intent.Symbol,
                 (existing?.Remaining ?? 0m) + quantity,
                 existing?.Booked ?? 0m);
+            AdjustExitReserved(intent.Symbol, quantity);
         }
 
         /// <summary>
-        /// Consumes the newly booked part of a partial fill. The cumulative ticket fill
-        /// quantity is the identity: a repeated event for the same total consumes nothing.
+        /// Consumes the newly booked part of a fill. The ticket's cumulative QuantityFilled is
+        /// the only source: Lean books it before calling OnOrderEvent, so a replayed or
+        /// out-of-order event for a total already seen consumes nothing. OrderEvent.FillQuantity
+        /// is incremental, not a total, and is never used; a fill the ticket has not booked
+        /// keeps its quantity reserved until it is booked or the terminal event releases it.
         /// </summary>
-        private void ConsumeExitFill(long intentId, int orderId, decimal eventFillQuantity)
+        private void ConsumeExitFill(long intentId, int orderId)
         {
             if (!_wlExitLedger.TryGetValue(intentId, out var row))
             {
@@ -1675,19 +1825,21 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var ticket = Transactions.GetOrderTicket(orderId);
-            // The engine updates ticket.QuantityFilled before it calls OnOrderEvent. Tests
-            // that drive the callback directly may not have ticket state, so they supply
-            // the cumulative fill through the event instead.
-            var cumulative = ticket != null && ticket.QuantityFilled != 0m
-                ? Math.Abs(ticket.QuantityFilled)
-                : Math.Abs(eventFillQuantity);
-            var newlyBooked = Math.Max(0m, cumulative - row.Booked);
+            if (ticket == null)
+            {
+                return;
+            }
+
+            var cumulative = Math.Abs(ticket.QuantityFilled);
+            var newlyBooked = cumulative - row.Booked;
             if (newlyBooked <= 0m)
             {
                 return;
             }
 
-            var remaining = row.Remaining - Math.Min(newlyBooked, row.Remaining);
+            var consumed = Math.Min(newlyBooked, row.Remaining);
+            var remaining = row.Remaining - consumed;
+            AdjustExitReserved(row.Symbol, -consumed);
             if (remaining <= 0m)
             {
                 _wlExitLedger.Remove(intentId);
@@ -1701,7 +1853,10 @@ namespace QuantConnect.Algorithm.WLStyle
         /// <summary>The single idempotent terminal release: removes the row and its remainder.</summary>
         private void ReleaseExitReservation(WLQueuedIntent intent)
         {
-            _wlExitLedger.Remove(intent.Id);
+            if (_wlExitLedger.Remove(intent.Id, out var row))
+            {
+                AdjustExitReserved(row.Symbol, -row.Remaining);
+            }
         }
 
         private decimal ClipExitQuantity(Symbol symbol, TransactionType side, decimal quantity)
@@ -1739,13 +1894,14 @@ namespace QuantConnect.Algorithm.WLStyle
             return security.FeeModel.GetOrderFee(new OrderFeeParameters(security, template, price)).Value.Amount;
         }
 
-        private static WLIntentState ToState(WLQueuedIntent intent)
+        private WLIntentState ToState(WLQueuedIntent intent)
         {
             return new WLIntentState(
                 new WLIntentId(intent.Id),
                 intent.Status,
                 intent.OrderId,
-                intent.AdmissionReason);
+                intent.AdmissionReason,
+                IsCancelPending(intent));
         }
 
         private void EnsureTransactionsEnabled()
@@ -1836,6 +1992,11 @@ namespace QuantConnect.Algorithm.WLStyle
             WLAdmissionReason? AdmissionReason = null,
             bool HadExecutablePrice = false,
             bool SizeAtDispatch = false,
-            bool PromotedFromFillForward = false);
+            bool PromotedFromFillForward = false,
+            // A cancel of the working order was requested; Lean has not confirmed it yet.
+            bool CancelRequested = false,
+            // WL expiry requested the cancel. Kept apart from Status so a partial fill
+            // or the later Canceled acknowledgment cannot erase the disposition.
+            bool ExpiryRequested = false);
     }
 }

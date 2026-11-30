@@ -1021,8 +1021,8 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Opening(new DateTime(2013, 10, 7, 9, 34, 0), 100m);
             Assert.AreEqual(-10m, algorithm.TicketFor("after-partial")!.Quantity);
 
-            // A repeated partial event with the same cumulative fill consumes nothing.
-            ticket.AddOrderEvent(partial);
+            // A replayed callback for the same booked fill consumes nothing; the ticket is
+            // not touched again, so its cumulative QuantityFilled is unchanged.
             algorithm.OnOrderEvent(partial);
             Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
             var canceled = new OrderEvent(
@@ -1102,14 +1102,15 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsNotNull(algorithm.TicketFor("ff-deferred"));
         }
 
-        [Test]
-        public void DeferredSessionOrderIsRejectedExplicitly()
+        [TestCase(OrderType.MarketOnOpen)]
+        [TestCase(OrderType.MarketOnClose)]
+        public void DeferredSessionOrderIsRejectedExplicitly(OrderType sessionType)
         {
             var algorithm = new ReservationProbe();
             algorithm.InitializeAlgorithm(1000m);
             algorithm.SetNextIntent(new WLTradeIntent(
-                WLIntentSide.Entry, TransactionType.Buy, OrderType.MarketOnOpen, 1m,
-                BasisPrice: WLBasisPrice.SignalClose, Tag: "moo-deferred", DeferredSliceId: 123));
+                WLIntentSide.Entry, TransactionType.Buy, sessionType, 1m,
+                BasisPrice: WLBasisPrice.SignalClose, Tag: "session-deferred", DeferredSliceId: 123));
             var error = Assert.Throws<ArgumentException>(() => algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m));
             Assert.IsNotNull(error);
             StringAssert.Contains("DeferredSliceId is not supported", error!.Message);
@@ -1181,6 +1182,354 @@ namespace QuantConnect.Tests.Algorithm
                 new TradeBar(local, spy, 100m, 100m, 100m, 100m, 1000, TimeSpan.FromMinutes(1)));
             brokerage.Scan();
             Assert.AreEqual(1, fills.Count, "a marked protective child keeps its same-UTC scan eligibility");
+        }
+
+        [Test]
+        public void WorkingExitCancelKeepsItsReserveUntilLeanConfirms()
+        {
+            // Real engine run. Lean answers ticket.Cancel with CancelPending inside OnData and
+            // drains the request, publishing Canceled, only after OnData returns
+            // (BrokerageTransactionHandler.CancelOrder, AlgorithmManager's post-OnData
+            // ProcessSynchronousEvents). The replacement is frozen at the end of that OnData.
+            AlgorithmRunner.RunLocalBacktest(
+                typeof(FU2WorkingCancelAlgorithm).FullName,
+                new Dictionary<string, string>(),
+                Language.CSharp,
+                AlgorithmStatus.Completed,
+                algorithmLocation: "QuantConnect.Tests.dll");
+            var algorithm = (FU2WorkingCancelAlgorithm)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+
+            Assert.AreEqual(WLIntentStatus.Invalid, algorithm.SameCallbackReplacement.Status,
+                "20 held, both 10-share exits still reserved: the same-callback replacement clips to zero");
+            Assert.IsNull(algorithm.TicketFor("same-callback-replacement"));
+            Assert.IsTrue(algorithm.CancelAccepted);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.FirstAfterCancel.Status,
+                "the working exit is not canceled until Lean confirms it");
+            Assert.IsTrue(algorithm.FirstAfterCancel.CancelPending);
+
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.FirstAfterAck.Status);
+            Assert.IsFalse(algorithm.FirstAfterAck.CancelPending);
+            // After the acknowledgment only the canceled 10 came back; the sibling's expiry
+            // is still awaiting its own acknowledgment.
+            Assert.AreEqual(-10m, algorithm.TicketFor("after-ack-replacement")!.Quantity);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Second.Status);
+            Assert.AreEqual(-10m, algorithm.TicketFor("final-replacement")!.Quantity);
+            Assert.LessOrEqual(algorithm.MaxOpenSellQuantity, 20m, "working exits never exceed the holding");
+        }
+
+        [Test]
+        public void PendingStrategyCancelIsNotRelabeledByTheLaterExpiry()
+        {
+            // Hand-driven: the acknowledgment is held back across the exit's expiry bar, as a
+            // live brokerage can. Lean's backtest drains it right after the canceling OnData.
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "canceled-before-expiry"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            var ticket = algorithm.TicketFor("canceled-before-expiry")!;
+            algorithm.BookFill(ticket, 0m, OrderStatus.Submitted);
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+
+            // The 09:33 bar is the exit's expiry bar.
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.IsTrue(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 34, 0)),
+                "the pending cancel still reserves its 10 shares");
+
+            algorithm.AcknowledgeCancel(ticket);
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status,
+                "the strategy's cancel, not the expiry, is the disposition");
+            Assert.AreEqual(20m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 36, 0)));
+        }
+
+        [Test]
+        public void FillThatBeatsTheCancelAcknowledgmentIsConsumedAndAFailedCancelStaysLive()
+        {
+            // Lean's backtest drains a cancel before the next fill scan, so a fill beating the
+            // acknowledgment, and a failed brokerage cancel (which reverts the order without an
+            // event, BrokerageTransactionHandler.HandleCancelOrderRequest), are driven by hand.
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 30m);
+            algorithm.SetSignals(
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 10m, Tag: "first")),
+                (spy, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m,
+                    Weight: 1m, Tag: "second")));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            var first = algorithm.TicketFor("first")!;
+            var second = algorithm.TicketFor("second")!;
+            algorithm.BookFill(first, 0m, OrderStatus.Submitted);
+            algorithm.BookFill(second, 0m, OrderStatus.Submitted);
+
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "30 held, 20 reserved: the pending cancel frees nothing yet");
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(1).Status);
+            Assert.IsTrue(algorithm.Intent(1).CancelPending);
+
+            // A 4-share fill beats the acknowledgment: it consumes four of the pending row.
+            algorithm.BookFill(first, -4m);
+            algorithm.Portfolio[spy].SetHoldings(100m, 26m);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 35, 0)),
+                "26 held, 6 + 10 reserved");
+
+            algorithm.AcknowledgeCancel(first);
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+            Assert.IsFalse(algorithm.Intent(1).CancelPending);
+            Assert.AreEqual(16m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 37, 0)));
+
+            // The brokerage refuses the second cancel: the order is still working.
+            Assert.IsTrue(algorithm.Cancel(new WLIntentId(2)));
+            second.CancelRequest.SetResponse(OrderResponse.Error(second.CancelRequest,
+                OrderResponseErrorCode.BrokerageFailedToCancelOrder, "refused"));
+            Assert.IsFalse(algorithm.Intent(2).CancelPending);
+            Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status);
+            Assert.AreEqual(16m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 39, 0)),
+                "a failed cancel keeps the row live");
+            algorithm.BookFill(second, -3m);
+            algorithm.Portfolio[spy].SetHoldings(100m, 23m);
+            Assert.AreEqual(16m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 41, 0)),
+                "23 held, 7 still reserved by the live order");
+        }
+
+        [Test]
+        public void SizingCallbackThatCancelsTheSameExitLeavesNoReserveAndNoTicket()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var margin = new CallbackMarginModel();
+            var es = algorithm.AddFutureSymbol(margin);
+            algorithm.Portfolio[es].SetHoldings(100m, 20m);
+            algorithm.SetSignals((es, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market,
+                SizeRule: new WLSizeRule(WLSizeMode.Quantity, 10m), BasisPrice: WLBasisPrice.NextRealOpen,
+                Tag: "canceled-in-margin")));
+            algorithm.OnBars(ReservationProbe.Bar(es, new DateTime(2013, 10, 7, 9, 31, 0), 100m));
+            Assert.AreEqual(WLIntentStatus.Queued, algorithm.Intent(1).Status);
+
+            // The next-open resize asks the futures margin model for one contract before it
+            // commits a reserve; the user model cancels the very intent being sized.
+            var canceled = false;
+            margin.OnPerContract = () => canceled = algorithm.Cancel(new WLIntentId(1));
+            algorithm.OpeningBars(ReservationProbe.Bar(es, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+            Assert.IsTrue(canceled, "the margin callback ran during sizing");
+
+            algorithm.SetSignals((es, new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 20m,
+                Tag: "replacement")));
+            algorithm.OnBars(ReservationProbe.Bar(es, new DateTime(2013, 10, 7, 9, 33, 0), 100m));
+            algorithm.OpeningBars(ReservationProbe.Bar(es, new DateTime(2013, 10, 7, 9, 34, 0), 100m));
+            Assert.AreEqual(-20m, algorithm.TicketFor("replacement")!.Quantity,
+                "the canceled intent must not leave a reserve behind");
+            Assert.IsNull(algorithm.TicketFor("canceled-in-margin"));
+            Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status);
+        }
+
+        [TestCase(OrderStatus.Canceled, WLIntentStatus.Expired)]
+        [TestCase(OrderStatus.Filled, WLIntentStatus.Filled)]
+        public void PartialAfterFailedExpiryCancelConsumesAndKeepsTheExpiredDisposition(
+            OrderStatus terminal, WLIntentStatus expected)
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, 10m,
+                LimitPrice: 50m, Tag: "expiring-exit"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            var ticket = algorithm.TicketFor("expiring-exit")!;
+            algorithm.BookFill(ticket, 0m, OrderStatus.Submitted);
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 33, 0), 100m);
+            Assert.AreEqual(WLIntentStatus.Expired, algorithm.Intent(1).Status);
+
+            // The brokerage refuses the expiry cancel; the order keeps working and fills.
+            ticket.CancelRequest.SetResponse(OrderResponse.Error(ticket.CancelRequest,
+                OrderResponseErrorCode.BrokerageFailedToCancelOrder, "refused"));
+            algorithm.BookFill(ticket, -4m);
+            algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 34, 0)),
+                "16 held, the expired-but-working exit holds 6");
+            algorithm.BookFill(ticket, -3m);
+            algorithm.Portfolio[spy].SetHoldings(100m, 13m);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 36, 0)),
+                "13 held, 3 still reserved");
+
+            if (terminal == OrderStatus.Canceled)
+            {
+                // A retried cancel succeeds this time.
+                Assert.IsTrue(algorithm.Cancel(new WLIntentId(1)));
+                algorithm.AcknowledgeCancel(ticket);
+            }
+            else
+            {
+                algorithm.BookFill(ticket, -3m, OrderStatus.Filled);
+                algorithm.Portfolio[spy].SetHoldings(100m, 10m);
+            }
+
+            Assert.AreEqual(expected, algorithm.Intent(1).Status);
+            Assert.AreEqual(algorithm.Portfolio[spy].Quantity, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 38, 0)),
+                "the terminal event releases the remainder");
+        }
+
+        [Test]
+        public void ReplayedAndOutOfOrderPartialsConsumeOnceAgainstCumulativeFill()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0);
+            var spy = algorithm.Symbol;
+            algorithm.Portfolio[spy].SetHoldings(100m, 20m);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 10m, Tag: "replayed"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            var ticket = algorithm.TicketFor("replayed")!;
+            algorithm.BookFill(ticket, 0m, OrderStatus.Submitted);
+
+            // A callback whose fill the ticket has not booked frees nothing: FillQuantity is an
+            // increment, not a cumulative total, and holdings have not moved.
+            var first = new OrderEvent(ticket.OrderId, spy, algorithm.UtcTime, OrderStatus.PartiallyFilled,
+                OrderDirection.Sell, 100m, -4m, OrderFee.Zero);
+            algorithm.OnOrderEvent(first);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 33, 0)),
+                "an unbooked fill must not release reserved shares");
+
+            // Booked once by the engine, then the callback is replayed without changing the ticket.
+            ticket.AddOrderEvent(first);
+            algorithm.OnOrderEvent(first);
+            algorithm.Portfolio[spy].SetHoldings(100m, 16m);
+            Assert.AreEqual(-4m, ticket.QuantityFilled);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 35, 0)), "16 held, 6 reserved");
+            algorithm.OnOrderEvent(first);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 37, 0)),
+                "a replayed callback consumes nothing");
+
+            // A distinct second partial, then the first event again, out of order.
+            algorithm.BookFill(ticket, -3m);
+            algorithm.Portfolio[spy].SetHoldings(100m, 13m);
+            Assert.AreEqual(-7m, ticket.QuantityFilled);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 39, 0)), "13 held, 3 reserved");
+            algorithm.OnOrderEvent(first);
+            Assert.AreEqual(10m, algorithm.ExitCapacity(new DateTime(2013, 10, 7, 9, 41, 0)),
+                "an out-of-order replay consumes nothing");
+        }
+
+        /// <summary>A user margin model that runs a callback when sizing asks for one contract.</summary>
+        private sealed class CallbackMarginModel : BuyingPowerModel
+        {
+            public Action? OnPerContract { get; set; }
+
+            public override InitialMargin GetInitialMarginRequirement(InitialMarginParameters parameters)
+            {
+                if (parameters.Quantity == 1m && OnPerContract is Action callback)
+                {
+                    OnPerContract = null;
+                    callback();
+                }
+
+                return new InitialMargin(1000m * Math.Abs(parameters.Quantity));
+            }
+        }
+
+        /// <summary>
+        /// Engine-backed working cancel: 20 long and two 10-share limit exits that cannot fill.
+        /// The first is canceled from OnData and a replacement is queued in the same callback.
+        /// </summary>
+        public class FU2WorkingCancelAlgorithm : WLStrategyBase
+        {
+            // Backtesting processes even an asynchronous submission at once
+            // (BacktestingTransactionHandler.WaitForOrderSubmission), so both exits are
+            // Submitted, not New, when OnData cancels the first one.
+            private bool _holdingsSet;
+
+            public override void Initialize()
+            {
+                SetStartDate(2013, 10, 7);
+                SetEndDate(2013, 10, 7);
+                SetCash(100000);
+                AddEquity("SPY", Resolution.Minute);
+                EnableWLTransactions(new WLTransactionOptions(
+                    new WLPortfolioRules(StartingCapital: 100000m, MarginFactor: 1m)));
+            }
+
+            public WLIntentState First => GetWLIntent(new WLIntentId(1));
+            public WLIntentState Second => GetWLIntent(new WLIntentId(2));
+            public bool CancelAccepted { get; private set; }
+            public WLIntentState FirstAfterCancel { get; private set; }
+            public WLIntentState FirstAfterAck { get; private set; }
+            public WLIntentState SameCallbackReplacement => GetWLIntent(_sameCallback);
+            public decimal MaxOpenSellQuantity { get; private set; }
+
+            private WLIntentId _sameCallback;
+
+            public OrderTicket? TicketFor(string tag)
+            {
+                return Transactions.GetOrderTickets().FirstOrDefault(ticket => ticket.SubmitRequest?.Tag == tag);
+            }
+
+            public override void OnOrderEvent(OrderEvent orderEvent)
+            {
+                base.OnOrderEvent(orderEvent);
+                TrackOpenSells();
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+                if (!_holdingsSet)
+                {
+                    Portfolio[bars.Symbol].SetHoldings(100m, 20m);
+                    _holdingsSet = true;
+                }
+
+                TrackOpenSells();
+                switch (idx)
+                {
+                    case 1:
+                        QueueWLTrade(bars, Exit("first-exit", 10m));
+                        QueueWLTrade(bars, Exit("second-exit", 1m));
+                        break;
+                    case 2:
+                        CancelAccepted = CancelWLIntent(new WLIntentId(1));
+                        FirstAfterCancel = GetWLIntent(new WLIntentId(1));
+                        _sameCallback = QueueWLTrade(bars, Exit("same-callback-replacement", 0m));
+                        break;
+                    case 3:
+                        FirstAfterAck = GetWLIntent(new WLIntentId(1));
+                        QueueWLTrade(bars, Exit("after-ack-replacement", 0m));
+                        break;
+                    case 4:
+                        QueueWLTrade(bars, Exit("final-replacement", 0m, 20m));
+                        break;
+                }
+            }
+
+            private static WLTradeIntent Exit(string tag, decimal weight, decimal quantity = 10m)
+            {
+                return new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Limit, quantity,
+                    LimitPrice: 1000m, Weight: weight, Tag: tag);
+            }
+
+            private void TrackOpenSells()
+            {
+                var open = Transactions.GetOpenOrderTickets()
+                    .Where(ticket => ticket.Quantity < 0m)
+                    .Sum(ticket => -ticket.QuantityRemaining);
+                MaxOpenSellQuantity = Math.Max(MaxOpenSellQuantity, open);
+            }
         }
 
         private sealed class FullFillModel : FillModel
@@ -1427,7 +1776,72 @@ namespace QuantConnect.Tests.Algorithm
                 }
 
                 _queued = true;
-                QueueWLTrade(bars, intent);
+                LastQueued = QueueWLTrade(bars, intent);
+            }
+
+            public WLIntentId? LastQueued { get; private set; }
+
+            public Symbol AddFutureSymbol(BuyingPowerModel margin)
+            {
+                var future = AddFutureContract(
+                    QuantConnect.Symbol.CreateFuture(Futures.Indices.SP500EMini, Market.CME, new DateTime(2013, 12, 20)),
+                    Resolution.Minute);
+                future.SetFeeModel(new ConstantFeeModel(0));
+                future.SetBuyingPowerModel(margin);
+                return future.Symbol;
+            }
+
+            /// <summary>
+            /// Unreserved exit capacity for the probe symbol, measured behaviourally: a market exit
+            /// asking for far more than any holding is clipped to what the ledger leaves free.
+            /// The probe is then canceled and acknowledged, so it gives its row back.
+            /// </summary>
+            public decimal ExitCapacity(DateTime time, decimal price = 100m)
+            {
+                var tag = $"capacity-probe-{time:HHmm}";
+                SetNextIntent(new WLTradeIntent(WLIntentSide.Exit, TransactionType.Sell, OrderType.Market, 1_000_000m, Tag: tag));
+                OnBar(time, price);
+                var id = LastQueued!.Value;
+                if (Intent(id.Value).Status == WLIntentStatus.Invalid)
+                {
+                    // Clipped to zero: every held share is reserved.
+                    return 0m;
+                }
+
+                Opening(time.AddMinutes(1), price);
+                var ticket = TicketFor(tag)!;
+                Assert.IsTrue(Cancel(id));
+                AcknowledgeCancel(ticket);
+                return -ticket.Quantity;
+            }
+
+            /// <summary>Lean's acknowledgment: the order closes as Canceled, then the callback runs.</summary>
+            public void AcknowledgeCancel(OrderTicket ticket)
+            {
+                var order = QuantConnect.Orders.Order.CreateOrder(ticket.SubmitRequest);
+                order.Status = OrderStatus.Canceled;
+                ticket.SetOrder(order);
+                var canceled = new OrderEvent(ticket.OrderId, ticket.Symbol, UtcTime, OrderStatus.Canceled,
+                    ticket.Quantity < 0m ? OrderDirection.Sell : OrderDirection.Buy, 0m, 0m, OrderFee.Zero);
+                ticket.AddOrderEvent(canceled);
+                OnOrderEvent(canceled);
+            }
+
+            /// <summary>Books a fill on the ticket as the engine does, then delivers the callback.</summary>
+            public OrderEvent BookFill(OrderTicket ticket, decimal fillQuantity, OrderStatus status = OrderStatus.PartiallyFilled)
+            {
+                if (ticket.Status == OrderStatus.New)
+                {
+                    var order = QuantConnect.Orders.Order.CreateOrder(ticket.SubmitRequest);
+                    order.Status = OrderStatus.Submitted;
+                    ticket.SetOrder(order);
+                }
+
+                var fill = new OrderEvent(ticket.OrderId, ticket.Symbol, UtcTime, status,
+                    fillQuantity < 0m ? OrderDirection.Sell : OrderDirection.Buy, 100m, fillQuantity, OrderFee.Zero);
+                ticket.AddOrderEvent(fill);
+                OnOrderEvent(fill);
+                return fill;
             }
 
             // Lean delivers a slice at the bars' EndTime; the algorithm clock is the bar end,
