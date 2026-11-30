@@ -426,12 +426,7 @@ public sealed class OptimizerImporter
                                           or ArgumentException
                                           or IOException)
         {
-            var reason = exception switch
-            {
-                OptimizerUnavailableException unavailable => unavailable.Reason,
-                ResultLimitException limit => limit.Message,
-                _ => exception.Message
-            };
+            var reason = SidecarFailureReason(exception, "Optimizer grid metadata");
             return (null, null, null, null, Array.Empty<string>(), reason);
         }
     }
@@ -464,15 +459,19 @@ public sealed class OptimizerImporter
                                           or ArgumentException
                                           or IOException)
         {
-            var reason = exception switch
-            {
-                OptimizerUnavailableException unavailable => unavailable.Reason,
-                ResultLimitException limit => limit.Message,
-                _ => exception.Message
-            };
+            var reason = SidecarFailureReason(exception, "Walk-forward summary metadata");
             return (Array.Empty<WalkForwardWindow>(), reason);
         }
     }
+
+    private static string SidecarFailureReason(Exception exception, string description) => exception switch
+    {
+        OptimizerUnavailableException unavailable => unavailable.Reason,
+        ResultLimitException limit => limit.Message,
+        UnauthorizedAccessException => $"Access to {description} was denied.",
+        IOException => $"{description} could not be read.",
+        _ => exception.Message
+    };
 
     public OptimizerDocument Import(string id)
     {

@@ -153,6 +153,40 @@ public class OptimizerFix4Tests
     }
 
     [Test]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public void OptionalSidecarReadErrorsDoNotExposeFilesystemPaths()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Ignore("Unix file modes are required to exercise this failure.");
+        const string id = "unreadable-sidecars";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        var paths = new[]
+        {
+            Path.Combine(_scratch.Results, id, "exported-grid.json"),
+            Path.Combine(_scratch.Results, id, "wl-walk-forward-summary.json")
+        };
+        var originalModes = paths.Select(File.GetUnixFileMode).ToArray();
+        try
+        {
+            foreach (var path in paths) File.SetUnixFileMode(path, UnixFileMode.None);
+
+            var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+            var metadata = importer.ImportMetadata(id);
+
+            Assert.That(metadata.GridReason, Does.Contain("denied"));
+            Assert.That(metadata.WalkForwardReason, Does.Contain("denied"));
+            Assert.That(metadata.GridReason, Does.Not.Contain(_scratch.Results));
+            Assert.That(metadata.WalkForwardReason, Does.Not.Contain(_scratch.Results));
+        }
+        finally
+        {
+            for (var index = 0; index < paths.Length; index++)
+            {
+                File.SetUnixFileMode(paths[index], originalModes[index]);
+            }
+        }
+    }
+
+    [Test]
     public void ListUsesHeaderAndSkipsOrdinaryResultFolders()
     {
         const string id = "header-only-run";
