@@ -3,12 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Studio — results</title>
+  <title>Studio</title>
   <link rel="stylesheet" href="css/studio.css">
+  <link rel="stylesheet" href="editor/editor.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">Studio <span class="brand-sub">results</span></div>
+    <div class="brand">Studio</div>
+    <nav class="view-tabs" role="tablist" aria-label="Studio views">
+      <button role="tab" id="view-tab-results" data-view="results" aria-controls="view-results" aria-selected="true">Results</button>
+      <button role="tab" id="view-tab-editor" data-view="editor" aria-controls="view-editor" aria-selected="false">Editor</button>
+    </nav>
     <div class="topbar-actions">
       <label class="field-inline" for="result-select">Result</label>
       <select id="result-select" aria-label="Result"></select>
@@ -16,7 +21,7 @@
     </div>
   </header>
 
-  <main class="shell">
+  <main class="shell" id="view-results" role="tabpanel" aria-labelledby="view-tab-results">
     <aside class="sidebar" aria-label="Results">
       <h2>Runs</h2>
       <ul id="result-list" class="result-list"></ul>
@@ -49,6 +54,11 @@
     </section>
   </main>
 
+  <section class="editor-view" id="view-editor" role="tabpanel" aria-labelledby="view-tab-editor" hidden>
+    <div id="editor-root"></div>
+    <p id="editor-view-status" class="status" role="status"></p>
+  </section>
+
   <div id="login-overlay" class="login-overlay" hidden>
     <form id="login-form" class="login-card">
       <h2>Sign in to this Studio instance</h2>
@@ -61,5 +71,6 @@
 
   <script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
   <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/shell.js"></script>
 </body>
 </html>

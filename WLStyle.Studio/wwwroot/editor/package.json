@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "ES module metadata for local Node syntax checks; no build step is used."
+}

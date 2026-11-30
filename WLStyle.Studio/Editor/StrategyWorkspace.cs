@@ -1,0 +1,376 @@
+using System.Text;
+
+namespace WLStyle.Studio.Editor;
+
+/// <summary>Configuration for the Studio-owned strategy workspace.</summary>
+public sealed class EditorWorkspaceOptions
+{
+    public string RootPath { get; set; } = string.Empty;
+    public string[] AllowedExtensions { get; set; } = [".cs"];
+    public int MaxFiles { get; set; } = 200;
+    public long MaxFileBytes { get; set; } = 1_048_576;
+    public long MaxTotalBytes { get; set; } = 8_388_608;
+}
+
+/// <summary>Confined, quota-limited access to Studio-managed source files.</summary>
+public sealed class StrategyWorkspace
+{
+    private const int MaxTraversalEntries = 10_000;
+    private const int MaxTraversalDepth = 64;
+    private readonly EditorWorkspaceOptions _options;
+    private readonly string _root;
+    private readonly object _gate = new();
+
+    public StrategyWorkspace(EditorWorkspaceOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.RootPath))
+        {
+            throw new EditorValidationException("A strategy workspace root must be configured.");
+        }
+
+        if (options.MaxFiles < 1 || options.MaxFileBytes < 1 || options.MaxTotalBytes < 1)
+        {
+            throw new EditorValidationException("Workspace file and byte limits must be positive.");
+        }
+
+        _options = options;
+        _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RootPath));
+        EnsureNoLinksAbsolute(_root, allowMissing: true);
+        WorkspaceFileSystem.CreateDirectory(_root);
+        EnsureNoLinksAbsolute(_root, allowMissing: false);
+    }
+
+    public string RootPath => _root;
+
+    public IReadOnlyList<string> ListFiles()
+    {
+        lock (_gate)
+        {
+            var files = new List<string>();
+            var pending = new Stack<(string Path, int Depth)>();
+            pending.Push((_root, 0));
+            var visitedEntries = 0;
+            long totalBytes = 0;
+            while (pending.TryPop(out var current))
+            {
+                EnsureNoLinksAbsolute(current.Path, allowMissing: false);
+                foreach (var entry in Directory.EnumerateFileSystemEntries(current.Path))
+                {
+                    if (++visitedEntries > MaxTraversalEntries)
+                    {
+                        throw new EditorValidationException(
+                            $"Workspace exceeds the {MaxTraversalEntries}-entry traversal limit.");
+                    }
+
+                    EnsureNoLinksAbsolute(entry, allowMissing: false);
+                    var attributes = File.GetAttributes(entry);
+                    if ((attributes & FileAttributes.Directory) != 0)
+                    {
+                        var depth = current.Depth + 1;
+                        if (depth > MaxTraversalDepth)
+                        {
+                            throw new EditorValidationException(
+                                $"Workspace exceeds the {MaxTraversalDepth}-directory traversal depth limit.");
+                        }
+
+                        pending.Push((entry, depth));
+                        continue;
+                    }
+
+                    if (!IsAllowedExtension(entry)) continue;
+                    if (files.Count >= _options.MaxFiles)
+                    {
+                        throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
+                    }
+
+                    EnsureNoLinksAbsolute(entry, allowMissing: false);
+                    var length = new FileInfo(entry).Length;
+                    EnsureSize(length);
+                    if (length > _options.MaxTotalBytes - totalBytes)
+                    {
+                        throw new EditorValidationException(
+                            $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                    }
+
+                    totalBytes += length;
+                    files.Add(ToRelative(entry));
+                }
+            }
+
+            files.Sort(StringComparer.Ordinal);
+            return files;
+        }
+    }
+
+    public SourceFileDto Read(string relativePath)
+    {
+        lock (_gate)
+        {
+            var files = ListFiles();
+            var fullPath = Resolve(relativePath);
+            if (!File.Exists(fullPath))
+            {
+                throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
+            }
+
+            long otherBytes = 0;
+            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var file in files)
+            {
+                var listedPath = Resolve(file);
+                if (string.Equals(listedPath, fullPath, pathComparison)) continue;
+                EnsureNoLinksAbsolute(listedPath, allowMissing: false);
+                otherBytes += new FileInfo(listedPath).Length;
+            }
+
+            var available = _options.MaxTotalBytes - otherBytes;
+            if (available < 0)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+            }
+
+            var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, available));
+            return new SourceFileDto(relativePath, SourceTextFormat.Detect(bytes).Decode(bytes), SourceHash.Compute(bytes));
+        }
+    }
+
+    public SourceFileDto Write(string relativePath, SaveFileRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        lock (_gate)
+        {
+            var fullPath = Resolve(relativePath);
+            var fileExists = File.Exists(fullPath);
+            var files = fileExists ? null : ListFiles();
+            byte[] currentBytes = [];
+            if (fileExists)
+            {
+                currentBytes = ReadBounded(fullPath, _options.MaxFileBytes);
+            }
+            else if (files!.Count >= _options.MaxFiles)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
+            }
+
+            var currentHash = fileExists ? SourceHash.Compute(currentBytes) : string.Empty;
+            if (!SourceHash.Matches(request.BaseSourceHash ?? string.Empty, currentHash))
+            {
+                throw new EditorConflictException(
+                    $"Source file '{relativePath}' changed since it was read.", currentHash);
+            }
+
+            var text = SourceTextFormat.NormalizeToLf(request.Text ?? string.Empty);
+            if (Encoding.UTF8.GetByteCount(text) > _options.MaxFileBytes)
+            {
+                throw new EditorValidationException($"Source file exceeds the {_options.MaxFileBytes}-byte limit.");
+            }
+
+            var format = fileExists ? SourceTextFormat.Detect(currentBytes) : SourceTextFormat.Default();
+            var newBytes = format.Encode(text);
+            EnsureSize(newBytes.Length);
+            if (!fileExists)
+            {
+                var currentTotal = files!.Sum(path => new FileInfo(Resolve(path)).Length);
+                if (newBytes.LongLength > _options.MaxTotalBytes - currentTotal)
+                {
+                    throw new EditorValidationException(
+                        $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                }
+            }
+
+            var directory = Path.GetDirectoryName(fullPath)!;
+            EnsureNoLinksAbsolute(directory, allowMissing: true);
+            WorkspaceFileSystem.CreateDirectory(directory);
+            EnsureNoLinksAbsolute(directory, allowMissing: false);
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                EnsureNoLinksAbsolute(tempPath, allowMissing: true);
+                using (var stream = WorkspaceFileSystem.CreateNewWrite(tempPath))
+                {
+                    EnsureNoLinksAbsolute(directory, allowMissing: false);
+                    stream.Write(newBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                EnsureNoLinksAbsolute(directory, allowMissing: false);
+                EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+                WorkspaceFileSystem.ReplaceFile(tempPath, fullPath);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+
+            return new SourceFileDto(relativePath, text, SourceHash.Compute(newBytes));
+        }
+    }
+
+    public IReadOnlyDictionary<string, byte[]> Snapshot()
+    {
+        lock (_gate)
+        {
+            var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var files = ListFiles();
+            long totalBytes = 0;
+            foreach (var relative in files)
+            {
+                var fullPath = Resolve(relative);
+                var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, _options.MaxTotalBytes - totalBytes));
+                totalBytes += bytes.LongLength;
+                snapshot.Add(relative, bytes);
+            }
+
+            return snapshot;
+        }
+    }
+
+    public string AggregateHash(IReadOnlyDictionary<string, byte[]>? snapshot = null)
+    {
+        snapshot ??= Snapshot();
+        var builder = new StringBuilder();
+        foreach (var pair in snapshot.OrderBy(p => p.Key, StringComparer.Ordinal))
+        {
+            builder.Append(pair.Key).Append('\0').Append(SourceHash.Compute(pair.Value)).Append('\n');
+        }
+
+        return SourceHash.Compute(Encoding.UTF8.GetBytes(builder.ToString()));
+    }
+
+    private string Resolve(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            throw new EditorPathException("A relative source path is required.");
+        }
+
+        if (relativePath.Any(c => c < 0x20 || c == '\0' || c == '\\'))
+        {
+            throw new EditorPathException($"Invalid source path '{relativePath}'.");
+        }
+
+        if (Path.IsPathRooted(relativePath) || relativePath.StartsWith('/'))
+        {
+            throw new EditorPathException($"Absolute source paths are not allowed: '{relativePath}'.");
+        }
+
+        var segments = relativePath.Split('/');
+        if (segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
+        {
+            throw new EditorPathException($"Source path must stay inside the workspace: '{relativePath}'.");
+        }
+
+        if (!IsAllowedExtension(relativePath))
+        {
+            throw new EditorPathException($"Only {string.Join(", ", _options.AllowedExtensions)} files are editable.");
+        }
+
+        var fullPath = Path.GetFullPath(Path.Combine(_root, Path.Combine(segments)));
+        var relative = Path.GetRelativePath(_root, fullPath);
+        if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
+        {
+            throw new EditorPathException($"Source path escapes the workspace: '{relativePath}'.");
+        }
+
+        EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+        return fullPath;
+    }
+
+    private bool IsAllowedExtension(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return _options.AllowedExtensions.Any(allowed =>
+            string.Equals(extension, allowed, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private string ToRelative(string fullPath) => Path.GetRelativePath(_root, fullPath).Replace('\\', '/');
+
+    private void EnsureSize(long length)
+    {
+        if (length > _options.MaxFileBytes)
+        {
+            throw new EditorValidationException($"Source file exceeds the {_options.MaxFileBytes}-byte limit.");
+        }
+    }
+
+    private static byte[] ReadBounded(string path, long limit)
+    {
+        EnsureNoLinksAbsolute(path, allowMissing: false);
+        using var stream = WorkspaceFileSystem.OpenRead(path);
+        if (stream.Length > limit || stream.Length > int.MaxValue)
+        {
+            throw new EditorValidationException($"Source file exceeds the {limit}-byte read limit.");
+        }
+
+        EnsureNoLinksAbsolute(path, allowMissing: false);
+        using var buffer = new MemoryStream((int)stream.Length);
+        Span<byte> chunk = stackalloc byte[8192];
+        while (true)
+        {
+            EnsureNoLinksAbsolute(path, allowMissing: false);
+            var read = stream.Read(chunk);
+            if (read == 0) break;
+            if (buffer.Length > limit - read)
+            {
+                throw new EditorValidationException($"Source file exceeds the {limit}-byte read limit.");
+            }
+            buffer.Write(chunk[..read]);
+        }
+
+        return buffer.ToArray();
+    }
+
+    private static void EnsureNoLinksAbsolute(string path, bool allowMissing)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(fullPath)!;
+        var current = root;
+        EnsureNoLinkAt(current, allowMissing: false);
+        foreach (var segment in Path.GetRelativePath(root, fullPath)
+                     .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                     .Where(segment => segment.Length > 0))
+        {
+            current = Path.Combine(current, segment);
+            EnsureNoLinkAt(current, allowMissing);
+        }
+    }
+
+    private static void EnsureNoLinkAt(string path, bool allowMissing)
+    {
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null || new DirectoryInfo(path).LinkTarget is not null)
+            {
+                throw new EditorPathException("Symlinks and reparse points are not allowed in editor paths.");
+            }
+
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new EditorPathException("Symlinks and reparse points are not allowed in editor paths.");
+            }
+        }
+        catch (FileNotFoundException) when (allowMissing) { }
+        catch (DirectoryNotFoundException) when (allowMissing) { }
+        catch (IOException ex) when (allowMissing && ex is not FileNotFoundException and not DirectoryNotFoundException)
+        {
+            throw new EditorPathException("Unable to verify editor path components.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new EditorPathException("Unable to verify editor path components.");
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            EnsureNoLinksAbsolute(path, allowMissing: true);
+            WorkspaceFileSystem.DeleteFile(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}
