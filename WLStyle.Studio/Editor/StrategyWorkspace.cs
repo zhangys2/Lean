@@ -48,7 +48,6 @@ public sealed class StrategyWorkspace
         lock (_gate)
         {
             var files = new List<string>();
-            long totalBytes = 0;
             foreach (var (path, length) in EnumerateFilesWithSizes())
             {
                 if (files.Count >= _options.MaxFiles)
@@ -57,13 +56,6 @@ public sealed class StrategyWorkspace
                 }
 
                 EnsureSize(length);
-                if (length > _options.MaxTotalBytes - totalBytes)
-                {
-                    throw new EditorValidationException(
-                        $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
-                }
-
-                totalBytes += length;
                 files.Add(ToRelative(path));
             }
 
@@ -76,30 +68,14 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
-            var files = ListFiles();
+            _ = ListFiles();
             var fullPath = Resolve(relativePath);
             if (!File.Exists(fullPath))
             {
                 throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
             }
 
-            long otherBytes = 0;
-            var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            foreach (var file in files)
-            {
-                var listedPath = Resolve(file);
-                if (string.Equals(listedPath, fullPath, pathComparison)) continue;
-                EnsureNoLinksAbsolute(listedPath, allowMissing: false);
-                otherBytes += new FileInfo(listedPath).Length;
-            }
-
-            var available = _options.MaxTotalBytes - otherBytes;
-            if (available < 0)
-            {
-                throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
-            }
-
-            var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, available));
+            var bytes = ReadBounded(fullPath, _options.MaxFileBytes);
             return new SourceFileDto(relativePath, SourceTextFormat.Detect(bytes).Decode(bytes), SourceHash.Compute(bytes));
         }
     }

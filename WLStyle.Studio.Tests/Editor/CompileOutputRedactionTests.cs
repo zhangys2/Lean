@@ -44,20 +44,53 @@ public sealed class CompileOutputRedactionTests
     public async Task DiagnosticMessageRedactsSharedFrameworkAndNuGetCachePaths()
     {
         using var harness = new WorkspaceHarness();
-        var sharedDirectory = Path.Combine(harness.Scratch, "dotnet", "shared", "Microsoft.NETCore.App", "10.0.0");
-        var nugetDirectory = Path.Combine(harness.Scratch, "nuget-cache", "packages", "example", "1.0.0", "lib", "net10.0");
-        var sharedAssembly = Path.Combine(sharedDirectory, "System.Private.CoreLib.dll");
-        var nugetAssembly = Path.Combine(nugetDirectory, "Example.Dependency.dll");
-        harness.SetFakeDotnet(
-            $"echo \"$(pwd)/src/AlphaOne.cs(4,2): error CS0246: Shared framework '{sharedAssembly}' and NuGet cache '{nugetAssembly}'\"\nexit 1");
+        var sharedFrameworkPath = @"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.0\System.Private.CoreLib.dll";
+        var windowsNuGetPath = @"C:\Users\Jane Doe\.nuget\packages\example\1.0.0\lib\net10.0\Example.dll";
+        var unixNuGetPath = "/home/Jane Doe/.nuget/packages/example/1.0.0/Example.dll";
+        var uncPath = @"\\server\share\packages\Example.dll";
+        var message = "Shared framework '" + sharedFrameworkPath + "', Windows NuGet '" + windowsNuGetPath +
+            "', Unix NuGet '" + unixNuGetPath + "', UNC '" + uncPath + "'.";
+        var fakeDotnet = "PROJECT=\"$2\"\nDIR=$(dirname \"$PROJECT\")\n" +
+            "printf '%s' \"$DIR/src/AlphaOne.cs(4,2): error CS0246: \"\n" +
+            "printf '%s\\n' " + ShellQuote(message) + "\nexit 1";
+        harness.SetFakeDotnet(fakeDotnet);
 
         var result = await new CompileService(harness.Workspace, harness.CompileOptions)
             .CompileAsync(new CompileRequestDto(harness.Workspace.AggregateHash()));
 
         var diagnostic = result.Diagnostics.Single(item => item.Code == "CS0246");
-        Assert.That(diagnostic.Message, Does.Contain("System.Private.CoreLib.dll"));
-        Assert.That(diagnostic.Message, Does.Contain("Example.Dependency.dll"));
-        Assert.That(diagnostic.Message, Does.Not.Contain(sharedDirectory));
-        Assert.That(diagnostic.Message, Does.Not.Contain(nugetDirectory));
+        Assert.Multiple(() =>
+        {
+            Assert.That(diagnostic.Message, Does.Contain("System.Private.CoreLib.dll"));
+            Assert.That(diagnostic.Message, Does.Contain("Example.dll"));
+            Assert.That(diagnostic.Message.Contains(@"Program Files\dotnet\shared", StringComparison.Ordinal), Is.False,
+                "Windows shared-framework directory was not redacted.");
+            Assert.That(diagnostic.Message.Contains(@"Doe\.nuget\packages", StringComparison.Ordinal), Is.False,
+                "Windows NuGet directory was not redacted.");
+            Assert.That(diagnostic.Message.Contains("Doe/.nuget/packages", StringComparison.Ordinal), Is.False,
+                "Unix NuGet directory was not redacted.");
+            Assert.That(diagnostic.Message.Contains(@"\\server\share\packages", StringComparison.Ordinal), Is.False,
+                "UNC package directory was not redacted.");
+        });
     }
+
+    [Test]
+    public async Task DiagnosticHttpsUrlIsPreserved()
+    {
+        using var harness = new WorkspaceHarness();
+        var message = "Download the SDK from https://aka.ms/dotnet/download.";
+        var fakeDotnet = "PROJECT=\"$2\"\nDIR=$(dirname \"$PROJECT\")\n" +
+            "printf '%s' \"$DIR/src/AlphaOne.cs(4,2): error CS0246: \"\n" +
+            "printf '%s\\n' " + ShellQuote(message) + "\nexit 1";
+        harness.SetFakeDotnet(fakeDotnet);
+
+        var result = await new CompileService(harness.Workspace, harness.CompileOptions)
+            .CompileAsync(new CompileRequestDto(harness.Workspace.AggregateHash()));
+
+        var diagnostic = result.Diagnostics.Single(item => item.Code == "CS0246");
+        Assert.That(diagnostic.Message, Does.Contain("https://aka.ms/dotnet/download"));
+    }
+
+    private static string ShellQuote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
 }

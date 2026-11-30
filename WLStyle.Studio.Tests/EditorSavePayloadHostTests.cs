@@ -2,7 +2,6 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -85,7 +84,10 @@ public sealed class EditorSavePayloadHostTests
             }
 
             var growthPath = Path.Combine(roots.Strategy, "Growth.cs");
-            File.WriteAllBytes(growthPath, []);
+            File.WriteAllText(growthPath, "sixteen bytes???");
+            Assert.That(Directory.EnumerateFiles(roots.Strategy, "*.cs")
+                .Sum(path => new FileInfo(path).Length), Is.EqualTo(8L * 1_048_576 + 16));
+
             var port = ReserveLoopbackPort();
             var origin = $"http://127.0.0.1:{port}";
             var builder = StudioHost.CreateBuilder(Array.Empty<string>(), StudioProjectRoot());
@@ -109,27 +111,37 @@ public sealed class EditorSavePayloadHostTests
             var cookie = health.Headers.GetValues("Set-Cookie")
                 .First(value => value.StartsWith(StudioSecurityMiddleware.CsrfCookie + "=", StringComparison.Ordinal))
                 .Split(';')[0];
+
+            using var listResponse = await client.GetAsync("/api/editor/files");
+            var listBody = await listResponse.Content.ReadAsStringAsync();
+            Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listBody);
+            using var listDocument = JsonDocument.Parse(listBody);
+            var listedFiles = listDocument.RootElement.GetProperty("files").EnumerateArray()
+                .Select(file => file.GetString());
+            Assert.That(listedFiles, Does.Contain("Growth.cs"));
+
             using var read = await client.GetAsync("/api/editor/files/Growth.cs");
-            using var readDocument = JsonDocument.Parse(await read.Content.ReadAsStringAsync());
+            var readBody = await read.Content.ReadAsStringAsync();
+            Assert.That(read.StatusCode, Is.EqualTo(HttpStatusCode.OK), readBody);
+            using var readDocument = JsonDocument.Parse(readBody);
             var sourceHash = readDocument.RootElement.GetProperty("sourceHash").GetString();
+            Assert.That(readDocument.RootElement.GetProperty("text").GetString(), Is.EqualTo("sixteen bytes???"));
+
+            using var shrinkRequest = SaveRequest(origin, cookie,
+                JsonSerializer.Serialize(new { text = "x", baseSourceHash = sourceHash }), "Growth.cs");
+            using var shrinkResponse = await client.SendAsync(shrinkRequest);
+            var shrinkBody = await shrinkResponse.Content.ReadAsStringAsync();
+            Assert.That(shrinkResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), shrinkBody);
+            Assert.That(await File.ReadAllTextAsync(growthPath), Is.EqualTo("x"));
+            using var shrinkDocument = JsonDocument.Parse(shrinkBody);
+            var shrinkHash = shrinkDocument.RootElement.GetProperty("sourceHash").GetString();
 
             using var growthRequest = SaveRequest(origin, cookie,
-                JsonSerializer.Serialize(new { text = "x", baseSourceHash = sourceHash }), "Growth.cs");
+                JsonSerializer.Serialize(new { text = "xx", baseSourceHash = shrinkHash }), "Growth.cs");
             using var growthResponse = await client.SendAsync(growthRequest);
             var growthBody = await growthResponse.Content.ReadAsStringAsync();
             Assert.That(growthResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), growthBody);
             Assert.That(growthBody, Does.Contain("aggregate limit"));
-            Assert.That(new FileInfo(growthPath).Length, Is.Zero);
-
-            File.WriteAllText(growthPath, "sixteen bytes???");
-            var overLimitHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(growthPath)))
-                .ToLowerInvariant();
-            using var shrinkRequest = SaveRequest(origin, cookie,
-                JsonSerializer.Serialize(new { text = "x", baseSourceHash = overLimitHash }), "Growth.cs");
-            using var shrinkResponse = await client.SendAsync(shrinkRequest);
-            var shrinkBody = await shrinkResponse.Content.ReadAsStringAsync();
-
-            Assert.That(shrinkResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), shrinkBody);
             Assert.That(await File.ReadAllTextAsync(growthPath), Is.EqualTo("x"));
         }
         finally

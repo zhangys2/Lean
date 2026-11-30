@@ -121,14 +121,14 @@ public class FileApiTests
     }
 
     [Test]
-    public void ListFilesRejectsAggregateBytesAboveTheConfiguredLimit()
+    public void ListFilesAllowsAggregateBytesAboveTheConfiguredLimit()
     {
         using var harness = new WorkspaceHarness();
         harness.AddSource("Beta.cs", "5678");
         File.WriteAllText(Path.Combine(harness.WorkspaceRoot, "AlphaOne.cs"), "1234");
         var workspace = WorkspaceWithAggregateLimit(harness.WorkspaceRoot, 6);
 
-        Assert.Throws<EditorValidationException>(() => workspace.ListFiles());
+        Assert.That(workspace.ListFiles(), Is.EqualTo(new[] { "AlphaOne.cs", "Beta.cs" }));
     }
 
     [Test]

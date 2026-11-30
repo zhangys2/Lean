@@ -32,9 +32,12 @@ temporary file followed by an atomic rename. Existing-file saves enforce the
 per-file limit; same-size and shrinking saves are not rejected by the aggregate
 limit, even when the workspace is already over 8 MiB. Growth is measured from
 file sizes and rejected when the projected total would exceed 8 MiB. New-file
-saves, reads, listings and snapshots enforce the aggregate limit. There is no
-delete API; remove offending files outside Studio if a tree exceeds its traversal
-or file-count budget.
+saves and snapshots enforce the aggregate limit. Listings remain available when
+only the aggregate is exceeded, with traversal, file-count and per-file limits
+unchanged; a single file up to 1 MiB can be read and shrunk. A file already over
+the 1 MiB per-file limit cannot be read or shrunk through Studio and must be
+reduced externally. There is no delete API; remove offending files outside
+Studio if a tree exceeds its traversal or file-count budget.
 
 Hashes are lowercase SHA-256 of exact on-disk bytes. Text is presented with LF
 newlines. Saves preserve encoding and BOM. The detected newline sequence is used
