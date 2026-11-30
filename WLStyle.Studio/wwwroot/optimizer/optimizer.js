@@ -149,7 +149,7 @@ export async function mountOptimizer(host, options = {}) {
         }
         let left;
         let right;
-        if (sortKey === 'rank' || sortKey === 'displayOrder') {
+        if (sortKey === 'rank' || sortKey === 'displayOrder' || sortKey === 'windowIndex') {
           left = Number(a[sortKey]);
           right = Number(b[sortKey]);
         } else if (sortKey === 'metricsText') {
