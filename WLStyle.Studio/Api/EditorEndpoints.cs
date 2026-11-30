@@ -60,7 +60,7 @@ public static class EditorEndpoints
         {
             try
             {
-                var request = await context.Request.ReadFromJsonAsync<CompileRequestDto>(cancellationToken)
+                var request = await EditorRequestBodyReader.ReadCompileRequestAsync(context.Request, cancellationToken)
                               ?? new CompileRequestDto();
                 var result = await compile.CompileAsync(request, cancellationToken);
                 return Results.Ok(result);

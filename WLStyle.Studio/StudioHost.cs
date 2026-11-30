@@ -54,7 +54,7 @@ public static class StudioHost
             {
                 DotnetPath = string.IsNullOrWhiteSpace(options.Editor.DotnetPath)
                     ? "dotnet" : options.Editor.DotnetPath,
-                BuildRoot = ResolveEditorBuildRoot(options.Editor.BuildRoot, roots.StrategyWorkspace),
+                BuildRoot = ResolveEditorBuildRoot(options.Editor.BuildRoot, roots),
                 Timeout = TimeSpan.FromSeconds(Math.Clamp(options.Editor.TimeoutSeconds, 1, 3600)),
                 MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8)
             });
@@ -109,8 +109,9 @@ public static class StudioHost
             Path.GetFullPath(options.Results));
     }
 
-    private static string ResolveEditorBuildRoot(string configured, string strategyWorkspace)
+    private static string ResolveEditorBuildRoot(string configured, StudioRootPaths roots)
     {
+        string buildRoot;
         if (!string.IsNullOrWhiteSpace(configured))
         {
             if (!Path.IsPathRooted(configured))
@@ -118,20 +119,47 @@ public static class StudioHost
                 throw new InvalidOperationException("The editor build root must be an absolute directory.");
             }
 
-            // CompileService creates this path component-by-component without following links.
-            return Path.GetFullPath(configured);
+            buildRoot = Path.GetFullPath(configured);
         }
-
-        // Generated projects must never live inside the editable workspace: their
-        // obj/ files would otherwise be picked up as user sources. Creation is
-        // deferred to CompileService's descriptor-relative no-follow path handling.
-        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(strategyWorkspace));
-        if (string.IsNullOrEmpty(parent))
+        else
         {
-            throw new InvalidOperationException("The strategy workspace needs a parent for editor scratch.");
+            // Generated projects must never live inside the editable workspace: their
+            // obj/ files would otherwise be picked up as user sources. Creation is
+            // deferred to CompileService's descriptor-relative no-follow path handling.
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(roots.StrategyWorkspace));
+            if (string.IsNullOrEmpty(parent))
+            {
+                throw new InvalidOperationException("The strategy workspace needs a parent for editor scratch.");
+            }
+
+            buildRoot = Path.Combine(parent, ".studio-editor-build");
         }
 
-        return Path.Combine(parent, ".studio-editor-build");
+        buildRoot = Path.GetFullPath(buildRoot);
+        if (roots.All.Any(root => IsWithinOrEqual(buildRoot, root)))
+        {
+            throw new InvalidOperationException("The editor build root must be outside all configured Studio roots.");
+        }
+
+        return buildRoot;
+    }
+
+    private static bool IsWithinOrEqual(string path, string root)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var relative = Path.GetRelativePath(fullRoot, Path.GetFullPath(path));
+        if (relative == ".")
+        {
+            return true;
+        }
+
+        if (Path.IsPathRooted(relative))
+        {
+            return false;
+        }
+
+        var firstSegment = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+        return !string.Equals(firstSegment, "..", StringComparison.Ordinal);
     }
 
     private static string ResolveCredentialPath(string configured, IEnumerable<string> canonicalRoots)

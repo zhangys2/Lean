@@ -132,6 +132,32 @@ public class FileApiTests
     }
 
     [Test]
+    public void ListFilesRejectsMoreThanTheTotalEntryBudget()
+    {
+        using var harness = new WorkspaceHarness();
+        for (var index = 0; index < 10_001; index++)
+        {
+            File.WriteAllText(Path.Combine(harness.WorkspaceRoot, $"ignored-{index}.txt"), string.Empty);
+        }
+
+        Assert.Throws<EditorValidationException>(() => harness.Workspace.ListFiles());
+    }
+
+    [Test]
+    public void ListFilesRejectsDirectoryDepthAboveTheBudget()
+    {
+        using var harness = new WorkspaceHarness();
+        var directory = harness.WorkspaceRoot;
+        for (var depth = 0; depth < 65; depth++)
+        {
+            directory = Path.Combine(directory, $"nested-{depth}");
+            Directory.CreateDirectory(directory);
+        }
+
+        Assert.Throws<EditorValidationException>(() => harness.Workspace.ListFiles());
+    }
+
+    [Test]
     public void PutRejectsAggregateBytesAboveTheConfiguredLimit()
     {
         using var harness = new WorkspaceHarness();

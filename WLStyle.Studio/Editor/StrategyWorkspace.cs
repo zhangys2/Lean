@@ -15,6 +15,8 @@ public sealed class EditorWorkspaceOptions
 /// <summary>Confined, quota-limited access to Studio-managed source files.</summary>
 public sealed class StrategyWorkspace
 {
+    private const int MaxTraversalEntries = 10_000;
+    private const int MaxTraversalDepth = 64;
     private readonly EditorWorkspaceOptions _options;
     private readonly string _root;
     private readonly object _gate = new();
@@ -46,19 +48,33 @@ public sealed class StrategyWorkspace
         lock (_gate)
         {
             var files = new List<string>();
-            var pending = new Stack<string>();
-            pending.Push(_root);
+            var pending = new Stack<(string Path, int Depth)>();
+            pending.Push((_root, 0));
+            var visitedEntries = 0;
             long totalBytes = 0;
-            while (pending.TryPop(out var directory))
+            while (pending.TryPop(out var current))
             {
-                EnsureNoLinksAbsolute(directory, allowMissing: false);
-                foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                EnsureNoLinksAbsolute(current.Path, allowMissing: false);
+                foreach (var entry in Directory.EnumerateFileSystemEntries(current.Path))
                 {
+                    if (++visitedEntries > MaxTraversalEntries)
+                    {
+                        throw new EditorValidationException(
+                            $"Workspace exceeds the {MaxTraversalEntries}-entry traversal limit.");
+                    }
+
                     EnsureNoLinksAbsolute(entry, allowMissing: false);
                     var attributes = File.GetAttributes(entry);
                     if ((attributes & FileAttributes.Directory) != 0)
                     {
-                        pending.Push(entry);
+                        var depth = current.Depth + 1;
+                        if (depth > MaxTraversalDepth)
+                        {
+                            throw new EditorValidationException(
+                                $"Workspace exceeds the {MaxTraversalDepth}-directory traversal depth limit.");
+                        }
+
+                        pending.Push((entry, depth));
                         continue;
                     }
 
