@@ -727,13 +727,6 @@ public sealed class OptimizerImporter
     }
     private IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> FindTables(string id, string runDirectory, string configuredRun)
     {
-        var named = FindOptional(id, runDirectory, configuredRun, "wl-optimization-table.json")
-                    ?? FindOptional(id, runDirectory, configuredRun, "optimization-table.json");
-        if (named != null)
-        {
-            return new[] { ((int?)null, named, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, named))) };
-        }
-
         var tables = new List<(int? WindowIndex, string Path, string ConfiguredPath)>();
         foreach (var directory in ResultFileAccess.EnumerateDirectories(runDirectory))
         {
@@ -763,6 +756,16 @@ public sealed class OptimizerImporter
                 continue;
             }
             tables.Add((index, candidate, configuredCandidate));
+        }
+
+        if (tables.Count == 0)
+        {
+            var named = FindOptional(id, runDirectory, configuredRun, "wl-optimization-table.json")
+                        ?? FindOptional(id, runDirectory, configuredRun, "optimization-table.json");
+            if (named != null)
+            {
+                tables.Add((null, named, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, named))));
+            }
         }
         return tables.OrderBy(table => table.WindowIndex).ThenBy(table => table.Path, StringComparer.Ordinal).ToArray();
     }

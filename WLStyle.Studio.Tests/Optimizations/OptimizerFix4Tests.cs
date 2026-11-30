@@ -19,7 +19,7 @@ public class OptimizerFix4Tests
     public void TearDown() => Directory.Delete(_scratch.Parent, recursive: true);
 
     [Test]
-    public void ImportsEveryWindowTableInNumericOrderAndPreservesWindowWarnings()
+    public void ImportsWindowTablesInsteadOfIgnoringThemWhenRootTableExists()
     {
         const string id = "multi-window";
         var run = Path.Combine(_scratch.Results, id);
@@ -27,6 +27,9 @@ public class OptimizerFix4Tests
         WriteWindow(run, "window-3", 3, "table warning 3");
         WriteWindow(run, "wl-window-20", 20, "table warning 20");
         WriteWindow(run, "wl-window-100", 100, "table warning 100");
+        // Window artifacts are the walk-forward source; a root table is only the non-window fallback.
+        File.Copy(Path.Combine(run, "window-3", "wl-optimization-table.json"),
+            Path.Combine(run, "wl-optimization-table.json"));
         File.WriteAllText(Path.Combine(run, "wl-walk-forward-summary.json"), JsonSerializer.Serialize(new[]
         {
             Summary(100), Summary(3), Summary(20)
