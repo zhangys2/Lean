@@ -39,10 +39,7 @@ public sealed class EditorHostSecurityTests
         }
         finally
         {
-            if (app is not null)
-            {
-                app.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
+            if (app is not null) app.DisposeAsync().AsTask().GetAwaiter().GetResult();
             roots.Delete();
         }
     }
@@ -145,10 +142,7 @@ public sealed class EditorHostSecurityTests
         };
         if (extraSettings is not null)
         {
-            foreach (var (key, value) in extraSettings)
-            {
-                settings[key] = value;
-            }
+            foreach (var (key, value) in extraSettings) settings[key] = value;
         }
         builder.Configuration.AddInMemoryCollection(settings);
         return builder;
@@ -192,10 +186,8 @@ public sealed class EditorHostSecurityTests
             Data = Path.Combine(parent, "data");
             Results = Path.Combine(parent, "results");
             State = Path.Combine(parent, "state");
-            foreach (var path in new[] { Lean, Strategy, Data, Results, State })
-            {
-                Directory.CreateDirectory(path);
-            }
+            foreach (var path in new[] { Lean, Strategy, Data, Results, State }) Directory.CreateDirectory(path);
+            LeanReferenceTestFixtures.Create(Lean, "Debug", "Release");
         }
 
         public string Parent { get; }
@@ -211,10 +203,7 @@ public sealed class EditorHostSecurityTests
 
         public void Delete()
         {
-            if (Directory.Exists(Parent))
-            {
-                Directory.Delete(Parent, recursive: true);
-            }
+            if (Directory.Exists(Parent)) Directory.Delete(Parent, recursive: true);
         }
     }
 }

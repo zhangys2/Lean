@@ -49,7 +49,8 @@ public sealed class EditorClientHostTests
                 ["Studio:Roots:Data"] = roots.Data,
                 ["Studio:Roots:Results"] = roots.Results,
                 ["Studio:Editor:BuildRoot"] = Path.Combine(roots.Parent, "build"),
-                ["Studio:Editor:DotnetPath"] = fakeDotnet
+                ["Studio:Editor:DotnetPath"] = fakeDotnet,
+                ["Studio:Editor:Configuration"] = TestConfiguration()
             });
             app = StudioHost.Build(builder);
             await app.StartAsync();
@@ -103,6 +104,10 @@ public sealed class EditorClientHostTests
         }
     }
 
+    private static string TestConfiguration() =>
+        Directory.GetParent(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory))?.Name
+        ?? throw new InvalidOperationException("Could not determine test build configuration.");
+
     private static int ReserveLoopbackPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -128,10 +133,8 @@ public sealed class EditorClientHostTests
             Data = Path.Combine(parent, "data");
             Results = Path.Combine(parent, "results");
             State = Path.Combine(parent, "state");
-            foreach (var path in new[] { Lean, Strategy, Data, Results, State })
-            {
-                Directory.CreateDirectory(path);
-            }
+            foreach (var path in new[] { Lean, Strategy, Data, Results, State }) Directory.CreateDirectory(path);
+            LeanReferenceTestFixtures.Create(Lean, "Debug", "Release");
         }
 
         public string Parent { get; }

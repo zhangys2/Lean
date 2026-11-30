@@ -11,7 +11,14 @@ public sealed class EditorClientBufferTests
     [TestCase("compile-dirty", TestName = "EditorRefusesCompileWithUnsavedBuffers")]
     [TestCase("markers", TestName = "EditorClearsMarkersAndIgnoresFilelessDiagnostics")]
     [TestCase("new-file", TestName = "EditorCreatesNewEmptyFile")]
-    public async Task EditorClientBehaviorIsStable(string scenario)
+    public Task EditorClientBehaviorIsStable(string scenario) => RunBehaviorTest(
+        "editor-client-buffer-smoke.mjs", scenario);
+
+    [Test]
+    public Task EditorReloadReplacesConflictedBufferAndHash() => RunBehaviorTest(
+        "editor-client-conflict-reload-smoke.mjs", "reload-conflict");
+
+    private static async Task RunBehaviorTest(string scriptName, string scenario)
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -30,7 +37,7 @@ public sealed class EditorClientBufferTests
             RedirectStandardError = true
         };
         start.ArgumentList.Add("--experimental-default-type=module");
-        start.ArgumentList.Add(Path.Combine(testRoot, "editor-client-buffer-smoke.mjs"));
+        start.ArgumentList.Add(Path.Combine(testRoot, scriptName));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "editor", "editor.js"));
         start.ArgumentList.Add(scenario);
 

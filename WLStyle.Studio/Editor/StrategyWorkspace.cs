@@ -78,11 +78,7 @@ public sealed class StrategyWorkspace
                         continue;
                     }
 
-                    if (!IsAllowedExtension(entry))
-                    {
-                        continue;
-                    }
-
+                    if (!IsAllowedExtension(entry)) continue;
                     if (files.Count >= _options.MaxFiles)
                     {
                         throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
@@ -123,17 +119,16 @@ public sealed class StrategyWorkspace
             foreach (var file in files)
             {
                 var listedPath = Resolve(file);
-                if (string.Equals(listedPath, fullPath, pathComparison))
-                {
-                    continue;
-                }
-
+                if (string.Equals(listedPath, fullPath, pathComparison)) continue;
                 EnsureNoLinksAbsolute(listedPath, allowMissing: false);
                 otherBytes += new FileInfo(listedPath).Length;
             }
 
             var available = _options.MaxTotalBytes - otherBytes;
-            if (available < 0) { throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit."); }
+            if (available < 0)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+            }
 
             var bytes = ReadBounded(fullPath, Math.Min(_options.MaxFileBytes, available));
             return new SourceFileDto(relativePath, SourceTextFormat.Detect(bytes).Decode(bytes), SourceHash.Compute(bytes));
@@ -145,15 +140,15 @@ public sealed class StrategyWorkspace
         ArgumentNullException.ThrowIfNull(request);
         lock (_gate)
         {
-            var files = ListFiles();
             var fullPath = Resolve(relativePath);
             var fileExists = File.Exists(fullPath);
+            var files = fileExists ? null : ListFiles();
             byte[] currentBytes = [];
             if (fileExists)
             {
                 currentBytes = ReadBounded(fullPath, _options.MaxFileBytes);
             }
-            else if (files.Count >= _options.MaxFiles)
+            else if (files!.Count >= _options.MaxFiles)
             {
                 throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
             }
@@ -174,11 +169,14 @@ public sealed class StrategyWorkspace
             var format = fileExists ? SourceTextFormat.Detect(currentBytes) : SourceTextFormat.Default();
             var newBytes = format.Encode(text);
             EnsureSize(newBytes.Length);
-            var currentTotal = files.Sum(path => new FileInfo(Resolve(path)).Length);
-            if (newBytes.LongLength > _options.MaxTotalBytes - (currentTotal - currentBytes.LongLength))
+            if (!fileExists)
             {
-                throw new EditorValidationException(
-                    $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                var currentTotal = files!.Sum(path => new FileInfo(Resolve(path)).Length);
+                if (newBytes.LongLength > _options.MaxTotalBytes - currentTotal)
+                {
+                    throw new EditorValidationException(
+                        $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+                }
             }
 
             var directory = Path.GetDirectoryName(fullPath)!;
@@ -287,8 +285,7 @@ public sealed class StrategyWorkspace
             string.Equals(extension, allowed, StringComparison.OrdinalIgnoreCase));
     }
 
-    private string ToRelative(string fullPath) =>
-        Path.GetRelativePath(_root, fullPath).Replace('\\', '/');
+    private string ToRelative(string fullPath) => Path.GetRelativePath(_root, fullPath).Replace('\\', '/');
 
     private void EnsureSize(long length)
     {
@@ -314,16 +311,11 @@ public sealed class StrategyWorkspace
         {
             EnsureNoLinksAbsolute(path, allowMissing: false);
             var read = stream.Read(chunk);
-            if (read == 0)
-            {
-                break;
-            }
-
+            if (read == 0) break;
             if (buffer.Length > limit - read)
             {
                 throw new EditorValidationException($"Source file exceeds the {limit}-byte read limit.");
             }
-
             buffer.Write(chunk[..read]);
         }
 
@@ -359,12 +351,8 @@ public sealed class StrategyWorkspace
                 throw new EditorPathException("Symlinks and reparse points are not allowed in editor paths.");
             }
         }
-        catch (FileNotFoundException) when (allowMissing)
-        {
-        }
-        catch (DirectoryNotFoundException) when (allowMissing)
-        {
-        }
+        catch (FileNotFoundException) when (allowMissing) { }
+        catch (DirectoryNotFoundException) when (allowMissing) { }
         catch (IOException ex) when (allowMissing && ex is not FileNotFoundException and not DirectoryNotFoundException)
         {
             throw new EditorPathException("Unable to verify editor path components.");
@@ -382,11 +370,7 @@ public sealed class StrategyWorkspace
             EnsureNoLinksAbsolute(path, allowMissing: true);
             WorkspaceFileSystem.DeleteFile(path);
         }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }

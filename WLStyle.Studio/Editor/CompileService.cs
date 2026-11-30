@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace WLStyle.Studio.Editor;
 
@@ -27,6 +28,9 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 {
     private static readonly TimeSpan StaleBuildAge = TimeSpan.FromHours(24);
     private static readonly TimeSpan KillWait = TimeSpan.FromSeconds(3);
+    private static readonly Regex AbsolutePathPattern = new(
+        "(?<![A-Za-z0-9])(?:[A-Za-z]:[\\\\/]|/)[^\\s\\\"'<>]+",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly SemaphoreSlim _compileGate = new(1, 1);
 
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
@@ -69,6 +73,14 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 "Requested source hash does not match the current workspace; nothing was built.");
         }
 
+        var missingReference = options.AssemblyReferences.FirstOrDefault(reference => !File.Exists(reference));
+        if (missingReference is not null)
+        {
+            return new CompileResultDto(preHash, false, stopwatch.ElapsedMilliseconds,
+                [ServiceDiagnostic("STUDIO004",
+                    $"Lean {options.Configuration} configuration is missing reference {Path.GetFileName(missingReference)}.")]);
+        }
+
         var buildDirectory = Path.Combine(buildRoot, $"studio-compile-{Guid.NewGuid():N}");
         var srcDirectory = Path.Combine(buildDirectory, "src");
         try
@@ -101,7 +113,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             }
 
             var diagnostics = MsbuildDiagnosticParser.Parse(output)
-                .Select(d => MapDiagnostic(d, srcDirectory))
+                .Select(d => MapDiagnostic(d, srcDirectory, buildDirectory, options.AssemblyReferences))
                 .ToList();
             if (cancelled)
             {
@@ -116,7 +128,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             if (exitCode != 0 && diagnostics.All(d => d.Severity != "error"))
             {
                 diagnostics.Add(ServiceDiagnostic("MSBUILD",
-                    $"dotnet build exited with code {exitCode}: {Tail(output)}"));
+                    $"dotnet build exited with code {exitCode}: {TailWithoutAbsolutePathLines(output)}"));
             }
 
             var success = exitCode == 0 && !timedOut && !cancelled &&
@@ -320,40 +332,24 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             while (true)
             {
                 var count = await reader.ReadAsync(buffer.AsMemory());
-                if (count == 0)
-                {
-                    return;
-                }
-
+                if (count == 0) return;
                 capture.Append(new string(buffer, 0, count));
             }
         }
-        catch (IOException)
-        {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
     }
 
     private static async Task KillAndWaitAsync(Process process)
     {
         KillProcessGroup(process);
-        if (await WaitForExitBoundedAsync(process, KillWait))
-        {
-            return;
-        }
+        if (await WaitForExitBoundedAsync(process, KillWait)) return;
 
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
         }
-        catch (InvalidOperationException)
-        {
-        }
+        catch (InvalidOperationException) { }
         catch (NotSupportedException)
         {
             try { process.Kill(); } catch (InvalidOperationException) { }
@@ -366,23 +362,15 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     {
         if (OperatingSystem.IsLinux())
         {
-            if (!process.HasExited)
-            {
-                _ = kill(-process.Id, 9);
-            }
+            if (!process.HasExited) _ = kill(-process.Id, 9);
             return;
         }
 
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
         }
-        catch (InvalidOperationException)
-        {
-        }
+        catch (InvalidOperationException) { }
         catch (NotSupportedException)
         {
             try { process.Kill(); } catch (InvalidOperationException) { }
@@ -391,11 +379,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
     private static async Task<bool> WaitForExitBoundedAsync(Process process, TimeSpan wait)
     {
-        if (process.HasExited)
-        {
-            return true;
-        }
-
+        if (process.HasExited) return true;
         var exit = process.WaitForExitAsync();
         return await Task.WhenAny(exit, Task.Delay(wait)) == exit;
     }
@@ -417,18 +401,10 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                     Directory.Delete(directory, recursive: true);
                 }
             }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-            catch (EditorValidationException)
-            {
-            }
-            catch (EditorPathException)
-            {
-            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (EditorValidationException) { }
+            catch (EditorPathException) { }
         }
     }
 
@@ -450,32 +426,54 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                     throw new EditorValidationException("Reparse points are not allowed in compile paths.");
                 }
             }
-            catch (FileNotFoundException) when (allowMissing)
-            {
-                break;
-            }
-            catch (DirectoryNotFoundException) when (allowMissing)
-            {
-                break;
-            }
+            catch (FileNotFoundException) when (allowMissing) { break; }
+            catch (DirectoryNotFoundException) when (allowMissing) { break; }
         }
     }
 
-    private static CompileDiagnosticDto MapDiagnostic(CompileDiagnosticDto diagnostic, string srcDirectory)
+    private static CompileDiagnosticDto MapDiagnostic(
+        CompileDiagnosticDto diagnostic, string srcDirectory, string buildDirectory, IReadOnlyList<string> references)
     {
+        var safeMessage = ScrubKnownPaths(diagnostic.Message, srcDirectory, buildDirectory, references);
         if (string.IsNullOrEmpty(diagnostic.File) || !Path.IsPathRooted(diagnostic.File))
         {
-            return diagnostic;
+            return diagnostic with { Message = safeMessage };
         }
 
         var prefix = Path.TrimEndingDirectorySeparator(srcDirectory) + Path.DirectorySeparatorChar;
-        if (diagnostic.File.StartsWith(prefix, StringComparison.Ordinal))
+        var safeFile = diagnostic.File.StartsWith(prefix, StringComparison.Ordinal)
+            ? Path.GetRelativePath(srcDirectory, diagnostic.File).Replace('\\', '/')
+            : Path.GetFileName(diagnostic.File);
+        return diagnostic with { File = safeFile, Message = safeMessage };
+    }
+
+    private static string ScrubKnownPaths(
+        string message, string srcDirectory, string buildDirectory, IReadOnlyList<string> references)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var roots = new HashSet<string>(comparer) { srcDirectory, buildDirectory };
+        foreach (var reference in references)
         {
-            var relative = Path.GetRelativePath(srcDirectory, diagnostic.File).Replace('\\', '/');
-            return diagnostic with { File = relative };
+            var directory = Path.GetDirectoryName(reference);
+            if (!string.IsNullOrEmpty(directory)) roots.Add(directory);
         }
 
-        return diagnostic with { File = Path.GetFileName(diagnostic.File) };
+        var sanitized = message;
+        foreach (var root in roots)
+        {
+            var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            sanitized = sanitized.Replace(full + Path.DirectorySeparatorChar, string.Empty, comparison)
+                .Replace(full + Path.AltDirectorySeparatorChar, string.Empty, comparison)
+                .Replace(full, string.Empty, comparison);
+            var slash = full.Replace('\\', '/');
+            var backslash = full.Replace('/', '\\');
+            sanitized = sanitized.Replace(slash + "/", string.Empty, comparison)
+                .Replace(backslash + "\\", string.Empty, comparison)
+                .Replace(slash, string.Empty, comparison)
+                .Replace(backslash, string.Empty, comparison);
+        }
+        return sanitized;
     }
 
     private CompileResultDto StaleResult(string currentHash, Stopwatch stopwatch, string message) =>
@@ -484,6 +482,13 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
     private static CompileDiagnosticDto ServiceDiagnostic(string code, string message) =>
         new(string.Empty, 0, 0, 0, 0, "error", code, message);
+
+    private static string TailWithoutAbsolutePathLines(string output)
+    {
+        var safeLines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => !AbsolutePathPattern.IsMatch(line));
+        return Tail(string.Join(Environment.NewLine, safeLines));
+    }
 
     private static string Tail(string output)
     {
@@ -503,18 +508,10 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 Directory.Delete(path, recursive: true);
             }
         }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-        catch (EditorValidationException)
-        {
-        }
-        catch (EditorPathException)
-        {
-        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (EditorValidationException) { }
+        catch (EditorPathException) { }
     }
 
     private sealed class BoundedCapture(int limit)
@@ -525,32 +522,19 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
         public void Append(string? text)
         {
-            if (string.IsNullOrEmpty(text) || limit <= 0)
-            {
-                return;
-            }
-
+            if (string.IsNullOrEmpty(text) || limit <= 0) return;
             lock (_sync)
             {
                 var remaining = limit - _bytes;
-                if (remaining <= 0)
-                {
-                    return;
-                }
-
+                if (remaining <= 0) return;
                 var chars = 0;
                 var bytes = 0;
                 foreach (var rune in text.EnumerateRunes())
                 {
-                    if (rune.Utf8SequenceLength > remaining - bytes)
-                    {
-                        break;
-                    }
-
+                    if (rune.Utf8SequenceLength > remaining - bytes) break;
                     chars += rune.Utf16SequenceLength;
                     bytes += rune.Utf8SequenceLength;
                 }
-
                 _builder.Append(text.AsSpan(0, chars));
                 _bytes += bytes;
             }
@@ -558,10 +542,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
         public override string ToString()
         {
-            lock (_sync)
-            {
-                return _builder.ToString();
-            }
+            lock (_sync) return _builder.ToString();
         }
     }
 }

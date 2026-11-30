@@ -325,17 +325,14 @@ export async function mountEditor(host, options = {}) {
     return model;
   }
 
-  async function loadFile(path) {
+  async function loadFile(path, forceReload = false) {
     say('Loading…');
     const file = await api.getFile(path);
     const loadedPath = file.path || path;
     const text = file.text || '';
     const existingModel = models.get(loadedPath);
     const model = modelFor(loadedPath, text);
-    if (!existingModel) {
-      baseSourceHashes.set(loadedPath, file.sourceHash);
-      savedTexts.set(loadedPath, text);
-    } else if (!isDirty(loadedPath)) {
+    if (!existingModel || forceReload || !isDirty(loadedPath)) {
       baseSourceHashes.set(loadedPath, file.sourceHash);
       savedTexts.set(loadedPath, text);
       if (model.getValue() !== text) model.setValue(text);
@@ -506,7 +503,7 @@ export async function mountEditor(host, options = {}) {
   });
   part('reload').addEventListener('click', () => {
     if (state.activePath) {
-      loadFile(state.activePath).catch((error) => say(`Could not reload file: ${error.message}`));
+      loadFile(state.activePath, true).catch((error) => say(`Could not reload file: ${error.message}`));
     }
   });
   editingToggle.addEventListener('change', () => {
