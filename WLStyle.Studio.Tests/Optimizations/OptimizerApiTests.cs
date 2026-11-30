@@ -15,19 +15,27 @@ public class OptimizerApiTests
     public async Task ListEndpointReportsAvailableAndUnavailableOptimizerRuns()
     {
         await using var host = await HostFixture.StartAsync(
-            ("real-grid", "real-grid-run"), (null, "empty-run"));
+            ("real-grid", "real-grid-run"), (null, "empty-run"),
+            (null, "ordinary-backtest"), (null, "summary-only"));
+        File.WriteAllText(Path.Combine(host.Results, "ordinary-backtest", "backtest.json"), "{}");
+        File.WriteAllText(Path.Combine(host.Results, "summary-only", "wl-walk-forward-summary.json"), "[]");
+
         var response = await host.Client.GetAsync("/api/optimizations");
+
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.AreEqual(JsonValueKind.Array, json.RootElement.ValueKind);
-        var available = json.RootElement.EnumerateArray()
-            .Single(row => row.GetProperty("id").GetString() == "real-grid-run");
+        var entries = json.RootElement.EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(new[] { "real-grid-run", "summary-only" },
+            entries.Select(row => row.GetProperty("id").GetString()));
+
+        var available = entries.Single(row => row.GetProperty("id").GetString() == "real-grid-run");
         Assert.AreEqual("available", available.GetProperty("availability").GetString());
         Assert.AreEqual("Statistics.Net Profit", available.GetProperty("objectiveName").GetString());
-        Assert.AreEqual(6, available.GetProperty("candidateCount").GetInt32());
-        var unavailable = json.RootElement.EnumerateArray()
-            .Single(row => row.GetProperty("id").GetString() == "empty-run");
-        Assert.AreEqual("unavailable", unavailable.GetProperty("availability").GetString());
+        Assert.AreEqual(JsonValueKind.Null, available.GetProperty("candidateCount").ValueKind);
+
+        var summaryOnly = entries.Single(row => row.GetProperty("id").GetString() == "summary-only");
+        Assert.AreEqual("unavailable", summaryOnly.GetProperty("availability").GetString());
     }
 
     [Test]

@@ -7,7 +7,7 @@ public sealed record OptimizerListEntry(
     string Availability,
     string ObjectiveName,
     string ObjectiveUnit,
-    int CandidateCount,
+    int? CandidateCount,
     int WindowCount,
     string Reason);
 
@@ -22,7 +22,11 @@ public sealed record OptimizerDocument(
     IReadOnlyList<string> ParameterNames,
     IReadOnlyList<string> NumericAxes,
     IReadOnlyList<OptimizerAttempt> Attempts,
-    IReadOnlyList<WalkForwardWindow> WalkForwardWindows);
+    IReadOnlyList<WalkForwardWindow> WalkForwardWindows)
+{
+    public string GridReason { get; init; }
+    public string WalkForwardReason { get; init; }
+}
 
 /// <summary>
 /// A producer row. Rank and all parameter/metric values stay exactly as written; DisplayOrder
@@ -41,7 +45,8 @@ public sealed record OptimizerAttempt(
     bool IsOutOfSample,
     bool IsNonRanking,
     string NonRankingReason,
-    long DisplayOrder)
+    long DisplayOrder,
+    int? WindowIndex = null)
 {
     public bool IsFlagged => IsFailed || IsInfeasible || IsOutOfSample || IsNonRanking;
 }
@@ -59,7 +64,11 @@ public sealed record OptimizerMetadata(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> AxisValues,
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> AxisSortValues,
     int CandidateCount,
-    IReadOnlyList<WalkForwardWindow> WalkForwardWindows);
+    IReadOnlyList<WalkForwardWindow> WalkForwardWindows)
+{
+    public string GridReason { get; init; }
+    public string WalkForwardReason { get; init; }
+}
 
 /// <summary>One bounded page from GET /{id}/table.</summary>
 public sealed record OptimizerPage(
@@ -80,4 +89,7 @@ public sealed record WalkForwardWindow(
     IReadOnlyDictionary<string, string> SelectedParameters,
     decimal? InSampleAnnualReturn,
     decimal? OutOfSampleAnnualReturn,
-    decimal? EfficiencyRatio);
+    decimal? EfficiencyRatio)
+{
+    public string NativeSelectionWarning { get; init; }
+}

@@ -85,11 +85,17 @@ public class OptimizerFix1Tests
     }
 
     [Test]
-    public void Fix1_MalformedWindowIsRejected()
+    public void Fix1_MalformedWindowDoesNotHideTable()
     {
         OptimizerFixture.Stage(_scratch, OptimizerFixture.MalformedWindow, "malformed-window-run");
-        var exception = Assert.Throws<OptimizerUnavailableException>(() => Importer().Import("malformed-window-run"));
-        Assert.AreEqual("walkForward", exception.Section);
+
+        var imported = Importer().TryImport("malformed-window-run", out var document, out var reason);
+
+        Assert.IsTrue(imported, reason);
+        Assert.AreEqual(1, document.Attempts.Count);
+        var property = typeof(OptimizerDocument).GetProperty("WalkForwardReason");
+        Assert.IsNotNull(property);
+        Assert.That(property.GetValue(document)?.ToString(), Does.Contain("date"));
     }
 
     [Test]

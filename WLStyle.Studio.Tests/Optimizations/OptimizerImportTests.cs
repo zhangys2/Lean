@@ -82,10 +82,11 @@ public class OptimizerImportTests
     public void OutOfSampleRowsNeverCompeteForRank()
     {
         var attempts = StageRealWalkForward().Attempts;
-        var oos = attempts.Single(row => row.IsOutOfSample);
-        Assert.AreEqual(0, oos.Rank, "producer rank is retained verbatim");
-        Assert.AreEqual(0m, oos.ObjectiveValue);
-        Assert.IsTrue(oos.DisplayOrder > attempts.Where(row => !row.IsOutOfSample).Max(row => row.DisplayOrder));
+        var oos = attempts.Where(row => row.IsOutOfSample).ToArray();
+        Assert.IsNotEmpty(oos);
+        Assert.IsTrue(oos.All(row => row.Rank == 0), "producer rank is retained verbatim");
+        Assert.IsTrue(oos.All(row => row.ObjectiveValue == 0m));
+        Assert.IsTrue(oos.All(row => row.DisplayOrder > attempts.Where(row => !row.IsOutOfSample).Max(row => row.DisplayOrder)));
     }
 
     [Test]

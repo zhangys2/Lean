@@ -19,26 +19,31 @@ function num(value, digits = 4) {
   return Number.isFinite(parsed) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(parsed) : '—';
 }
 
-async function failure(response) {
-  let detail = '';
+async function failure(response, url) {
+  let detail = "";
   try {
     const body = await response.json();
-    detail = body.section ? ` (${body.section})` : '';
+    const reason = body.reason || body.error;
+    const parts = [body.section, reason].filter(Boolean);
+    detail = parts.length ? ` (${parts.join(": ")})` : "";
   } catch {
     // A non-JSON error still deserves a plain message.
+  }
+  if (response.status === 401 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("studio:auth-required", { detail: { url } }));
   }
   return new Error(`Request failed (${response.status})${detail}`);
 }
 
 async function getJson(url) {
   const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) throw await failure(response, url);
   return response.json();
 }
 
 async function getPage(url) {
   const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) throw await failure(response, url);
   const rows = await response.json();
   const header = response.headers.get('X-Total-Count') ?? response.headers.get('x-total-count');
   const total = header !== null && Number.isFinite(Number(header)) ? Number(header) : rows.length;
@@ -109,6 +114,7 @@ export async function mountOptimizer(host, options = {}) {
   let activeId = '';
   let sortKey = 'displayOrder';
   let ascending = true;
+  let heatMapAxes = { x: null, y: null };
 
   function say(message) {
     status.textContent = message || '';
@@ -124,18 +130,20 @@ export async function mountOptimizer(host, options = {}) {
     const compare = (a, b) => {
       let left;
       let right;
-      if (sortKey === 'objectiveValue') {
+      if (sortKey === "objectiveValue") {
         const leftMissing = a.objectiveValue === null || a.objectiveValue === undefined;
         const rightMissing = b.objectiveValue === null || b.objectiveValue === undefined;
-        // Missing objectives stay last in both directions; they are non-ranking rows.
         if (leftMissing && rightMissing) return Number(a.displayOrder) - Number(b.displayOrder);
         if (leftMissing) return 1;
         if (rightMissing) return -1;
         left = Number(a.objectiveValue);
         right = Number(b.objectiveValue);
-      } else if (sortKey === 'rank' || sortKey === 'displayOrder') {
+      } else if (sortKey === "rank" || sortKey === "displayOrder") {
         left = Number(a[sortKey]);
         right = Number(b[sortKey]);
+      } else if (sortKey === "metricsText") {
+        left = metricsText(a).toLowerCase();
+        right = metricsText(b).toLowerCase();
       } else {
         left = text(a[sortKey]).toLowerCase();
         right = text(b[sortKey]).toLowerCase();
@@ -179,7 +187,7 @@ export async function mountOptimizer(host, options = {}) {
       tr.append(element('td', '', text(row.rank)));
       const statusCell = element('td', '', text(row.status));
       if (isFlagged(row)) {
-        statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
+        statusCell.prepend(element('span', 'opt-flag', isOutOfSample(row) ? 'OOS' : row.isFailed ? 'FAILED' : row.isInfeasible ? 'INFEASIBLE' : row.isNonRanking ? 'NO RANK' : 'FLAGGED'));
       }
       if (row.nonRankingReason) {
         statusCell.append(element('span', 'opt-reason', row.nonRankingReason));
@@ -198,11 +206,11 @@ export async function mountOptimizer(host, options = {}) {
     const previous = element('button', '', 'Previous');
     previous.type = 'button';
     previous.disabled = offset === 0;
-    previous.addEventListener('click', () => loadPage(offset - PAGE_SIZE, generation, true));
+    previous.addEventListener('click', () => loadPage(activeId, offset - PAGE_SIZE, generation, true));
     const next = element('button', '', 'Next');
     next.type = 'button';
     next.disabled = offset + pageRows.length >= totalRows;
-    next.addEventListener('click', () => loadPage(offset + PAGE_SIZE, generation, true));
+    next.addEventListener('click', () => loadPage(activeId, offset + PAGE_SIZE, generation, true));
     pager.append(previous, element('span', '', `page size ${PAGE_SIZE}`), next);
     card.append(pager);
     card.append(element('p', 'opt-muted', 'Sort applies to this page only; global server-side sorting is not available in this bounded preview.'));
@@ -259,7 +267,7 @@ export async function mountOptimizer(host, options = {}) {
 
   function renderHeatMap(axes) {
     const card = element('section', 'card');
-    card.append(element('h2', '', '2-D grid'));
+    card.append(element('h2', '', '2-D grid (this page only)'));
     if (axes.length < 2) {
       card.append(unavailable('2-D heat map', 'Two numeric axes are required; missing grid values are not plotted as zero.'));
       return card;
@@ -273,7 +281,10 @@ export async function mountOptimizer(host, options = {}) {
         selectBox.append(option);
       }
     }
-    second.selectedIndex = Math.min(1, axes.length - 1);
+    first.value = axes.includes(heatMapAxes.x) ? heatMapAxes.x : axes[0];
+    second.value = axes.includes(heatMapAxes.y) && heatMapAxes.y !== first.value
+      ? heatMapAxes.y
+      : axes.find((axis) => axis !== first.value) || '';
     const controls = element('div', 'opt-controls');
     controls.append(element('span', '', 'X:'), first, element('span', '', 'Y:'), second);
     card.append(controls);
@@ -317,7 +328,7 @@ export async function mountOptimizer(host, options = {}) {
           const cell = element('td', 'opt-mono');
           const matches = cellMap.get(`${columnValue}\u0000${rowValue}`);
           if (!matches || !matches.length) {
-            cell.textContent = 'missing';
+            cell.textContent = 'not on this page';
             cell.title = 'No successful attempt on this page for this grid cell; not zero.';
           } else {
             cell.textContent = matches.map((match) => num(match.objectiveValue)).join(', ');
@@ -329,8 +340,9 @@ export async function mountOptimizer(host, options = {}) {
       output.append(table);
       output.append(element('p', 'opt-muted', 'Grid built from the currently loaded table page.'));
     };
-    first.addEventListener('change', draw);
-    second.addEventListener('change', draw);
+    const updateAxes = () => { heatMapAxes = { x: first.value, y: second.value }; draw(); };
+    first.addEventListener('change', updateAxes);
+    second.addEventListener('change', updateAxes);
     draw();
     return card;
   }
@@ -360,7 +372,7 @@ export async function mountOptimizer(host, options = {}) {
       }
       table.append(head);
       for (const window of rows) {
-        const row = element('tr', 'opt-oos-row');
+        const row = element('tr');
         for (const value of [window.index, window.inSampleStart, window.inSampleEndExclusive,
           window.inSampleLeanEnd, window.outOfSampleStart, window.outOfSampleEndExclusive,
           window.outOfSampleLeanEnd, parameterText({ parameters: window.selectedParameters }),
@@ -379,43 +391,62 @@ export async function mountOptimizer(host, options = {}) {
     body.replaceChildren(renderTable(), ...otherCards());
   }
 
-  async function loadPage(nextOffset, mine = generation, fromPager = false) {
-    // Only pager clicks are dropped while busy; a run switch must always start its load.
-    if (fromPager && pagerBusy) return;
-    const ticket = ++pageRequest;
-    pagerBusy = true;
-    for (const button of body.querySelectorAll('.pager button')) button.disabled = true;
-    try {
-      const page = await api.table(activeId, Math.max(0, nextOffset), PAGE_SIZE);
-      // stale responses from an old run or an earlier page request must not overwrite the current view
-      if (ticket !== pageRequest || mine !== generation) return;
-      pageRows = page.rows;
-      totalRows = page.total;
-      offset = Math.max(0, nextOffset);
-      render();
-      say(`Showing ${pageRows.length} of ${totalRows} attempts`);
-    } finally {
-      if (ticket === pageRequest) pagerBusy = false;
+  async function loadPage(runId, nextOffset, mine = generation, fromPager = false) {
+      // Only pager clicks are dropped while busy; a run switch must always start its load.
+      if (fromPager && pagerBusy) return;
+      const ticket = ++pageRequest;
+      pagerBusy = true;
+      for (const button of body.querySelectorAll(".pager button")) button.disabled = true;
+      try {
+        let page;
+        try {
+          page = await api.table(runId, Math.max(0, nextOffset), PAGE_SIZE);
+        } catch (error) {
+          if (ticket === pageRequest && mine === generation) {
+            render();
+            body.prepend(unavailable("Optimizer table", error?.message || String(error)));
+            say("Page load failed");
+          }
+          return;
+        }
+        if (ticket !== pageRequest || mine !== generation) return;
+        pageRows = page.rows;
+        totalRows = page.total;
+        offset = Math.max(0, nextOffset);
+        render();
+        say(`Showing ${pageRows.length} of ${totalRows} attempts`);
+      } finally {
+        if (ticket === pageRequest) pagerBusy = false;
+      }
     }
-  }
 
   async function choose(id) {
-    const mine = ++generation;
-    say('Loading…');
-    try {
-      activeId = id;
-      const metadata = await api.get(id);
-      if (mine !== generation) return;
-      documentData = metadata;
-      offset = 0;
-      await loadPage(0, mine, false);
-    } catch (error) {
-      // stale errors from an old run must not replace the newer view
-      if (mine !== generation) return;
-      body.replaceChildren(unavailable('Optimizer table', error.message));
-      say('Load failed');
+      const selectedId = id || "";
+      pagerBusy = true;
+      for (const button of body.querySelectorAll(".pager button")) button.disabled = true;
+      if (selectedId && !Array.from(select.options).some((option) => option.value === selectedId)) {
+        const option = element("option", "", selectedId);
+        option.value = selectedId;
+        select.append(option);
+      }
+      select.value = selectedId;
+      const mine = ++generation;
+      say("Loading…");
+      try {
+        activeId = selectedId;
+        const metadata = await api.get(selectedId);
+        if (mine !== generation) return;
+        documentData = metadata;
+        offset = 0;
+        await loadPage(selectedId, 0, mine, false);
+      } catch (error) {
+        if (mine !== generation) return;
+        ++pageRequest;
+        pagerBusy = false;
+        body.replaceChildren(unavailable("Optimizer table", error.message));
+        say("Load failed");
+      }
     }
-  }
 
   const runs = await api.list();
   for (const run of runs) {
@@ -424,13 +455,15 @@ export async function mountOptimizer(host, options = {}) {
     select.append(option);
   }
   select.addEventListener('change', () => choose(select.value));
-  if (runs.length) {
-    const firstAvailable = runs.find((run) => run.availability === 'available') || runs[0];
-    select.value = firstAvailable.id;
-    await choose(firstAvailable.id);
-  } else {
-    body.append(unavailable('Optimizer runs', 'No optimizer output beneath the configured results root.'));
-  }
+  if (options.id) {
+      await choose(options.id);
+    } else if (runs.length) {
+      const firstAvailable = runs.find((run) => run.availability === 'available') || runs[0];
+      select.value = firstAvailable.id;
+      await choose(firstAvailable.id);
+    } else {
+      body.append(unavailable('Optimizer runs', 'No optimizer output beneath the configured results root.'));
+    }
 
   return {
     choose,

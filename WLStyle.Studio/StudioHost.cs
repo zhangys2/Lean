@@ -1,6 +1,7 @@
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
+using QuantConnect.WLStyle.Studio.OptimizerImport;
 using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio;
@@ -40,6 +41,7 @@ public static class StudioHost
             builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
         }
         builder.Services.AddSingleton<ResultImporter>();
+        builder.Services.AddSingleton<OptimizerImporter>();
 
         var app = builder.Build();
         app.UseStudioSecurity();

@@ -2,8 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Configuration;
-using QuantConnect.WLStyle.Studio.Configuration;
+
+
 using QuantConnect.WLStyle.Studio.OptimizerImport;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
@@ -23,10 +23,8 @@ public static class OptimizationsEndpoints
     {
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
-        endpoints.MapGet("/api/optimizations", (StudioRootPaths roots, RootedPathResolver resolver,
-            IConfiguration configuration) =>
+        endpoints.MapGet("/api/optimizations", (OptimizerImporter importer) =>
         {
-            var importer = Create(roots, resolver, configuration);
             try
             {
                 return Results.Json(importer.List(), json);
@@ -37,10 +35,8 @@ public static class OptimizationsEndpoints
             }
         });
 
-        endpoints.MapGet("/api/optimizations/{id}", (string id, StudioRootPaths roots,
-            RootedPathResolver resolver, IConfiguration configuration) =>
+        endpoints.MapGet("/api/optimizations/{id}", (string id, OptimizerImporter importer) =>
         {
-            var importer = Create(roots, resolver, configuration);
             try
             {
                 return Results.Json(importer.ImportMetadata(id), json);
@@ -72,10 +68,8 @@ public static class OptimizationsEndpoints
         });
 
         endpoints.MapGet("/api/optimizations/{id}/table", (string id, HttpContext context,
-            StudioRootPaths roots, RootedPathResolver resolver, IConfiguration configuration,
-            string offset = null, string limit = null) =>
+            OptimizerImporter importer, string offset = null, string limit = null) =>
         {
-            var importer = Create(roots, resolver, configuration);
             if (!TryPaging(offset, limit, out var start, out var count, out var rangeError))
             {
                 return rangeError;
@@ -119,8 +113,7 @@ public static class OptimizationsEndpoints
         return endpoints;
     }
 
-    private static OptimizerImporter Create(StudioRootPaths roots, RootedPathResolver resolver,
-        IConfiguration configuration) => new(roots, resolver, configuration);
+
 
     private static IResult Unavailable(string section, string reason, string id) =>
         Results.Json(WithId(new { error = "unavailable", section, reason }, id),

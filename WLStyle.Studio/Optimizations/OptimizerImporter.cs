@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
@@ -47,6 +48,8 @@ public sealed class OptimizerImporter
     private readonly RootedPathResolver _resolver;
     private readonly string _resultsRoot;
     private readonly ResultImportOptions _options;
+    private readonly object _tableCacheLock = new();
+    private CachedRun _cachedRun;
 
     /// <summary>Counts attempt objects actually constructed; the run list must leave this at zero.</summary>
     internal int AttemptsMaterialized { get; private set; }
@@ -84,28 +87,54 @@ public sealed class OptimizerImporter
         foreach (var directory in ResultFileAccess.EnumerateDirectories(_resultsRoot))
         {
             var id = Path.GetFileName(directory);
-            if (string.IsNullOrEmpty(id) || id.StartsWith(".", StringComparison.Ordinal))
-            {
-                continue;
-            }
+            if (string.IsNullOrEmpty(id) || id.StartsWith(".", StringComparison.Ordinal)) continue;
             try
             {
-                _resolver.Resolve(StudioRootPaths.NameOfResults, id);
+                var configuredRun = Path.Combine(_resultsRoot, id);
+                var runDirectory = _resolver.Resolve(StudioRootPaths.NameOfResults, id);
+                var tables = FindTables(id, runDirectory, configuredRun);
+                var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
+                if (tables.Count == 0 && walkForward == null) continue;
+                if (tables.Count == 0)
+                {
+                    entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0, NoArtifacts));
+                    continue;
+                }
+                var run = Resolve(id);
+                var header = ReadTableHeader(run.Tables[0].Path, run.Tables[0].ConfiguredPath);
+                if (!header.HasRows)
+                {
+                    entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0,
+                        "optimizer table has no rows array"));
+                    continue;
+                }
+                var grid = ReadGridInfo(run);
+                var windows = ReadWindowsOrEmpty(run).Windows;
+                var objectiveName = header.ObjectiveName ?? grid.objectiveName;
+                var objectiveUnit = header.ObjectiveUnit ?? grid.objectiveUnit;
+                entries.Add(new OptimizerListEntry(
+                    id, $"{id} · {objectiveName ?? "objective not recorded"}",
+                    "available", objectiveName, objectiveUnit, null, windows.Count, null));
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception exception) when (exception is UnauthorizedAccessException or ResultNotFoundException)
             {
                 continue;
             }
-            if (TryImportMetadata(id, out var metadata, out var reason))
+            catch (Exception exception) when (exception is OptimizerUnavailableException
+                                              or ResultLimitException
+                                              or JsonException
+                                              or FormatException
+                                              or ArgumentException
+                                              or IOException)
             {
-                entries.Add(new OptimizerListEntry(
-                    id, $"{id} · {metadata.ObjectiveName ?? "objective not recorded"}",
-                    "available", metadata.ObjectiveName, metadata.ObjectiveUnit,
-                    metadata.CandidateCount, metadata.WalkForwardWindows.Count, null));
-            }
-            else
-            {
-                entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, 0, 0, reason));
+                var reason = exception switch
+                {
+                    OptimizerUnavailableException unavailable => unavailable.Reason,
+                    ResultLimitException limit => limit.Message,
+                    JsonException => "optimizer table header is malformed",
+                    _ => "optimizer table header could not be read"
+                };
+                entries.Add(new OptimizerListEntry(id, id, "unavailable", null, null, null, 0, reason));
             }
         }
         return entries;
@@ -167,11 +196,148 @@ public sealed class OptimizerImporter
         }
     }
 
-    private sealed record ResolvedRun(
-        string Id, string ConfiguredRun, string RunDirectory,
-        string Table, string ConfiguredTable,
-        string Grid, string ConfiguredGrid,
-        string WalkForward, string ConfiguredWalkForward);
+    private sealed record CachedTable(int? WindowIndex, string Path, string ConfiguredPath, JsonElement Root);
+    private sealed record CachedRun(string Id, string RunDirectory, IReadOnlyList<CachedTable> Tables);
+    private sealed record OptimizerTableHeader(string ObjectiveName, string ObjectiveUnit, bool HasRows);
+
+    private bool IsCachedRun(CachedRun cached, ResolvedRun run)
+    {
+        if (cached == null || cached.Id != run.Id || cached.RunDirectory != run.RunDirectory
+            || cached.Tables.Count != run.Tables.Count) return false;
+        for (var index = 0; index < cached.Tables.Count; index++)
+        {
+            var cachedTable = cached.Tables[index];
+            var source = run.Tables[index];
+            if (cachedTable.WindowIndex != source.WindowIndex || cachedTable.Path != source.Path
+                || cachedTable.ConfiguredPath != source.ConfiguredPath) return false;
+        }
+        return true;
+    }
+
+    private IReadOnlyList<CachedTable> GetCachedTables(ResolvedRun run)
+    {
+        lock (_tableCacheLock)
+        {
+            if (IsCachedRun(_cachedRun, run)) return _cachedRun.Tables;
+        }
+        var tables = new List<CachedTable>(run.Tables.Count);
+        foreach (var table in run.Tables)
+        {
+            using var document = LoadJson(table.Path, table.ConfiguredPath, _options.MaxResultJsonBytes, "optimizer table");
+            tables.Add(new CachedTable(table.WindowIndex, table.Path, table.ConfiguredPath, document.RootElement.Clone()));
+        }
+        var parsed = tables.ToArray();
+        lock (_tableCacheLock)
+        {
+            if (IsCachedRun(_cachedRun, run)) return _cachedRun.Tables;
+            _cachedRun = new CachedRun(run.Id, run.RunDirectory, parsed);
+            return parsed;
+        }
+    }
+
+    private OptimizerTableHeader ReadTableHeader(string path, string configuredPath)
+    {
+        if (ResultFileAccess.IsLink(path) || ResultFileAccess.IsLink(configuredPath))
+        {
+            throw new UnauthorizedAccessException("A symlinked optimizer table is not importable.");
+        }
+        using var source = ResultFileAccess.OpenRead(path, _resultsRoot);
+        using var bounded = new BoundedReadStream(source, _options.MaxCandidateProbeBytes,
+            $"optimizer table header exceeds the configured {_options.MaxCandidateProbeBytes} byte limit.");
+        var maximum = (int)Math.Clamp(_options.MaxCandidateProbeBytes, 1, int.MaxValue);
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(8192, maximum));
+        try
+        {
+            var buffered = 0;
+            var state = new JsonReaderState(new JsonReaderOptions
+            {
+                MaxDepth = _options.MaxJsonDepth,
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+            var rootSeen = false;
+            var awaitingRowsArray = false;
+            string pendingProperty = null;
+            string objectiveName = null;
+            string objectiveUnit = null;
+            while (true)
+            {
+                if (buffered == buffer.Length)
+                {
+                    if (buffer.Length >= maximum)
+                    {
+                        throw new ResultLimitException($"optimizer table header exceeds the configured {_options.MaxCandidateProbeBytes} byte limit.");
+                    }
+                    var larger = ArrayPool<byte>.Shared.Rent(Math.Min(maximum, Math.Max(buffer.Length + 1, buffer.Length * 2)));
+                    buffer.AsSpan(0, buffered).CopyTo(larger);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = larger;
+                }
+                var bytesRead = bounded.Read(buffer, buffered, buffer.Length - buffered);
+                var finalBlock = bytesRead == 0;
+                var reader = new Utf8JsonReader(buffer.AsSpan(0, buffered + bytesRead), finalBlock, state);
+                while (reader.Read())
+                {
+                    if (!rootSeen)
+                    {
+                        if (reader.TokenType != JsonTokenType.StartObject || reader.CurrentDepth != 0)
+                        {
+                            throw new JsonException("optimizer table root is not an object");
+                        }
+                        rootSeen = true;
+                        continue;
+                    }
+                    if (awaitingRowsArray && reader.CurrentDepth == 1)
+                    {
+                        if (reader.TokenType != JsonTokenType.StartArray)
+                        {
+                            throw new JsonException("optimizer table rows is not an array");
+                        }
+                        return new OptimizerTableHeader(objectiveName, objectiveUnit, true);
+                    }
+                    if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1)
+                    {
+                        pendingProperty = reader.GetString();
+                        if (pendingProperty == "rows")
+                        {
+                            awaitingRowsArray = true;
+                            continue;
+                        }
+                        continue;
+                    }
+                    if (reader.CurrentDepth != 1 || pendingProperty == null) continue;
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var value = reader.GetString();
+                        if (pendingProperty is "objective" or "Objective") objectiveName = value;
+                        else if (pendingProperty is "objectiveUnit" or "ObjectiveUnit" or "unit" or "Unit") objectiveUnit = value;
+                        pendingProperty = null;
+                    }
+                    else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray
+                             or JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False or JsonTokenType.Null)
+                    {
+                        pendingProperty = null;
+                    }
+                }
+                var consumed = checked((int)reader.BytesConsumed);
+                state = reader.CurrentState;
+                var remaining = buffered + bytesRead - consumed;
+                if (remaining > 0) Buffer.BlockCopy(buffer, consumed, buffer, 0, remaining);
+                buffered = remaining;
+                if (finalBlock) return new OptimizerTableHeader(objectiveName, objectiveUnit, false);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private sealed record ResolvedRun(string Id, string ConfiguredRun, string RunDirectory,
+    string Table, string ConfiguredTable,
+    string Grid, string ConfiguredGrid,
+    string WalkForward, string ConfiguredWalkForward,
+    IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> Tables);
 
     private ResolvedRun Resolve(string id)
     {
@@ -184,10 +350,6 @@ public sealed class OptimizerImporter
         {
             throw new UnauthorizedAccessException("An optimizer id must be a short safe folder name beneath the results root.");
         }
-        if (id.Contains("..", StringComparison.Ordinal))
-        {
-            throw new UnauthorizedAccessException("An optimizer id must be a single folder name beneath the results root.");
-        }
 
         var configuredRun = Path.Combine(_resultsRoot, id);
         if (ResultFileAccess.IsLink(configuredRun))
@@ -199,27 +361,36 @@ public sealed class OptimizerImporter
         {
             throw new ResultNotFoundException($"Optimizer folder '{id}' does not exist.");
         }
-        var table = FindTable(id, runDirectory, configuredRun)
-                    ?? throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
+        var tables = FindTables(id, runDirectory, configuredRun);
+        if (tables.Count == 0)
+        {
+            throw new OptimizerUnavailableException("optimizerTable", NoArtifacts);
+        }
+        var table = tables[0];
         var grid = FindOptional(id, runDirectory, configuredRun, "exported-grid.json")
                    ?? FindOptional(id, runDirectory, configuredRun, "parameter-export.json");
         var walkForward = FindOptional(id, runDirectory, configuredRun, "wl-walk-forward-summary.json");
         return new ResolvedRun(
             id, configuredRun, runDirectory,
-            table, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, table)),
+            table.Path, table.ConfiguredPath,
             grid, grid == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, grid)),
             walkForward,
-            walkForward == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)));
+            walkForward == null ? null : Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, walkForward)),
+            tables);
     }
 
-    private (string objectiveName, string objectiveUnit, string warning, string[] gridNames) ReadGridInfo(ResolvedRun run)
+    private (string objectiveName, string objectiveUnit, string warning, string[] gridNames, string reason) ReadGridInfo(ResolvedRun run)
     {
-        string objectiveName = null;
-        string objectiveUnit = null;
-        string warning = null;
-        var gridNames = Array.Empty<string>();
-        if (run.Grid != null)
+        if (run.Grid == null)
         {
+            return (null, null, null, Array.Empty<string>(), null);
+        }
+        try
+        {
+            string objectiveName = null;
+            string objectiveUnit = null;
+            string warning = null;
+            var gridNames = Array.Empty<string>();
             using var gridDocument = LoadJson(run.Grid, run.ConfiguredGrid, _options.MaxCandidateProbeBytes, "optimizer grid");
             var criterion = Property(gridDocument.RootElement, "optimization-criterion", "optimizationCriterion");
             if (criterion.ValueKind == JsonValueKind.Object)
@@ -240,8 +411,24 @@ public sealed class OptimizerImporter
                     .Where(name => !string.IsNullOrWhiteSpace(name))
                     .ToArray();
             }
+            return (objectiveName, objectiveUnit, warning, gridNames, null);
         }
-        return (objectiveName, objectiveUnit, warning, gridNames);
+        catch (Exception exception) when (exception is OptimizerUnavailableException
+                                          or ResultLimitException
+                                          or UnauthorizedAccessException
+                                          or JsonException
+                                          or FormatException
+                                          or ArgumentException
+                                          or IOException)
+        {
+            var reason = exception switch
+            {
+                OptimizerUnavailableException unavailable => unavailable.Reason,
+                ResultLimitException limit => limit.Message,
+                _ => exception.Message
+            };
+            return (null, null, null, Array.Empty<string>(), reason);
+        }
     }
 
     private static void ApplyTableMetadata(JsonElement root, ref string objectiveName,
@@ -254,10 +441,33 @@ public sealed class OptimizerImporter
                     ?? StringOf(Property(root, "selectionWarning", "SelectionWarning"));
     }
 
-    private IReadOnlyList<WalkForwardWindow> ReadWindowsOrEmpty(ResolvedRun run) =>
-        run.WalkForward == null
-            ? Array.Empty<WalkForwardWindow>()
-            : ReadWindows(run.WalkForward, run.ConfiguredWalkForward);
+    private (IReadOnlyList<WalkForwardWindow> Windows, string Reason) ReadWindowsOrEmpty(ResolvedRun run)
+    {
+        if (run.WalkForward == null)
+        {
+            return (Array.Empty<WalkForwardWindow>(), null);
+        }
+        try
+        {
+            return (ReadWindows(run.WalkForward, run.ConfiguredWalkForward), null);
+        }
+        catch (Exception exception) when (exception is OptimizerUnavailableException
+                                          or ResultLimitException
+                                          or UnauthorizedAccessException
+                                          or JsonException
+                                          or FormatException
+                                          or ArgumentException
+                                          or IOException)
+        {
+            var reason = exception switch
+            {
+                OptimizerUnavailableException unavailable => unavailable.Reason,
+                ResultLimitException limit => limit.Message,
+                _ => exception.Message
+            };
+            return (Array.Empty<WalkForwardWindow>(), reason);
+        }
+    }
 
     public OptimizerDocument Import(string id)
     {
@@ -266,25 +476,41 @@ public sealed class OptimizerImporter
         var objectiveName = gridInfo.objectiveName;
         var objectiveUnit = gridInfo.objectiveUnit;
         var warning = gridInfo.warning;
-        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
-        var root = tableDocument.RootElement;
-        ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
-        var attempts = ReadAttempts(root);
-        var windows = ReadWindowsOrEmpty(run);
+        var attempts = new List<OptimizerAttempt>();
+        foreach (var table in GetCachedTables(run))
+        {
+            var root = table.Root;
+            ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
+            var tableAttempts = ReadAttempts(root);
+            if (tableAttempts.Count > _options.MaxRows - attempts.Count)
+            {
+                throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+            }
+            attempts.AddRange(tableAttempts.Select(attempt => attempt with { WindowIndex = table.WindowIndex }));
+        }
+        var orderedAttempts = attempts
+            .OrderBy(attempt => attempt.WindowIndex ?? int.MinValue)
+            .ThenBy(attempt => attempt.DisplayOrder)
+            .ToArray();
+        var (windows, walkForwardReason) = ReadWindowsOrEmpty(run);
         var parameterNames = gridInfo.gridNames
-            .Concat(attempts.SelectMany(attempt => attempt.Parameters.Keys))
+            .Concat(orderedAttempts.SelectMany(attempt => attempt.Parameters.Keys))
             .Concat(windows.SelectMany(window => window.SelectedParameters.Keys))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
-        var ranked = attempts.Where(attempt => !attempt.IsFlagged).ToArray();
+        var ranked = orderedAttempts.Where(attempt => !attempt.IsFlagged).ToArray();
         var numericAxes = parameterNames.Where(name =>
             ranked.Length > 0 && ranked.All(attempt =>
                 attempt.Parameters.TryGetValue(name, out var raw) && TryNumeric(raw, out _)))
             .ToArray();
         return new OptimizerDocument(
             id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
-            parameterNames, numericAxes, attempts, windows);
+            parameterNames, numericAxes, orderedAttempts, windows)
+        {
+            GridReason = gridInfo.reason,
+            WalkForwardReason = walkForwardReason
+        };
     }
 
     /// <summary>Metadata only: no attempt list is parsed or returned.</summary>
@@ -295,50 +521,97 @@ public sealed class OptimizerImporter
         var objectiveName = gridInfo.objectiveName;
         var objectiveUnit = gridInfo.objectiveUnit;
         var warning = gridInfo.warning;
-        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
-        var root = tableDocument.RootElement;
-        ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
-        var (candidateCount, axisValues, axisSortValues, parameterNames) = ReadMetadataRows(root, gridInfo.gridNames);
+        var candidateCount = 0;
+        var names = new HashSet<string>(gridInfo.gridNames, StringComparer.Ordinal);
+        var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        foreach (var table in GetCachedTables(run))
+        {
+            var root = table.Root;
+            ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
+            var metadata = ReadMetadataRows(root, gridInfo.gridNames);
+            if (metadata.count > _options.MaxRows - candidateCount)
+            {
+                throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+            }
+            candidateCount += metadata.count;
+            names.UnionWith(metadata.parameterNames);
+            foreach (var axis in metadata.axisValues)
+            {
+                if (!values.TryGetValue(axis.Key, out var axisValues))
+                {
+                    axisValues = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                    values.Add(axis.Key, axisValues);
+                }
+                foreach (var value in axis.Value) axisValues[value.Key] = value.Value;
+            }
+            foreach (var axis in metadata.axisSortValues)
+            {
+                if (!sortValues.TryGetValue(axis.Key, out var axisValues))
+                {
+                    axisValues = new Dictionary<string, string>(StringComparer.Ordinal);
+                    sortValues.Add(axis.Key, axisValues);
+                }
+                foreach (var value in axis.Value) axisValues[value.Key] = value.Value;
+            }
+        }
+        var axisValuesResult = values.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, decimal>)pair.Value,
+            StringComparer.Ordinal);
+        var axisSortValuesResult = sortValues.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, string>)pair.Value,
+            StringComparer.Ordinal);
+        var (windows, walkForwardReason) = ReadWindowsOrEmpty(run);
         return new OptimizerMetadata(
             id, "available", ProvisionalContract, objectiveName, objectiveUnit, warning,
-            parameterNames, axisValues.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray(),
-            axisValues, axisSortValues, candidateCount, ReadWindowsOrEmpty(run));
+            names.OrderBy(name => name, StringComparer.Ordinal).ToArray(),
+            axisValuesResult.Keys.OrderBy(key => key, StringComparer.Ordinal).ToArray(),
+            axisValuesResult, axisSortValuesResult, candidateCount, windows)
+        {
+            GridReason = gridInfo.reason,
+            WalkForwardReason = walkForwardReason
+        };
     }
 
     /// <summary>Parses only the requested page; the full attempt list is never materialized.</summary>
     public OptimizerPage ImportPage(string id, int offset, int limit)
     {
         var run = Resolve(id);
-        using var tableDocument = LoadJson(run.Table, run.ConfiguredTable, _options.MaxResultJsonBytes, "optimizer table");
-        var root = tableDocument.RootElement;
-        if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
-        {
-            throw new OptimizerUnavailableException("optimizerTable", "optimizer table has no rows array");
-        }
-        var total = rows.GetArrayLength();
-        if (total > _options.MaxRows)
-        {
-            throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
-        }
-        var start = Math.Clamp(offset, 0, total);
+        var start = Math.Max(0, offset);
         var count = Math.Clamp(limit, 1, Math.Max(1, _options.MaxRows));
+        var end = (long)start + count;
+        var total = 0;
         var page = new List<OptimizerAttempt>();
-        var index = 0;
-        foreach (var row in rows.EnumerateArray())
+        foreach (var table in GetCachedTables(run))
         {
-            ValidateRowShape(row, index);
-            if (index >= start && index < start + count)
+            var root = table.Root;
+            if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
             {
-                page.Add(ReadAttempt(row, index));
+                throw new OptimizerUnavailableException("optimizerTable", "optimizer table has no rows array");
             }
-            index++;
+            if (rows.GetArrayLength() > _options.MaxRows - total)
+            {
+                throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
+            }
+            var index = 0;
+            foreach (var row in rows.EnumerateArray())
+            {
+                var absoluteIndex = total + index;
+                ValidateRowShape(row, absoluteIndex);
+                if (absoluteIndex >= start && absoluteIndex < end)
+                {
+                    page.Add(ReadAttempt(row, absoluteIndex) with { WindowIndex = table.WindowIndex });
+                }
+                index++;
+            }
+            total += index;
         }
-        return new OptimizerPage(page, total, start, count);
+        return new OptimizerPage(page, total, Math.Clamp(offset, 0, total), count);
     }
 
-    private (int count, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues,
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> axisSortValues,
-        string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
+    private (int count, IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> axisValues, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> axisSortValues, string[] parameterNames) ReadMetadataRows(JsonElement root, string[] gridNames)
     {
         if (!root.TryGetProperty("rows", out var rows) || rows.ValueKind != JsonValueKind.Array)
         {
@@ -350,33 +623,43 @@ public sealed class OptimizerImporter
             throw new ResultLimitException($"optimizer table exceeds the configured {_options.MaxRows} row limit.");
         }
         var names = new HashSet<string>(gridNames, StringComparer.Ordinal);
-        var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
-        var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var usableParameters = new List<IReadOnlyDictionary<string, string>>();
         var index = 0;
         foreach (var row in rows.EnumerateArray())
         {
-            ValidateRowShape(row, index);
+            ValidateRowShape(row, index++);
             var parameters = ReadStringMap(Property(row, "parameters", "Parameters"));
-            foreach (var pair in parameters)
+            names.UnionWith(parameters.Keys);
+            if (IsUsableRow(row)) usableParameters.Add(parameters);
+        }
+        var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        var sortValues = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var invalidAxes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var parameters in usableParameters)
+        {
+            foreach (var name in names)
             {
-                names.Add(pair.Key);
-                if (IsUsableRow(row) && TryNumeric(pair.Value, out var numeric))
+                if (invalidAxes.Contains(name)) continue;
+                if (!parameters.TryGetValue(name, out var raw) || !TryNumeric(raw, out var numeric))
                 {
-                    if (!values.TryGetValue(pair.Key, out var byValue))
-                    {
-                        byValue = new Dictionary<string, decimal>(StringComparer.Ordinal);
-                        values[pair.Key] = byValue;
-                    }
-                    byValue[pair.Value] = numeric;
-                    if (!sortValues.TryGetValue(pair.Key, out var bySortValue))
-                    {
-                        bySortValue = new Dictionary<string, string>(StringComparer.Ordinal);
-                        sortValues[pair.Key] = bySortValue;
-                    }
-                    bySortValue[pair.Value] = numeric.ToString(CultureInfo.InvariantCulture);
+                    invalidAxes.Add(name);
+                    values.Remove(name);
+                    sortValues.Remove(name);
+                    continue;
                 }
+                if (!values.TryGetValue(name, out var byValue))
+                {
+                    byValue = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                    values.Add(name, byValue);
+                }
+                byValue[raw] = numeric;
+                if (!sortValues.TryGetValue(name, out var bySortValue))
+                {
+                    bySortValue = new Dictionary<string, string>(StringComparer.Ordinal);
+                    sortValues.Add(name, bySortValue);
+                }
+                bySortValue[raw] = numeric.ToString(CultureInfo.InvariantCulture);
             }
-            index++;
         }
         var axisValues = values.ToDictionary(
             pair => pair.Key,
@@ -389,16 +672,16 @@ public sealed class OptimizerImporter
         return (total, axisValues, axisSortValues, names.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
 
-    private string FindTable(string id, string runDirectory, string configuredRun)
+    private IReadOnlyList<(int? WindowIndex, string Path, string ConfiguredPath)> FindTables(string id, string runDirectory, string configuredRun)
     {
         var named = FindOptional(id, runDirectory, configuredRun, "wl-optimization-table.json")
                     ?? FindOptional(id, runDirectory, configuredRun, "optimization-table.json");
         if (named != null)
         {
-            return named;
+            return new[] { ((int?)null, named, Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, named))) };
         }
-        // Real P4 output names window folders "window-00"; accept any immediate child directory
-        // rather than only the provisional "wl-window-" spelling.
+
+        var tables = new List<(int? WindowIndex, string Path, string ConfiguredPath)>();
         foreach (var directory in ResultFileAccess.EnumerateDirectories(runDirectory))
         {
             var configuredDirectory = Path.Combine(configuredRun, Path.GetRelativePath(runDirectory, directory));
@@ -406,13 +689,29 @@ public sealed class OptimizerImporter
             {
                 continue;
             }
-            var candidate = ResultFileAccess.EnumerateFiles(directory, "wl-optimization-table.json").FirstOrDefault();
-            if (candidate != null)
+            var folder = Path.GetFileName(directory);
+            var prefix = folder.StartsWith("wl-window-", StringComparison.Ordinal) ? "wl-window-"
+                : folder.StartsWith("window-", StringComparison.Ordinal) ? "window-"
+                : null;
+            if (prefix == null || !int.TryParse(folder[prefix.Length..], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var index))
             {
-                return candidate;
+                continue;
             }
+            var candidate = ResultFileAccess.EnumerateFiles(directory, "wl-optimization-table.json").FirstOrDefault()
+                            ?? ResultFileAccess.EnumerateFiles(directory, "optimization-table.json").FirstOrDefault();
+            if (candidate == null)
+            {
+                continue;
+            }
+            var configuredCandidate = Path.Combine(configuredDirectory, Path.GetRelativePath(directory, candidate));
+            if (ResultFileAccess.IsLink(candidate) || ResultFileAccess.IsLink(configuredCandidate))
+            {
+                continue;
+            }
+            tables.Add((index, candidate, configuredCandidate));
         }
-        return null;
+        return tables.OrderBy(table => table.WindowIndex).ThenBy(table => table.Path, StringComparer.Ordinal).ToArray();
     }
 
     private string FindOptional(string id, string runDirectory, string configuredRun, string fileName)
@@ -490,7 +789,9 @@ public sealed class OptimizerImporter
         var outOfSample = lowered.Contains(OutOfSampleStatus, StringComparison.Ordinal)
                           || lowered.Contains("holdout", StringComparison.Ordinal);
         var objective = DecimalOf(Property(row, "objective", "ObjectiveValue", "Objective"));
+        var parameters = Property(row, "parameters", "Parameters");
         return !failed && !infeasible && !outOfSample && objective != null
+               && parameters.ValueKind == JsonValueKind.Object
                && KnownStatuses.Contains(status);
     }
 
@@ -598,7 +899,10 @@ public sealed class OptimizerImporter
                 ReadStringMap(Property(item, "selectedParameters", "SelectedParameters")),
                 DecimalOf(Property(item, "inSampleAnnualReturn", "InSampleAnnualReturn")),
                 DecimalOf(Property(item, "outOfSampleAnnualReturn", "OutOfSampleAnnualReturn")),
-                DecimalOf(Property(item, "efficiencyRatio", "EfficiencyRatio"))));
+                DecimalOf(Property(item, "efficiencyRatio", "EfficiencyRatio")))
+            {
+                NativeSelectionWarning = StringOf(Property(item, "nativeSelectionWarning", "NativeSelectionWarning"))
+            });
         }
         return windows.OrderBy(window => window.Index).ToArray();
     }

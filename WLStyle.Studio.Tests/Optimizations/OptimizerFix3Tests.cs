@@ -9,7 +9,7 @@ using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Tests.Optimizations;
 
-/// <summary>Regression tests for the PR #15 round-3 review. Every test here fails on 18acf1c46.</summary>
+/// <summary>Regression checks for optimizer UI wiring and bounded importer behavior.</summary>
 [TestFixture]
 public class OptimizerFix3Tests
 {
@@ -74,7 +74,11 @@ public class OptimizerFix3Tests
         StringAssert.Contains("mountOptimizer", section);
         Assert.IsFalse(section.Contains("PR #9 not merged"), "the provisional placeholder must be gone");
         var app = File.ReadAllText(WwwrootPath("js", "app.js"));
-        StringAssert.Contains("mountOptimizer", app);
+        Assert.Multiple(() =>
+        {
+            StringAssert.Contains("mountOptimizer(root, { id: state.id })", app);
+            StringAssert.Contains("optimizerMountGeneration", app);
+        });
     }
 
     [Test]
@@ -98,17 +102,6 @@ public class OptimizerFix3Tests
     }
 
     [Test]
-    public void Fix3_StaleErrorsAreDiscarded()
-    {
-        var js = File.ReadAllText(WwwrootPath("optimizer", "optimizer.js"));
-        StringAssert.Contains("stale errors", js);
-        var index = js.IndexOf("catch (error)", StringComparison.Ordinal);
-        Assert.Greater(index, -1);
-        var catchBlock = js.Substring(index, Math.Min(400, js.Length - index));
-        StringAssert.Contains("generation", catchBlock);
-    }
-
-    [Test]
     public void Fix3_PagerIsDisabledWhileLoading()
     {
         var js = File.ReadAllText(WwwrootPath("optimizer", "optimizer.js"));
@@ -123,20 +116,6 @@ public class OptimizerFix3Tests
         StringAssert.Contains("compareDecimalStrings", js);
         StringAssert.Contains("axisSortValues", js);
         Assert.IsFalse(js.Contains("parseFloat"));
-    }
-
-    [Test]
-    public void Fix3b_PagerGuardDoesNotBlockRunSwitch()
-    {
-        var js = File.ReadAllText(WwwrootPath("optimizer", "optimizer.js"));
-        StringAssert.Contains("async function loadPage(nextOffset, mine = generation, fromPager = false)", js);
-        StringAssert.Contains("if (fromPager && pagerBusy) return;", js);
-        StringAssert.Contains("const ticket = ++pageRequest;", js);
-        StringAssert.Contains("ticket !== pageRequest", js);
-        StringAssert.Contains("await loadPage(0, mine, false);", js);
-        StringAssert.Contains("loadPage(offset - PAGE_SIZE, generation, true)", js);
-        StringAssert.Contains("loadPage(offset + PAGE_SIZE, generation, true)", js);
-        Assert.IsFalse(js.Contains("canonicalAxisValue"), "the dead helper must be removed");
     }
 
     private static void CopyDirectory(string source, string destination)

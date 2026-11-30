@@ -12,6 +12,7 @@ import { renderChart } from './sections/chart.js';
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set() };
 let optimizerController = null;
+let optimizerMountGeneration = 0;
 const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
 const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
 
@@ -28,12 +29,21 @@ function clearError() {
 }
 
 async function mountOptimizerTab(panel) {
-  if (optimizerController) optimizerController.destroy();
+  const mine = ++optimizerMountGeneration;
+  if (optimizerController) {
+    optimizerController.destroy();
+    optimizerController = null;
+  }
   clear(panel);
   const root = document.createElement('div');
   root.id = 'optimizer-root';
   panel.append(root);
-  optimizerController = await mountOptimizer(root);
+  const controller = await mountOptimizer(root, { id: state.id });
+  if (mine !== optimizerMountGeneration) {
+    controller.destroy();
+    return;
+  }
+  optimizerController = controller;
 }
 
 function activeTab() {
@@ -153,6 +163,9 @@ async function populateList(selected) {
 
 async function choose(id, { refresh = false } = {}) {
   clearError();
+  optimizerMountGeneration++;
+  const select = document.getElementById('result-select');
+  select.value = id || '';
   document.getElementById('result-status').textContent = refresh ? 'Refreshing…' : 'Loading…';
   try {
     const doc = await getResult(id);

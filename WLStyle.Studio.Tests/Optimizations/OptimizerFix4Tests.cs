@@ -1,0 +1,205 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.OptimizerImport;
+using QuantConnect.WLStyle.Studio.ResultImport;
+using QuantConnect.WLStyle.Studio.Security;
+
+namespace QuantConnect.WLStyle.Studio.Tests.Optimizations;
+
+[TestFixture]
+public class OptimizerFix4Tests
+{
+    private ScratchRoots _scratch;
+
+    [SetUp]
+    public void SetUp() => _scratch = ResultsTestSupport.NewScratch();
+
+    [TearDown]
+    public void TearDown() => Directory.Delete(_scratch.Parent, recursive: true);
+
+    [Test]
+    public void ImportsEveryWindowTableInNumericOrderAndPreservesWindowWarnings()
+    {
+        const string id = "multi-window";
+        var run = Path.Combine(_scratch.Results, id);
+        Directory.CreateDirectory(run);
+        WriteWindow(run, "window-3", 3, "table warning 3");
+        WriteWindow(run, "wl-window-20", 20, "table warning 20");
+        WriteWindow(run, "wl-window-100", 100, "table warning 100");
+        File.WriteAllText(Path.Combine(run, "wl-walk-forward-summary.json"), JsonSerializer.Serialize(new[]
+        {
+            Summary(100), Summary(3), Summary(20)
+        }));
+
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+        var document = importer.Import(id);
+
+        Assert.That(document.Attempts.Select(attempt => attempt.Parameters["Window"]).ToArray(),
+            Is.EqualTo(new[] { "3", "20", "100" }));
+        Assert.That(document.WalkForwardWindows.Select(window => window.Index).ToArray(),
+            Is.EqualTo(new[] { 3, 20, 100 }));
+
+        var windowIndex = typeof(OptimizerAttempt).GetProperty("WindowIndex");
+        Assert.That(windowIndex, Is.Not.Null, "attempts must retain their source window index");
+        Assert.That(document.Attempts.Select(attempt => windowIndex.GetValue(attempt)).ToArray(),
+            Is.EqualTo(new object[] { 3, 20, 100 }));
+
+        var warning = typeof(WalkForwardWindow).GetProperty("NativeSelectionWarning");
+        Assert.That(warning, Is.Not.Null, "each summary window must retain its native-selection warning");
+        Assert.That(document.WalkForwardWindows.Select(window => warning.GetValue(window)).ToArray(),
+            Is.EqualTo(new object[] { "summary warning 3", "summary warning 20", "summary warning 100" }));
+
+        var page = importer.ImportPage(id, 0, 10);
+        Assert.That(page.Total, Is.EqualTo(3));
+        Assert.That(page.Rows.Select(attempt => attempt.Parameters["Window"]).ToArray(),
+            Is.EqualTo(new[] { "3", "20", "100" }));
+        Assert.That(importer.ImportMetadata(id).CandidateCount, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void MalformedWalkForwardSummaryDoesNotHideValidTable()
+    {
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.MalformedWindow, "malformed-window-run");
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var imported = importer.TryImport("malformed-window-run", out var document, out var reason);
+
+        Assert.That(imported, Is.True, reason);
+        Assert.That(document.Attempts.Count, Is.EqualTo(1));
+        var walkForwardReason = typeof(OptimizerDocument).GetProperty("WalkForwardReason");
+        Assert.That(walkForwardReason, Is.Not.Null, "walk-forward failure must have its own reason");
+        Assert.That(walkForwardReason.GetValue(document)?.ToString(), Does.Contain("date"));
+    }
+
+    [Test]
+    public void MalformedGridSidecarDoesNotHideMetadata()
+    {
+        const string id = "malformed-grid-run";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        File.WriteAllText(Path.Combine(_scratch.Results, id, "exported-grid.json"), "{");
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var imported = importer.TryImportMetadata(id, out var metadata, out var reason);
+
+        Assert.That(imported, Is.True, reason);
+        Assert.That(metadata.CandidateCount, Is.EqualTo(6));
+        var gridReason = typeof(OptimizerMetadata).GetProperty("GridReason");
+        Assert.That(gridReason, Is.Not.Null, "grid failure must have its own reason");
+        Assert.That(gridReason.GetValue(metadata)?.ToString(), Is.Not.Null.And.Not.Empty);
+    }
+
+    [Test]
+    public void MetadataOmitsNumericAxisMissingFromAnyUsableAttempt()
+    {
+        const string id = "missing-axis-metadata";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.MissingAxis, id);
+        var tablePath = Path.Combine(_scratch.Results, id, "wl-window-00", "wl-optimization-table.json");
+        var table = JsonNode.Parse(File.ReadAllText(tablePath));
+        table["rows"][1]["parameters"]["FastPeriod"] = "4";
+        File.WriteAllText(tablePath, table.ToJsonString());
+
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+        var document = importer.Import(id);
+        var metadata = importer.ImportMetadata(id);
+
+        Assert.That(document.NumericAxes, Does.Not.Contain("FastPeriod"));
+        Assert.That(metadata.NumericAxes, Does.Not.Contain("FastPeriod"));
+
+        const string malformedId = "malformed-parameters-metadata";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.MissingAxis, malformedId);
+        var malformedPath = Path.Combine(_scratch.Results, malformedId, "wl-window-00", "wl-optimization-table.json");
+        var malformedTable = JsonNode.Parse(File.ReadAllText(malformedPath));
+        malformedTable["rows"][0]["parameters"] = new JsonArray();
+        malformedTable["rows"][1]["parameters"]["FastPeriod"] = "4";
+        File.WriteAllText(malformedPath, malformedTable.ToJsonString());
+        var malformedDocument = importer.Import(malformedId);
+        var malformedMetadata = importer.ImportMetadata(malformedId);
+        Assert.That(malformedMetadata.NumericAxes, Is.EqualTo(malformedDocument.NumericAxes));
+        Assert.That(malformedMetadata.NumericAxes, Does.Contain("FastPeriod"));
+    }
+
+    [Test]
+    public void ListUsesHeaderAndSkipsOrdinaryResultFolders()
+    {
+        const string id = "header-only-run";
+        var run = Path.Combine(_scratch.Results, id);
+        Directory.CreateDirectory(run);
+        File.WriteAllText(Path.Combine(run, "wl-optimization-table.json"),
+            "{\"objective\":\"Header Objective\",\"rows\":[\"" + new string('x', 4096) + "\"]}");
+        var ordinary = Path.Combine(_scratch.Results, "ordinary-backtest");
+        Directory.CreateDirectory(ordinary);
+        File.WriteAllText(Path.Combine(ordinary, "backtest.json"), "{}");
+
+        var options = new ResultImportOptions { MaxResultJsonBytes = 128, MaxCandidateProbeBytes = 1024 };
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths), options);
+        var entries = importer.List();
+
+        var entry = entries.Single(item => item.Id == id);
+        Assert.That(entry.Availability, Is.EqualTo("available"));
+        Assert.That(entry.ObjectiveName, Is.EqualTo("Header Objective"));
+        Assert.That(entry.CandidateCount, Is.Null, "the header does not provide a candidate count");
+        Assert.That(entries.Select(item => item.Id), Does.Not.Contain("ordinary-backtest"));
+    }
+
+    [Test]
+    public void MetadataCachesParsedTablesForPaging()
+    {
+        const string id = "cached-table-run";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        var tablePath = Path.Combine(_scratch.Results, id, "wl-window-00", "wl-optimization-table.json");
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var metadata = importer.ImportMetadata(id);
+        File.WriteAllText(tablePath, "{");
+        var page = importer.ImportPage(id, 0, 1);
+
+        Assert.That(metadata.CandidateCount, Is.EqualTo(6));
+        Assert.That(page.Total, Is.EqualTo(6));
+        Assert.That(page.Rows.Single().ObjectiveValue, Is.Not.Null);
+    }
+
+    [Test]
+    public void AllowsSafeFolderNameContainingDoubleDots()
+    {
+        const string id = "build..output";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, id);
+        var importer = new OptimizerImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths));
+
+        var document = importer.Import(id);
+
+        Assert.That(document.Id, Is.EqualTo(id));
+    }
+
+    private static void WriteWindow(string run, string folder, int index, string warning)
+    {
+        var directory = Path.Combine(run, folder);
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "wl-optimization-table.json"), JsonSerializer.Serialize(new
+        {
+            objective = "Objective",
+            nativeSelectionWarning = warning,
+            rows = new[]
+            {
+                new
+                {
+                    rank = 1,
+                    runId = $"run-{index}",
+                    processStatus = "completed",
+                    parameters = new Dictionary<string, string> { ["Window"] = index.ToString() },
+                    metrics = new Dictionary<string, string>(),
+                    objective = (decimal)index
+                }
+            }
+        }));
+    }
+
+    private static object Summary(int index) => new
+    {
+        Index = index,
+        inSample = new { start = "2024-01-02", endExclusive = "2024-02-01", leanEnd = "2024-01-31" },
+        outOfSample = new { start = "2024-02-01", endExclusive = "2024-02-15", leanEnd = "2024-02-14" },
+        selectedParameters = new Dictionary<string, string> { ["Window"] = index.ToString() },
+        nativeSelectionWarning = $"summary warning {index}"
+    };
+}

@@ -34,6 +34,6 @@
 .opt-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .opt-oos td { opacity: 0.85; }
 .opt-flagged td:first-child { color: var(--bad); }
-.opt-oos-row td { color: var(--accent); }
+
 .opt-heat td, .opt-heat th { text-align: center; }
 .opt-heat th:first-child { text-align: left; }
