@@ -23,6 +23,7 @@ using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Fills;
+using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 using QuantConnect.Securities.Positions;
 using QuantConnect.Statistics;
@@ -551,6 +552,20 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         /// <summary>
+        /// ConstantSlippageModel references the bar's Value (the close) for a market order.
+        /// Adapter fills happen at the open, so ask the model with a market-on-open order,
+        /// which makes it reference the bar open. Other slippage models keep their own
+        /// approximation for the original order.
+        /// </summary>
+        private static decimal OpenFillSlippage(Security security, Order order)
+        {
+            return security.SlippageModel is ConstantSlippageModel
+                ? security.SlippageModel.GetSlippageApproximation(
+                    security, new MarketOnOpenOrder(order.Symbol, order.Quantity, order.Time))
+                : security.SlippageModel.GetSlippageApproximation(security, order);
+        }
+
+        /// <summary>
         /// Identifies adapter orders and stores the exchange-local submission time.
         /// </summary>
         private sealed class AdapterOrderProperties : OrderProperties
@@ -604,7 +619,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
 
                 fill.FillPrice = security.Cache.GetData<TradeBar>().Open;
-                var slippage = security.SlippageModel.GetSlippageApproximation(security, order);
+                var slippage = OpenFillSlippage(security, order);
                 switch (order.Direction)
                 {
                     case OrderDirection.Buy:

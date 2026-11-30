@@ -347,11 +347,11 @@ deliberately unchanged.
 | `wl-start` | ISO `yyyy-MM-dd` | Effective start date; before 1900, future dates, a start before the job's lower bound, and a start at/after the effective end are rejected. |
 | `wl-end` | ISO `yyyy-MM-dd` | Effective end date; cannot extend past the engine's out-of-sample cap or job end. |
 | `wl-cash` | positive decimal | Replaces the account-currency cash-book balance, not aggregate converted cash. |
-| `wl-margin-factor` | decimal at least 1 | Idempotent equity leverage on current and later-added securities; duplicate or removal-only universe notifications are no-ops. Above 1 needs a margin account; a model that ignores `SetLeverage` or a contradictory P4 admission factor is rejected. |
+| `wl-margin-factor` | decimal at least 1 | Equity leverage on current and later-added securities. A probe with a different leverage must move `GetLeverage`, and the requested factor must then match: models that ignore `SetLeverage` (for example the default pattern-day-trading model, 2x closed / 4x open) are rejected. Above 1 needs a margin account; a contradictory P4 admission factor is rejected (a null admission factor means 1). |
 | `wl-sizer` | exactly `Quantity`, `FixedValue`, `PercentEquity` or `MaxRiskPercent` (case-insensitive; no numbers or composites) | Phase 4 `WLSizeMode`; must be paired with `wl-sizer-amount`. |
 | `wl-sizer-amount` | non-negative decimal | `WLSizeRule.Amount`: a share/contract count for `Quantity`, account currency for `FixedValue`, percentage points for the two percent modes (e.g. `3.5` = 3.5%). Alone it is an error. |
-| `wl-commission` | non-negative decimal | Flat fee per order in the algorithm's account currency via Lean's `ConstantFeeModel`. |
-| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction via Lean's `ConstantSlippageModel`; `0.001` means 0.1%. |
+| `wl-commission` | non-negative decimal | Flat fee per order in the algorithm's account currency via Lean's `ConstantFeeModel`, applied to every security type (equities, futures, forex, and later additions), not only equities. |
+| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction via Lean's `ConstantSlippageModel` on every security type; `0.001` means 0.1%. Adapter fills at the open reference the bar open, so the fee is `open × fraction`, not `close × fraction`. |
 
 `MaxRiskPercent` needs a stop on the correct side of the basis; the example
 supplies one (5% below the bar close). Commission and slippage are native Lean
@@ -361,7 +361,25 @@ instance. Base-managed WL transactions have their `WLPortfolioRules.MarginFactor
 updated to follow the override. A separately constructed `WLPortfolioAdmission`
 cannot be rewritten from the base: a strategy using one should override
 `WLStudioAdmissionMarginFactor`, and a contradictory factor is rejected rather
-than allowing Lean buying power and P4 admission to disagree.
+than allowing Lean buying power and P4 admission to disagree. That check inspects
+fields and properties on every type in the hierarchy, so a private admission book
+declared on a base type is found too; a null `MarginFactor` counts as 1x.
+
+A security that is reset and re-initialized (universe removal or
+`RemoveSecurity` + `AddEquity` of the same instance) is dropped from the adapter's
+configured-security and fill-wrapper caches on removal. The next add reapplies
+fee, slippage and leverage and reinstalls the adapter fill wrappers around the new
+native fill model, so a re-added symbol does not silently fall back to brokerage
+models. `wl-commission` and `wl-slippage` are deliberately applied to non-equity
+securities as well (they have no equity-only meaning); leverage from
+`wl-margin-factor` remains equity-only.
+
+Unsupported strategy-level keys are rejected from `ApplyStudioOverrides()` rather
+than from the `WLStrategyBase` constructor. The capability declaration is virtual,
+so reading it in a base constructor can observe uninitialized derived fields; by
+`PostInitialize` the derived constructor has completed and the declaration is
+reliable. The rejection still happens before any override is applied or warmup
+starts.
 
 Each key has a regression that changes execution, asserted with typed fill
 records (symbol, timestamp, quantity, price and fee). The opt-in strategy's

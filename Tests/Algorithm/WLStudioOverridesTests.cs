@@ -18,6 +18,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
@@ -25,10 +26,12 @@ using QuantConnect.Algorithm.CSharp.WLStyle;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Brokerages;
 using QuantConnect.Configuration;
+using QuantConnect.Data.Market;
 using QuantConnect.Data.UniverseSelection;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
+using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 using QuantConnect.Tests.Engine.DataFeeds;
 
@@ -81,8 +84,11 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
-        public void ThirteenRegressionPinsAreUnchanged()
+        public void ThirteenRegressionPinConstantsAreUnchanged()
         {
+            // Source-pin check: execution of these 13 algorithms is covered by the
+            // WLStyle regression tests (which run them with no parameters). This test
+            // keeps the declared constants from drifting; it does not run them.
             Assert.AreEqual(13, PinnedHashes.Count);
             foreach (var pair in PinnedHashes)
             {
@@ -292,7 +298,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(4, observed.Values.Distinct().Count());
             foreach (var pair in expected)
             {
-                Assert.AreEqual((double)pair.Value, (double)observed[pair.Key], 1d, $"{pair.Key} sizing");
+                Assert.AreEqual(pair.Value, observed[pair.Key], $"{pair.Key} sizing (exact share count)");
             }
         }
 
@@ -662,6 +668,211 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(probe.AccountCurrency, fee.Currency);
         }
 
+        [Test]
+        public void ReinitializedSecurityReceivesStudioModelsAgain()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            var spy = probe.Spy;
+            var nativeFee = spy.FeeModel;
+            var nativeSlippage = spy.SlippageModel;
+            var nativeFill = spy.FillModel;
+            var nativeBuyingPower = spy.BuyingPowerModel;
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioMarginFactorKey] = "2",
+                [WLStrategyBase.StudioCommissionKey] = "1.25",
+                [WLStrategyBase.StudioSlippageKey] = "0.01"
+            });
+            probe.Apply();
+
+            // Install both adapter wrappers the way the first PlaceTrade call does.
+            Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+            Assert.AreEqual("WLTransactionFillModel", spy.FillModel.GetType().Name);
+
+            // Universe removal, then the initializer replaces the models on the same instance.
+            probe.OnSecuritiesChanged(SecurityChanges.Create(
+                Array.Empty<Security>(), new[] { spy }, Array.Empty<Security>(), Array.Empty<Security>()));
+            spy.Reset();
+            spy.FeeModel = nativeFee;
+            spy.SlippageModel = nativeSlippage;
+            spy.FillModel = nativeFill;
+            spy.BuyingPowerModel = nativeBuyingPower;
+            spy.SetLeverage(1m);
+
+            probe.OnSecuritiesChanged(SecurityChanges.Create(
+                new[] { spy }, Array.Empty<Security>(), Array.Empty<Security>(), Array.Empty<Security>()));
+
+            Assert.AreEqual(2d, (double)spy.BuyingPowerModel.GetLeverage(spy), 1e-10, "leverage must be reapplied");
+            var fee = spy.FeeModel.GetOrderFee(
+                new OrderFeeParameters(spy, new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount, "commission must be reapplied");
+            Assert.IsInstanceOf<ConstantSlippageModel>(spy.SlippageModel, "slippage must be reapplied");
+            Assert.AreEqual("WLTransactionFillModel", spy.FillModel.GetType().Name,
+                "the adapter fill wrappers must be reinstalled around the new native fill model");
+        }
+
+        [Test]
+        public void NullMarginFactorInStandaloneAdmissionContradictsOverride()
+        {
+            var probe = AddSpy(new NullFactorAdmissionProbe());
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+
+            var exception = Assert.Throws<InvalidOperationException>(() => probe.Apply());
+
+            StringAssert.Contains("standalone", exception.Message);
+            StringAssert.Contains("1", exception.Message, "a null OverlayFactor means 1");
+        }
+
+        [Test]
+        public void BaseTypeStandaloneAdmissionContradictsOverride()
+        {
+            var probe = AddSpy(new DerivedAdmissionProbe());
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+
+            var exception = Assert.Throws<InvalidOperationException>(() => probe.Apply());
+
+            StringAssert.Contains("standalone", exception.Message,
+                "a private admission field on a base type must be found too");
+        }
+
+        [Test]
+        public void OpenFillSlippageUsesOpenNotCloseAsReference()
+        {
+            const decimal open = 100m;
+            const decimal close = 110m;
+            var (fill, barOpen, barClose) = OpenFillFromAdapterWrapper(open, close);
+
+            Assert.Greater(barClose - barOpen, 0.01m, "the bar must have a wide open/close gap");
+            Assert.AreEqual(open * 1.01m, fill.FillPrice,
+                "a market fill at the open must price slippage off the open, not the close");
+            Assert.AreEqual(OrderStatus.Filled, fill.Status);
+        }
+
+        [Test]
+        public void TransactionOpenFillSlippageUsesOpenNotCloseAsReference()
+        {
+            const decimal open = 100m;
+            const decimal close = 110m;
+            var probe = new FixtureProbe { EnableTransactions = true };
+            probe.SetupUnitDataManager();
+            probe.AddEquity("SPY", Resolution.Daily, leverage: 1m);
+            probe.RememberSpy("SPY");
+            probe.Enable();
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioSlippageKey] = "0.01" });
+            probe.Apply();
+
+            var spy = probe.Spy;
+            SetOpenMarketBar(spy, open, close);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+
+            var order = new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow)
+            {
+                Properties = new WLOrderProperties(
+                    1, DateTime.UtcNow, new DateTime(2013, 10, 9, 9, 0, 0), nextOpenFill: true)
+            };
+            var parameters = new QuantConnect.Orders.Fills.FillModelParameters(
+                spy, order, null, Time.OneMinute, new Dictionary<Order, Security>());
+            var fill = ((QuantConnect.Orders.Fills.IFillModel)spy.FillModel).Fill(parameters).Single();
+
+            Assert.AreEqual(open * 1.01m, fill.FillPrice,
+                "a WL transaction next-open fill must price slippage off the open, not the close");
+            Assert.AreEqual(OrderStatus.Filled, fill.Status);
+        }
+
+        [Test]
+        public void MarginFactorSentinelRejectsSessionDependentModelAndHoldsInBothSessions()
+        {
+            var pdt = AddSpy(new FixtureProbe());
+            // The default model is 2x closed / 4x open and ignores SetLeverage; at PostInitialize
+            // (start-date midnight) GetLeverage is 2, so a plain match would silently accept it.
+            pdt.Spy.SetBuyingPowerModel(new PatternDayTradingMarginModel());
+            pdt.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+            var exception = Assert.Throws<InvalidOperationException>(() => pdt.Apply());
+            StringAssert.Contains("not supported", exception.Message);
+
+            var ordinary = AddSpy(new FixtureProbe());
+            ordinary.Spy.SetBuyingPowerModel(new SecurityMarginModel(1m));
+            ordinary.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+            ordinary.Apply();
+            var spy = ordinary.Spy;
+            Assert.AreEqual(2m, spy.BuyingPowerModel.GetLeverage(spy));
+
+            // Regular session (15:00 New York) and closed session (00:00 New York).
+            spy.SetLocalTimeKeeper(new TimeKeeper(
+                new DateTime(2013, 10, 9, 19, 0, 0), TimeZones.NewYork).GetLocalTimeKeeper(TimeZones.NewYork));
+            Assert.IsTrue(spy.Exchange.ExchangeOpen);
+            Assert.AreEqual(2m, spy.BuyingPowerModel.GetLeverage(spy), "open session leverage");
+
+            spy.SetLocalTimeKeeper(new TimeKeeper(
+                new DateTime(2013, 10, 9, 4, 0, 0), TimeZones.NewYork).GetLocalTimeKeeper(TimeZones.NewYork));
+            Assert.IsFalse(spy.Exchange.ExchangeOpen);
+            Assert.AreEqual(2m, spy.BuyingPowerModel.GetLeverage(spy), "closed session leverage");
+        }
+
+        [Test]
+        public void CommissionAndSlippageApplyToNonEquitySecurities()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            probe.AddForex("EURUSD", Resolution.Daily);
+            var forex = probe.Securities.Values.Single(s => s.Type == SecurityType.Forex);
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioCommissionKey] = "1.25",
+                [WLStrategyBase.StudioSlippageKey] = "0.01"
+            });
+
+            probe.Apply();
+
+            var fee = forex.FeeModel.GetOrderFee(
+                new OrderFeeParameters(forex, new MarketOrder(forex.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount, "the key must reach a non-equity security too");
+            Assert.IsInstanceOf<ConstantSlippageModel>(forex.SlippageModel);
+        }
+
+        [Test]
+        public void CapabilityOverridingFromConstructorFieldDoesNotThrowAtConstruction()
+        {
+            Config.Set("parameters", "{\"wl-symbols\":\"SPY\"}");
+            try
+            {
+                Assert.DoesNotThrow(() => new LateBoundCapabilityProbe());
+                var probe = new LateBoundCapabilityProbe();
+                Assert.IsTrue(probe.DeclaredCapabilities.HonorsSymbols);
+            }
+            finally
+            {
+                Config.Reset();
+            }
+        }
+
+        private static void SetOpenMarketBar(Security security, decimal open, decimal close)
+        {
+            security.SetMarketPrice(new TradeBar(
+                new DateTime(2013, 10, 9, 9, 30, 0), security.Symbol, open,
+                Math.Max(open, close) + 1m, Math.Min(open, close) - 1m, close, 1000m, Time.OneDay));
+            security.SetLocalTimeKeeper(new TimeKeeper(
+                new DateTime(2013, 10, 9, 19, 0, 0), TimeZones.NewYork).GetLocalTimeKeeper(TimeZones.NewYork));
+        }
+
+        private static (OrderEvent Fill, decimal BarOpen, decimal BarClose) OpenFillFromAdapterWrapper(
+            decimal open, decimal close)
+        {
+            var probe = AddSpy(new FixtureProbe());
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioSlippageKey] = "0.01" });
+            probe.Apply();
+            var spy = probe.Spy;
+            SetOpenMarketBar(spy, open, close);
+
+            var wrapper = Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            var method = wrapper.GetType().GetMethod("FillMarketAtOpen", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fill = (OrderEvent)method.Invoke(wrapper, new object[] { spy, new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow) });
+            return (fill, open, close);
+        }
+
+        private static object Invoke(Type declaringType, object target, string method, params object[] arguments) =>
+            declaringType.GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(target, arguments);
+
         [TestCaseSource(nameof(AllKeys))]
         public void LiveModeRejectsEveryStudioKeyButNotTheirAbsence(string key)
         {
@@ -910,6 +1121,35 @@ namespace QuantConnect.Tests.Algorithm
         private sealed class StandaloneAdmissionProbe : FixtureProbe
         {
             private readonly WLPortfolioAdmission _admission = new(new WLPortfolioRules(MarginFactor: 1m));
+        }
+
+        private sealed class NullFactorAdmissionProbe : FixtureProbe
+        {
+            private readonly WLPortfolioAdmission _admission = new(new WLPortfolioRules());
+        }
+
+        private class BaseAdmissionProbe : FixtureProbe
+        {
+            private readonly WLPortfolioAdmission _baseAdmission = new(new WLPortfolioRules(MarginFactor: 1m));
+        }
+
+        private sealed class DerivedAdmissionProbe : BaseAdmissionProbe
+        {
+        }
+
+        private sealed class LateBoundCapabilityProbe : FixtureProbe
+        {
+            private readonly bool _honorsSymbols;
+
+            public LateBoundCapabilityProbe()
+            {
+                _honorsSymbols = true;
+            }
+
+            public WLStudioCapabilities DeclaredCapabilities => StudioCapabilities;
+
+            protected override WLStudioCapabilities StudioCapabilities =>
+                _honorsSymbols ? WLStudioCapabilities.SymbolsAndSizer : WLStudioCapabilities.None;
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase

@@ -1694,7 +1694,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
 
                     fill.FillPrice = tradeBar.Open;
-                    var slippage = parameters.Security.SlippageModel.GetSlippageApproximation(parameters.Security, parameters.Order);
+                    var slippage = OpenFillSlippage(parameters.Security, parameters.Order);
                     if (parameters.Order.Direction == OrderDirection.Buy)
                     {
                         fill.FillPrice += slippage;

@@ -95,6 +95,10 @@ namespace QuantConnect.Algorithm.WLStyle
         };
 
         private readonly HashSet<Security> _configuredSecurities = new();
+        // Symbols whose adapter fill wrappers must be reinstalled after a re-initialized
+        // security is added again. The wrappers themselves are cleared on removal.
+        private readonly HashSet<Symbol> _rewrapAdapterFill = new();
+        private readonly HashSet<Symbol> _rewrapTransactionFill = new();
         private StudioOverrideValues _studioOverrides;
         private bool _symbolsResolved;
         private bool _sizerResolved;
@@ -108,15 +112,9 @@ namespace QuantConnect.Algorithm.WLStyle
         private DateTime? _walkForwardStart;
         private DateTime? _walkForwardEnd;
 
-        /// <summary>
-        /// Earliest available hook: parameters are in config before Lean creates the algorithm,
-        /// so unsupported strategy-level keys can be rejected before derived Initialize runs.
-        /// Values themselves are still resolved later through GetParameter.
-        /// </summary>
-        protected WLStrategyBase()
-        {
-            RejectUnsupportedKeysFromConfig();
-        }
+        // No constructor-time work: StudioCapabilities is virtual, so reading it from a
+        // base constructor would see derived fields before their initializers run. The
+        // unsupported-key check runs in ApplyStudioOverrides instead, after construction.
 
         /// <summary>Declares the strategy-level keys this strategy consumes. Default: none.</summary>
         protected virtual WLStudioCapabilities StudioCapabilities => WLStudioCapabilities.None;
@@ -217,6 +215,9 @@ namespace QuantConnect.Algorithm.WLStyle
         // Single lifecycle call site: implemented here, invoked from WLStrategyBase.cs.
         protected partial void ApplyStudioOverrides()
         {
+            // Safe now: the derived constructor and field initializers have run, so the
+            // virtual capability declaration cannot read an uninitialized derived field.
+            RejectUnsupportedKeysFromConfig();
             var values = StudioOverrides;
             CaptureEngineWindow();
             ValidateWLStudioCapabilities();
@@ -255,7 +256,32 @@ namespace QuantConnect.Algorithm.WLStyle
         public override void OnSecuritiesChanged(SecurityChanges changes)
         {
             base.OnSecuritiesChanged(changes);
-            if (!_modelsApplied || changes == null)
+            if (changes == null)
+            {
+                return;
+            }
+
+            // A universe removal or RemoveSecurity resets and later re-initializes the same
+            // instance with the brokerage's fee, slippage, leverage and fill model. Forget it
+            // so the next add reapplies the overrides and re-installs the adapter wrappers.
+            foreach (var removed in changes.RemovedSecurities)
+            {
+                _configuredSecurities.Remove(removed);
+                var symbol = removed.Symbol;
+                _fillModels.Remove(symbol);
+                _wlFillWrapped.Remove(symbol);
+                if (removed.FillModel is WLTransactionFillModel)
+                {
+                    _rewrapAdapterFill.Add(symbol);
+                    _rewrapTransactionFill.Add(symbol);
+                }
+                else if (removed.FillModel is WLStyleFillModel)
+                {
+                    _rewrapAdapterFill.Add(symbol);
+                }
+            }
+
+            if (!_modelsApplied)
             {
                 return;
             }
@@ -263,8 +289,19 @@ namespace QuantConnect.Algorithm.WLStyle
             var values = StudioOverrides;
             if (values.MarginFactor.HasValue || values.Commission.HasValue || values.Slippage.HasValue)
             {
-                // Duplicate notifications of already configured securities are harmless no-ops.
+                // Duplicate notifications of still-initialized securities stay idempotent.
                 ApplySecuritySettings(changes.AddedSecurities, initial: false);
+            }
+            foreach (var added in changes.AddedSecurities)
+            {
+                if (_rewrapAdapterFill.Remove(added.Symbol))
+                {
+                    GetFillModel(added.Symbol);
+                }
+                if (_rewrapTransactionFill.Remove(added.Symbol))
+                {
+                    EnsureWlFillModel(added.Symbol);
+                }
             }
         }
 
@@ -445,21 +482,53 @@ namespace QuantConnect.Algorithm.WLStyle
 
             // A separately owned WLPortfolioAdmission cannot be rewritten from here; reject
             // the disagreement instead of letting Lean buying power and P4 admission diverge.
-            foreach (var field in GetType().GetFields(
-                         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            // GetFields on the runtime type misses private fields declared on a base class,
+            // so walk the hierarchy. Include properties as well as fields.
+            foreach (var type in EnumerateTypeHierarchy())
             {
-                if (field.FieldType != typeof(WLPortfolioAdmission))
+                foreach (var field in type.GetFields(DeclaredInstanceMembers))
                 {
-                    continue;
+                    if (field.FieldType == typeof(WLPortfolioAdmission))
+                    {
+                        RejectContradictoryAdmission(field.GetValue(this) as WLPortfolioAdmission, factor, field.Name);
+                    }
                 }
-                if (field.GetValue(this) is WLPortfolioAdmission admission
-                    && admission.Rules.MarginFactor is decimal standalone
-                    && standalone != factor)
+                foreach (var property in type.GetProperties(DeclaredInstanceMembers))
                 {
-                    throw new InvalidOperationException(
-                        $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's standalone "
-                        + $"WLPortfolioAdmission margin factor ({standalone}).");
+                    if (property.PropertyType == typeof(WLPortfolioAdmission)
+                        && property.GetIndexParameters().Length == 0)
+                    {
+                        RejectContradictoryAdmission(
+                            property.GetValue(this) as WLPortfolioAdmission, factor, property.Name);
+                    }
                 }
+            }
+        }
+
+        private const BindingFlags DeclaredInstanceMembers =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        private IEnumerable<Type> EnumerateTypeHierarchy()
+        {
+            for (var type = GetType(); type != null && type != typeof(object); type = type.BaseType)
+            {
+                yield return type;
+            }
+        }
+
+        private void RejectContradictoryAdmission(WLPortfolioAdmission admission, decimal factor, string member)
+        {
+            if (admission == null)
+            {
+                return;
+            }
+            // A null MarginFactor means an unlevered (1x) overlay, not "unset".
+            var declared = admission.Rules.OverlayFactor;
+            if (declared != factor)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' ({factor}) contradicts the strategy's standalone "
+                    + $"WLPortfolioAdmission margin factor ({declared}) declared by {member}.");
             }
         }
 
@@ -467,15 +536,21 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             var values = StudioOverrides;
             var targets = new List<Security>();
+            var equities = new List<Security>();
             foreach (var security in securities)
             {
-                if (security.Type == SecurityType.Equity && _configuredSecurities.Add(security))
+                if (!_configuredSecurities.Add(security))
                 {
-                    targets.Add(security);
+                    continue;
+                }
+                targets.Add(security);
+                if (security.Type == SecurityType.Equity)
+                {
+                    equities.Add(security);
                 }
             }
 
-            if (initial && values.MarginFactor.HasValue && targets.Count == 0
+            if (initial && values.MarginFactor.HasValue && equities.Count == 0
                 && Securities.Values.All(security => security.Type != SecurityType.Equity))
             {
                 throw new InvalidOperationException(
@@ -485,25 +560,33 @@ namespace QuantConnect.Algorithm.WLStyle
             if (values.MarginFactor.HasValue)
             {
                 var factor = values.MarginFactor.Value;
-                foreach (var security in targets)
+                foreach (var security in equities)
                 {
-                    var before = security.BuyingPowerModel.GetLeverage(security);
-                    if (LeverageMatches(before, factor))
-                    {
-                        // Already applied (for example on a duplicate universe notification).
-                        continue;
-                    }
-
-                    security.SetLeverage(factor);
-                    if (!LeverageMatches(security.BuyingPowerModel.GetLeverage(security), factor))
+                    var model = security.BuyingPowerModel;
+                    // A plain GetLeverage match is not proof: PatternDayTradingMarginModel
+                    // reports its closed-market leverage at PostInitialize (midnight) and its
+                    // SetLeverage is a no-op, so factor 2 would appear applied while the
+                    // regular session still trades at 4x. Probe with a different value.
+                    var sentinel = factor + 1m;
+                    security.SetLeverage(sentinel);
+                    if (!LeverageMatches(model.GetLeverage(security), sentinel))
                     {
                         throw new InvalidOperationException(
                             $"'{StudioMarginFactorKey}' ({factor}) is not supported by the buying-power model "
-                            + $"of {security.Symbol}.");
+                            + $"of {security.Symbol}: SetLeverage is ignored.");
+                    }
+                    security.SetLeverage(factor);
+                    if (!LeverageMatches(model.GetLeverage(security), factor))
+                    {
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' ({factor}) is not supported by the buying-power model "
+                            + $"of {security.Symbol} (leverage differs between session states).");
                     }
                 }
             }
 
+            // Commission and slippage are native Lean models with no equity-only semantics:
+            // apply them to every security the keys cover, not just equities.
             foreach (var security in targets)
             {
                 if (values.Commission.HasValue)
