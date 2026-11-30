@@ -376,6 +376,14 @@ namespace QuantConnect.Algorithm.WLStyle
             };
         }
 
+        /// <summary>Quantity still reserved for one intent, zero once it is gone.</summary>
+        public decimal RemainingQuantity(long intentId)
+        {
+            return _reservations.TryGetValue(intentId, out var reservation)
+                ? reservation.RemainingQuantity
+                : 0m;
+        }
+
         /// <summary>Drops any remainder after a terminal event. This does not record NSF.</summary>
         public void Release(long intentId)
         {
