@@ -59,7 +59,6 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<string, ParameterDefinition> _parameterDefinitions = new(StringComparer.Ordinal);
         private readonly Dictionary<string, object> _parameterValues = new(StringComparer.Ordinal);
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime)>> _expiringOrders = new();
-        private readonly Dictionary<Symbol, WLStyleFillModel> _fillModels = new();
         private bool _backtestBegan;
         private bool _backtestCompleted;
 
@@ -543,20 +542,7 @@ namespace QuantConnect.Algorithm.WLStyle
             // A same-step remove/re-add produces no removal callback and replaces the brokerage
             // models. Detect that from the models themselves, before the order is submitted.
             EnsureStudioModels(security);
-
-            var fillModel = FindFillWrapper<WLStyleFillModel>(security.FillModel);
-            if (fillModel != null)
-            {
-                _fillModels[symbol] = fillModel;
-            }
-            else
-            {
-                fillModel = new WLStyleFillModel(security.FillModel);
-                security.SetFillModel(fillModel);
-                _fillModels[symbol] = fillModel;
-            }
-            SecurityStates.GetValue(security, _ => new StudioSecurityState()).AdapterFillRequested = true;
-            return fillModel;
+            return InstallAdapterFillModel(security);
         }
 
         /// <summary>

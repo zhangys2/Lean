@@ -361,14 +361,19 @@ models, not new Phase 4 models. Margin and execution models are applied once per
 security instance at `PostInitialize` and to later additions through an
 unfiltered view of `OnSecuritiesChanged`. If a security is reinitialized without
 a visible change (a same-step `RemoveSecurity`/`AddEquity`), the installed model
-instances no longer match and the overrides are reapplied at the next order
-entry, before its buying power is checked. Base-managed WL transactions have their `WLPortfolioRules.MarginFactor`
+instances no longer match; the adapter appends its own security initializer, so
+the overrides are reapplied inside that re-add before any order or WL admission
+check runs, and again before every WL admission evaluation and at order entry.
+No window exists in which the reset brokerage models can be observed.
+Base-managed WL transactions have their `WLPortfolioRules.MarginFactor`
 updated to follow the override. A separately constructed `WLPortfolioAdmission`
 cannot be rewritten from the base: a strategy using one should override
 `WLStudioAdmissionMarginFactor`, and a contradictory factor is rejected rather
 than allowing Lean buying power and P4 admission to disagree. That check inspects
 fields and properties on every type in the hierarchy, so a private admission book
-declared on a base type is found too; a null `MarginFactor` counts as 1x.
+declared on a base type is found too; a null `MarginFactor` counts as 1x. A
+member that cannot be read fails setup closed: an unreadable admission book is
+never treated as "no book".
 
 Override state travels with the security instance, not its symbol. A universe
 removal that does not reset the security leaves the overrides and wrappers in
@@ -397,7 +402,19 @@ starting equity and filled quantity, both sizer modes and amounts have distinct
 exact quantities, leverage admits an otherwise rejected order, and fee/slippage
 change the booked fee and fill price. The 13 Phase 1–3
 `WLStyle*RegressionAlgorithm` `OrderListHash` pins remain unchanged with no key
-set. `StudioSmaCrossWLStyle` uses IBM for the symbol-swap execution test because
-this checkout has no QQQ minute data; QQQ remains valid for daily-resolution
-strategies. P5-B runner wiring and the run manifest are separate deferred work;
-this adapter only defines the contract.
+set; each is executed with no parameters and its realized hash is compared to
+the declared constant. `StudioSmaCrossWLStyle` uses IBM for the symbol-swap
+execution test because this checkout has no QQQ minute data; QQQ remains valid
+for daily-resolution strategies. P5-B runner wiring and the run manifest are
+separate deferred work; this adapter only defines the contract.
+
+### Known limits
+
+- Stale override detection compares model references. A strategy that mutates
+  the installed buying-power model in place (for example an in-place
+  `SetLeverage` on the same `IBuyingPowerModel` instance) is invisible to that
+  check, so the override is not reapplied. Re-adding the security or replacing
+  the model instance restores the override.
+- Leverage verification needs a closed instant in the exchange's published
+  regular session. An always-open (24/7) exchange has none, so
+  `wl-margin-factor` is rejected for such a security.

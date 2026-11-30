@@ -1461,6 +1461,9 @@ namespace QuantConnect.Algorithm.WLStyle
             WLAdmissionGate gate,
             long? executionSliceId = null)
         {
+            // Repair studio models before any WL admission evaluation: a rejected admission
+            // must never be the first code to observe reset brokerage models.
+            EnsureStudioModels(security);
             var holdings = new List<Symbol>();
             var filled = 0m;
             foreach (var position in Securities.Values)

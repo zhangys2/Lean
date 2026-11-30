@@ -51,7 +51,9 @@ namespace QuantConnect.Algorithm.WLStyle
     /// Dates and cash are resolved by helpers a strategy may call before subscribing,
     /// and applied authoritatively once in <c>PostInitialize</c> after the engine has
     /// applied its job dates and out-of-sample cap. Security models are also applied
-    /// once at that point, and to later universe additions. Symbols and the size rule
+    /// once at that point, to later universe additions, and again whenever the engine
+    /// re-runs the security initializer (a same-step <c>RemoveSecurity</c>/<c>AddEquity</c>
+    /// reuses the instance and replaces the brokerage models). Symbols and the size rule
     /// are opt-in: they only take effect when a strategy declares the capability and
     /// resolves them through <see cref="WLSymbolsOrDefault"/> /
     /// <see cref="WLSizeRuleOrDefault"/>. Supplied keys that the running strategy does
@@ -111,6 +113,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private bool _symbolsResolved;
         private bool _sizerResolved;
         private bool _modelsApplied;
+        private bool _studioRepairInstalled;
 
         // Immutable engine bounds. Captured once before any override writes a date, so a
         // walk-forward child cannot make its own window the allowed job window.
@@ -226,6 +229,7 @@ namespace QuantConnect.Algorithm.WLStyle
             // Safe now: the derived constructor and field initializers have run, so the
             // virtual capability declaration cannot read an uninitialized derived field.
             RejectUnsupportedKeysFromConfig();
+            InstallStudioRepairInitializer();
             var values = StudioOverrides;
             CaptureEngineWindow();
             ValidateWLStudioCapabilities();
@@ -291,30 +295,95 @@ namespace QuantConnect.Algorithm.WLStyle
             ApplySecuritySettings(added, initial: false);
             foreach (var security in added)
             {
-                // A removal that was not a reset leaves the wrappers attached; a real
-                // reinitialization is repaired by the chain checks in these installers.
-                var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
-                if (state.AdapterFillRequested)
-                {
-                    GetFillModel(security.Symbol);
-                }
-                if (state.TransactionFillRequested)
-                {
-                    EnsureWlFillModel(security.Symbol);
-                }
+                RestoreFillWrappers(security);
             }
         }
 
         /// <summary>
         /// Reapplies overrides when a security was reinitialized behind our back (for example a
         /// same-step <c>RemoveSecurity</c>/<c>AddEquity</c> that produces no selection callback).
-        /// Called from the fill wrappers at order entry, before the order's buying power is checked.
+        /// Called from the security initializer, the fill wrappers and before WL admission.
         /// </summary>
         internal void EnsureStudioModels(Security security)
         {
-            if (_modelsApplied)
+            if (!_modelsApplied)
             {
-                ApplySecuritySettings(new[] { security }, initial: false);
+                return;
+            }
+
+            ApplySecuritySettings(new[] { security }, initial: false);
+            RestoreFillWrappers(security);
+        }
+
+        /// <summary>
+        /// Reinstalls the adapter fill wrappers around a security's current fill model. The
+        /// wrappers are idempotent: installation inspects the attached chain first.
+        /// </summary>
+        private void RestoreFillWrappers(Security security)
+        {
+            var state = SecurityStates.GetValue(security, _ => new StudioSecurityState());
+            if (state.AdapterFillRequested)
+            {
+                InstallAdapterFillModel(security);
+            }
+            if (state.TransactionFillRequested)
+            {
+                InstallTransactionFillModel(security);
+            }
+        }
+
+        /// <summary>Attaches the adapter fill wrapper once, around the current native model.</summary>
+        private WLStyleFillModel InstallAdapterFillModel(Security security)
+        {
+            var fillModel = FindFillWrapper<WLStyleFillModel>(security.FillModel);
+            if (fillModel == null)
+            {
+                fillModel = new WLStyleFillModel(security.FillModel);
+                security.SetFillModel(fillModel);
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).AdapterFillRequested = true;
+            return fillModel;
+        }
+
+        /// <summary>Attaches the WL transaction fill wrapper once, around the current native model.</summary>
+        private void InstallTransactionFillModel(Security security)
+        {
+            if (FindFillWrapper<WLTransactionFillModel>(security.FillModel) == null)
+            {
+                security.SetFillModel(new WLTransactionFillModel(security.FillModel));
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).TransactionFillRequested = true;
+        }
+
+        /// <summary>
+        /// Runs the studio repair after the engine's security initializer. A same-step
+        /// <c>RemoveSecurity</c>/<c>AddEquity</c> reuses the security instance and re-runs the
+        /// initializer, which replaces the brokerage models; repairing inside that call closes
+        /// the window before any order or WL admission check can observe the reset models.
+        /// </summary>
+        private void InstallStudioRepairInitializer()
+        {
+            if (_studioRepairInstalled)
+            {
+                return;
+            }
+
+            _studioRepairInstalled = true;
+            AddSecurityInitializer(new StudioRepairSecurityInitializer(this));
+        }
+
+        private sealed class StudioRepairSecurityInitializer : ISecurityInitializer
+        {
+            private readonly WLStrategyBase _strategy;
+
+            public StudioRepairSecurityInitializer(WLStrategyBase strategy)
+            {
+                _strategy = strategy;
+            }
+
+            public void Initialize(Security security)
+            {
+                _strategy.EnsureStudioModels(security);
             }
         }
 
@@ -552,16 +621,19 @@ namespace QuantConnect.Algorithm.WLStyle
                     {
                         continue;
                     }
-                    // Never let a getter-shaped reflection failure abort setup: the scan is a
-                    // consistency check, not a reason to break an otherwise valid strategy.
-                    WLPortfolioAdmission admission = null;
+                    // An unreadable member cannot be proven to hold no contradictory book, so
+                    // the override fails closed instead of silently passing as "no book".
+                    WLPortfolioAdmission admission;
                     try
                     {
                         admission = field.GetValue(this) as WLPortfolioAdmission;
                     }
-                    catch (Exception)
+                    catch (Exception exception)
                     {
-                        // Ignored: an unreadable member cannot declare an admission book.
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' cannot be verified: reading the strategy's standalone "
+                            + $"WLPortfolioAdmission field {field.Name} failed.",
+                            exception);
                     }
                     RejectContradictoryAdmission(admission, factor, field.Name);
                 }
@@ -575,14 +647,17 @@ namespace QuantConnect.Algorithm.WLStyle
                         // throw or run arbitrary strategy code that has nothing to do with admission.
                         continue;
                     }
-                    WLPortfolioAdmission admission = null;
+                    WLPortfolioAdmission admission;
                     try
                     {
                         admission = property.GetValue(this) as WLPortfolioAdmission;
                     }
-                    catch (Exception)
+                    catch (Exception exception)
                     {
-                        // Ignored: a guarded getter must not turn setup into a failure.
+                        throw new InvalidOperationException(
+                            $"'{StudioMarginFactorKey}' cannot be verified: reading the strategy's standalone "
+                            + $"WLPortfolioAdmission property {property.Name} failed.",
+                            exception);
                     }
                     RejectContradictoryAdmission(admission, factor, property.Name);
                 }
@@ -713,42 +788,36 @@ namespace QuantConnect.Algorithm.WLStyle
 
         /// <summary>
         /// One regular-session and one closed-session UTC sample for the security's exchange,
-        /// found through its published hours so the probe is not tied to one market.
+        /// derived from its published hours: the next regular open after the security's clock
+        /// and the instant just before it. No fixed date and no whole-hour grid, so a short
+        /// session or a market closed on one calendar day still probes both states.
         /// </summary>
         private static IEnumerable<DateTime> SessionSampleTimes(Security security)
         {
-            var day = new DateTime(2013, 10, 9);
-            DateTime? open = null;
-            DateTime? closed = null;
-            for (var hour = 0; hour < 24; hour++)
+            var hours = security.Exchange.Hours;
+            DateTime openLocal;
+            DateTime closedLocal;
+            try
             {
-                var local = day.AddHours(hour);
-                if (!security.Exchange.Hours.IsOpen(local, false))
-                {
-                    closed ??= local.ConvertToUtc(security.Exchange.TimeZone);
-                }
-                else if (!security.Exchange.Hours.IsOpen(local.AddMinutes(10), false))
-                {
-                    // Avoid the closing-soon window, which models treat as closed even while
-                    // the exchange is technically open.
-                    continue;
-                }
-                else
-                {
-                    open ??= local.ConvertToUtc(security.Exchange.TimeZone);
-                }
-                if (open.HasValue && closed.HasValue)
-                {
-                    break;
-                }
+                openLocal = hours.GetNextMarketOpen(security.LocalTime, false);
+                closedLocal = openLocal.AddMinutes(-1);
             }
-            if (!open.HasValue || !closed.HasValue)
+            catch (Exception exception)
+            {
+                throw new InvalidOperationException(
+                    $"'{StudioMarginFactorKey}' cannot verify both session states for {security.Symbol}.",
+                    exception);
+            }
+
+            // A 24/7 exchange has no closed instant, so the factor cannot be proven either way.
+            if (!hours.IsOpen(openLocal, false) || hours.IsOpen(closedLocal, false))
             {
                 throw new InvalidOperationException(
                     $"'{StudioMarginFactorKey}' cannot verify both session states for {security.Symbol}.");
             }
-            yield return closed.Value;
-            yield return open.Value;
+
+            yield return closedLocal.ConvertToUtc(security.Exchange.TimeZone);
+            yield return openLocal.ConvertToUtc(security.Exchange.TimeZone);
         }
 
         private static bool LeverageMatches(decimal actual, decimal requested) =>
