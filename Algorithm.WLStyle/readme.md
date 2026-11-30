@@ -375,3 +375,16 @@ set. `StudioSmaCrossWLStyle` uses IBM for the symbol-swap execution test because
 this checkout has no QQQ minute data; QQQ remains valid for daily-resolution
 strategies. P5-B runner wiring and the run manifest are separate deferred work;
 this adapter only defines the contract.
+
+## Known limits
+
+These are paths the real backtest handler cannot produce (live-only or
+exception-only). They are explicitly not guarantees of live cancel behavior;
+the exit reservation is only released by a terminal acknowledgment.
+
+- **Refused expiry cancel or brokerage rejection (item 1):** live-only — a backtest's `BacktestingBrokerage`/`BacktestingTransactionHandler` accepts a working expiry cancel and acknowledges it (`BrokerageTransactionHandler.CancelOrder`, `HandleCancelOrderRequest`), but a live refusal leaves the intent `Expired` while the exit row stays reserved.
+- **Entry buying power released at cancel request (item 2):** live-only — a backtest drains the acknowledgment before the next scan and `AdmitFill` re-checks fills, but a live fill that beats the ack or a rejected cancel is not re-checked, so a replacement and the original entry can both fill.
+- **Partial delivered after the expiry acknowledgment (item 3):** live-only — a backtest removes the canceled order from the pending scan, but a late live partial can relabel the intent `Partial` after `Expired`; `CancelWLIntent` then returns false against the closed ticket.
+- **Exception after the ticket is registered (item 4):** exception-only — no live guarantee that an exceptional submit drains a deferred cancel or installs expiry; the intent can stay `Submitted` with `DeferredCancel` set and no pending cancel.
+- **Exceptional binding with a partial and deferred cancel (pi M1):** exception-only — a recovered ticket is not guaranteed to preserve `Partial`, drain the pending cancel, or register its expiry row.
+- **Uncertain submit at the processor boundary (pi M2):** exception-only — a hand-off with no successful response, or a failed ticket lookup, can be treated as pre-acceptance `Invalid` and release both reservations even if the order is live.

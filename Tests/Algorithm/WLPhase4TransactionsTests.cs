@@ -2395,5 +2395,85 @@ namespace QuantConnect.Tests.Algorithm
                 return ticket;
             }
         }
+
+        [Test]
+        public void Fix5_ReplayedEntryPartialLargerThanRemainderDoesNotFaultTheAlgorithm()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(2000m, expiryBars: 0);
+            algorithm.SetNextIntent(new WLTradeIntent(
+                WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 10m,
+                LimitPrice: 100m, Tag: "fix5-replayed-entry"));
+            algorithm.OnBar(new DateTime(2013, 10, 7, 9, 31, 0), 100m);
+            algorithm.Opening(new DateTime(2013, 10, 7, 9, 32, 0), 100m);
+            var ticket = algorithm.TicketFor("fix5-replayed-entry")!;
+            algorithm.BookFill(ticket, 4m);
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+
+            // A replayed or out-of-order event can carry more than the admission row still
+            // holds. It must be ignored, not fault the algorithm through NotePartialFill.
+            var replay = new OrderEvent(ticket.OrderId, algorithm.Symbol, algorithm.UtcTime,
+                OrderStatus.PartiallyFilled, OrderDirection.Buy, 100m, 10m, OrderFee.Zero);
+            Assert.DoesNotThrow(() => algorithm.OnOrderEvent(replay));
+            Assert.AreEqual(WLIntentStatus.Partial, algorithm.Intent(1).Status);
+        }
+
+        [Test]
+        public void Fix5_PromotedEntryCanceledDuringSubmitLeavesTheSignalSlotFree()
+        {
+            var algorithm = new ReservationProbe();
+            algorithm.InitializeAlgorithm(1000m, expiryBars: 0, rules: new WLPortfolioRules(
+                StartingCapital: 1000m, MarginFactor: 1m, MaxSignalsPerBar: 1));
+            var spy = algorithm.Symbol;
+            var ibm = algorithm.AddSymbol("IBM");
+
+            // Real handler: the Submitted callback asks for a cancel while the submit is in
+            // flight; the deferred request is drained after binding and acknowledged on the
+            // next synchronous-event pump, as in a backtest time step.
+            using var brokerage = new BacktestingBrokerage(algorithm);
+            var handler = new BacktestingTransactionHandler();
+            handler.Initialize(algorithm, brokerage, new BacktestingResultHandler());
+            algorithm.Transactions.SetOrderProcessor(handler);
+            var cancelRequested = false;
+            brokerage.OrdersStatusChanged += (_, events) =>
+            {
+                foreach (var submitted in events.Where(e => e.Status == OrderStatus.Submitted))
+                {
+                    var parent = handler.GetOrderTicket(submitted.OrderId);
+                    if (parent?.SubmitRequest?.Tag != "fix5-cancel-promoted")
+                    {
+                        continue;
+                    }
+
+                    cancelRequested = algorithm.Cancel(new WLIntentId(1));
+                }
+            };
+            try
+            {
+                algorithm.SetSignals(
+                    (spy, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
+                        LimitPrice: 50m, Weight: 10m, Tag: "fix5-cancel-promoted")),
+                    (ibm, new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Limit, 1m,
+                        LimitPrice: 50m, Weight: 1m, Tag: "fix5-keeps-slot")));
+                algorithm.OnFillForwardBars(
+                    ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true),
+                    ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 31, 0), 100m, fillForward: true));
+                algorithm.OpeningBars(
+                    ReservationProbe.Bar(spy, new DateTime(2013, 10, 7, 9, 32, 0), 100m),
+                    ReservationProbe.Bar(ibm, new DateTime(2013, 10, 7, 9, 32, 0), 100m));
+                handler.ProcessSynchronousEvents();
+
+                Assert.IsTrue(cancelRequested, "the deferred cancel was requested");
+                Assert.AreEqual(WLIntentStatus.Canceled, algorithm.Intent(1).Status,
+                    "the real handler acknowledges the deferred cancel inside submit");
+                Assert.AreEqual(WLIntentStatus.Submitted, algorithm.Intent(2).Status,
+                    "a promoted entry canceled during submit must not take the signal slot");
+                Assert.IsNotNull(algorithm.TicketFor("fix5-keeps-slot"));
+            }
+            finally
+            {
+                handler.Exit();
+            }
+        }
     }
 }

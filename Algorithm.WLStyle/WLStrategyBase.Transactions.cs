@@ -673,9 +673,11 @@ namespace QuantConnect.Algorithm.WLStyle
                         {
                             _wlAdmission.NotePartialFill(intentId, Math.Abs(orderEvent.FillQuantity));
                         }
-                        catch (InvalidOperationException)
+                        catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
                         {
-                            // No live reservation for this intent.
+                            // No live reservation, or a replay/out-of-order fill already booked
+                            // against it. NotePartialFill throws ArgumentOutOfRangeException when
+                            // the event's fill exceeds what the admission row still holds.
                         }
                     }
 
@@ -1278,9 +1280,10 @@ namespace QuantConnect.Algorithm.WLStyle
                         {
                             _wlAdmission.NotePartialFill(intent.Id, Math.Abs(filled));
                         }
-                        catch (InvalidOperationException)
+                        catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException)
                         {
-                            // The fill event already consumed the reservation.
+                            // The fill event already consumed the reservation, or the ticket's
+                            // cumulative quantity exceeds what is left on the admission row.
                         }
                     }
 
@@ -1337,7 +1340,10 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             needsScan = intent.Planned.OrderType == OrderType.Market;
-            return true;
+            // A cancel honored during submission leaves no working order to scan and must not
+            // spend the dispatch bar's signal slot: the caller was told the cancel succeeded.
+            return !_wlIntents.TryGetValue(intent.Id, out var final)
+                || (final.Status != WLIntentStatus.Canceled && !final.CancelRequested);
         }
 
         /// <summary>True for dispositions that cannot be re-opened by a later callback.</summary>
