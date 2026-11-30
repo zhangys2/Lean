@@ -73,6 +73,16 @@ namespace QuantConnect.Tests.Algorithm
             var local = bars[0].Value<string>("timeLocal");
             Assert.That(local, Does.Match(@"[+-]\d\d:\d\d$"), "local time must carry its UTC offset");
             StringAssert.EndsWith("Z", bars[0].Value<string>("timeUtc"));
+
+            var markers = (JArray)document["markers"];
+            Assert.IsNotEmpty(markers, "SmaCrossWLStyle must leave real fill markers");
+            foreach (var marker in markers)
+            {
+                var bucket = marker.Value<string>("bucketLocal");
+                Assert.IsNotNull(bucket, "every marker references a published bucket");
+                Assert.IsTrue(bars.Any(bar => bar.Value<string>("timeLocal") == bucket));
+                Assert.That(marker.Value<string>("attachment"), Is.EqualTo("exact").Or.EqualTo("nearest"));
+            }
         }
     }
 }

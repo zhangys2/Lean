@@ -19,11 +19,8 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using NodaTime;
-using Newtonsoft.Json;
-using JsonSerializer = System.Text.Json.JsonSerializer;
-using QuantConnect.Configuration;
-using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Indicators;
 using QuantConnect.Orders;
@@ -32,10 +29,10 @@ namespace QuantConnect.Algorithm.WLStyle
 {
     /// <summary>
     /// Opt-in, bounded per-symbol chart capture for Studio. All parameters are validated in
-    /// <see cref="PostInitialize"/> and cached; the default-off end-of-run path is one null
-    /// check and allocates no capture objects. Bars are accumulated by the existing adapter
-    /// lifecycle; warm-up bar indices are recorded by <see cref="OnWarmupFinished"/> so the
-    /// chart-local range and the run's warm-up stay separate.
+    /// <see cref="InitializeWLStudioCharts"/> (from the shared <c>PostInitialize</c> seam) and
+    /// cached; the default-off end-of-run path is one null check and allocates no capture objects.
+    /// Bars are accumulated by the existing adapter lifecycle; warm-up bar indices are recorded by
+    /// <see cref="OnWarmupFinished"/> so the chart-local range and the run's warm-up stay separate.
     /// </summary>
     /// <remarks>
     /// This is a Studio visualization contract, not a WealthLab numerical-parity claim.
@@ -59,6 +56,7 @@ namespace QuantConnect.Algorithm.WLStyle
         public const string StudioChartsMaxRunBytesKey = "wl-charts-max-run-bytes";
 
         public const string StudioChartsKeyPrefix = "wl-studio-chart";
+        public const string StudioChartsBudgetExhaustedKey = StudioChartsKeyPrefix + "/budget-exhausted.json";
 
         private const int DefaultMaxBars = 2000;
         private const int DefaultMaxMarkers = 500;
@@ -70,6 +68,18 @@ namespace QuantConnect.Algorithm.WLStyle
         private const int DefaultMaxRunBytes = 8 * 1024 * 1024;
         private const int HardMaxInputLength = 4096;
         private const int MaxTagLength = 128;
+        private const int RejectionPayloadBytes = 384;
+        private const int BudgetExhaustedPayloadBytes = 256;
+
+        /// <summary>
+        /// Sentinel returned by <see cref="GetParameter"/> when the chart switch key is absent.
+        /// Distinguishes absent (off) from present-null without reading process-global config.
+        /// </summary>
+        private const string ChartSwitchAbsent = "\u0001__wl_charts_absent__";
+
+        private static readonly Regex EquityTickerPattern = new(
+            @"^[A-Z0-9][A-Z0-9.\-]{0,15}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly long[] BucketSpans =
         {
@@ -82,25 +92,19 @@ namespace QuantConnect.Algorithm.WLStyle
         };
 
         private WLStudioChartOptions _studioChartOptions;
-        private readonly Dictionary<Symbol, int> _studioWarmupCounts = new();
+        private Dictionary<Symbol, int> _studioWarmupCounts;
         private bool _studioChartsFinalized;
+        private bool _studioChartsBudgetExhaustedWritten;
 
-        /// <summary>
-        /// Validates all chart parameters once the engine has applied job dates and the
-        /// out-of-sample cap, before the first data slice. This is the second (setup) call
-        /// site agreed in P5-F fix round 1; the end-of-run call site is the only per-bar-free one.
-        /// </summary>
-        public override void PostInitialize()
-        {
-            InitializeWLStudioCharts();
-            base.PostInitialize();
-        }
+        /// <summary>True when chart capture options were cached during setup.</summary>
+        protected bool StudioChartsCaptureEnabled => _studioChartOptions != null;
 
         /// <summary>Records how many delivered bars were warm-up bars per symbol.</summary>
         public override void OnWarmupFinished()
         {
             if (_studioChartOptions != null)
             {
+                _studioWarmupCounts ??= new Dictionary<Symbol, int>();
                 foreach (var pair in _histories)
                 {
                     _studioWarmupCounts[pair.Key] = pair.Value.Count;
@@ -109,18 +113,22 @@ namespace QuantConnect.Algorithm.WLStyle
             base.OnWarmupFinished();
         }
 
+        /// <summary>
+        /// Validates all chart parameters once the engine has applied job dates and the
+        /// out-of-sample cap, before the first data slice. Invoked from the shared
+        /// <c>PostInitialize</c> seam in <c>WLStrategyBase.cs</c>.
+        /// </summary>
         protected void InitializeWLStudioCharts()
         {
-            var enabled = GetParameter(StudioChartsEnabledKey, null);
+            // Read only the algorithm's own parameter map. The sentinel default distinguishes
+            // an absent key (chart-off) from a present null without touching Config.
+            var enabled = GetParameter(StudioChartsEnabledKey, ChartSwitchAbsent);
+            if (ReferenceEquals(enabled, ChartSwitchAbsent) || enabled == ChartSwitchAbsent)
+            {
+                return;
+            }
             if (enabled == null)
             {
-                // Distinguish absent from present-but-null without copying the parameter map.
-                var raw = Config.Get("parameters");
-                if (string.IsNullOrEmpty(raw)
-                    || raw.IndexOf("\"" + StudioChartsEnabledKey + "\"", StringComparison.Ordinal) < 0)
-                {
-                    return;
-                }
                 throw new ArgumentException(
                     $"Parameter '{StudioChartsEnabledKey}' is present but has no value.");
             }
@@ -130,10 +138,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 throw new InvalidOperationException(
                     $"Studio chart parameter '{StudioChartsEnabledKey}' is backtest-only.");
             }
-            if (!bool.TryParse(enabled.Trim(), out var isEnabled))
+            if (enabled.Length > 32
+                || !bool.TryParse(enabled.Trim(), out var isEnabled))
             {
                 throw new ArgumentException(
-                    $"Parameter '{StudioChartsEnabledKey}' must be 'true' or 'false', not '{enabled}'.",
+                    $"Parameter '{StudioChartsEnabledKey}' must be 'true' or 'false', not '{TruncateForError(enabled)}'.",
                     StudioChartsEnabledKey);
             }
             if (!isEnabled)
@@ -141,29 +150,36 @@ namespace QuantConnect.Algorithm.WLStyle
                 return;
             }
 
+            var maxSymbols = Positive(StudioChartsMaxSymbolsKey, DefaultMaxSymbols, 1, 64);
             var symbolText = Required(StudioChartsSymbolsKey);
             var symbols = new List<StudioChartSymbol>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenRaw = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenSid = new HashSet<string>(StringComparer.Ordinal);
             foreach (var part in symbolText.Split(','))
             {
                 var text = part.Trim();
                 if (text.Length == 0 || text.Length > 64)
                 {
                     throw new ArgumentException(
-                        $"Parameter '{StudioChartsSymbolsKey}' symbol '{text}' is empty or too long.");
+                        $"Parameter '{StudioChartsSymbolsKey}' symbol '{TruncateForError(text)}' is empty or too long.");
                 }
-                if (!seen.Add(text))
+                if (!seenRaw.Add(text))
                 {
                     throw new ArgumentException(
                         $"Parameter '{StudioChartsSymbolsKey}' lists '{text}' more than once.");
                 }
-                symbols.Add(new StudioChartSymbol(text));
+                var resolved = ResolveConfiguredSymbol(text);
+                if (!seenSid.Add(resolved.Sid))
+                {
+                    // Canonical SID already requested under another alias — keep one artifact.
+                    continue;
+                }
+                symbols.Add(resolved);
             }
-            if (symbols.Count == 0 || symbols.Count > Positive(StudioChartsMaxSymbolsKey, DefaultMaxSymbols, 1, 64))
+            if (symbols.Count == 0 || symbols.Count > maxSymbols)
             {
                 throw new ArgumentException(
-                    $"Parameter '{StudioChartsSymbolsKey}' must list 1 to "
-                    + Positive(StudioChartsMaxSymbolsKey, DefaultMaxSymbols, 1, 64) + " symbols.");
+                    $"Parameter '{StudioChartsSymbolsKey}' must list 1 to {maxSymbols} unique US equity SIDs.");
             }
 
             var runStart = StartDate.Date;
@@ -185,7 +201,6 @@ namespace QuantConnect.Algorithm.WLStyle
             var maxBytes = Positive(StudioChartsMaxBytesKey, DefaultMaxBytes, 256, 64 * 1024 * 1024);
             var maxRunPoints = Positive(StudioChartsMaxRunPointsKey, DefaultMaxRunPoints, 1, 1000000);
             var maxRunBytes = Positive(StudioChartsMaxRunBytesKey, DefaultMaxRunBytes, 256, 256 * 1024 * 1024);
-            var maxSymbols = Positive(StudioChartsMaxSymbolsKey, DefaultMaxSymbols, 1, 64);
 
             var indicators = new List<string>();
             var indicatorText = GetParameter(StudioChartsIndicatorsKey, null);
@@ -213,9 +228,35 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
             }
 
+            _studioWarmupCounts = new Dictionary<Symbol, int>();
             _studioChartOptions = new WLStudioChartOptions(
                 symbols, start, end, indicators, maxBars, maxMarkers, maxIndicators, maxPoints,
                 maxBytes, maxRunPoints, maxRunBytes, maxSymbols);
+        }
+
+        private StudioChartSymbol ResolveConfiguredSymbol(string text)
+        {
+            if (SecurityIdentifier.TryParse(text, out var sid))
+            {
+                if (sid.SecurityType != SecurityType.Equity || sid.Market != Market.USA)
+                {
+                    throw new ArgumentException(
+                        $"Parameter '{StudioChartsSymbolsKey}' value '{text}' is not a US equity SID.");
+                }
+                var fromSid = new QuantConnect.Symbol(sid, sid.Symbol);
+                return new StudioChartSymbol(text, fromSid, sid.ToString(), fromSid.Value);
+            }
+
+            if (!EquityTickerPattern.IsMatch(text))
+            {
+                throw new ArgumentException(
+                    $"Parameter '{StudioChartsSymbolsKey}' value '{TruncateForError(text)}' is not a valid "
+                    + "US equity ticker or SID.",
+                    nameof(text));
+            }
+
+            var created = QuantConnect.Symbol.Create(text, SecurityType.Equity, Market.USA);
+            return new StudioChartSymbol(text, created, created.ID.ToString(), created.Value);
         }
 
         private string Required(string key)
@@ -239,11 +280,13 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 return fallback;
             }
-            if (!int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            if (text.Length > 32
+                || !int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
                 || value < minimum || value > maximum)
             {
                 throw new ArgumentOutOfRangeException(
-                    key, text, $"Parameter '{key}' must be an integer from {minimum} to {maximum}.");
+                    key, TruncateForError(text),
+                    $"Parameter '{key}' must be an integer from {minimum} to {maximum}.");
             }
             return value;
         }
@@ -254,6 +297,12 @@ namespace QuantConnect.Algorithm.WLStyle
             if (text == null)
             {
                 return fallback;
+            }
+            if (text.Length > 32)
+            {
+                throw new ArgumentException(
+                    $"Parameter '{key}' value '{TruncateForError(text)}' is not yyyy-MM-dd or yyyy-MM-ddTHH:mm:ss.",
+                    key);
             }
             if (DateTime.TryParseExact(text.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture,
                     DateTimeStyles.None, out var date))
@@ -267,6 +316,15 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             throw new ArgumentException(
                 $"Parameter '{key}' value '{text}' is not yyyy-MM-dd or yyyy-MM-ddTHH:mm:ss.", key);
+        }
+
+        private static string TruncateForError(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+            return text.Length <= 64 ? text : text[..64] + "…";
         }
 
         /// <summary>
@@ -291,7 +349,26 @@ namespace QuantConnect.Algorithm.WLStyle
             var runBytes = 0;
             foreach (var request in options.Symbols)
             {
-                var artifact = BuildArtifact(request, options, ref runPoints, ref runBytes);
+                if (_studioChartsBudgetExhaustedWritten)
+                {
+                    break;
+                }
+
+                var artifact = BuildArtifact(request, options, runPoints, runBytes);
+                if (artifact == null)
+                {
+                    WriteBudgetExhaustedMarker(options, ref runBytes);
+                    break;
+                }
+
+                var payloadBytes = Encoding.UTF8.GetByteCount(artifact.Json);
+                if (!TryAdmitWrite(payloadBytes, options.MaxRunBytes, ref runBytes))
+                {
+                    WriteBudgetExhaustedMarker(options, ref runBytes);
+                    break;
+                }
+
+                runPoints += artifact.Points;
                 var key = $"{StudioChartsKeyPrefix}/{ChartKey(artifact.KeyIdentity)}.json";
                 if (!ObjectStore.SaveString(key, artifact.Json))
                 {
@@ -300,44 +377,56 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
+        private bool TryAdmitWrite(int payloadBytes, int maxRunBytes, ref int runBytes)
+        {
+            if (runBytes + payloadBytes > maxRunBytes)
+            {
+                return false;
+            }
+            runBytes += payloadBytes;
+            return true;
+        }
+
+        private void WriteBudgetExhaustedMarker(WLStudioChartOptions options, ref int runBytes)
+        {
+            if (_studioChartsBudgetExhaustedWritten)
+            {
+                return;
+            }
+            _studioChartsBudgetExhaustedWritten = true;
+            var json = FixedSizeJson(
+                new
+                {
+                    schemaVersion = 1,
+                    status = "budget-exhausted",
+                    reason = "run-byte-budget",
+                    maxRunBytes = options.MaxRunBytes,
+                    usedRunBytes = runBytes
+                },
+                BudgetExhaustedPayloadBytes);
+            // Pre-reserved: allowed to land even when it pushes past max-run-bytes.
+            runBytes += Encoding.UTF8.GetByteCount(json);
+            if (!ObjectStore.SaveString(StudioChartsBudgetExhaustedKey, json))
+            {
+                throw new System.IO.IOException(
+                    $"Unable to save Studio chart artifact '{StudioChartsBudgetExhaustedKey}'.");
+            }
+        }
+
         private StudioChartArtifact BuildArtifact(
             StudioChartSymbol request,
             WLStudioChartOptions options,
-            ref int runPoints,
-            ref int runBytes)
+            int runPoints,
+            int runBytes)
         {
-            var candidates = new List<Symbol>();
-            foreach (var security in Securities.Values)
-            {
-                if (security.Type != SecurityType.Equity || security.Symbol.ID.Market != Market.USA)
-                {
-                    continue;
-                }
-                var sid = security.Symbol.ID.ToString();
-                if (sid.Equals(request.Text, StringComparison.OrdinalIgnoreCase)
-                    || security.Symbol.Value.Equals(request.Text, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!candidates.Contains(security.Symbol))
-                    {
-                        candidates.Add(security.Symbol);
-                    }
-                }
-            }
-
-            if (candidates.Count > 1)
-            {
-                return Rejection(request.Text, "ambiguous-symbol", options,
-                    "the configured symbol matches more than one US equity SID");
-            }
-            var symbol = candidates.Count == 1 ? candidates[0] : null;
-            var resolvedSecurity = symbol != null && Securities.TryGetValue(symbol, out var foundSecurity)
-                ? foundSecurity
-                : null;
-            var identity = symbol?.ID.ToString() ?? request.Text;
-            var display = symbol?.Value ?? request.Text;
-            var history = symbol != null && _histories.TryGetValue(symbol, out var found) ? found : null;
+            var symbol = request.Symbol;
+            var identity = request.Sid;
+            var display = request.Display;
+            var history = _histories.TryGetValue(symbol, out var found) ? found : null;
+            Securities.TryGetValue(symbol, out var resolvedSecurity);
             var timeZone = resolvedSecurity?.Exchange.TimeZone ?? TimeZones.NewYork;
-            var warmup = symbol != null && _studioWarmupCounts.TryGetValue(symbol, out var count) ? count : 0;
+            var warmup = _studioWarmupCounts != null
+                && _studioWarmupCounts.TryGetValue(symbol, out var count) ? count : 0;
 
             var truncations = new List<object>();
             var bars = new List<StudioBar>();
@@ -350,12 +439,8 @@ namespace QuantConnect.Algorithm.WLStyle
             var droppedPointRows = 0;
             var droppedByteRows = 0;
 
-            // Markers are collected first so fills always get their reserved budget.
-            if (symbol != null)
-            {
-                CollectMarkers(symbol, timeZone, options, warmup, markers, truncations,
-                    ref usedBytes, ref droppedMarkers);
-            }
+            // Markers first: reserved before price so fills are not starved by bars.
+            CollectMarkers(symbol, timeZone, options, markers, ref usedBytes, ref droppedMarkers);
 
             long bucketTicks = TimeSpan.TicksPerMinute;
             var inRange = 0;
@@ -370,33 +455,35 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     inRange++;
                 }
-                bucketTicks = ChooseBucketSpan(bucketTicks, inRange, options.MaxBars);
-                foreach (var marker in markers)
-                {
-                    marker.BucketLocal = new DateTime(
-                        marker.LocalTime.Ticks / bucketTicks * bucketTicks, DateTimeKind.Unspecified);
-                }
+                bucketTicks = ChooseBucketSpan(history, warmup, options, inRange);
             }
 
+            // Price buckets have priority: indicators never block or evict them.
             if (history != null && inRange > 0)
             {
                 var buckets = new Dictionary<long, StudioBar>();
-                foreach (var name in options.Indicators)
+                var lastIndicatorTime = DateTime.MinValue;
+                if (options.Indicators.Count > 0)
                 {
-                    series.Add(new StudioIndicatorState(name));
+                    foreach (var name in options.Indicators)
+                    {
+                        series.Add(new StudioIndicatorState(name));
+                    }
                 }
 
-                var lastIndicatorTime = DateTime.MinValue;
                 for (var index = 0; index < history.Count; index++)
                 {
                     var local = history.DateTimes[index];
-                    var indicatorTime = local <= lastIndicatorTime ? lastIndicatorTime.AddTicks(1) : local;
-                    lastIndicatorTime = indicatorTime;
-                    for (var i = 0; i < series.Count; i++)
+                    if (series.Count > 0)
                     {
-                        series[i].Update(
-                            history.Open[index], history.High[index], history.Low[index],
-                            history.Close[index], indicatorTime);
+                        var indicatorTime = local <= lastIndicatorTime ? lastIndicatorTime.AddTicks(1) : local;
+                        lastIndicatorTime = indicatorTime;
+                        for (var i = 0; i < series.Count; i++)
+                        {
+                            series[i].Update(
+                                history.Open[index], history.High[index], history.Low[index],
+                                history.Close[index], indicatorTime);
+                        }
                     }
 
                     if (index < warmup || local < options.StartLocal || local > options.EndLocal)
@@ -411,28 +498,45 @@ namespace QuantConnect.Algorithm.WLStyle
                             droppedBars++;
                             continue;
                         }
-                        bucket = new StudioBar(bucketStart, local);
+                        bucket = new StudioBar(bucketStart);
                         buckets.Add(bucketStart, bucket);
                     }
                     bucket.Add(history, index, history.FillForward[index]);
 
+                    // Indicator staging is separate from price: a zero/exhausted indicator
+                    // budget only drops overlay rows (with a truncation record).
                     for (var i = 0; i < series.Count; i++)
                     {
                         var values = series[i].LastReady();
-                        if (values != null)
+                        if (values == null)
                         {
-                            series[i].Capture(bucketStart, new DateTime(bucketStart, DateTimeKind.Unspecified),
-                                values, options.MaxBars, ref droppedIndicators);
+                            continue;
                         }
+                        if (options.MaxIndicators <= 0)
+                        {
+                            droppedIndicators += values.Count;
+                            continue;
+                        }
+                        series[i].Capture(bucketStart,
+                            new DateTime(bucketStart, DateTimeKind.Unspecified),
+                            values, options.MaxIndicators, ref droppedIndicators);
                     }
                 }
 
+                if (options.MaxIndicators <= 0)
+                {
+                    series.Clear();
+                }
+
+                // Admit price rows against remaining point budget after markers — never charge
+                // staged indicators against this pass.
+                var markerPoints = markers.Count;
                 foreach (var bucket in buckets.Values.OrderBy(value => value.BucketLocal))
                 {
-                    if (bars.Count + markers.Count + series.Sum(state => state.ValueCount) + 1
-                        > options.MaxPoints)
+                    if (bars.Count + markerPoints + 1 > options.MaxPoints)
                     {
                         droppedPointRows++;
+                        droppedBars++;
                         continue;
                     }
                     var row = bucket.ToDocument(timeZone);
@@ -440,17 +544,27 @@ namespace QuantConnect.Algorithm.WLStyle
                     if (usedBytes + bytes > options.MaxBytes)
                     {
                         droppedByteRows++;
+                        droppedBars++;
                         continue;
                     }
                     usedBytes += bytes;
                     bars.Add(bucket);
                 }
-                foreach (var state in series)
+
+                // Indicators may only consume leftover point/byte/indicator budget.
+                if (options.MaxIndicators > 0 && series.Count > 0)
                 {
-                    state.EnforceByteBudget(options.MaxIndicators, options.MaxBytes,
-                        ref usedBytes, ref droppedIndicators);
+                    var indicatorRoom = Math.Max(0, options.MaxPoints - bars.Count - markers.Count);
+                    foreach (var state in series)
+                    {
+                        state.EnforceBudgets(
+                            options.MaxIndicators, indicatorRoom, options.MaxBytes,
+                            ref usedBytes, ref droppedIndicators, ref indicatorRoom);
+                    }
                 }
             }
+
+            AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
 
             AddTruncation(truncations, "bars", options.MaxBars, bars.Count, droppedBars,
                 options, timeZone);
@@ -465,12 +579,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 droppedByteRows, options, timeZone);
 
             var points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
+            var status = history == null || history.Count == 0 ? "missing" : "complete";
             var envelope = new
             {
                 schemaVersion = 1,
-                status = history == null ? "missing" : "complete",
+                status,
                 symbol = display,
-                symbolId = symbol?.ID.ToString(),
+                symbolId = identity,
                 keyIdentity = identity,
                 resolution = resolvedSecurity?.Resolution.ToString(),
                 warmupBars = warmup,
@@ -497,30 +612,32 @@ namespace QuantConnect.Algorithm.WLStyle
             };
             var json = JsonSerializer.Serialize(envelope);
             var bytesTotal = Encoding.UTF8.GetByteCount(json);
-            if (points > options.MaxPoints || bytesTotal > options.MaxBytes)
+
+            if (points > options.MaxPoints || bytesTotal > options.MaxBytes
+                || runPoints + points > options.MaxRunPoints
+                || runBytes + bytesTotal > options.MaxRunBytes)
             {
-                return Rejection(request.Text, "total-budget-exceeded", options,
-                    $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}");
+                // Rejection is metered: fixed-size payload, SID identity. Finalize admits it
+                // against the run byte budget (or writes the single budget-exhausted marker).
+                var reason = bytesTotal > options.MaxBytes || points > options.MaxPoints
+                    ? "total-budget-exceeded"
+                    : "run-budget-exceeded";
+                var detail = reason == "total-budget-exceeded"
+                    ? $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}"
+                    : $"run points={runPoints + points}/{options.MaxRunPoints}, "
+                        + $"run bytes={runBytes + bytesTotal}/{options.MaxRunBytes}";
+                // Rejections do not consume point budget; their UTF-8 bytes are admitted in Finalize.
+                return Rejection(request, reason, options, detail);
             }
 
-            if (runPoints + points > options.MaxRunPoints || runBytes + bytesTotal > options.MaxRunBytes)
-            {
-                return Rejection(request.Text, "run-budget-exceeded", options,
-                    $"run points={runPoints + points}/{options.MaxRunPoints}, "
-                    + $"run bytes={runBytes + bytesTotal}/{options.MaxRunBytes}");
-            }
-            runPoints += points;
-            runBytes += bytesTotal;
-            return new StudioChartArtifact(identity, json);
+            return new StudioChartArtifact(identity, json, points);
         }
 
         private void CollectMarkers(
             Symbol symbol,
             DateTimeZone timeZone,
             WLStudioChartOptions options,
-            int warmup,
             List<StudioMarker> markers,
-            List<object> truncations,
             ref int usedBytes,
             ref int droppedMarkers)
         {
@@ -548,7 +665,8 @@ namespace QuantConnect.Algorithm.WLStyle
                         droppedMarkers++;
                         continue;
                     }
-                    var marker = new StudioMarker(orderEvent, ticket.Tag, local);
+                    var tag = orderEvent.Tag ?? ticket.Tag;
+                    var marker = new StudioMarker(orderEvent, tag, local);
                     var bytes = Bytes(marker.ToDocument(timeZone));
                     if (usedBytes + bytes > options.MaxBytes)
                     {
@@ -558,10 +676,58 @@ namespace QuantConnect.Algorithm.WLStyle
                     usedBytes += bytes;
                     markers.Add(marker);
                 }
-                if (markers.Count >= options.MaxMarkers && droppedMarkers > 0)
+            }
+        }
+
+        private static void AttachMarkersToPublishedBuckets(
+            List<StudioMarker> markers,
+            List<StudioBar> bars,
+            long bucketTicks)
+        {
+            if (markers.Count == 0)
+            {
+                return;
+            }
+            if (bars.Count == 0)
+            {
+                foreach (var marker in markers)
                 {
-                    break;
+                    marker.BucketLocal = null;
+                    marker.Attachment = null;
+                    marker.AttachmentReason = "no-price-data";
                 }
+                return;
+            }
+
+            var span = bucketTicks > 0 ? bucketTicks : TimeSpan.TicksPerMinute;
+            var byTicks = bars.ToDictionary(bar => bar.BucketLocalTicks);
+            var orderedTicks = byTicks.Keys.OrderBy(ticks => ticks).ToArray();
+            foreach (var marker in markers)
+            {
+                var floor = marker.LocalTime.Ticks / span * span;
+                if (byTicks.TryGetValue(floor, out var exact))
+                {
+                    marker.BucketLocal = exact.BucketLocal;
+                    marker.Attachment = "exact";
+                    marker.AttachmentReason = null;
+                    continue;
+                }
+
+                var target = marker.LocalTime.Ticks;
+                var best = orderedTicks[0];
+                var bestDistance = Math.Abs(best - target);
+                for (var i = 1; i < orderedTicks.Length; i++)
+                {
+                    var distance = Math.Abs(orderedTicks[i] - target);
+                    if (distance < bestDistance)
+                    {
+                        best = orderedTicks[i];
+                        bestDistance = distance;
+                    }
+                }
+                marker.BucketLocal = byTicks[best].BucketLocal;
+                marker.Attachment = "nearest";
+                marker.AttachmentReason = null;
             }
         }
 
@@ -591,31 +757,64 @@ namespace QuantConnect.Algorithm.WLStyle
             });
         }
 
-        private static long ChooseBucketSpan(long minimum, int inRange, int maxBars)
+        private static long ChooseBucketSpan(
+            BarHistory history,
+            int warmup,
+            WLStudioChartOptions options,
+            int inRange)
         {
-            if (inRange <= maxBars)
+            if (inRange <= options.MaxBars)
             {
+                // Preserve native bar spacing when no downsampling is required.
+                long minimum = TimeSpan.TicksPerMinute;
+                DateTime? previous = null;
+                for (var index = warmup; index < history.Count; index++)
+                {
+                    var local = history.DateTimes[index];
+                    if (local < options.StartLocal || local > options.EndLocal)
+                    {
+                        continue;
+                    }
+                    if (previous.HasValue)
+                    {
+                        var delta = local.Ticks - previous.Value.Ticks;
+                        if (delta > 0 && delta < minimum)
+                        {
+                            minimum = delta;
+                        }
+                    }
+                    previous = local;
+                }
                 return minimum > 0 ? minimum : TimeSpan.TicksPerMinute;
             }
-            var span = TimeSpan.TicksPerDay;
+
+            // Select the smallest aligned span whose actual occupancy fits MaxBars.
             foreach (var candidate in BucketSpans)
             {
-                if (candidate < minimum)
+                var occupied = new HashSet<long>();
+                for (var index = warmup; index < history.Count; index++)
                 {
-                    continue;
+                    var local = history.DateTimes[index];
+                    if (local < options.StartLocal || local > options.EndLocal)
+                    {
+                        continue;
+                    }
+                    occupied.Add(local.Ticks / candidate * candidate);
+                    if (occupied.Count > options.MaxBars)
+                    {
+                        break;
+                    }
                 }
-                span = candidate;
-                var buckets = (long)(Math.Ceiling((double)inRange * minimum / candidate) + 1);
-                if (buckets <= maxBars)
+                if (occupied.Count <= options.MaxBars)
                 {
-                    break;
+                    return candidate;
                 }
             }
-            return span;
+            return TimeSpan.TicksPerDay;
         }
 
         private StudioChartArtifact Rejection(
-            string identity,
+            StudioChartSymbol request,
             string reason,
             WLStudioChartOptions options,
             string detail)
@@ -624,10 +823,10 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 schemaVersion = 1,
                 status = "rejected",
-                symbol = identity,
-                symbolId = (string)null,
-                keyIdentity = identity,
-                rejection = new { reason, detail },
+                symbol = request.Display,
+                symbolId = request.Sid,
+                keyIdentity = request.Sid,
+                rejection = new { reason, detail = TruncateForError(detail) },
                 range = new
                 {
                     startLocal = options.StartLocal.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture),
@@ -639,7 +838,41 @@ namespace QuantConnect.Algorithm.WLStyle
                 markers = Array.Empty<object>(),
                 indicators = Array.Empty<object>()
             };
-            return new StudioChartArtifact(identity, JsonSerializer.Serialize(document));
+            return new StudioChartArtifact(
+                request.Sid, FixedSizeJson(document, RejectionPayloadBytes), 0);
+        }
+
+        private static string FixedSizeJson(object document, int size)
+        {
+            var json = JsonSerializer.Serialize(document);
+            var bytes = Encoding.UTF8.GetByteCount(json);
+            if (bytes == size)
+            {
+                return json;
+            }
+            if (bytes > size)
+            {
+                // Compact as much as possible; still oversize — trim detail-free form.
+                return json;
+            }
+            var pad = size - bytes - 12; // ,"pad":"…"}
+            if (pad < 0)
+            {
+                return json;
+            }
+            var padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
+            // Adjust if UTF-8 length still off by escaping.
+            while (Encoding.UTF8.GetByteCount(padded) > size && pad > 0)
+            {
+                pad--;
+                padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
+            }
+            while (Encoding.UTF8.GetByteCount(padded) < size)
+            {
+                pad++;
+                padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
+            }
+            return padded;
         }
 
         private static int Bytes(object row) =>
@@ -657,7 +890,7 @@ namespace QuantConnect.Algorithm.WLStyle
             return builder.ToString();
         }
 
-        private sealed record StudioChartSymbol(string Text);
+        private sealed record StudioChartSymbol(string Text, QuantConnect.Symbol Symbol, string Sid, string Display);
 
         private sealed record WLStudioChartOptions(
             IReadOnlyList<StudioChartSymbol> Symbols,
@@ -673,7 +906,7 @@ namespace QuantConnect.Algorithm.WLStyle
             int MaxRunBytes,
             int MaxSymbols);
 
-        private sealed record StudioChartArtifact(string KeyIdentity, string Json);
+        private sealed record StudioChartArtifact(string KeyIdentity, string Json, int Points);
 
         private static class StudioTime
         {
@@ -706,7 +939,7 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private sealed class StudioBar
         {
-            public StudioBar(long bucketLocalTicks, DateTime firstLocal)
+            public StudioBar(long bucketLocalTicks)
             {
                 BucketLocalTicks = bucketLocalTicks;
                 BucketLocal = new DateTime(bucketLocalTicks, DateTimeKind.Unspecified);
@@ -799,7 +1032,9 @@ namespace QuantConnect.Algorithm.WLStyle
             public string Tag { get; }
             public decimal Fee { get; }
             public string FeeCurrency { get; }
-            public DateTime BucketLocal { get; set; }
+            public DateTime? BucketLocal { get; set; }
+            public string Attachment { get; set; }
+            public string AttachmentReason { get; set; }
 
             public object ToDocument(DateTimeZone zone)
             {
@@ -820,7 +1055,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     tag = Tag,
                     fee = Fee,
                     feeCurrency = FeeCurrency,
-                    bucketLocal = StudioTime.Stamp(BucketLocal, zone).Local
+                    bucketLocal = BucketLocal.HasValue
+                        ? StudioTime.Stamp(BucketLocal.Value, zone).Local
+                        : null,
+                    attachment = Attachment,
+                    attachmentReason = AttachmentReason
                 };
             }
         }
@@ -835,17 +1074,6 @@ namespace QuantConnect.Algorithm.WLStyle
 
             public DateTime BucketLocal { get; }
             public decimal Value { get; }
-
-            public object ToDocument(string name, string parameters, DateTimeZone zone)
-            {
-                var stamp = StudioTime.Stamp(BucketLocal, zone);
-                return new
-                {
-                    name,
-                    parameters,
-                    values = new[] { new { timeLocal = stamp.Local, timeUtc = stamp.Utc, value = Value } }
-                };
-            }
         }
 
         private sealed class StudioIndicatorState
@@ -925,7 +1153,6 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
             }
 
-            /// <summary>Last ready value per component after the latest replay update.</summary>
             public List<(string Name, decimal Value)> LastReady()
             {
                 List<(string, decimal)> values = null;
@@ -941,15 +1168,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 return values;
             }
 
-            /// <summary>
-            /// Downsamples indicator output by keeping the last ready value in each time-aligned
-            /// bucket per component (never recomputing indicators on aggregated bars).
-            /// </summary>
             public void Capture(
                 long bucketTicks,
                 DateTime bucketLocal,
                 List<(string Name, decimal Value)> values,
-                int maxBuckets,
+                int maxIndicators,
                 ref int dropped)
             {
                 foreach (var pair in values)
@@ -959,24 +1182,32 @@ namespace QuantConnect.Algorithm.WLStyle
                         points = new SortedDictionary<long, StudioValue>();
                         _series.Add(pair.Name, points);
                     }
-                    if (!points.ContainsKey(bucketTicks) && points.Count >= maxBuckets)
+                    if (!points.ContainsKey(bucketTicks))
                     {
-                        dropped++;
-                        continue;
+                        if (ValueCount >= maxIndicators)
+                        {
+                            dropped++;
+                            continue;
+                        }
                     }
                     points[bucketTicks] = new StudioValue(bucketLocal, pair.Value);
                 }
             }
 
-            public void EnforceByteBudget(int maxIndicators, int maxBytes, ref int usedBytes, ref int dropped)
+            public void EnforceBudgets(
+                int maxIndicators,
+                int pointRoom,
+                int maxBytes,
+                ref int usedBytes,
+                ref int dropped,
+                ref int remainingPoints)
             {
-                foreach (var pair in _series)
+                foreach (var pair in _series.ToList())
                 {
                     var points = pair.Value;
-                    var keys = points.Keys.ToList();
-                    foreach (var key in keys)
+                    foreach (var key in points.Keys.ToList())
                     {
-                        if (ValueCount > maxIndicators)
+                        if (ValueCount > maxIndicators || remainingPoints <= 0)
                         {
                             points.Remove(key);
                             dropped++;
@@ -996,6 +1227,7 @@ namespace QuantConnect.Algorithm.WLStyle
                             continue;
                         }
                         usedBytes += bytes;
+                        remainingPoints--;
                     }
                 }
             }

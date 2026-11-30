@@ -74,7 +74,7 @@ namespace QuantConnect.Tests.Algorithm
 
             Assert.AreEqual(0, store.Saves);
             Assert.IsEmpty(store.Keys);
-            Assert.IsNull(algorithm.Options);
+            Assert.IsFalse(algorithm.CaptureEnabled);
         }
 
         [TestCase("wl-charts", "yes")]
@@ -112,7 +112,6 @@ namespace QuantConnect.Tests.Algorithm
         [Test]
         public void PresentNullSwitchFailsAtSetup()
         {
-            Config.Set("parameters", "{\"wl-charts\":null,\"wl-charts-symbols\":\"SPY\"}");
             var algorithm = NewProbe(new Dictionary<string, string>
             {
                 [WLStrategyBase.StudioChartsEnabledKey] = null,
@@ -131,7 +130,7 @@ namespace QuantConnect.Tests.Algorithm
                 [WLStrategyBase.StudioChartsMaxBarsKey] = "0"
             });
             algorithm.FinishSetup();
-            Assert.IsNull(algorithm.Options);
+            Assert.IsFalse(algorithm.CaptureEnabled);
         }
 
         [Test]
@@ -193,13 +192,17 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Feed(Day.AddHours(9.5), 100m);
             algorithm.Complete();
 
-            var spyKey = store.Keys.Single(key => key.EndsWith("R735QTJ8XC9X.json", StringComparison.Ordinal));
+            var spyKey = store.Keys.Single(key =>
+                key.Contains("SPY", StringComparison.Ordinal) && key.EndsWith("R735QTJ8XC9X.json", StringComparison.Ordinal));
             var spy = Json(store, spyKey);
             Assert.AreEqual("SPY", spy.Value<string>("symbol"));
             Assert.AreEqual("SPY R735QTJ8XC9X", spy.Value<string>("symbolId"));
-            var missing = Json(store, "wl-studio-chart/QQQ.json");
+            var missingKey = store.Keys.Single(key =>
+                key.Contains("QQQ", StringComparison.Ordinal) && key.EndsWith(".json", StringComparison.Ordinal));
+            var missing = Json(store, missingKey);
             Assert.AreEqual("missing", missing.Value<string>("status"));
-            Assert.AreEqual(JTokenType.Null, missing["symbolId"].Type);
+            StringAssert.StartsWith("QQQ ", missing.Value<string>("symbolId"));
+            Assert.AreNotEqual(JTokenType.Null, missing["symbolId"].Type);
             Assert.IsEmpty((JArray)missing["bars"]);
         }
 
@@ -252,14 +255,15 @@ namespace QuantConnect.Tests.Algorithm
 
             var document = Json(store);
             var bars = (JArray)document["bars"];
-            Assert.AreEqual(2, bars.Count, "deterministic buckets must cover the whole interval");
+            // Occupancy-based span: six contiguous minute bars with max-bars=3 → three 2-minute buckets.
+            Assert.AreEqual(3, bars.Count, "deterministic buckets must cover the whole interval");
             Assert.AreEqual(10m, bars[0].Value<decimal>("open"));
             Assert.AreEqual(13m, bars[0].Value<decimal>("high"));
             Assert.AreEqual(9m, bars[0].Value<decimal>("low"));
-            Assert.AreEqual(11m, bars[0].Value<decimal>("close"));
-            Assert.AreEqual(33m, bars[0].Value<decimal>("volume"));
-            Assert.AreEqual(20m, bars[1].Value<decimal>("close"));
-            Assert.AreEqual(25m, bars[1].Value<decimal>("high"));
+            Assert.AreEqual(12m, bars[0].Value<decimal>("close"));
+            Assert.AreEqual(21m, bars[0].Value<decimal>("volume"));
+            Assert.AreEqual(20m, bars[bars.Count - 1].Value<decimal>("close"));
+            Assert.AreEqual(25m, bars[bars.Count - 1].Value<decimal>("high"));
             Assert.AreEqual(75m, bars.Sum(bar => bar.Value<decimal>("volume")));
             Assert.AreEqual(6, bars.Sum(bar => bar.Value<int>("sourceBars")));
             Assert.Greater(document["range"].Value<long>("bucketSpanTicks"), 0);
@@ -327,6 +331,7 @@ namespace QuantConnect.Tests.Algorithm
 
             var document = Json(store);
             Assert.AreEqual("rejected", document.Value<string>("status"));
+            Assert.AreEqual("SPY R735QTJ8XC9X", document.Value<string>("symbolId"));
             Assert.AreEqual("total-budget-exceeded",
                 ((JObject)document["rejection"]).Value<string>("reason"));
         }
@@ -468,16 +473,12 @@ namespace QuantConnect.Tests.Algorithm
 
         private sealed class ChartProbe : WLStrategyBase
         {
-            public object Options => _studioChartOptionsForTest;
-            private object _studioChartOptionsForTest;
+            public bool CaptureEnabled =>
+                typeof(WLStrategyBase)
+                    .GetField("_studioChartOptions", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                    ?.GetValue(this) != null;
 
-            public void FinishSetup()
-            {
-                InitializeWLStudioCharts();
-                var enabled = GetParameter(WLStrategyBase.StudioChartsEnabledKey, null);
-                _studioChartOptionsForTest = enabled != null
-                    && enabled.Equals("true", StringComparison.OrdinalIgnoreCase) ? "on" : null;
-            }
+            public void FinishSetup() => InitializeWLStudioCharts();
 
             public void FinishWarmup() => OnWarmupFinished();
 
@@ -508,7 +509,8 @@ namespace QuantConnect.Tests.Algorithm
                 SetStartDate(2013, 10, 7);
                 SetEndDate(2013, 10, 7);
                 SetCash(100000m);
-                Transactions.SetOrderProcessor(new FakeOrderProcessor());
+                var processor = new FakeOrderProcessor { TransactionManager = Transactions };
+                Transactions.SetOrderProcessor(processor);
                 SubscriptionManager.SetDataManager(new DataManagerStub(this));
                 AddEquity("SPY", Resolution.Minute);
             }

@@ -306,7 +306,10 @@ prints the session date (2010-01-29), not the Friday bar's end timestamp.
 Chart capture is opt-in for any `WLStrategyBase` backtest. When `wl-charts` is
 absent the end-of-run path is one null check: no capture object, indicator,
 parameter lookup or object-store write is created, and deterministic outputs are
-unchanged. No input may fail late: every key is validated once in
+unchanged. Chart switches are read **only** from the algorithm's own parameter
+map (`GetParameter`); process-global config text is never searched, so an
+unrelated parameter value containing the substring `wl-charts` cannot enable or
+fail a chart-off run. No input may fail late: every key is validated once in
 `PostInitialize`, after the engine has applied job dates and its out-of-sample
 cap but before the first bar, and invalid input aborts initialization. All keys
 are backtest-only; a supplied `wl-charts` in live mode fails immediately.
@@ -329,13 +332,18 @@ Subordinate keys are ignored when the switch is absent or explicitly `false`.
 | `wl-charts-max-run-bytes` | 256–268435456 UTF-8 bytes for all artifacts | 8388608 |
 
 Budgets are enforced while rows are appended: fills are collected first and
-reserved their budget, then bars, then indicator values. Row byte counts are
-measured with `Encoding.UTF8.GetByteCount` before retention; tag text is capped
-at 128 characters. Per-symbol and per-run point/byte ceilings are checked before
-the artifact is published. A request that exceeds the per-symbol total or the
-run budget produces a small `status: "rejected"` artifact with a named reason
-rather than a partial success; a completed backtest is never failed by chart
-capture after initialization.
+reserved their budget, then **price buckets**, then indicator values. Indicator
+points are budgeted separately and can never block or evict price buckets; a
+zero or exhausted indicator budget drops overlays with a truncation record and
+leaves the price series intact. Row byte counts are measured with
+`Encoding.UTF8.GetByteCount` before retention; tag text is capped at 128
+characters. Per-symbol and per-run point/byte ceilings are checked before the
+artifact is published. **Every** saved payload counts toward the run byte
+budget, including fixed-size `status: "rejected"` documents (keyed by SID). Once
+the run budget cannot admit another write, the producer saves one fixed-size
+run-level `wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and
+writes nothing more. A completed backtest is never failed by chart capture after
+initialization.
 
 ### Warmup, identity and time
 
@@ -350,13 +358,16 @@ times use the earlier offset, and skipped times use the earlier resolver result.
 This makes DST folds/gaps explicit rather than reconstructed at read time. Fills
 carry Lean's authoritative UTC instant and are converted to local for display.
 
-Symbols are resolved to unambiguous US-equity SIDs. A configured entry may be a
-display ticker or an SID string; a match to more than one SID is rejected, a
-non-equity or non-USA security is not eligible, and a genuinely missing symbol
-produces `status: "missing"` with no invented bars. The object-store key uses
-the SID: `wl-studio-chart/<SID>.json` (non-alphanumeric SID characters become
-`_`). `symbol` is the display ticker and `symbolId` is the real `Symbol.ID`.
-With P5-B's per-run object-store root this is
+Symbols are resolved to unambiguous US-equity SIDs **during setup**. A
+configured entry may be a display ticker or an SID string; aliases that share a
+canonical SID (`SPY` and `SPY R735QTJ8XC9X`) are deduplicated to one artifact
+before emission and budget accounting. Malformed raw input (for example `A/B`)
+fails at Initialize with a field error and is never normalized into a colliding
+key. A resolved symbol with no delivered bars produces `status: "missing"` (still
+keyed by SID) with no invented bars. Every outcome—including rejections—keeps
+`symbolId` / `keyIdentity` as the SID. The object-store key uses the SID:
+`wl-studio-chart/<SID>.json` (non-alphanumeric SID characters become `_`).
+`symbol` is the display ticker. With P5-B's per-run object-store root this is
 `<run>/storage/wl-studio-chart/<SID>.json`.
 
 ### Dense ranges and buckets
@@ -369,11 +380,16 @@ last close, summed volume and a fill-forward flag (`sourceBars` records how many
 bars were merged). Bucket boundaries are aligned by tick division from local
 midnight, so they are deterministic. Fill markers are never cut off: each one
 keeps its exact UTC/local time, signed fill quantity, price, fee and event
-identity and also carries the `bucketLocal` boundary it belongs to. Indicator
-values are **downsampled by last-ready-value per component per bucket**; they
-are not recomputed on aggregated bars. All values are emitted only when the
-native Lean indicator is ready after replaying every delivered bar including
-warmup.
+identity. Each marker's `bucketLocal` always references a bucket that exists in
+the emitted price series, or is JSON `null` with `attachmentReason:
+"no-price-data"` when there is no price series (never a default year-1
+timestamp). When the fill's floored bucket is missing (open print, gap, or a
+dropped candle), the marker attaches to the **nearest** published bucket with
+`attachment: "nearest"` and keeps its original timestamp; an exact floor match
+uses `attachment: "exact"`. Indicator values are **downsampled by
+last-ready-value per component per bucket**; they are not recomputed on
+aggregated bars. All values are emitted only when the native Lean indicator is
+ready after replaying every delivered bar including warmup.
 
 ### Truncation record
 
@@ -392,9 +408,9 @@ Root object (all field names are exact; `null` means JSON `null`):
 | --- | --- | --- |
 | `schemaVersion` | int | always `1` |
 | `status` | string | `complete`, `missing`, `truncated`, `rejected` |
-| `symbol` | string | display ticker, or configured text when unresolved |
-| `symbolId` | string or null | Lean `Symbol.ID.ToString()`, null when unresolved/rejected |
-| `keyIdentity` | string | SID when resolved, otherwise configured text |
+| `symbol` | string | display ticker |
+| `symbolId` | string | Lean `Symbol.ID.ToString()` (always set; configured symbols resolve at setup) |
+| `keyIdentity` | string | same SID used in the object-store key |
 | `resolution` | string or null | `Security.Resolution` when resolved |
 | `warmupBars` | int | delivered bars recorded at `OnWarmupFinished` |
 | `range.startLocal`, `range.endLocal` | string | `yyyy-MM-ddTHH:mm:ss±HH:mm` exchange local |
@@ -414,8 +430,11 @@ the signed fill quantity), `quantity` (signed decimal), `fillPrice` (decimal),
 `fillPriceCurrency` (string), `orderType` (string or null), `status` (`Filled`
 or `PartiallyFilled`), `tag` (string or null, the final ticket tag truncated to
 128 characters), `fee` (decimal in `feeCurrency`), `feeCurrency` (string),
-`bucketLocal` (string with offset). Only real non-zero fills are markers;
-submitted, canceled and rejected events are not.
+`bucketLocal` (string with offset, or `null`), `attachment` (`exact` /
+`nearest` / `null`), `attachmentReason` (string or `null`, e.g.
+`no-price-data`). Only real non-zero fills are markers; submitted, canceled and
+rejected events are not. The run-level `budget-exhausted` document uses
+`status: "budget-exhausted"` with `reason`, `maxRunBytes` and `usedRunBytes`.
 
 Indicator family: `name`, `parameters`, `series[]`; each series has `name`,
 `parameters` and `values[]` of `{timeLocal,timeUtc,value}`. Composite families

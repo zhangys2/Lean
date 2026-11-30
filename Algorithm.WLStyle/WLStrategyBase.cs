@@ -108,6 +108,9 @@ namespace QuantConnect.Algorithm.WLStyle
         public override void PostInitialize()
         {
             ApplyStudioOverrides();
+            // P5-F: validate chart parameters after overrides set the effective window,
+            // before QCAlgorithm.PostInitialize starts warmup / locks settings.
+            InitializeWLStudioCharts();
             base.PostInitialize();
         }
 
