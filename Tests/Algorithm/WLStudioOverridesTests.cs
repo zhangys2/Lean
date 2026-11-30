@@ -26,11 +26,13 @@ using QuantConnect.Algorithm.CSharp.WLStyle;
 using QuantConnect.Algorithm.WLStyle;
 using QuantConnect.Brokerages;
 using QuantConnect.Configuration;
+using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Data.UniverseSelection;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
+using QuantConnect.Orders.Fills;
 using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 using QuantConnect.Tests.Engine.DataFeeds;
@@ -43,6 +45,7 @@ namespace QuantConnect.Tests.Algorithm
     {
         private const string Example = nameof(StudioSmaCrossWLStyle);
         private const string ProbeName = "QuantConnect.Tests.Algorithm.WLStudioOverridesTests+FixtureProbe";
+        private const string NarrowWalkForwardName = "QuantConnect.Tests.Algorithm.WLStudioOverridesTests+NarrowWalkForwardProbe";
 
         // IBM has minute bars and a real SMA(10/30) crossover in 2013-10; QQQ has no
         // minute bars in this checkout, so the symbol-swap execution test uses IBM.
@@ -203,7 +206,7 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
-        public void ExistingStrategyRejectsSymbolOverrideBeforeInitialize()
+        public void ExistingStrategyRejectsSymbolOverrideAtPostInitialize()
         {
             var results = Run(nameof(SmaCrossWLStyle), new Dictionary<string, string>
             {
@@ -737,6 +740,249 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void WriteOnlyAndGuardedAdmissionPropertiesDoNotBreakSetup()
+        {
+            var probe = AddSpy(new UnreadableAdmissionProbe());
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioMarginFactorKey] = "2",
+                [WLStrategyBase.StudioCommissionKey] = "1.25"
+            });
+
+            Assert.DoesNotThrow(() => probe.Apply());
+            Assert.IsFalse(UnreadableAdmissionProbe.WriteOnlyTouched,
+                "a write-only property or indexer must never be read or written by the scan");
+            Assert.IsTrue(UnreadableAdmissionProbe.GuardedGetterTouched,
+                "a guarded getter may be sampled, but its failure must be ignored");
+            var fee = probe.Spy.FeeModel.GetOrderFee(
+                new OrderFeeParameters(probe.Spy, new MarketOrder(probe.Spy.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount);
+        }
+
+        [Test]
+        public void RealRemoveAndAddEquityInSameStepReappliesAllStudioModels()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            var nativeFee = probe.Spy.FeeModel;
+            var nativeSlippage = probe.Spy.SlippageModel;
+            var nativeFill = probe.Spy.FillModel;
+            var nativeBuyingPower = probe.Spy.BuyingPowerModel;
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioMarginFactorKey] = "2",
+                [WLStrategyBase.StudioCommissionKey] = "1.25",
+                [WLStrategyBase.StudioSlippageKey] = "0.01"
+            });
+            probe.Apply();
+            var spy = probe.Spy;
+            Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+
+            // The public engine APIs reset and reinitialize the same instance synchronously;
+            // Lean reports no removal, so only model identity can detect this path.
+            Assert.IsTrue(probe.RemoveSecurity(spy.Symbol));
+            var reAdded = probe.AddEquity("SPY", Resolution.Daily, leverage: 1m);
+            Assert.AreSame(spy, reAdded, "the engine reuses the security instance");
+            // In a full engine run the brokerage initializer replaces these models here. The
+            // unit fixture has no brokerage initializer on the data-feed side, so model the
+            // same observable state; the public RemoveSecurity/AddEquity calls are real.
+            spy.SetFeeModel(nativeFee);
+            spy.SetSlippageModel(nativeSlippage);
+            spy.SetFillModel(nativeFill);
+            spy.SetBuyingPowerModel(nativeBuyingPower);
+            spy.SetLeverage(1m);
+
+            // Order entry runs before any fill: this is where the adapter repairs the override.
+            Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+
+            Assert.AreEqual(2d, (double)spy.BuyingPowerModel.GetLeverage(spy), 1e-10, "leverage must be reapplied");
+            var fee = spy.FeeModel.GetOrderFee(
+                new OrderFeeParameters(spy, new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount, "commission must be reapplied");
+            Assert.IsInstanceOf<ConstantSlippageModel>(spy.SlippageModel, "slippage must be reapplied");
+            Assert.AreEqual("WLTransactionFillModel", spy.FillModel.GetType().Name,
+                "the adapter fill wrappers must be reinstalled once around the new native fill model");
+            Assert.AreEqual(2, FillWrapperDepth(spy.FillModel), "wrappers must not accumulate");
+        }
+
+        [Test]
+        public void RemovalWithoutResetKeepsStudioModelsAndDoesNotStackWrappers()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioCommissionKey] = "1.25",
+                [WLStrategyBase.StudioSlippageKey] = "0.01"
+            });
+            probe.Apply();
+            var spy = probe.Spy;
+            var configuredFee = spy.FeeModel;
+            var configuredSlippage = spy.SlippageModel;
+            var nativeFill = spy.FillModel;
+            Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+            var wrapped = spy.FillModel;
+
+            // Another universe still owns the symbol: Lean reports a removal but does not
+            // reset the security, so its models are still ours.
+            for (var round = 0; round < 3; round++)
+            {
+                probe.OnSecuritiesChanged(SecurityChanges.Create(
+                    Array.Empty<Security>(), new[] { spy }, Array.Empty<Security>(), Array.Empty<Security>()));
+                probe.OnSecuritiesChanged(SecurityChanges.Create(
+                    new[] { spy }, Array.Empty<Security>(), Array.Empty<Security>(), Array.Empty<Security>()));
+
+                Assert.AreSame(configuredFee, spy.FeeModel, "no reset means no reapplication");
+                Assert.AreSame(configuredSlippage, spy.SlippageModel);
+                Assert.AreSame(wrapped, spy.FillModel, "no wrapper may be stacked on a still-configured security");
+                Assert.AreEqual(2, FillWrapperDepth(spy.FillModel));
+            }
+
+            // Finish with the public removal/add APIs: a real reinitialization must also
+            // end with exactly one of each wrapper, not a deeper chain.
+            Assert.IsTrue(probe.RemoveSecurity(spy.Symbol));
+            probe.AddEquity("SPY", Resolution.Daily, leverage: 1m);
+            spy.SetFillModel(nativeFill);
+            Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+            Assert.AreEqual(2, FillWrapperDepth(spy.FillModel));
+        }
+
+        [Test]
+        public void AddWithoutRemovalCallbackAndLateCustomSecurityReceiveStudioModels()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            probe.SetParameters(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioCommissionKey] = "1.25",
+                [WLStrategyBase.StudioSlippageKey] = "0.01"
+            });
+            probe.Apply();
+
+            // A security first seen after Initialize arrives as an addition with no prior
+            // removal; a custom (SecurityType.Base) security is hidden from the user callback.
+            var custom = probe.AddData<CustomData>(
+                Symbol.Create("StudioCustom", SecurityType.Base, Market.USA), Resolution.Daily);
+            Assert.AreEqual(SecurityType.Base, custom.Type);
+            var changes = SecurityChanges.Create(
+                new[] { custom }, Array.Empty<Security>(), Array.Empty<Security>(), Array.Empty<Security>());
+            // Lean sets both filters for the user callback; the adapter must read past them.
+            changes.FilterCustomSecurities = true;
+            changes.FilterInternalSecurities = true;
+            probe.OnSecuritiesChanged(changes);
+
+            var fee = custom.FeeModel.GetOrderFee(
+                new OrderFeeParameters(custom, new MarketOrder(custom.Symbol, 1m, DateTime.UtcNow)));
+            Assert.AreEqual(1.25m, fee.Amount, "the unfiltered callback must reach a late custom security");
+            Assert.IsInstanceOf<ConstantSlippageModel>(custom.SlippageModel);
+        }
+
+        [Test]
+        public void SlippageUsesTheFilledBarsOpenWhenTheCacheHoldsADifferentBar()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioSlippageKey] = "0.01" });
+            probe.Apply();
+            var spy = probe.Spy;
+
+            // A later QuoteBar becomes GetLastData(), but the adapter fills the earlier TradeBar.
+            var fillBar = new TradeBar(new DateTime(2013, 10, 9, 9, 30, 0), spy.Symbol, 100m,
+                101m, 99m, 100m, 1000m, Time.OneMinute);
+            spy.SetMarketPrice(fillBar);
+            // A later trade tick becomes GetLastData(), but the adapter fills the TradeBar.
+            spy.SetMarketPrice(new Tick(new DateTime(2013, 10, 9, 9, 31, 0), spy.Symbol, "", "EX", 1m, 105m));
+
+            var wrapper = Invoke(typeof(WLStrategyBase), probe, "GetFillModel", spy.Symbol);
+            var method = wrapper.GetType().GetMethod("FillMarketAtOpen", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fill = (OrderEvent)method.Invoke(wrapper, new object[] { spy, new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow) });
+
+            Assert.AreEqual(101m, fill.FillPrice, "the fill must reference the filled TradeBar's open, not the cached quote");
+        }
+
+        [Test]
+        public void TransactionSlippageUsesTheFilledBarsOpenWhenTheCacheHoldsADifferentBar()
+        {
+            var probe = new FixtureProbe { EnableTransactions = true };
+            probe.SetupUnitDataManager();
+            probe.AddEquity("SPY", Resolution.Daily, leverage: 1m);
+            probe.RememberSpy("SPY");
+            probe.Enable();
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioSlippageKey] = "0.01" });
+            probe.Apply();
+
+            var spy = probe.Spy;
+            var fillBar = new TradeBar(new DateTime(2013, 10, 9, 9, 30, 0), spy.Symbol, 100m,
+                101m, 99m, 100m, 1000m, Time.OneMinute);
+            spy.SetMarketPrice(fillBar);
+            // A later trade tick becomes GetLastData(), but the adapter fills the TradeBar.
+            spy.SetMarketPrice(new Tick(new DateTime(2013, 10, 9, 9, 31, 0), spy.Symbol, "", "EX", 1m, 105m));
+            Invoke(typeof(WLStrategyBase), probe, "EnsureWlFillModel", spy.Symbol);
+
+            var order = new MarketOrder(spy.Symbol, 1m, DateTime.UtcNow)
+            {
+                Properties = new WLOrderProperties(
+                    1, DateTime.UtcNow, new DateTime(2013, 10, 9, 9, 0, 0), nextOpenFill: true)
+            };
+            var parameters = new QuantConnect.Orders.Fills.FillModelParameters(
+                spy, order, null, Time.OneMinute, new Dictionary<Order, Security>());
+            var fill = ((QuantConnect.Orders.Fills.IFillModel)spy.FillModel).Fill(parameters).Single();
+
+            Assert.AreEqual(101m, fill.FillPrice, "the transaction fill must reference the filled TradeBar's open");
+        }
+
+        [Test]
+        public void SessionSensitiveBuyingPowerModelIsRejectedEvenWhenItsCurrentLeverageMatches()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            var model = new SessionSensitiveMarginModel(2m);
+            probe.Spy.SetBuyingPowerModel(model);
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+
+            var exception = Assert.Throws<InvalidOperationException>(() => probe.Apply());
+
+            Assert.IsTrue(model.SetCalls > 0, "the model must have been set before probing");
+            StringAssert.Contains("session", exception.Message);
+        }
+
+        [Test]
+        public void OrdinaryModelIsVerifiedInBothSessionsAndTheClockIsRestored()
+        {
+            var probe = AddSpy(new FixtureProbe());
+            var model = new RecordingMarginModel(1m);
+            probe.Spy.SetBuyingPowerModel(model);
+            var originalTime = probe.Spy.LocalTime;
+            probe.SetParameters(new Dictionary<string, string> { [WLStrategyBase.StudioMarginFactorKey] = "2" });
+
+            Assert.DoesNotThrow(() => probe.Apply());
+            Assert.AreEqual(2m, probe.Spy.BuyingPowerModel.GetLeverage(probe.Spy));
+            Assert.IsTrue(model.SawOpen, "an open session must have been sampled");
+            Assert.IsTrue(model.SawClosed, "a closed session must have been sampled");
+            Assert.AreEqual(originalTime, probe.Spy.LocalTime, "the security's clock must be restored");
+        }
+
+        [Test]
+        public void WalkForwardFoldValidForTheJobSurvivesNarrowPreSetInitializeDates()
+        {
+            var results = Run(
+                NarrowWalkForwardName,
+                new Dictionary<string, string>
+                {
+                    ["wl-wf-start"] = "20131008",
+                    ["wl-wf-end"] = "20131013"
+                },
+                AlgorithmStatus.Completed,
+                new DateTime(2013, 10, 1),
+                new DateTime(2013, 10, 31),
+                algorithmLocation: "QuantConnect.Tests.dll");
+            var algorithm = AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+
+            Assert.AreEqual(AlgorithmStatus.Completed, results.AlgorithmManager.State, Log(results));
+            Assert.AreEqual(new DateTime(2013, 10, 8), algorithm.StartDate.Date);
+            Assert.AreEqual(new DateTime(2013, 10, 12), algorithm.EndDate.Date);
+        }
+
+        [Test]
         public void OpenFillSlippageUsesOpenNotCloseAsReference()
         {
             const decimal open = 100m;
@@ -872,6 +1118,23 @@ namespace QuantConnect.Tests.Algorithm
 
         private static object Invoke(Type declaringType, object target, string method, params object[] arguments) =>
             declaringType.GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(target, arguments);
+
+        private static int FillWrapperDepth(IFillModel model)
+        {
+            var depth = 0;
+            while (model != null)
+            {
+                if (model.GetType().Name is "WLTransactionFillModel" or "WLStyleFillModel")
+                {
+                    depth++;
+                }
+                var field = model.GetType().GetField(
+                    model.GetType().Name == "WLTransactionFillModel" ? "_inner" : "_nativeFillModel",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                model = field?.GetValue(model) as IFillModel;
+            }
+            return depth;
+        }
 
         [TestCaseSource(nameof(AllKeys))]
         public void LiveModeRejectsEveryStudioKeyButNotTheirAbsence(string key)
@@ -1137,6 +1400,83 @@ namespace QuantConnect.Tests.Algorithm
         {
         }
 
+        private sealed class UnreadableAdmissionProbe : FixtureProbe
+        {
+            public static bool WriteOnlyTouched { get; private set; }
+            public static bool GuardedGetterTouched { get; private set; }
+
+            // A write-only property must never be read (or written) by the admission scan.
+            public WLPortfolioAdmission WriteOnlyAdmission { set { WriteOnlyTouched = true; } }
+
+            public WLPortfolioAdmission GuardedAdmission
+            {
+                get
+                {
+                    GuardedGetterTouched = true;
+                    throw new InvalidOperationException("this getter has nothing to do with admission");
+                }
+            }
+
+            // Indexers are skipped too: reading one needs an argument the scan does not have.
+            public WLPortfolioAdmission this[int index]
+            {
+                get
+                {
+                    WriteOnlyTouched = true;
+                    throw new InvalidOperationException("indexer must not be invoked");
+                }
+                set { WriteOnlyTouched = true; }
+            }
+        }
+
+        private sealed class RecordingMarginModel : SecurityMarginModel
+        {
+            public RecordingMarginModel(decimal leverage) : base(leverage)
+            {
+            }
+
+            public bool SawOpen { get; private set; }
+            public bool SawClosed { get; private set; }
+
+            public override decimal GetLeverage(Security security)
+            {
+                if (security.Exchange.ExchangeOpen)
+                {
+                    SawOpen = true;
+                }
+                else
+                {
+                    SawClosed = true;
+                }
+                return base.GetLeverage(security);
+            }
+        }
+
+        private sealed class SessionSensitiveMarginModel : SecurityMarginModel
+        {
+            public SessionSensitiveMarginModel(decimal leverage) : base(leverage)
+            {
+            }
+
+            public int SetCalls { get; private set; }
+
+            public override void SetLeverage(Security security, decimal leverage)
+            {
+                SetCalls++;
+                base.SetLeverage(security, leverage);
+            }
+
+            public override decimal GetLeverage(Security security) =>
+                base.GetLeverage(security) * (security.Exchange.ExchangeOpen ? 2m : 1m);
+        }
+
+        private sealed class CustomData : QuantConnect.Data.BaseData
+        {
+            public override BaseData Reader(SubscriptionDataConfig config, string line, DateTime time, bool isLiveMode) => this;
+
+            public override BaseData Clone() => this;
+        }
+
         private sealed class LateBoundCapabilityProbe : FixtureProbe
         {
             private readonly bool _honorsSymbols;
@@ -1150,6 +1490,28 @@ namespace QuantConnect.Tests.Algorithm
 
             protected override WLStudioCapabilities StudioCapabilities =>
                 _honorsSymbols ? WLStudioCapabilities.SymbolsAndSizer : WLStudioCapabilities.None;
+        }
+
+        private sealed class NarrowWalkForwardProbe : WLStrategyBase
+        {
+            public override void Initialize()
+            {
+                // The strategy's own pre-job window, narrower than the engine's job below.
+                SetStartDate(2013, 10, 9);
+                SetEndDate(2013, 10, 11);
+                // The fold 20131008 -> [20131008, 20131012] is valid inside the job
+                // 2013-10-01..2013-10-31 but starts before the pre-set Initialize dates.
+                UseWLWalkForwardDates();
+                AddEquity("SPY", Resolution.Daily, leverage: 1m);
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+            }
         }
 
         private sealed class WalkForwardDateProbe : WLStrategyBase

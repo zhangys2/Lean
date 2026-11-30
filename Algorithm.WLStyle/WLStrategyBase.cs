@@ -539,30 +539,24 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private WLStyleFillModel GetFillModel(Symbol symbol)
         {
-            if (_fillModels.TryGetValue(symbol, out var fillModel))
-            {
-                return fillModel;
-            }
-
             var security = Securities[symbol];
-            fillModel = new WLStyleFillModel(security.FillModel);
-            security.SetFillModel(fillModel);
-            _fillModels.Add(symbol, fillModel);
-            return fillModel;
-        }
+            // A same-step remove/re-add produces no removal callback and replaces the brokerage
+            // models. Detect that from the models themselves, before the order is submitted.
+            EnsureStudioModels(security);
 
-        /// <summary>
-        /// ConstantSlippageModel references the bar's Value (the close) for a market order.
-        /// Adapter fills happen at the open, so ask the model with a market-on-open order,
-        /// which makes it reference the bar open. Other slippage models keep their own
-        /// approximation for the original order.
-        /// </summary>
-        private static decimal OpenFillSlippage(Security security, Order order)
-        {
-            return security.SlippageModel is ConstantSlippageModel
-                ? security.SlippageModel.GetSlippageApproximation(
-                    security, new MarketOnOpenOrder(order.Symbol, order.Quantity, order.Time))
-                : security.SlippageModel.GetSlippageApproximation(security, order);
+            var fillModel = FindFillWrapper<WLStyleFillModel>(security.FillModel);
+            if (fillModel != null)
+            {
+                _fillModels[symbol] = fillModel;
+            }
+            else
+            {
+                fillModel = new WLStyleFillModel(security.FillModel);
+                security.SetFillModel(fillModel);
+                _fillModels[symbol] = fillModel;
+            }
+            SecurityStates.GetValue(security, _ => new StudioSecurityState()).AdapterFillRequested = true;
+            return fillModel;
         }
 
         /// <summary>
@@ -586,6 +580,9 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 _nativeFillModel = nativeFillModel;
             }
+
+            /// <summary>The model this wrapper delegates to, used to detect an already attached chain.</summary>
+            internal IFillModel Inner => _nativeFillModel;
 
             public override Fill Fill(FillModelParameters parameters)
             {
@@ -618,8 +615,9 @@ namespace QuantConnect.Algorithm.WLStyle
                     return fill;
                 }
 
-                fill.FillPrice = security.Cache.GetData<TradeBar>().Open;
-                var slippage = OpenFillSlippage(security, order);
+                var fillBar = security.Cache.GetData<TradeBar>();
+                fill.FillPrice = fillBar.Open;
+                var slippage = OpenFillSlippage(security, order, fillBar);
                 switch (order.Direction)
                 {
                     case OrderDirection.Buy:

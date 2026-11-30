@@ -334,9 +334,11 @@ before subscribing/sizing with `WLSymbolsOrDefault(params string[] defaults)` an
 `WLStartDateOrDefault`, `WLEndDateOrDefault` and `WLCashOrDefault`, but the
 strategy must not write them to the engine early: the base owns that single
 write. Supplying either opt-in key to a strategy that does not honour it is
-rejected in the `WLStrategyBase` constructor, before the derived `Initialize`
-can subscribe or submit anything; a declaration without helper consumption is
-still rejected at the end of initialization. `StudioSmaCrossWLStyle` is the
+rejected from `ApplyStudioOverrides()` in `PostInitialize`, after the derived
+constructor and `Initialize` have completed (a base constructor would read an
+uninitialized virtual capability). Nothing is overridden or warmed up before
+that rejection; a declaration without helper consumption is rejected in the
+same call. `StudioSmaCrossWLStyle` is the
 shipped opt-in example: it keeps `SmaCrossWLStyle`'s minute bars and real
 SMA(10/30) crossover, with no synthetic entry. Existing strategies are
 deliberately unchanged.
@@ -347,17 +349,20 @@ deliberately unchanged.
 | `wl-start` | ISO `yyyy-MM-dd` | Effective start date; before 1900, future dates, a start before the job's lower bound, and a start at/after the effective end are rejected. |
 | `wl-end` | ISO `yyyy-MM-dd` | Effective end date; cannot extend past the engine's out-of-sample cap or job end. |
 | `wl-cash` | positive decimal | Replaces the account-currency cash-book balance, not aggregate converted cash. |
-| `wl-margin-factor` | decimal at least 1 | Equity leverage on current and later-added securities. A probe with a different leverage must move `GetLeverage`, and the requested factor must then match: models that ignore `SetLeverage` (for example the default pattern-day-trading model, 2x closed / 4x open) are rejected. Above 1 needs a margin account; a contradictory P4 admission factor is rejected (a null admission factor means 1). |
+| `wl-margin-factor` | decimal at least 1 | Equity leverage on current and later-added securities. `GetLeverage` must equal the requested factor in both an open and a closed session (the security's original clock is restored): models whose leverage changes with the session, or that ignore `SetLeverage` (for example the default pattern-day-trading model, 2x closed / 4x open), are rejected. Above 1 needs a margin account; a contradictory P4 admission factor is rejected (a null admission factor means 1). |
 | `wl-sizer` | exactly `Quantity`, `FixedValue`, `PercentEquity` or `MaxRiskPercent` (case-insensitive; no numbers or composites) | Phase 4 `WLSizeMode`; must be paired with `wl-sizer-amount`. |
 | `wl-sizer-amount` | non-negative decimal | `WLSizeRule.Amount`: a share/contract count for `Quantity`, account currency for `FixedValue`, percentage points for the two percent modes (e.g. `3.5` = 3.5%). Alone it is an error. |
 | `wl-commission` | non-negative decimal | Flat fee per order in the algorithm's account currency via Lean's `ConstantFeeModel`, applied to every security type (equities, futures, forex, and later additions), not only equities. |
-| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction via Lean's `ConstantSlippageModel` on every security type; `0.001` means 0.1%. Adapter fills at the open reference the bar open, so the fee is `open × fraction`, not `close × fraction`. |
+| `wl-slippage` | decimal from 0 to 1 | Constant slippage fraction via Lean's `ConstantSlippageModel` on every security type; `0.001` means 0.1%. Adapter fills at the open reference the exact filled bar's open, so the slippage is `open × fraction`, not `close × fraction` or another cached datum's open. |
 
 `MaxRiskPercent` needs a stop on the correct side of the basis; the example
 supplies one (5% below the bar close). Commission and slippage are native Lean
-models, not new Phase 4 models. Margin and execution models are also applied to
-genuinely new securities through `OnSecuritiesChanged`, once per security
-instance. Base-managed WL transactions have their `WLPortfolioRules.MarginFactor`
+models, not new Phase 4 models. Margin and execution models are applied once per
+security instance at `PostInitialize` and to later additions through an
+unfiltered view of `OnSecuritiesChanged`. If a security is reinitialized without
+a visible change (a same-step `RemoveSecurity`/`AddEquity`), the installed model
+instances no longer match and the overrides are reapplied at the next order
+entry, before its buying power is checked. Base-managed WL transactions have their `WLPortfolioRules.MarginFactor`
 updated to follow the override. A separately constructed `WLPortfolioAdmission`
 cannot be rewritten from the base: a strategy using one should override
 `WLStudioAdmissionMarginFactor`, and a contradictory factor is rejected rather
@@ -365,13 +370,16 @@ than allowing Lean buying power and P4 admission to disagree. That check inspect
 fields and properties on every type in the hierarchy, so a private admission book
 declared on a base type is found too; a null `MarginFactor` counts as 1x.
 
-A security that is reset and re-initialized (universe removal or
-`RemoveSecurity` + `AddEquity` of the same instance) is dropped from the adapter's
-configured-security and fill-wrapper caches on removal. The next add reapplies
-fee, slippage and leverage and reinstalls the adapter fill wrappers around the new
-native fill model, so a re-added symbol does not silently fall back to brokerage
-models. `wl-commission` and `wl-slippage` are deliberately applied to non-equity
-securities as well (they have no equity-only meaning); leverage from
+Override state travels with the security instance, not its symbol. A universe
+removal that does not reset the security leaves the overrides and wrappers in
+place, and a repeated add/install cannot stack wrappers: installation inspects
+the attached fill-model chain and is idempotent. Reinitialization replaces the
+brokerage model instances; that is detected by comparing the installed models
+and the overrides are reapplied around the new native fill model, including a
+same-step `RemoveSecurity` + `AddEquity` that produces no removal callback. No
+symbol-keyed rewrap intent is retained, so removed securities are not kept alive
+by the adapter. `wl-commission` and `wl-slippage` are deliberately applied to
+non-equity securities as well (they have no equity-only meaning); leverage from
 `wl-margin-factor` remains equity-only.
 
 Unsupported strategy-level keys are rejected from `ApplyStudioOverrides()` rather
