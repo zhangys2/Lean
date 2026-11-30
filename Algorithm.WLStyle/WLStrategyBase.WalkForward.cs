@@ -98,9 +98,10 @@ namespace QuantConnect.Algorithm.WLStyle
         private static bool TryParseWalkForwardDate(string text, out DateTime date)
         {
             // Walk-forward dates are a protocol field, not user prose: only exact yyyyMMdd
-            // in the invariant culture is accepted. Never fall back to DateTime.TryParse.
+            // in the invariant culture is accepted, with no surrounding whitespace and no
+            // fallback to DateTime.TryParse.
             return DateTime.TryParseExact(
-                text.Trim(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+                text, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
         }
     }
 }

@@ -313,14 +313,18 @@ is mutated or consumed.
 
 Engine-level settings (dates, cash, margin, commission, slippage) are honoured by
 every strategy. They are applied once from `WLStrategyBase.PostInitialize()`,
-after the engine has applied job dates, job cash and its out-of-sample cap; a
-setter is called only when the current value differs. `wl-cash` compares the
-account-currency cash-book balance, not aggregate converted cash. An override can
-shorten the window but never move `wl-start` before the job's lower bound or
-`wl-end` past the capped upper bound (both for normal and walk-forward windows);
-the effective pair must still start strictly before it ends. Errors name the
-offending key and the bound. `wl-start`/`wl-end` accept ISO `yyyy-MM-dd` only; a
-present null or empty value is an error.
+after the engine has applied job dates, job cash and its out-of-sample cap and
+before warmup; a setter is called only when the current value differs. A
+walk-forward child requested with `wl-wf-start`/`wl-wf-end` is (re)applied at
+that same point, intersected with the job window and its cap, so a broader job
+period cannot overwrite it. `wl-cash` compares the account-currency cash-book
+balance, not aggregate converted cash. An override can shorten the window but
+never move `wl-start` before the effective lower bound or `wl-end` past the
+intersection of the engine's allowed end (including its out-of-sample cap) and
+any walk-forward child; the effective pair must still start strictly before it
+ends. Errors name the offending key and the bound. `wl-start`/`wl-end` accept
+ISO `yyyy-MM-dd` only; a present null or empty value is an error. Walk-forward
+dates accept only exact `yyyyMMdd`, with no surrounding whitespace.
 
 `wl-symbols` and the sizer pair are opt-in. A derived strategy declares
 `StudioCapabilities = WLStudioCapabilities.SymbolsAndSizer`, resolves values

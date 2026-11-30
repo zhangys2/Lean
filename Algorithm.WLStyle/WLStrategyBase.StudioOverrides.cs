@@ -220,8 +220,11 @@ namespace QuantConnect.Algorithm.WLStyle
             var values = StudioOverrides;
             CaptureEngineWindow();
             ValidateWLStudioCapabilities();
-            ValidateEffectiveWindow(values);
             ValidateWalkForwardWindow();
+            // The engine installs job dates after Initialize; reinstall the child window here,
+            // while dates are still mutable and before QCAlgorithm.PostInitialize computes warmup.
+            ApplyWalkForwardWindow();
+            ValidateEffectiveWindow(values);
 
             if (values.StartDate.HasValue && StartDate.Date != values.StartDate.Value)
             {
@@ -326,22 +329,69 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
+        /// <summary>
+        /// Intersection of the immutable engine job window and the walk-forward child window.
+        /// The child is authoritative, but it can only shorten the job window. Studio date
+        /// overrides are validated against this intersection, never against the job alone.
+        /// </summary>
+        private DateTime EffectiveWindowStart =>
+            _walkForwardStart.HasValue && _walkForwardStart.Value > ImmutableJobStart
+                ? _walkForwardStart.Value
+                : ImmutableJobStart;
+
+        private DateTime EffectiveWindowEnd =>
+            _walkForwardEnd.HasValue && _walkForwardEnd.Value < ImmutableAllowedEnd
+                ? _walkForwardEnd.Value
+                : ImmutableAllowedEnd;
+
+        /// <summary>
+        /// Reinstalls the final child window after the engine has applied the job dates and the
+        /// out-of-sample cap, and before <c>QCAlgorithm.PostInitialize</c> starts warmup.
+        /// </summary>
+        private void ApplyWalkForwardWindow()
+        {
+            if (!_walkForwardStart.HasValue || !_walkForwardEnd.HasValue)
+            {
+                return;
+            }
+
+            var start = EffectiveWindowStart;
+            var end = EffectiveWindowEnd;
+            // Lean dates are inclusive on both ends: a one-day child is a valid window.
+            if (start > end)
+            {
+                throw new ArgumentException(
+                    $"Walk-forward window ({_walkForwardStart.Value:yyyy-MM-dd} to {_walkForwardEnd.Value:yyyy-MM-dd}) "
+                    + $"has no overlap with the engine's job window "
+                    + $"({ImmutableJobStart:yyyy-MM-dd} to {ImmutableAllowedEnd:yyyy-MM-dd}).");
+            }
+            if (StartDate.Date != start)
+            {
+                SetStartDate(start);
+            }
+            if (EndDate.Date != end)
+            {
+                SetEndDate(end);
+            }
+        }
+
         private void ValidateEffectiveWindow(StudioOverrideValues values)
         {
-            // With no date override the engine's own (possibly single-day) window stands unchanged.
+            // With no date override the final (job/child-adjusted) window stands unchanged.
             if (!values.StartDate.HasValue && !values.EndDate.HasValue)
             {
                 return;
             }
 
-            // Immutable, job-period adjusted bounds; the end is also out-of-sample capped.
-            var jobStart = ImmutableJobStart;
-            var allowedEnd = ImmutableAllowedEnd;
+            // Effective bounds are the intersection of job (and its out-of-sample cap) with
+            // any walk-forward child window: a Studio override may only shorten that result.
+            var jobStart = EffectiveWindowStart;
+            var allowedEnd = EffectiveWindowEnd;
             if (values.StartDate.HasValue && values.StartDate.Value < jobStart)
             {
                 throw new ArgumentException(
                     $"'{StudioStartDateKey}' value {values.StartDate.Value:yyyy-MM-dd} is before "
-                    + $"the job's lower bound {jobStart:yyyy-MM-dd}.");
+                    + $"the effective window's lower bound {jobStart:yyyy-MM-dd}.");
             }
             if (values.EndDate.HasValue && values.EndDate.Value > allowedEnd)
             {

@@ -416,6 +416,73 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void WalkForwardDatesRejectSurroundingWhitespace()
+        {
+            foreach (var padded in new[] { " 20131009", "20131009 " })
+            {
+                var probe = new WalkForwardDateProbe();
+                probe.SetParameters(new Dictionary<string, string>
+                {
+                    ["wl-wf-start"] = padded,
+                    ["wl-wf-end"] = "20131012"
+                });
+
+                Assert.Throws<InvalidOperationException>(() => probe.Initialize(), $"padded start '{padded}'");
+            }
+        }
+
+        [Test]
+        public void WalkForwardChildWindowSurvivesBroaderJobPeriod()
+        {
+            var results = RunProbe(
+                new Dictionary<string, string>(),
+                start: new DateTime(2013, 10, 1),
+                end: new DateTime(2013, 10, 31),
+                useWalkForward: true);
+            var probe = (FixtureProbe)AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+
+            Assert.AreEqual(AlgorithmStatus.Completed, results.AlgorithmManager.State);
+            Assert.AreEqual(new DateTime(2013, 10, 9), probe.StartDate.Date);
+            Assert.AreEqual(new DateTime(2013, 10, 11), probe.EndDate.Date);
+            Assert.LessOrEqual(probe.LastBarTime, new DateTime(2013, 10, 12));
+        }
+
+        [Test]
+        public void StudioEndDateCannotWidenWalkForwardChild()
+        {
+            var results = RunProbe(
+                new Dictionary<string, string>
+                {
+                    [WLStrategyBase.StudioEndDateKey] = "2013-10-20"
+                },
+                AlgorithmStatus.Running,
+                new DateTime(2013, 10, 1),
+                new DateTime(2013, 10, 31),
+                useWalkForward: true);
+
+            StringAssert.Contains(WLStrategyBase.StudioEndDateKey, Log(results));
+        }
+
+        [Test]
+        public void PlainP4WalkForwardChildSurvivesBroaderJobPeriod()
+        {
+            var results = Run(
+                nameof(WLPhase4OptimizerRegressionAlgorithm),
+                new Dictionary<string, string>
+                {
+                    ["wl-wf-start"] = "20131009",
+                    ["wl-wf-end"] = "20131012"
+                },
+                AlgorithmStatus.Completed,
+                new DateTime(2013, 10, 1),
+                new DateTime(2013, 10, 31));
+            var probe = AlgorithmRunner.RegressionSetupHandlerWrapper.Algorithm;
+
+            Assert.AreEqual(new DateTime(2013, 10, 9), probe.StartDate.Date);
+            Assert.AreEqual(new DateTime(2013, 10, 11), probe.EndDate.Date);
+        }
+
+        [Test]
         public void JsonNullParameterFailsFastAtJobLevel()
         {
             Config.Reset();
