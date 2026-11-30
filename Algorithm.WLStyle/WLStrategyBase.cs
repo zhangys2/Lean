@@ -23,6 +23,7 @@ using QuantConnect.Interfaces;
 using QuantConnect.Orders;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Orders.Fills;
+using QuantConnect.Orders.Slippage;
 using QuantConnect.Securities;
 using QuantConnect.Securities.Positions;
 using QuantConnect.Statistics;
@@ -58,7 +59,6 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<string, ParameterDefinition> _parameterDefinitions = new(StringComparer.Ordinal);
         private readonly Dictionary<string, object> _parameterValues = new(StringComparer.Ordinal);
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime)>> _expiringOrders = new();
-        private readonly Dictionary<Symbol, WLStyleFillModel> _fillModels = new();
         private bool _backtestBegan;
         private bool _backtestCompleted;
 
@@ -100,6 +100,19 @@ namespace QuantConnect.Algorithm.WLStyle
         protected virtual void PostExecute(DateTime time, List<BarHistory> bars)
         {
         }
+
+        /// <summary>
+        /// Applies optional Studio run-setting overrides before the engine locks settings.
+        /// The implementation lives in WLStrategyBase.StudioOverrides.cs.
+        /// </summary>
+        public override void PostInitialize()
+        {
+            ApplyStudioOverrides();
+            base.PostInitialize();
+        }
+
+        // P5-G optional Studio overrides (implemented in WLStrategyBase.StudioOverrides.cs).
+        protected partial void ApplyStudioOverrides();
 
         /// <summary>
         /// Gets the most recently closed trade for the supplied symbol.
@@ -525,16 +538,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private WLStyleFillModel GetFillModel(Symbol symbol)
         {
-            if (_fillModels.TryGetValue(symbol, out var fillModel))
-            {
-                return fillModel;
-            }
-
             var security = Securities[symbol];
-            fillModel = new WLStyleFillModel(security.FillModel);
-            security.SetFillModel(fillModel);
-            _fillModels.Add(symbol, fillModel);
-            return fillModel;
+            // A same-step remove/re-add produces no removal callback and replaces the brokerage
+            // models. Detect that from the models themselves, before the order is submitted.
+            EnsureStudioModels(security);
+            return InstallAdapterFillModel(security);
         }
 
         /// <summary>
@@ -558,6 +566,9 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 _nativeFillModel = nativeFillModel;
             }
+
+            /// <summary>The model this wrapper delegates to, used to detect an already attached chain.</summary>
+            internal IFillModel Inner => _nativeFillModel;
 
             public override Fill Fill(FillModelParameters parameters)
             {
@@ -590,8 +601,9 @@ namespace QuantConnect.Algorithm.WLStyle
                     return fill;
                 }
 
-                fill.FillPrice = security.Cache.GetData<TradeBar>().Open;
-                var slippage = security.SlippageModel.GetSlippageApproximation(security, order);
+                var fillBar = security.Cache.GetData<TradeBar>();
+                fill.FillPrice = fillBar.Open;
+                var slippage = OpenFillSlippage(security, order, fillBar);
                 switch (order.Direction)
                 {
                     case OrderDirection.Buy:

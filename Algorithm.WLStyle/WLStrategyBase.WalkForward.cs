@@ -15,6 +15,7 @@
 
 using System;
 using System.Globalization;
+using QuantConnect.Configuration;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
@@ -55,6 +56,16 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             var leanEnd = endExclusive.AddDays(-1);
+
+            // StartDate/EndDate still hold the strategy's own Initialize values here; the engine
+            // overwrites them with the authoritative job period afterward. Bounds are therefore
+            // checked in PostInitialize against the captured job window and out-of-sample cap.
+            // Parsing and ordering are protocol checks and stay early.
+
+            // Keep the requested child window for the authoritative PostInitialize check.
+            _walkForwardStart = start;
+            _walkForwardEnd = leanEnd;
+
             SetStartDate(start);
             SetEndDate(leanEnd);
 
@@ -69,12 +80,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private static bool TryParseWalkForwardDate(string text, out DateTime date)
         {
-            if (DateTime.TryParseExact(text.Trim(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
-            {
-                return true;
-            }
-
-            return DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
+            // Walk-forward dates are a protocol field, not user prose: only exact yyyyMMdd
+            // in the invariant culture is accepted, with no surrounding whitespace and no
+            // fallback to DateTime.TryParse.
+            return DateTime.TryParseExact(
+                text, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date);
         }
     }
 }

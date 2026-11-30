@@ -1,0 +1,5 @@
+rank,run_id,process_status,order_list_hash,param_Period,objective,feasible,failed
+1,999c80fa-9fda-4007-a002-9c801b625262,completed,2017fd7700296146382ca220f0fd83bf,1,0,true,false
+2,e755c27b-a30b-4d9f-91c5-72f42b6a6086,completed,2017fd7700296146382ca220f0fd83bf,2,0,true,false
+3,704870ad-5e46-49c2-9a83-62abfc3ac050,completed,e009a29bc60ef608abd909baea0d883d,3,0,true,false
+0,oos-01,out-of-sample,a3103aeef70c5c8586aed710100cec2a,1,0,true,false
