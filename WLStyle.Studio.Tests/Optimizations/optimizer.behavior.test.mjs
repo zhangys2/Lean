@@ -185,6 +185,23 @@ test('failed run selection invalidates a pending page from the prior view', asyn
   assert.doesNotMatch(descendantText(host), /late-run-a-row/);
 });
 
+test('sorts the first objective view according to maximize metadata', async () => {
+  const api = {
+    list: async () => [{ id: 'run', availability: 'available' }],
+    get: async (id) => ({ id, maximize: true, numericAxes: [], walkForwardWindows: [] }),
+    table: async () => ({ rows: [
+      { rank: 1, displayOrder: 1, status: 'completed', parameters: { source: 'lower' }, metrics: {}, objectiveValue: 1 },
+      { rank: 2, displayOrder: 2, status: 'completed', parameters: { source: 'higher' }, metrics: {}, objectiveValue: 2 },
+    ], total: 2 }),
+  };
+  const host = new Element('div');
+  await mountOptimizer(host, { api, id: 'run' });
+  const objectiveHeader = host.children[1].children[0].children[1].children[0].children[0].children[3];
+  objectiveHeader.listeners.get('click')();
+
+  assert.deepEqual(attemptRows(host).map((row) => row.children[2].textContent), ['source=higher', 'source=lower']);
+});
+
 test('sorts metrics by their rendered text', async () => {
   const api = {
     list: async () => [{ id: 'run', availability: 'available' }],

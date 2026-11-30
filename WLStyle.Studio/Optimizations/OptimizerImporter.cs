@@ -379,23 +379,31 @@ public sealed class OptimizerImporter
             tables);
     }
 
-    private (string objectiveName, string objectiveUnit, string warning, string[] gridNames, string reason) ReadGridInfo(ResolvedRun run)
+    private (string objectiveName, string objectiveUnit, string warning, bool? maximize, string[] gridNames, string reason) ReadGridInfo(ResolvedRun run)
     {
         if (run.Grid == null)
         {
-            return (null, null, null, Array.Empty<string>(), null);
+            return (null, null, null, null, Array.Empty<string>(), null);
         }
         try
         {
             string objectiveName = null;
             string objectiveUnit = null;
             string warning = null;
+            bool? maximize = null;
             var gridNames = Array.Empty<string>();
             using var gridDocument = LoadJson(run.Grid, run.ConfiguredGrid, _options.MaxCandidateProbeBytes, "optimizer grid");
             var criterion = Property(gridDocument.RootElement, "optimization-criterion", "optimizationCriterion");
             if (criterion.ValueKind == JsonValueKind.Object)
             {
                 objectiveName = StringOf(Property(criterion, "target", "Target"));
+                var extremum = StringOf(Property(criterion, "extremum", "Extremum"));
+                maximize = extremum?.ToLowerInvariant() switch
+                {
+                    "max" or "maximize" => true,
+                    "min" or "minimize" => false,
+                    _ => null
+                };
             }
             objectiveName ??= StringOf(Property(gridDocument.RootElement, "objective", "Objective"));
             objectiveUnit = StringOf(Property(gridDocument.RootElement, "objectiveUnit", "ObjectiveUnit"))
@@ -411,7 +419,7 @@ public sealed class OptimizerImporter
                     .Where(name => !string.IsNullOrWhiteSpace(name))
                     .ToArray();
             }
-            return (objectiveName, objectiveUnit, warning, gridNames, null);
+            return (objectiveName, objectiveUnit, warning, maximize, gridNames, null);
         }
         catch (Exception exception) when (exception is OptimizerUnavailableException
                                           or ResultLimitException
@@ -427,7 +435,7 @@ public sealed class OptimizerImporter
                 ResultLimitException limit => limit.Message,
                 _ => exception.Message
             };
-            return (null, null, null, Array.Empty<string>(), reason);
+            return (null, null, null, null, Array.Empty<string>(), reason);
         }
     }
 
@@ -521,6 +529,10 @@ public sealed class OptimizerImporter
         var objectiveName = gridInfo.objectiveName;
         var objectiveUnit = gridInfo.objectiveUnit;
         var warning = gridInfo.warning;
+        var maximize = gridInfo.maximize;
+        bool? tableDirection = null;
+        var tableDirectionSeen = false;
+        var directionConflict = false;
         var candidateCount = 0;
         var names = new HashSet<string>(gridInfo.gridNames, StringComparer.Ordinal);
         var values = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
@@ -529,6 +541,19 @@ public sealed class OptimizerImporter
         foreach (var table in GetCachedTables(run))
         {
             var root = table.Root;
+            var currentDirection = BoolOf(Property(root, "maximize", "Maximize"));
+            if (currentDirection.HasValue)
+            {
+                if (!tableDirectionSeen)
+                {
+                    tableDirection = currentDirection;
+                    tableDirectionSeen = true;
+                }
+                else if (tableDirection != currentDirection)
+                {
+                    directionConflict = true;
+                }
+            }
             ApplyTableMetadata(root, ref objectiveName, ref objectiveUnit, ref warning);
             var metadata = ReadMetadataRows(root, gridInfo.gridNames);
             if (metadata.count > _options.MaxRows - candidateCount)
@@ -567,6 +592,7 @@ public sealed class OptimizerImporter
                 foreach (var value in axis.Value) axisValues[value.Key] = value.Value;
             }
         }
+        if (tableDirectionSeen) maximize = directionConflict ? null : tableDirection;
         var axisValuesResult = values
             .Where(pair => commonNumericAxes?.Contains(pair.Key) == true)
             .ToDictionary(
@@ -587,7 +613,8 @@ public sealed class OptimizerImporter
             axisValuesResult, axisSortValuesResult, candidateCount, windows)
         {
             GridReason = gridInfo.reason,
-            WalkForwardReason = walkForwardReason
+            WalkForwardReason = walkForwardReason,
+            Maximize = maximize
         };
     }
 

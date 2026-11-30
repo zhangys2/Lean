@@ -132,6 +132,24 @@ public class OptimizerFix4Tests
         var crossMetadata = importer.ImportMetadata(crossId);
         Assert.That(crossDocument.NumericAxes, Does.Not.Contain("Window"));
         Assert.That(crossMetadata.NumericAxes, Is.EqualTo(crossDocument.NumericAxes));
+
+        const string sidecarDirectionId = "sidecar-direction";
+        OptimizerFixture.Stage(_scratch, OptimizerFixture.Synthetic, sidecarDirectionId);
+        var sidecarDirection = importer.ImportMetadata(sidecarDirectionId);
+        using var sidecarJson = JsonDocument.Parse(JsonSerializer.Serialize(sidecarDirection,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.That(sidecarJson.RootElement.GetProperty("maximize").GetBoolean(), Is.True);
+
+        const string tableDirectionId = "table-direction";
+        OptimizerFixture.StageRealGrid(_scratch, tableDirectionId);
+        var exportPath = Path.Combine(_scratch.Results, tableDirectionId, "parameter-export.json");
+        var export = JsonNode.Parse(File.ReadAllText(exportPath));
+        export["optimization-criterion"]["extremum"] = "unknown";
+        File.WriteAllText(exportPath, export.ToJsonString());
+        var tableDirection = importer.ImportMetadata(tableDirectionId);
+        using var tableJson = JsonDocument.Parse(JsonSerializer.Serialize(tableDirection,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.That(tableJson.RootElement.GetProperty("maximize").GetBoolean(), Is.True);
     }
 
     [Test]

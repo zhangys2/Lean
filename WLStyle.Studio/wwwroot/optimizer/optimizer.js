@@ -174,7 +174,7 @@ export async function mountOptimizer(host, options = {}) {
         if (sortKey === key) ascending = !ascending;
         else {
           sortKey = key;
-          ascending = true;
+          ascending = key === 'objectiveValue' ? documentData?.maximize !== true : true;
         }
         render();
       });
@@ -437,6 +437,8 @@ export async function mountOptimizer(host, options = {}) {
       totalRows = 0;
       offset = 0;
       documentData = null;
+      sortKey = 'displayOrder';
+      ascending = true;
       body.replaceChildren();
       const mine = ++generation;
       say("Loading…");

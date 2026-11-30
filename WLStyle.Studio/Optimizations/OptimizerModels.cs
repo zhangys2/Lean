@@ -68,6 +68,7 @@ public sealed record OptimizerMetadata(
 {
     public string GridReason { get; init; }
     public string WalkForwardReason { get; init; }
+    public bool? Maximize { get; init; }
 }
 
 /// <summary>One bounded page from GET /{id}/table.</summary>
