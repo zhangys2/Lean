@@ -1,0 +1,237 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Backtests;
+using QuantConnect.WLStyle.Studio.Security;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>
+/// P5-G runner wiring v2. Every test is new and fails behaviourally on origin/master: on that tree
+/// the opt-in strategy is not runnable, no sizer amount exists, and no passed-parameter projection
+/// is served. Assertions use HTTP/JSON and the filesystem only, so the same source compiles on master.
+/// </summary>
+[TestFixture]
+public class StudioOverrideWiringTests
+{
+    private const string StudioStrategy = "QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle";
+    private const string FixedStrategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm";
+    private const string ParityStrategy = "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo";
+
+    private static async Task<JsonElement> GetJson(BacktestHostFixture host, string path)
+    {
+        using var document = JsonDocument.Parse(await host.Client.GetStringAsync(path));
+        return document.RootElement.Clone();
+    }
+
+    private static async Task<string> Start(BacktestHostFixture host, object body)
+    {
+        var response = await host.PostAsync("/api/backtests", body);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, text);
+        using var started = JsonDocument.Parse(text);
+        var id = started.RootElement.GetProperty("id").GetString() ?? string.Empty;
+        Assert.IsNotEmpty(id);
+        return id;
+    }
+
+    private static async Task<JsonElement> Rejected(BacktestHostFixture host, object body)
+    {
+        var response = await host.PostAsync("/api/backtests", body);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, text);
+        using var document = JsonDocument.Parse(text);
+        return document.RootElement.Clone();
+    }
+
+    private static bool HasField(JsonElement errors, string field, string messagePart)
+    {
+        foreach (var error in errors.EnumerateArray())
+        {
+            if (error.GetProperty("field").GetString() == field
+                && (messagePart == null || (error.GetProperty("message").GetString() ?? string.Empty)
+                    .Contains(messagePart, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [Test]
+    public void CatalogDeclaresTheSizerCapabilityOnlyForTheOptInStrategy()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring2-catalog");
+        var catalog = new StrategyCatalog(roots.Paths, new RootedPathResolver(roots.Paths),
+            BacktestTestSupport.FixtureOptions());
+        var studio = catalog.Find(StudioStrategy);
+        Assert.NotNull(studio);
+        Assert.IsTrue(studio!.Runnable, studio.RunnableReason ?? "not runnable");
+        var declared = studio.Capabilities.Where(item => item.Applicable).Select(item => item.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        CollectionAssert.Contains(declared, "wl-symbols");
+        CollectionAssert.Contains(declared, "wl-sizer");
+        CollectionAssert.Contains(declared, "wl-sizer-amount");
+        // Base keys stay fixed (the engine applies them); they are not opt-in.
+        CollectionAssert.DoesNotContain(declared, "wl-start");
+
+        var fixedDescriptor = catalog.Find(FixedStrategy);
+        Assert.NotNull(fixedDescriptor);
+        var fixedDeclared = fixedDescriptor!.Capabilities.Where(item => item.Applicable).Select(item => item.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer");
+        CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer-amount");
+    }
+
+    [Test]
+    public async Task NoSizerAmountSendsNoSizerPair()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-nosizer"));
+        var id = await Start(host, new
+        {
+            strategy = StudioStrategy, dataset = "local-lean", symbols = new[] { "SPY" },
+            resolution = "Minute", startDate = "2013-10-07", endDate = "2013-10-11",
+            startingCapital = 100000m, marginFactor = 1m, sizer = "Quantity",
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status, manifest.FailureCode);
+        using var config = JsonDocument.Parse(
+            await File.ReadAllTextAsync(Path.Combine(host.Roots.Results, id, "config", "lean.json")));
+        var parameters = config.RootElement.GetProperty("parameters");
+        Assert.IsFalse(parameters.TryGetProperty("wl-sizer", out _), "no sizer key may be sent without an amount");
+        Assert.IsFalse(parameters.TryGetProperty("wl-sizer-amount", out _));
+    }
+
+    [Test]
+    public async Task ExplicitSizerAmountOnAnUndeclaredStrategyIsRejected()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-undeclared"));
+        var errors = await Rejected(host, new
+        {
+            strategy = FixedStrategy, dataset = "local-lean", symbols = new[] { "SPY" },
+            resolution = "Minute", startDate = "2013-10-07", endDate = "2013-10-07",
+            startingCapital = 100000m, marginFactor = 1m, sizer = "Quantity", sizerAmount = 2m,
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        Assert.IsTrue(HasField(errors.GetProperty("errors"), "sizerAmount", "does not declare"),
+            "an explicit amount on an undeclared capability must be rejected");
+    }
+
+    [Test]
+    public async Task StrictEffectiveRangeIsRejectedWhenDatesAreOverridden()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-dates"));
+        var errors = await Rejected(host, new
+        {
+            strategy = StudioStrategy, dataset = "local-lean", symbols = new[] { "SPY" },
+            resolution = "Minute", startDate = "2013-10-08", endDate = "2013-10-08",
+            startingCapital = 100000m, marginFactor = 1m, sizer = "Quantity",
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        Assert.IsTrue(HasField(errors.GetProperty("errors"), "dateRange", "strictly increasing"),
+            "start == end must be rejected before a run is allocated");
+    }
+
+    [Test]
+    public async Task StandaloneMarginConflictIsRejected()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-margin"));
+        var errors = await Rejected(host, new
+        {
+            strategy = ParityStrategy, dataset = "local-lean", symbols = new[] { "SPY" },
+            resolution = "Daily", startDate = "2013-10-07", endDate = "2013-10-10",
+            startingCapital = 100000m, marginFactor = 2m, sizer = "Quantity",
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        Assert.IsTrue(HasField(errors.GetProperty("errors"), "marginFactor", "standalone"),
+            "a margin that conflicts with the standalone admission factor must be rejected");
+    }
+
+    [Test]
+    public async Task PassedParametersAreProjectedTypedAndOnlyAfterTheConfigExists()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-passed"));
+        var id = await Start(host, BacktestTestSupport.Settings());
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status, manifest.FailureCode);
+        var view = await GetJson(host, "/api/runs/" + id);
+        Assert.IsTrue(view.TryGetProperty("passedParameters", out var passed), "passedParameters missing");
+        Assert.AreEqual("1", passed.GetProperty("wl-margin-factor").GetString(),
+            "the recorded wl-margin-factor must be the typed value actually written");
+        Assert.IsTrue(view.TryGetProperty("passedProvenance", out var provenance));
+        Assert.AreNotEqual("unavailable", provenance.GetString(),
+            "a completed run with a durable config must carry a confirmed provenance");
+        StringAssert.Contains("config/lean.json", provenance.GetString());
+    }
+
+    [Test]
+    public async Task ForgedPassedParametersAreHiddenAndValidOnesAreProjected()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring2-forged");
+        WriteOwnedManifest(roots, "forged-run", ForgedManifest("forged-run"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        var list = await host.Client.GetStringAsync("/api/runs");
+        var detail = await host.Client.GetStringAsync("/api/runs/forged-run");
+        foreach (var body in new[] { list, detail })
+        {
+            Assert.IsFalse(body.Contains("marker.example.internal", StringComparison.Ordinal),
+                $"forged stored text was relayed: {body}");
+            Assert.IsFalse(body.Contains("MARKERHOST", StringComparison.Ordinal));
+        }
+        using var view = JsonDocument.Parse(detail);
+        var passed = view.RootElement.GetProperty("passedParameters");
+        Assert.AreEqual("123.45", passed.GetProperty("wl-cash").GetString(),
+            "a valid typed value must still be projected");
+        Assert.IsFalse(passed.TryGetProperty("wl-commission", out _),
+            "a same-grammar non-numeric value must be hidden");
+    }
+
+    private static string ForgedManifest(string id) => $$"""
+        {
+          "schemaVersion": 2,
+          "id": "{{id}}",
+          "status": "completed",
+          "phase": "completed",
+          "strategy": "marker.example.internal",
+          "dataset": "local-lean",
+          "symbols": ["MARKERHOST"],
+          "resolution": "Minute",
+          "startDate": "2013-10-07",
+          "endDate": "2013-10-07",
+          "sizer": "Quantity",
+          "parameters": {},
+          "passedParameters": { "wl-cash": "123.45", "wl-commission": "marker.example.internal" },
+          "passedProvenance": "validated request; written to config/lean.json parameters after the config is durable",
+          "requested": { "symbols": ["MARKERHOST"], "resolution": "Minute", "start": "2013-10-07", "end": "2013-10-07",
+                         "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
+                         "commission": "0", "slippage": "0", "parameters": {} },
+          "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",
+                         "cash": "unknown", "margin": "unknown", "sizer": "unknown", "commission": "unknown",
+                         "slippage": "unknown", "source": "result", "tradedSymbols": "MARKERTRADED",
+                         "tradedSymbolsSource": "derived from result events/trades; not the configured universe" },
+          "buildAssembly": "home/marker/QuantConnect.Algorithm.CSharp.dll",
+          "launchedAssembly": "build/marker.dll",
+          "configPath": "config/marker.json",
+          "failureReason": "System.InvalidOperationException: home/marker",
+          "lastEventSequence": 1,
+          "createdUtc": "2026-11-01T00:00:00+00:00",
+          "updatedUtc": "2026-11-01T00:00:00+00:00",
+          "completedUtc": "2026-11-01T00:01:00+00:00",
+          "events": [ { "sequence": 1, "atUtc": "2026-11-01T00:01:00+00:00", "phase": "completed", "level": "info",
+                        "code": "run-completed", "counters": {} } ]
+        }
+        """;
+
+    private static void WriteOwnedManifest(BacktestRoots roots, string folder, string json)
+    {
+        var run = Directory.CreateDirectory(Path.Combine(roots.Results, folder)).FullName;
+        File.WriteAllText(Path.Combine(run, ".run-owned"), string.Empty);
+        File.WriteAllText(Path.Combine(run, "manifest.json"), json);
+    }
+}
