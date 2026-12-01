@@ -108,7 +108,8 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(TimeSpan.TicksPerHour, fitDoc["range"].Value<long>("bucketSpanTicks"));
             Assert.AreNotEqual(TimeSpan.TicksPerMinute, fitDoc["range"].Value<long>("bucketSpanTicks"));
             var fitMarker = ((JArray)fitDoc["markers"]).Single();
-            Assert.AreEqual("exact", fitMarker.Value<string>("attachment"));
+            // Fit path floors only when downsampling; a mid-bucket fill nearest-matches.
+            Assert.AreEqual("nearest", fitMarker.Value<string>("attachment"));
 
             // Over max-bars: grow from the native hour until occupancy fits.
             var parameters = Enabled("SPY", "2013-10-07", "2013-10-08");
