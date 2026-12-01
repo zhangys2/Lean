@@ -332,18 +332,22 @@ Subordinate keys are ignored when the switch is absent or explicitly `false`.
 | `wl-charts-max-run-bytes` | 256–268435456 UTF-8 bytes for all artifacts | 8388608 |
 
 Budgets are enforced while rows are appended: fills are collected first and
-reserved their budget, then **price buckets**, then indicator values. Indicator
-points are budgeted separately and can never block or evict price buckets; a
-zero or exhausted indicator budget drops overlays with a truncation record and
-leaves the price series intact. Row byte counts are measured with
-`Encoding.UTF8.GetByteCount` before retention; tag text is capped at 128
-characters. Per-symbol and per-run point/byte ceilings are checked before the
-artifact is published. **Every** saved payload counts toward the run byte
-budget, including fixed-size `status: "rejected"` documents (keyed by SID). Once
-the run budget cannot admit another write, the producer saves one fixed-size
-run-level `wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and
-writes nothing more. A completed backtest is never failed by chart capture after
-initialization.
+reserved their budget, then **price buckets**, then indicator values.
+`wl-charts-max-indicators` is a single per-symbol total across every family and
+component (not per family). Indicator points can never block or evict price
+buckets; a zero or exhausted indicator budget drops overlays with a truncation
+record and leaves the price series intact. Composite families (BB, MACD) drop
+whole bucket timestamps together so their components stay aligned. The final
+UTF-8 size is measured on the real payload; if it exceeds `wl-charts-max-bytes`,
+markers are dropped first, then indicator timestamps, and only then the newest
+price buckets. Tag text is capped at 128 characters. **Every** saved payload
+counts toward the run byte budget, including fixed-size `status: "rejected"`
+documents (keyed by SID, capped at 512 UTF-8 bytes). Once the run budget cannot
+admit another write, the producer saves one fixed-size run-level
+`wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and writes nothing
+more. Chart I/O or build failures after initialization record
+`status: "unavailable"` when possible and never fail the backtest or skip the
+final results flush.
 
 ### Warmup, identity and time
 
@@ -373,9 +377,10 @@ keyed by SID) with no invented bars. Every outcome—including rejections—keep
 ### Dense ranges and buckets
 
 If the in-range bar count fits `wl-charts-max-bars`, the bucket span is the
-smallest observed bar interval, so each bucket is one delivered bar. Otherwise
-the smallest fixed, local-time-aligned span (1 s through 1 day) that fits the
-budget is chosen. Each bucket aggregates first open, maximum high, minimum low,
+smallest observed positive bar interval (the data's native resolution: minute,
+hour, or day), so each bucket is one delivered bar. Otherwise the smallest
+fixed, local-time-aligned span at least as large as that native interval (up
+through 1 day) whose occupancy fits the budget is chosen. Each bucket aggregates first open, maximum high, minimum low,
 last close, summed volume and a fill-forward flag (`sourceBars` records how many
 bars were merged). Bucket boundaries are aligned by tick division from local
 midnight, so they are deterministic. Fill markers are never cut off: each one
@@ -394,11 +399,15 @@ ready after replaying every delivered bar including warmup.
 ### Truncation record
 
 `truncations` is an array; an entry exists only when at least one eligible point
-was actually dropped. Each entry names the budget (`bars`, `markers` or
-`indicators`), its `limit`, `kept`, `dropped`, and the inclusive range covered in
-both local (with offset) and UTC. Exact capacity is not truncation: `kept ==
-limit` with `dropped == 0` leaves the array empty. Only in-range, post-warmup
-bars are candidates.
+was actually dropped. Each entry names the budget (`bars`, `markers`,
+`indicators`, `points`, or `bytes`), its `limit`, `kept`, `dropped`, and the
+inclusive range covered in both local (with offset) and UTC. `points.dropped`
+counts price rows removed for the point cap **and** indicator values removed for
+that same point remainder; indicator-only overflows also appear on the
+`indicators` entry. Exact capacity is not truncation: `kept == limit` with
+`dropped == 0` leaves the array empty. When `truncations` is non-empty the root
+`status` is `truncated` (not `complete`). Only in-range, post-warmup bars are
+candidates.
 
 ### Exact v1 wire contract
 
@@ -407,7 +416,7 @@ Root object (all field names are exact; `null` means JSON `null`):
 | Field | Type | Notes |
 | --- | --- | --- |
 | `schemaVersion` | int | always `1` |
-| `status` | string | `complete`, `missing`, `truncated`, `rejected` |
+| `status` | string | `complete`, `missing`, `truncated`, `rejected`, `unavailable`, `budget-exhausted` |
 | `symbol` | string | display ticker |
 | `symbolId` | string | Lean `Symbol.ID.ToString()` (always set; configured symbols resolve at setup) |
 | `keyIdentity` | string | same SID used in the object-store key |
@@ -487,9 +496,17 @@ Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
 }
 ```
 
+### Chart known limits
+
+- Unfiltered `GetOrderTickets()` / full `OrderEvents` copies for marker scan are
+  not streaming-bounded; keep `wl-charts-max-markers` modest on huge ticket books.
+- Authoritative bar UTC across DST fold second occurrences is not separately
+  stored on the double-backed history path beyond NodaTime's earlier-offset rule.
+- A half-day chart window is inclusive exchange-local bounds only; it does not
+  consult the exchange early-close calendar by itself.
+
 The Studio API/UI side (`WLStyle.Studio/MarketData/`, `Api/MarketData*.cs`,
-`wwwroot/market-chart/`) is deferred until P5-B lands. This section is the
-engine's proposed wire contract, not an edit to `StudioResultDocument` v1.
+`wwwroot/market-chart/`) remains a separate consumer of this engine contract.
 
 ## Studio run-setting overrides (P5-G)
 

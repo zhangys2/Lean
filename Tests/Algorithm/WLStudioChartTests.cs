@@ -306,6 +306,7 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Complete();
 
             var document = Json(store);
+            Assert.AreEqual("truncated", document.Value<string>("status"));
             var truncation = ((JArray)document["truncations"])
                 .Single(row => row.Value<string>("budget") == expectedBudget);
             Assert.Greater(truncation.Value<int>("dropped"), 0);

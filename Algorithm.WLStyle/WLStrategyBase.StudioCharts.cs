@@ -24,6 +24,7 @@ using NodaTime;
 using QuantConnect.Data.Market;
 using QuantConnect.Indicators;
 using QuantConnect.Orders;
+using QuantConnect.Securities;
 
 namespace QuantConnect.Algorithm.WLStyle
 {
@@ -68,7 +69,8 @@ namespace QuantConnect.Algorithm.WLStyle
         private const int DefaultMaxRunBytes = 8 * 1024 * 1024;
         private const int HardMaxInputLength = 4096;
         private const int MaxTagLength = 128;
-        private const int RejectionPayloadBytes = 384;
+        // Large enough for a SID-keyed rejection with a short reason; FixedSizeJson trims to this.
+        private const int RejectionPayloadBytes = 512;
         private const int BudgetExhaustedPayloadBytes = 256;
 
         /// <summary>
@@ -329,7 +331,8 @@ namespace QuantConnect.Algorithm.WLStyle
 
         /// <summary>
         /// Serializes once per configured symbol at algorithm end. The off path returns before
-        /// any flag write, parameter lookup or allocation.
+        /// any flag write, parameter lookup or allocation. Chart I/O failures never fail the
+        /// backtest or skip the final results flush: they record <c>unavailable</c> when possible.
         /// </summary>
         protected void FinalizeWLStudioCharts()
         {
@@ -340,40 +343,74 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             _studioChartsFinalized = true;
 
-            if (ObjectStore == null)
+            try
             {
-                throw new InvalidOperationException("Studio chart capture requires an object store.");
+                if (ObjectStore == null)
+                {
+                    // No store to write an unavailable artifact into; leave the backtest intact.
+                    return;
+                }
+
+                var runPoints = 0;
+                var runBytes = 0;
+                foreach (var request in options.Symbols)
+                {
+                    if (_studioChartsBudgetExhaustedWritten)
+                    {
+                        break;
+                    }
+
+                    StudioChartArtifact artifact;
+                    try
+                    {
+                        artifact = BuildArtifact(request, options, runPoints, runBytes);
+                    }
+                    catch (Exception buildError)
+                    {
+                        artifact = Unavailable(request, "build-failed", TruncateForError(buildError.Message));
+                    }
+
+                    if (artifact == null)
+                    {
+                        TryWriteBudgetExhaustedMarker(options, ref runBytes);
+                        break;
+                    }
+
+                    var payloadBytes = Encoding.UTF8.GetByteCount(artifact.Json);
+                    if (!TryAdmitWrite(payloadBytes, options.MaxRunBytes, ref runBytes))
+                    {
+                        TryWriteBudgetExhaustedMarker(options, ref runBytes);
+                        break;
+                    }
+
+                    runPoints += artifact.Points;
+                    var key = $"{StudioChartsKeyPrefix}/{ChartKey(artifact.KeyIdentity)}.json";
+                    try
+                    {
+                        if (!ObjectStore.SaveString(key, artifact.Json))
+                        {
+                            var unavailable = Unavailable(request, "save-failed", "ObjectStore.SaveString returned false");
+                            ObjectStore.SaveString(key, unavailable.Json);
+                        }
+                    }
+                    catch (Exception saveError)
+                    {
+                        try
+                        {
+                            var unavailable = Unavailable(
+                                request, "save-failed", TruncateForError(saveError.Message));
+                            ObjectStore.SaveString(key, unavailable.Json);
+                        }
+                        catch
+                        {
+                            // Still do not fail the backtest.
+                        }
+                    }
+                }
             }
-
-            var runPoints = 0;
-            var runBytes = 0;
-            foreach (var request in options.Symbols)
+            catch
             {
-                if (_studioChartsBudgetExhaustedWritten)
-                {
-                    break;
-                }
-
-                var artifact = BuildArtifact(request, options, runPoints, runBytes);
-                if (artifact == null)
-                {
-                    WriteBudgetExhaustedMarker(options, ref runBytes);
-                    break;
-                }
-
-                var payloadBytes = Encoding.UTF8.GetByteCount(artifact.Json);
-                if (!TryAdmitWrite(payloadBytes, options.MaxRunBytes, ref runBytes))
-                {
-                    WriteBudgetExhaustedMarker(options, ref runBytes);
-                    break;
-                }
-
-                runPoints += artifact.Points;
-                var key = $"{StudioChartsKeyPrefix}/{ChartKey(artifact.KeyIdentity)}.json";
-                if (!ObjectStore.SaveString(key, artifact.Json))
-                {
-                    throw new System.IO.IOException($"Unable to save Studio chart artifact '{key}'.");
-                }
+                // Chart capture is optional after initialization.
             }
         }
 
@@ -387,29 +424,32 @@ namespace QuantConnect.Algorithm.WLStyle
             return true;
         }
 
-        private void WriteBudgetExhaustedMarker(WLStudioChartOptions options, ref int runBytes)
+        private void TryWriteBudgetExhaustedMarker(WLStudioChartOptions options, ref int runBytes)
         {
-            if (_studioChartsBudgetExhaustedWritten)
+            if (_studioChartsBudgetExhaustedWritten || ObjectStore == null)
             {
                 return;
             }
             _studioChartsBudgetExhaustedWritten = true;
-            var json = FixedSizeJson(
-                new
-                {
-                    schemaVersion = 1,
-                    status = "budget-exhausted",
-                    reason = "run-byte-budget",
-                    maxRunBytes = options.MaxRunBytes,
-                    usedRunBytes = runBytes
-                },
-                BudgetExhaustedPayloadBytes);
-            // Pre-reserved: allowed to land even when it pushes past max-run-bytes.
-            runBytes += Encoding.UTF8.GetByteCount(json);
-            if (!ObjectStore.SaveString(StudioChartsBudgetExhaustedKey, json))
+            try
             {
-                throw new System.IO.IOException(
-                    $"Unable to save Studio chart artifact '{StudioChartsBudgetExhaustedKey}'.");
+                var json = FixedSizeJson(
+                    new
+                    {
+                        schemaVersion = 1,
+                        status = "budget-exhausted",
+                        reason = "run-byte-budget",
+                        maxRunBytes = options.MaxRunBytes,
+                        usedRunBytes = runBytes
+                    },
+                    BudgetExhaustedPayloadBytes);
+                // Pre-reserved: allowed to land even when it pushes past max-run-bytes.
+                runBytes += Encoding.UTF8.GetByteCount(json);
+                ObjectStore.SaveString(StudioChartsBudgetExhaustedKey, json);
+            }
+            catch
+            {
+                // Optional chart path must not fail the backtest.
             }
         }
 
@@ -432,7 +472,8 @@ namespace QuantConnect.Algorithm.WLStyle
             var bars = new List<StudioBar>();
             var markers = new List<StudioMarker>();
             var series = new List<StudioIndicatorState>();
-            var usedBytes = 512; // envelope allowance
+            var usedBytes = 0;
+            var totalIndicatorValues = 0;
             var droppedBars = 0;
             var droppedMarkers = 0;
             var droppedIndicators = 0;
@@ -440,10 +481,11 @@ namespace QuantConnect.Algorithm.WLStyle
             var droppedByteRows = 0;
 
             // Markers first: reserved before price so fills are not starved by bars.
-            CollectMarkers(symbol, timeZone, options, markers, ref usedBytes, ref droppedMarkers);
+            CollectMarkers(symbol, timeZone, options, markers, ref droppedMarkers);
 
             long bucketTicks = TimeSpan.TicksPerMinute;
             var inRange = 0;
+            var downsample = false;
             if (history != null)
             {
                 for (var index = warmup; index < history.Count; index++)
@@ -455,6 +497,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     inRange++;
                 }
+                downsample = inRange > options.MaxBars;
                 bucketTicks = ChooseBucketSpan(history, warmup, options, inRange);
             }
 
@@ -490,7 +533,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     {
                         continue;
                     }
-                    var bucketStart = local.Ticks / bucketTicks * bucketTicks;
+                    // When the series fits, keep one bucket per delivered bar (exact end time).
+                    // Flooring to an irregular native gap would shift timestamps (e.g. 09:30 → 09:00).
+                    var bucketStart = downsample
+                        ? local.Ticks / bucketTicks * bucketTicks
+                        : local.Ticks;
                     if (!buckets.TryGetValue(bucketStart, out var bucket))
                     {
                         if (buckets.Count >= options.MaxBars)
@@ -503,8 +550,8 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     bucket.Add(history, index, history.FillForward[index]);
 
-                    // Indicator staging is separate from price: a zero/exhausted indicator
-                    // budget only drops overlay rows (with a truncation record).
+                    // Indicator staging is separate from price. The per-symbol max-indicators
+                    // cap is shared across every family/component for this symbol.
                     for (var i = 0; i < series.Count; i++)
                     {
                         var values = series[i].LastReady();
@@ -517,15 +564,14 @@ namespace QuantConnect.Algorithm.WLStyle
                             droppedIndicators += values.Count;
                             continue;
                         }
-                        series[i].Capture(bucketStart,
+                        series[i].Capture(
+                            bucketStart,
                             new DateTime(bucketStart, DateTimeKind.Unspecified),
-                            values, options.MaxIndicators, ref droppedIndicators);
+                            values,
+                            options.MaxIndicators,
+                            ref totalIndicatorValues,
+                            ref droppedIndicators);
                     }
-                }
-
-                if (options.MaxIndicators <= 0)
-                {
-                    series.Clear();
                 }
 
                 // Admit price rows against remaining point budget after markers — never charge
@@ -539,86 +585,95 @@ namespace QuantConnect.Algorithm.WLStyle
                         droppedBars++;
                         continue;
                     }
-                    var row = bucket.ToDocument(timeZone);
-                    var bytes = Bytes(row);
-                    if (usedBytes + bytes > options.MaxBytes)
-                    {
-                        droppedByteRows++;
-                        droppedBars++;
-                        continue;
-                    }
-                    usedBytes += bytes;
                     bars.Add(bucket);
                 }
 
-                // Indicators may only consume leftover point/byte/indicator budget.
+                // Indicators may only consume leftover point/indicator budget; drop whole
+                // composite timestamps together and count every component against the shared cap.
                 if (options.MaxIndicators > 0 && series.Count > 0)
                 {
                     var indicatorRoom = Math.Max(0, options.MaxPoints - bars.Count - markers.Count);
-                    foreach (var state in series)
-                    {
-                        state.EnforceBudgets(
-                            options.MaxIndicators, indicatorRoom, options.MaxBytes,
-                            ref usedBytes, ref droppedIndicators, ref indicatorRoom);
-                    }
+                    var pointDrops = 0;
+                    StudioIndicatorState.EnforceSharedBudgets(
+                        series, options.MaxIndicators, indicatorRoom,
+                        ref droppedIndicators, ref pointDrops);
+                    droppedPointRows += pointDrops;
+                }
+                else if (options.MaxIndicators <= 0)
+                {
+                    series.Clear();
                 }
             }
 
             AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
 
-            AddTruncation(truncations, "bars", options.MaxBars, bars.Count, droppedBars,
-                options, timeZone);
-            AddTruncation(truncations, "markers", options.MaxMarkers, markers.Count, droppedMarkers,
-                options, timeZone);
-            AddTruncation(truncations, "indicators", options.MaxIndicators,
-                series.Sum(state => state.ValueCount), droppedIndicators, options, timeZone);
-            AddTruncation(truncations, "points", options.MaxPoints,
-                bars.Count + markers.Count + series.Sum(state => state.ValueCount),
-                droppedPointRows, options, timeZone);
-            AddTruncation(truncations, "bytes", options.MaxBytes, usedBytes,
-                droppedByteRows, options, timeZone);
-
-            var points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
-            var status = history == null || history.Count == 0 ? "missing" : "complete";
-            var envelope = new
+            // Final size gate: measure the real UTF-8 payload including truncation records.
+            // Drop lowest-priority data (markers, then indicator timestamps) before price.
+            string json = null;
+            var bytesTotal = 0;
+            var points = 0;
+            for (var trimPass = 0; trimPass < 100000; trimPass++)
             {
-                schemaVersion = 1,
-                status,
-                symbol = display,
-                symbolId = identity,
-                keyIdentity = identity,
-                resolution = resolvedSecurity?.Resolution.ToString(),
-                warmupBars = warmup,
-                range = new
-                {
-                    startLocal = StudioTime.Stamp(options.StartLocal, timeZone).Local,
-                    endLocal = StudioTime.Stamp(options.EndLocal, timeZone).Local,
-                    timeZone = timeZone.Id,
-                    bucketSpanTicks = bucketTicks
-                },
-                budget = new
-                {
-                    maxBars = options.MaxBars, maxMarkers = options.MaxMarkers,
-                    maxIndicators = options.MaxIndicators, maxPoints = options.MaxPoints,
-                    maxBytes = options.MaxBytes, usedPoints = points, usedBytes,
-                    barCount = bars.Count, markerCount = markers.Count,
-                    indicatorCount = series.Sum(state => state.ValueCount)
-                },
-                truncations,
-                bars = bars.Select(bar => bar.ToDocument(timeZone)).ToList(),
-                markers = markers.Select(marker => marker.ToDocument(timeZone)).ToList(),
-                indicators = series.Where(state => state.ValueCount > 0)
-                    .Select(state => state.ToDocument(timeZone)).ToList()
-            };
-            var json = JsonSerializer.Serialize(envelope);
-            var bytesTotal = Encoding.UTF8.GetByteCount(json);
+                truncations.Clear();
+                AddTruncation(truncations, "bars", options.MaxBars, bars.Count, droppedBars,
+                    options, timeZone);
+                AddTruncation(truncations, "markers", options.MaxMarkers, markers.Count, droppedMarkers,
+                    options, timeZone);
+                AddTruncation(truncations, "indicators", options.MaxIndicators,
+                    series.Sum(state => state.ValueCount), droppedIndicators, options, timeZone);
+                points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
+                AddTruncation(truncations, "points", options.MaxPoints, points,
+                    droppedPointRows, options, timeZone);
+                AddTruncation(truncations, "bytes", options.MaxBytes, bytesTotal,
+                    droppedByteRows, options, timeZone);
 
-            if (points > options.MaxPoints || bytesTotal > options.MaxBytes
+                var status = history == null || history.Count == 0
+                    ? "missing"
+                    : truncations.Count > 0 ? "truncated" : "complete";
+                json = SerializeArtifact(
+                    status, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, markers, series, out usedBytes);
+                bytesTotal = Encoding.UTF8.GetByteCount(json);
+                if (bytesTotal <= options.MaxBytes)
+                {
+                    break;
+                }
+
+                if (markers.Count > 0)
+                {
+                    markers.RemoveAt(markers.Count - 1);
+                    droppedMarkers++;
+                    droppedByteRows++;
+                    continue;
+                }
+                if (series.Any(state => state.ValueCount > 0))
+                {
+                    var removed = StudioIndicatorState.DropNewestTimestamp(series);
+                    if (removed <= 0)
+                    {
+                        break;
+                    }
+                    droppedIndicators += removed;
+                    droppedByteRows += removed;
+                    continue;
+                }
+                if (bars.Count > 1)
+                {
+                    bars.RemoveAt(bars.Count - 1);
+                    droppedBars++;
+                    droppedByteRows++;
+                    continue;
+                }
+                break;
+            }
+
+            // After trimming markers then indicators (then newest price as last resort), reject
+            // only if the payload still cannot meet the hard budgets.
+            if (bytesTotal > options.MaxBytes
+                || points > options.MaxPoints
                 || runPoints + points > options.MaxRunPoints
                 || runBytes + bytesTotal > options.MaxRunBytes)
             {
-                // Rejection is metered: fixed-size payload, SID identity. Finalize admits it
-                // against the run byte budget (or writes the single budget-exhausted marker).
                 var reason = bytesTotal > options.MaxBytes || points > options.MaxPoints
                     ? "total-budget-exceeded"
                     : "run-budget-exceeded";
@@ -626,11 +681,73 @@ namespace QuantConnect.Algorithm.WLStyle
                     ? $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}"
                     : $"run points={runPoints + points}/{options.MaxRunPoints}, "
                         + $"run bytes={runBytes + bytesTotal}/{options.MaxRunBytes}";
-                // Rejections do not consume point budget; their UTF-8 bytes are admitted in Finalize.
                 return Rejection(request, reason, options, detail);
             }
 
             return new StudioChartArtifact(identity, json, points);
+        }
+
+        private string SerializeArtifact(
+            string status,
+            string display,
+            string identity,
+            Security resolvedSecurity,
+            int warmup,
+            WLStudioChartOptions options,
+            DateTimeZone timeZone,
+            long bucketTicks,
+            List<object> truncations,
+            List<StudioBar> bars,
+            List<StudioMarker> markers,
+            List<StudioIndicatorState> series,
+            out int usedBytes)
+        {
+            var points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
+            // Converge usedBytes with the UTF-8 length of the payload that includes it.
+            usedBytes = 0;
+            var json = string.Empty;
+            for (var pass = 0; pass < 4; pass++)
+            {
+                var body = new
+                {
+                    schemaVersion = 1,
+                    status,
+                    symbol = display,
+                    symbolId = identity,
+                    keyIdentity = identity,
+                    resolution = resolvedSecurity?.Resolution.ToString(),
+                    warmupBars = warmup,
+                    range = new
+                    {
+                        startLocal = StudioTime.Stamp(options.StartLocal, timeZone).Local,
+                        endLocal = StudioTime.Stamp(options.EndLocal, timeZone).Local,
+                        timeZone = timeZone.Id,
+                        bucketSpanTicks = bucketTicks
+                    },
+                    budget = new
+                    {
+                        maxBars = options.MaxBars, maxMarkers = options.MaxMarkers,
+                        maxIndicators = options.MaxIndicators, maxPoints = options.MaxPoints,
+                        maxBytes = options.MaxBytes, usedPoints = points,
+                        usedBytes,
+                        barCount = bars.Count, markerCount = markers.Count,
+                        indicatorCount = series.Sum(state => state.ValueCount)
+                    },
+                    truncations,
+                    bars = bars.Select(bar => bar.ToDocument(timeZone)).ToList(),
+                    markers = markers.Select(marker => marker.ToDocument(timeZone)).ToList(),
+                    indicators = series.Where(state => state.ValueCount > 0)
+                        .Select(state => state.ToDocument(timeZone)).ToList()
+                };
+                json = JsonSerializer.Serialize(body);
+                var next = Encoding.UTF8.GetByteCount(json);
+                if (next == usedBytes)
+                {
+                    break;
+                }
+                usedBytes = next;
+            }
+            return json;
         }
 
         private void CollectMarkers(
@@ -638,7 +755,6 @@ namespace QuantConnect.Algorithm.WLStyle
             DateTimeZone timeZone,
             WLStudioChartOptions options,
             List<StudioMarker> markers,
-            ref int usedBytes,
             ref int droppedMarkers)
         {
             foreach (var ticket in Transactions.GetOrderTickets())
@@ -666,15 +782,9 @@ namespace QuantConnect.Algorithm.WLStyle
                         continue;
                     }
                     var tag = orderEvent.Tag ?? ticket.Tag;
-                    var marker = new StudioMarker(orderEvent, tag, local);
-                    var bytes = Bytes(marker.ToDocument(timeZone));
-                    if (usedBytes + bytes > options.MaxBytes)
-                    {
-                        droppedMarkers++;
-                        continue;
-                    }
-                    usedBytes += bytes;
-                    markers.Add(marker);
+                    // Byte fit is decided after attachment fields are filled; collect up to the
+                    // marker count cap here and let the final size trim drop excess markers.
+                    markers.Add(new StudioMarker(orderEvent, tag, local));
                 }
             }
         }
@@ -714,21 +824,32 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
 
                 var target = marker.LocalTime.Ticks;
-                var best = orderedTicks[0];
-                var bestDistance = Math.Abs(best - target);
-                for (var i = 1; i < orderedTicks.Length; i++)
-                {
-                    var distance = Math.Abs(orderedTicks[i] - target);
-                    if (distance < bestDistance)
-                    {
-                        best = orderedTicks[i];
-                        bestDistance = distance;
-                    }
-                }
+                var best = NearestTick(orderedTicks, target);
                 marker.BucketLocal = byTicks[best].BucketLocal;
                 marker.Attachment = "nearest";
                 marker.AttachmentReason = null;
             }
+        }
+
+        private static long NearestTick(long[] orderedTicks, long target)
+        {
+            var index = Array.BinarySearch(orderedTicks, target);
+            if (index >= 0)
+            {
+                return orderedTicks[index];
+            }
+            var insert = ~index;
+            if (insert <= 0)
+            {
+                return orderedTicks[0];
+            }
+            if (insert >= orderedTicks.Length)
+            {
+                return orderedTicks[orderedTicks.Length - 1];
+            }
+            var before = orderedTicks[insert - 1];
+            var after = orderedTicks[insert];
+            return Math.Abs(before - target) <= Math.Abs(after - target) ? before : after;
         }
 
         private static void AddTruncation(
@@ -763,34 +884,20 @@ namespace QuantConnect.Algorithm.WLStyle
             WLStudioChartOptions options,
             int inRange)
         {
+            // Start from the data's actual resolution (smallest positive in-range delta).
+            var native = ObservedBarSpanTicks(history, warmup, options);
             if (inRange <= options.MaxBars)
             {
-                // Preserve native bar spacing when no downsampling is required.
-                long minimum = TimeSpan.TicksPerMinute;
-                DateTime? previous = null;
-                for (var index = warmup; index < history.Count; index++)
-                {
-                    var local = history.DateTimes[index];
-                    if (local < options.StartLocal || local > options.EndLocal)
-                    {
-                        continue;
-                    }
-                    if (previous.HasValue)
-                    {
-                        var delta = local.Ticks - previous.Value.Ticks;
-                        if (delta > 0 && delta < minimum)
-                        {
-                            minimum = delta;
-                        }
-                    }
-                    previous = local;
-                }
-                return minimum > 0 ? minimum : TimeSpan.TicksPerMinute;
+                return native;
             }
 
-            // Select the smallest aligned span whose actual occupancy fits MaxBars.
+            // Grow from the native span until occupancy fits MaxBars.
             foreach (var candidate in BucketSpans)
             {
+                if (candidate < native)
+                {
+                    continue;
+                }
                 var occupied = new HashSet<long>();
                 for (var index = warmup; index < history.Count; index++)
                 {
@@ -810,7 +917,34 @@ namespace QuantConnect.Algorithm.WLStyle
                     return candidate;
                 }
             }
-            return TimeSpan.TicksPerDay;
+            return Math.Max(native, TimeSpan.TicksPerDay);
+        }
+
+        private static long ObservedBarSpanTicks(
+            BarHistory history,
+            int warmup,
+            WLStudioChartOptions options)
+        {
+            long minimum = long.MaxValue;
+            DateTime? previous = null;
+            for (var index = warmup; index < history.Count; index++)
+            {
+                var local = history.DateTimes[index];
+                if (local < options.StartLocal || local > options.EndLocal)
+                {
+                    continue;
+                }
+                if (previous.HasValue)
+                {
+                    var delta = local.Ticks - previous.Value.Ticks;
+                    if (delta > 0 && delta < minimum)
+                    {
+                        minimum = delta;
+                    }
+                }
+                previous = local;
+            }
+            return minimum == long.MaxValue || minimum <= 0 ? TimeSpan.TicksPerMinute : minimum;
         }
 
         private StudioChartArtifact Rejection(
@@ -819,6 +953,7 @@ namespace QuantConnect.Algorithm.WLStyle
             WLStudioChartOptions options,
             string detail)
         {
+            // Keep the body short so FixedSizeJson can always meet RejectionPayloadBytes.
             var document = new
             {
                 schemaVersion = 1,
@@ -827,11 +962,6 @@ namespace QuantConnect.Algorithm.WLStyle
                 symbolId = request.Sid,
                 keyIdentity = request.Sid,
                 rejection = new { reason, detail = TruncateForError(detail) },
-                range = new
-                {
-                    startLocal = options.StartLocal.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture),
-                    endLocal = options.EndLocal.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture)
-                },
                 budget = new { maxPoints = options.MaxPoints, maxBytes = options.MaxBytes },
                 truncations = Array.Empty<object>(),
                 bars = Array.Empty<object>(),
@@ -842,37 +972,86 @@ namespace QuantConnect.Algorithm.WLStyle
                 request.Sid, FixedSizeJson(document, RejectionPayloadBytes), 0);
         }
 
+        private static StudioChartArtifact Unavailable(
+            StudioChartSymbol request,
+            string reason,
+            string detail)
+        {
+            var document = new
+            {
+                schemaVersion = 1,
+                status = "unavailable",
+                symbol = request.Display,
+                symbolId = request.Sid,
+                keyIdentity = request.Sid,
+                unavailable = new { reason, detail },
+                truncations = Array.Empty<object>(),
+                bars = Array.Empty<object>(),
+                markers = Array.Empty<object>(),
+                indicators = Array.Empty<object>()
+            };
+            return new StudioChartArtifact(request.Sid, JsonSerializer.Serialize(document), 0);
+        }
+
         private static string FixedSizeJson(object document, int size)
         {
             var json = JsonSerializer.Serialize(document);
             var bytes = Encoding.UTF8.GetByteCount(json);
-            if (bytes == size)
-            {
-                return json;
-            }
             if (bytes > size)
             {
-                // Compact as much as possible; still oversize — trim detail-free form.
-                return json;
+                // Trim the optional detail field until the payload fits the hard cap.
+                while (bytes > size && json.Contains("\"detail\":", StringComparison.Ordinal))
+                {
+                    var detailKey = "\"detail\":\"";
+                    var start = json.IndexOf(detailKey, StringComparison.Ordinal);
+                    if (start < 0)
+                    {
+                        break;
+                    }
+                    start += detailKey.Length;
+                    var end = json.IndexOf('"', start);
+                    if (end <= start)
+                    {
+                        break;
+                    }
+                    var detail = json[start..end];
+                    if (detail.Length == 0)
+                    {
+                        break;
+                    }
+                    var trimmed = detail.Length <= 8 ? string.Empty : detail[..^8];
+                    json = json[..start] + trimmed + json[end..];
+                    bytes = Encoding.UTF8.GetByteCount(json);
+                }
+                if (bytes > size)
+                {
+                    json = json[..Math.Min(json.Length, size)];
+                    bytes = Encoding.UTF8.GetByteCount(json);
+                }
             }
-            var pad = size - bytes - 12; // ,"pad":"…"}
-            if (pad < 0)
+            if (bytes < size)
             {
-                return json;
+                var pad = size - bytes - 12;
+                if (pad < 0)
+                {
+                    return json;
+                }
+                var padded = json.EndsWith('}')
+                    ? json[..^1] + ",\"pad\":\"" + new string('x', Math.Max(0, pad)) + "\"}"
+                    : json;
+                while (Encoding.UTF8.GetByteCount(padded) > size && pad > 0)
+                {
+                    pad--;
+                    padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
+                }
+                while (Encoding.UTF8.GetByteCount(padded) < size)
+                {
+                    pad++;
+                    padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
+                }
+                return padded;
             }
-            var padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
-            // Adjust if UTF-8 length still off by escaping.
-            while (Encoding.UTF8.GetByteCount(padded) > size && pad > 0)
-            {
-                pad--;
-                padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
-            }
-            while (Encoding.UTF8.GetByteCount(padded) < size)
-            {
-                pad++;
-                padded = json[..^1] + ",\"pad\":\"" + new string('x', pad) + "\"}";
-            }
-            return padded;
+            return json;
         }
 
         private static int Bytes(object row) =>
@@ -959,10 +1138,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
             public void Add(BarHistory history, int index, bool fillForward)
             {
-                var open = (decimal)history.Open[index];
-                var high = (decimal)history.High[index];
-                var low = (decimal)history.Low[index];
-                var close = (decimal)history.Close[index];
+                var bar = history.BarAt(index);
+                var open = bar.Open;
+                var high = bar.High;
+                var low = bar.Low;
+                var close = bar.Close;
                 if (First)
                 {
                     Open = open;
@@ -976,7 +1156,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     if (low < Low) Low = low;
                 }
                 Close = close;
-                Volume += (decimal)history.Volume[index];
+                Volume += bar.Volume;
                 FillForward |= fillForward;
                 Count++;
             }
@@ -1173,8 +1353,24 @@ namespace QuantConnect.Algorithm.WLStyle
                 DateTime bucketLocal,
                 List<(string Name, decimal Value)> values,
                 int maxIndicators,
+                ref int totalIndicatorValues,
                 ref int dropped)
             {
+                // Admit the whole composite timestamp together, or drop every component.
+                var newComponents = 0;
+                foreach (var pair in values)
+                {
+                    if (!_series.TryGetValue(pair.Name, out var points) || !points.ContainsKey(bucketTicks))
+                    {
+                        newComponents++;
+                    }
+                }
+                if (newComponents > 0 && totalIndicatorValues + newComponents > maxIndicators)
+                {
+                    dropped += values.Count;
+                    return;
+                }
+
                 foreach (var pair in values)
                 {
                     if (!_series.TryGetValue(pair.Name, out var points))
@@ -1184,52 +1380,86 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     if (!points.ContainsKey(bucketTicks))
                     {
-                        if (ValueCount >= maxIndicators)
-                        {
-                            dropped++;
-                            continue;
-                        }
+                        totalIndicatorValues++;
                     }
                     points[bucketTicks] = new StudioValue(bucketLocal, pair.Value);
                 }
             }
 
-            public void EnforceBudgets(
+            public int ClearAll()
+            {
+                var removed = ValueCount;
+                _series.Clear();
+                return removed;
+            }
+
+            public static void EnforceSharedBudgets(
+                List<StudioIndicatorState> series,
                 int maxIndicators,
                 int pointRoom,
-                int maxBytes,
-                ref int usedBytes,
                 ref int dropped,
-                ref int remainingPoints)
+                ref int pointDrops)
             {
-                foreach (var pair in _series.ToList())
+                // Drop newest timestamps across families until the shared per-symbol caps hold,
+                // removing every component of a composite at the same bucket together.
+                while (true)
                 {
-                    var points = pair.Value;
-                    foreach (var key in points.Keys.ToList())
+                    var total = series.Sum(state => state.ValueCount);
+                    if (total <= maxIndicators && total <= pointRoom)
                     {
-                        if (ValueCount > maxIndicators || remainingPoints <= 0)
-                        {
-                            points.Remove(key);
-                            dropped++;
-                            continue;
-                        }
-                        var row = new
-                        {
-                            timeLocal = StudioTime.Stamp(points[key].BucketLocal, TimeZones.Utc).Local,
-                            timeUtc = StudioTime.Stamp(points[key].BucketLocal, TimeZones.Utc).Utc,
-                            value = points[key].Value
-                        };
-                        var bytes = Bytes(row);
-                        if (usedBytes + bytes > maxBytes)
-                        {
-                            points.Remove(key);
-                            dropped++;
-                            continue;
-                        }
-                        usedBytes += bytes;
-                        remainingPoints--;
+                        return;
+                    }
+                    var removed = DropNewestTimestamp(series);
+                    if (removed <= 0)
+                    {
+                        return;
+                    }
+                    dropped += removed;
+                    if (total > pointRoom)
+                    {
+                        pointDrops += removed;
                     }
                 }
+            }
+
+            public static int DropNewestTimestamp(List<StudioIndicatorState> series)
+            {
+                long newest = long.MinValue;
+                StudioIndicatorState owner = null;
+                foreach (var state in series)
+                {
+                    foreach (var points in state._series.Values)
+                    {
+                        if (points.Count == 0)
+                        {
+                            continue;
+                        }
+                        var key = points.Keys.Max();
+                        if (key >= newest)
+                        {
+                            newest = key;
+                            owner = state;
+                        }
+                    }
+                }
+                if (owner == null || newest == long.MinValue)
+                {
+                    return 0;
+                }
+                return owner.RemoveTimestamp(newest);
+            }
+
+            private int RemoveTimestamp(long bucketTicks)
+            {
+                var removed = 0;
+                foreach (var points in _series.Values)
+                {
+                    if (points.Remove(bucketTicks))
+                    {
+                        removed++;
+                    }
+                }
+                return removed;
             }
 
             public object ToDocument(DateTimeZone zone) => new

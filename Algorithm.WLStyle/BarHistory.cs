@@ -89,6 +89,12 @@ namespace QuantConnect.Algorithm.WLStyle
         /// </summary>
         public TimeSeries Volume { get; }
 
+        /// <summary>
+        /// Returns the delivered <see cref="TradeBar"/> at <paramref name="index"/> so
+        /// chart capture can serialize the original Lean decimals rather than the double series.
+        /// </summary>
+        internal TradeBar BarAt(int index) => _bars[index];
+
         internal void Add(TradeBar bar)
         {
             if (bar.Symbol != Symbol)
