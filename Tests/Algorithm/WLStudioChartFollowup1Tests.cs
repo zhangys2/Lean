@@ -71,12 +71,15 @@ namespace QuantConnect.Tests.Algorithm
 
             var raw = Encoding.UTF8.GetString(store.ReadBytes(store.Keys.Single()));
             var document = JObject.Parse(raw);
-            Assert.AreNotEqual("rejected", document.Value<string>("status"),
+            Assert.AreEqual("truncated", document.Value<string>("status"),
                 document["rejection"]?.ToString() ?? raw[..Math.Min(160, raw.Length)]);
             Assert.LessOrEqual(Encoding.UTF8.GetByteCount(raw), 6500);
             Assert.AreEqual(0, ((JArray)document["markers"]).Count, "markers must be shed first");
             Assert.Greater(((JArray)document["indicators"]).Count, 0,
                 "remeasure after clearing markers must keep indicators that still fit");
+            var markersRow = ((JArray)document["truncations"])
+                .Single(row => row.Value<string>("budget") == "markers");
+            Assert.Greater(markersRow.Value<int>("dropped"), 0);
             Assert.IsFalse(((JArray)document["truncations"])
                 .Any(row => row.Value<string>("budget") == "bars"),
                 "must not re-cut the first successful price prefix");

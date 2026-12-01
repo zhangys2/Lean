@@ -618,13 +618,6 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
             }
 
-            // Price-only snapshot from the first successful prefix (kept if overlays cannot fit).
-            var priceOnlyJson = SerializeWithTruncations(
-                history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
-                truncations, bars, emptyMarkers, emptySeries,
-                droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
-                out var priceOnlyBytes, out var priceOnlyPoints, out _);
-
             // (c) Indicators only for surviving bar timestamps; whole series or nothing for bytes.
             if (series.Count > 0)
             {
@@ -681,7 +674,8 @@ namespace QuantConnect.Algorithm.WLStyle
             AttachMarkersToPublishedBuckets(markers, bars, bucketTicks, downsample);
 
             // (e) Measure. Remeasure after clearing markers; drop an indicator family only when
-            // still over. Keep the first successful price-only JSON rather than re-cutting bars.
+            // still over. Fallback after shedding uses the FINAL counters (never a pre-admission
+            // snapshot); if that price-only document is still over, re-fit the bar prefix once.
             var json = SerializeWithTruncations(
                 history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
                 truncations, bars, markers, series,
@@ -714,11 +708,39 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             if (bytesTotal > options.MaxBytes)
             {
-                // Truncation-record growth past the price-only slack: keep the first prefix.
-                json = priceOnlyJson;
-                bytesTotal = priceOnlyBytes;
-                points = priceOnlyPoints;
-                usedBytes = priceOnlyBytes;
+                // Overlays are shed; rebuild price-only with the final drop counters so
+                // markers/indicators truncation records survive (no pre-admission snapshot).
+                json = SerializeWithTruncations(
+                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, emptyMarkers, emptySeries,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                    out bytesTotal, out points, out usedBytes);
+                if (bytesTotal > options.MaxBytes && bars.Count > 0)
+                {
+                    var built = bars.Count;
+                    var keep = LongestFittingBarPrefix(
+                        options, history, display, identity, resolvedSecurity, warmup, timeZone,
+                        bucketTicks, truncations, bars, emptyMarkers, emptySeries,
+                        droppedBars, droppedMarkers, droppedIndicators, droppedPointRows,
+                        droppedByteRows);
+                    if (keep <= 0)
+                    {
+                        return Rejection(
+                            request, "total-budget-exceeded", options,
+                            $"points=0/{options.MaxPoints}, bytes=price-only");
+                    }
+                    if (keep < built)
+                    {
+                        var remove = built - keep;
+                        bars.RemoveRange(keep, remove);
+                        droppedByteRows += remove;
+                    }
+                    json = SerializeWithTruncations(
+                        history, display, identity, resolvedSecurity, warmup, options, timeZone,
+                        bucketTicks, truncations, bars, emptyMarkers, emptySeries,
+                        droppedBars, droppedMarkers, droppedIndicators, droppedPointRows,
+                        droppedByteRows, out bytesTotal, out points, out usedBytes);
+                }
             }
 
             if (bytesTotal > options.MaxBytes

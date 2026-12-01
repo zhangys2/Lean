@@ -120,14 +120,22 @@ namespace QuantConnect.Tests.Algorithm
             var document = JObject.Parse(raw);
             Assert.AreNotEqual("rejected", document.Value<string>("status"),
                 document["rejection"]?.ToString() ?? raw[..Math.Min(180, raw.Length)]);
+            // Packed-prefix fallback must keep overlay drop records (not a pre-admission snapshot).
+            Assert.AreEqual("truncated", document.Value<string>("status"));
             // ed066e304 half-cut / restore path keeps 3 bars here; longest prefix keeps more
             // and never rejects the price series that already fit.
             Assert.Greater(((JArray)document["bars"]).Count, 3);
+            Assert.AreEqual(0, ((JArray)document["markers"]).Count);
+            Assert.AreEqual(0, ((JArray)document["indicators"]).Count);
+            var truncations = (JArray)document["truncations"];
+            var markersRow = truncations.Single(row => row.Value<string>("budget") == "markers");
+            Assert.Greater(markersRow.Value<int>("dropped"), 0);
+            var indicatorsRow = truncations.Single(row => row.Value<string>("budget") == "indicators");
+            Assert.Greater(indicatorsRow.Value<int>("dropped"), 0);
             var written = Encoding.UTF8.GetByteCount(raw);
             Assert.LessOrEqual(written, 2400);
             Assert.AreEqual(written, document["budget"].Value<int>("usedBytes"));
-            var bytesRow = ((JArray)document["truncations"])
-                .Single(row => row.Value<string>("budget") == "bytes");
+            var bytesRow = truncations.Single(row => row.Value<string>("budget") == "bytes");
             Assert.LessOrEqual(bytesRow.Value<int>("kept"), 2400);
             Assert.AreEqual(written, bytesRow.Value<int>("kept"));
         }

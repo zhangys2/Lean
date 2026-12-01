@@ -110,6 +110,10 @@ namespace QuantConnect.Tests.Algorithm
             var fitMarker = ((JArray)fitDoc["markers"]).Single();
             // Fit path floors only when downsampling; a mid-bucket fill nearest-matches.
             Assert.AreEqual("nearest", fitMarker.Value<string>("attachment"));
+            // Bars end 10:00/11:00/12:00; 10:40 is nearer 11:00 (20m) than 10:00 (40m).
+            Assert.AreEqual(
+                ((JArray)fitDoc["bars"])[1].Value<string>("timeLocal"),
+                fitMarker.Value<string>("bucketLocal"));
 
             // Over max-bars: grow from the native hour until occupancy fits.
             var parameters = Enabled("SPY", "2013-10-07", "2013-10-08");
