@@ -69,8 +69,9 @@ coordination contract for runs that Studio owns.
 
 Kernel `readlink` targets ending in ` (deleted)` are checked via the fd's link count (`st_nlink`):
 an unlinked child (desktop indexers) does not block delete; a live file whose name ends with that
-suffix still does. After `renameat2`, Studio re-fingerprints the trash entry against the confirmed
-hash and restores the directory (when the old name is free) on mismatch.
+suffix still does. The process scan fails closed under `/proc` races or load: a delete can be
+refused with `run-active-unknown`; retry. After `renameat2`, Studio re-fingerprints the trash
+entry against the confirmed hash and restores the directory (when the old name is free) on mismatch.
 
 ### Known limits (compare)
 

@@ -26,6 +26,9 @@ internal static class ProcScan
     /// <summary>Test seam: the directory standing in for /proc.</summary>
     internal static string ProcRoot { get; set; } = "/proc";
 
+    /// <summary>Test seam: link count for a <c>/proc/.../fd/N</c> path; null means the lookup failed.</summary>
+    internal static Func<string, uint?> LinkCount { get; set; } = NativeRunFs.TryLinkCount;
+
     public static ProcScanResult Scan(string canonicalRunDirectory)
     {
         if (!OperatingSystem.IsLinux())
@@ -81,9 +84,14 @@ internal static class ProcScan
                 }
                 return new ProcScanResult(ProcScanStatus.Incomplete, "a process cwd could not be read", inspected, uninspectable);
             }
-            if (Matches(cwd, run))
+            switch (Classify(cwd, run, null))
             {
-                return new ProcScanResult(ProcScanStatus.Active, "a process has its working directory in the run", inspected, uninspectable);
+                case MatchKind.Active:
+                    return new ProcScanResult(ProcScanStatus.Active,
+                        "a process has its working directory in the run", inspected, uninspectable);
+                case MatchKind.Incomplete:
+                    return new ProcScanResult(ProcScanStatus.Incomplete,
+                        "a process cwd could not be classified", inspected, uninspectable);
             }
 
             var descriptors = Path.Combine(processDirectory, "fd");
@@ -105,9 +113,15 @@ internal static class ProcScan
                         }
                         return new ProcScanResult(ProcScanStatus.Incomplete, "a process descriptor could not be read", inspected, uninspectable);
                     }
-                    if (Matches(target, run, descriptor))
+                    switch (Classify(target, run, descriptor))
                     {
-                        return new ProcScanResult(ProcScanStatus.Active, "a process holds an open handle in the run", inspected, uninspectable);
+                        case MatchKind.Active:
+                            return new ProcScanResult(ProcScanStatus.Active,
+                                "a process holds an open handle in the run", inspected, uninspectable);
+                        case MatchKind.Incomplete:
+                            return new ProcScanResult(ProcScanStatus.Incomplete,
+                                "a process descriptor ending in (deleted) could not be classified",
+                                inspected, uninspectable);
                     }
                 }
             }
@@ -124,17 +138,27 @@ internal static class ProcScan
         return new ProcScanResult(ProcScanStatus.Clear, null, inspected, uninspectable);
     }
 
+    private enum MatchKind
+    {
+        None,
+        Active,
+        Incomplete
+    }
+
     /// <summary>
     /// Live paths: the run directory itself or a separator-delimited descendant. Kernel
     /// <c> (deleted)</c> suffixes mark unlinked inodes (indexers often retain those); a live file
-    /// may also be named with that suffix. Distinguish via the fd's link count when possible
-    /// (<c>st_nlink == 0</c> ⇒ unlinked), otherwise by whether the live path still exists.
+    /// may also be named with that suffix. Distinguish via the fd's link count
+    /// (<c>st_nlink == 0</c> ⇒ unlinked). A failed link-count lookup fails closed as incomplete.
     /// </summary>
-    internal static bool Matches(string target, string run, string procFdPath = null)
+    internal static bool Matches(string target, string run, string procFdPath = null) =>
+        Classify(target, run, procFdPath) == MatchKind.Active;
+
+    private static MatchKind Classify(string target, string run, string procFdPath)
     {
         if (!target.StartsWith('/'))
         {
-            return false;
+            return MatchKind.None;
         }
         if (target.EndsWith(DeletedSuffix, StringComparison.Ordinal))
         {
@@ -142,32 +166,35 @@ internal static class ProcScan
             // Holding the run directory itself always counts, linked or unlinked.
             if (string.Equals(stripped, run, StringComparison.Ordinal))
             {
-                return true;
+                return MatchKind.Active;
             }
-            var links = procFdPath == null ? null : NativeRunFs.TryLinkCount(procFdPath);
+            var underRun = stripped.StartsWith(run + "/", StringComparison.Ordinal)
+                           || target.StartsWith(run + "/", StringComparison.Ordinal);
+            if (!underRun)
+            {
+                return MatchKind.None;
+            }
+            if (procFdPath == null)
+            {
+                return MatchKind.Incomplete;
+            }
+            var links = LinkCount(procFdPath);
+            if (links == null)
+            {
+                // /proc race or unreadable fd: refuse rather than treat as clear.
+                return MatchKind.Incomplete;
+            }
             if (links == 0)
             {
                 // Truly unlinked descendant (e.g. localsearch on a removed child).
-                return false;
+                return MatchKind.None;
             }
-            if (links > 0)
-            {
-                // Live open file whose name ends with the suffix.
-                return target.StartsWith(run + "/", StringComparison.Ordinal);
-            }
-            // Could not fstat (fake /proc in tests, races): prefer a path that still exists.
-            if (File.Exists(target) || Directory.Exists(target))
-            {
-                return target.StartsWith(run + "/", StringComparison.Ordinal);
-            }
-            if (File.Exists(stripped) || Directory.Exists(stripped))
-            {
-                return stripped.StartsWith(run + "/", StringComparison.Ordinal);
-            }
-            // Neither path exists → treat as unlinked descendant.
-            return false;
+            // Live open file whose name ends with the suffix.
+            return MatchKind.Active;
         }
         return string.Equals(target, run, StringComparison.Ordinal)
-               || target.StartsWith(run + "/", StringComparison.Ordinal);
+               || target.StartsWith(run + "/", StringComparison.Ordinal)
+            ? MatchKind.Active
+            : MatchKind.None;
     }
 }

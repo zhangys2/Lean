@@ -453,10 +453,20 @@ public class HistorySafetyTests
 
             File.Delete(Path.Combine(fds, "7"));
             File.CreateSymbolicLink(Path.Combine(fds, "8"), run + "/bulk (deleted)");
-            var deletedChild = await Post(host, "unknown", csrf);
-            Assert.AreEqual(HttpStatusCode.OK, deletedChild.StatusCode,
-                await deletedChild.Content.ReadAsStringAsync()
-                + " — unlinked child fds (indexers) must not block the live run");
+            // Fake /proc cannot fstat; pin link-count 0 so this models a truly unlinked child.
+            var previousLinks = GetSeam<Func<string, uint?>>(scan, "LinkCount");
+            SetSeam(scan, "LinkCount", (Func<string, uint?>)(_ => 0u));
+            try
+            {
+                var deletedChild = await Post(host, "unknown", csrf);
+                Assert.AreEqual(HttpStatusCode.OK, deletedChild.StatusCode,
+                    await deletedChild.Content.ReadAsStringAsync()
+                    + " — unlinked child fds (indexers) must not block the live run");
+            }
+            finally
+            {
+                SetSeam(scan, "LinkCount", previousLinks);
+            }
 
             File.Delete(Path.Combine(fds, "8"));
             Assert.AreEqual(HttpStatusCode.OK, (await Post(host, "unknown", csrf)).StatusCode,

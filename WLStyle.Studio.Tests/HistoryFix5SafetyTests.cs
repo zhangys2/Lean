@@ -81,4 +81,36 @@ public class HistoryFix5SafetyTests
             Stop(unlinkedHolder);
         }
     }
+
+    [Test]
+    public async Task FailedDeletedFdLinkCountLookupRefusesAsRunActiveUnknown()
+    {
+        await using var host = await Host.StartAsync();
+        var run = Stage(host.Scratch, new HistoryRunSpec("linkfail", Curve: Curve));
+        var csrf = await host.CsrfAsync();
+        var scan = Internal("ProcScan");
+        var fake = Directory.CreateDirectory(Path.Combine(host.Scratch.Parent, "fake-proc-linkfail")).FullName;
+        var pid = Directory.CreateDirectory(Path.Combine(fake, "4242")).FullName;
+        File.CreateSymbolicLink(Path.Combine(pid, "cwd"), "/");
+        var fds = Directory.CreateDirectory(Path.Combine(pid, "fd")).FullName;
+        // Symlink target is not an open file: TryLinkCount/fstat fails → fail closed.
+        File.CreateSymbolicLink(Path.Combine(fds, "9"), run + "/bulk (deleted)");
+
+        var previousRoot = GetSeam<string>(scan, "ProcRoot");
+        SetSeam(scan, "ProcRoot", fake);
+        try
+        {
+            var refused = await Post(host, "linkfail", csrf);
+            Assert.AreEqual(HttpStatusCode.Conflict, refused.StatusCode, await refused.Content.ReadAsStringAsync());
+            Assert.AreEqual("run-active-unknown", await Code(refused));
+            Assert.IsTrue(Directory.Exists(run), "nothing was moved when the scan fails closed");
+            Assert.AreEqual(0, Directory.Exists(Path.Combine(host.Scratch.Results, ".studio-trash"))
+                ? Directory.GetDirectories(Path.Combine(host.Scratch.Results, ".studio-trash")).Length
+                : 0);
+        }
+        finally
+        {
+            SetSeam(scan, "ProcRoot", previousRoot);
+        }
+    }
 }
