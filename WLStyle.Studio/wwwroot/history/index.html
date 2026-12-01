@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio — history</title>
+  <link rel="stylesheet" href="../css/studio.css">
+  <link rel="stylesheet" href="history.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Studio <span class="brand-sub">history &amp; compare</span></div>
+    <div class="topbar-actions">
+      <a href="../index.html">Results</a>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="history-shell">
+    <section class="card">
+      <h2>Imported runs</h2>
+      <form id="filters" class="filters">
+        <label>Strategy <input id="filter-strategy" type="search" placeholder="contains"></label>
+        <label>From <input id="filter-from" type="date"></label>
+        <label>To <input id="filter-to" type="date"></label>
+        <label>Status <input id="filter-status" type="search" placeholder="Completed, Failed…"></label>
+        <label>Parameter <input id="filter-parameter" type="search" placeholder="name=value"></label>
+        <label>Source hash <input id="filter-source-hash" type="search" placeholder="hex prefix; unavailable for imports"></label>
+        <label>Sort
+          <select id="filter-sort">
+            <option value="date-desc">Date (newest)</option>
+            <option value="date-asc">Date (oldest)</option>
+            <option value="strategy-asc">Strategy</option>
+            <option value="status-asc">Status</option>
+            <option value="id-asc">Run id</option>
+          </select>
+        </label>
+        <button type="submit">Apply</button>
+      </form>
+      <p class="hint">History is derived from imported result folders. No copy of a result file is made and completed runs stay immutable until you explicitly delete one.</p>
+      <p class="hint">Dates are UTC. A run matches when its recorded start–end interval overlaps the filter. A bare <em>From</em> day starts at its midnight; a bare <em>To</em> day includes that whole day. Exact timestamps (API only) are inclusive at both ends. Runs without recorded dates never match a date filter.</p>
+      <p class="hint">Delete is offered for completed imports and for owned terminal runs (<code>completed</code>, <code>failed</code>, <code>cancelled</code>, <code>interrupted</code>). It moves the folder into <code>.studio-trash</code> and never purges; the confirmation detects changes made before the move, and the server may still refuse (symlink, hard link, over budget, activity). A process holding a writable handle can write to the trashed copy afterwards. Studio never lists, compares or empties the trash.</p>
+      <div class="table-scroll">
+        <table id="run-table">
+          <thead><tr>
+            <th>A</th><th>B</th><th>Run</th><th>Strategy</th><th>Status</th>
+            <th>Started (UTC)</th><th>Parameters</th><th>Result hash</th><th>Source hash</th><th>Actions</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="compare-actions">
+        <button id="page-previous" type="button" disabled>Previous page</button>
+        <button id="page-next" type="button" disabled>Next page</button>
+      </div>
+      <p id="list-status" class="status" role="status"></p>
+    </section>
+
+    <section class="card">
+      <h2>Comparison</h2>
+      <div class="compare-actions">
+        <button id="compare" type="button" disabled>Compare selected runs</button>
+        <label>Window from (UTC) <input id="compare-from" type="date"></label>
+        <label>Window to (UTC, whole day) <input id="compare-to" type="date"></label>
+        <span class="hint">Join budget 100,000 points per side; narrow from/to if refused.</span>
+        <label>Points <input id="compare-limit" type="number" min="1" max="5000" value="1000"></label>
+        <button id="compare-previous" type="button" disabled>Previous points</button>
+        <button id="compare-next" type="button" disabled>Next points</button>
+        <span id="compare-selection" class="status"></span>
+      </div>
+      <div id="error" class="error" hidden></div>
+      <div id="comparison" class="comparison"></div>
+    </section>
+  </main>
+
+  <div id="login-overlay" class="login-overlay" hidden>
+    <form id="login-form" class="login-card">
+      <h2>Sign in to this Studio instance</h2>
+      <p id="login-message" class="login-message"></p>
+      <label for="login-credential">Credential</label>
+      <input id="login-credential" name="credential" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <script type="module" src="history.js"></script>
+</body>
+</html>
