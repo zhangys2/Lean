@@ -147,6 +147,19 @@ export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50 } = {}) 
   return rows;
 }
 
+export async function listCharts(id) {
+  if (!id) throw new ApiError('No result selected.', 400);
+  return getJson(`/api/results/${encodeURIComponent(id)}/charts`);
+}
+
+export async function getChart(id, symbolKey) {
+  if (!id) throw new ApiError('No result selected.', 400);
+  if (!symbolKey) throw new ApiError('No chart symbol selected.', 400);
+  const response = await request(
+    `/api/results/${encodeURIComponent(id)}/charts/${encodeURIComponent(symbolKey)}`);
+  return response.json();
+}
+
 export function artifactFor(doc, kind) {
   const artifacts = Array.isArray(doc.artifacts) ? doc.artifacts : [];
   const match = artifacts.find((entry) => pick(entry, 'kind', 'Kind') === kind);

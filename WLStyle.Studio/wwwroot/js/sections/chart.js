@@ -1,31 +1,285 @@
+// Per-symbol Studio chart tab. Fetches P5-F artifacts from /api/results/{id}/charts.
+// textContent only; parseFloat for plotting; no eval/innerHTML.
+
 import { clear, section, unavailable } from '../ui.js';
-import { candlestickChart, chartAvailable, priceBars } from '../charts.js';
-import { pick, sourceReason } from '../format.js';
+import { chartAvailable } from '../charts.js';
+import { ApiError, getChart, listCharts } from '../api.js';
 
-export function renderChart(panel, doc) {
+/** Cap plotted points so a large truncated artifact cannot freeze the tab. */
+export const MaxPlotPoints = 8000;
+
+function text(value, fallback = '') {
+  const next = value == null ? fallback : String(value);
+  return next;
+}
+
+function noteBox(title, body) {
+  const box = document.createElement('div');
+  box.className = 'chart-note';
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  const detail = document.createElement('div');
+  detail.className = 'chart-note-body';
+  detail.textContent = body;
+  box.append(heading, detail);
+  return box;
+}
+
+function truncationSummary(truncations) {
+  if (!Array.isArray(truncations) || truncations.length === 0) {
+    return 'No truncation records.';
+  }
+  return truncations.map((row) => {
+    const budget = text(row.budget, 'budget');
+    const dropped = text(row.dropped, '0');
+    const kept = text(row.kept, '?');
+    const limit = text(row.limit, '?');
+    return `${budget}: dropped ${dropped} (kept ${kept} / limit ${limit})`;
+  }).join('; ');
+}
+
+function parseUtcSeconds(timeUtc) {
+  if (!timeUtc || typeof timeUtc !== 'string') return NaN;
+  const millis = Date.parse(timeUtc);
+  return Number.isFinite(millis) ? Math.floor(millis / 1000) : NaN;
+}
+
+function decimal(value) {
+  if (value == null) return NaN;
+  return typeof value === 'number' ? value : parseFloat(String(value));
+}
+
+function buildChart(container, artifact) {
+  const lib = window.LightweightCharts;
+  if (!lib) return false;
+  const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
+  const markers = Array.isArray(artifact.markers) ? artifact.markers : [];
+  const indicators = Array.isArray(artifact.indicators) ? artifact.indicators : [];
+
+  const candleData = [];
+  const volumeData = [];
+  for (const bar of bars) {
+    if (candleData.length >= MaxPlotPoints) break;
+    const time = parseUtcSeconds(bar.timeUtc);
+    const open = decimal(bar.open);
+    const high = decimal(bar.high);
+    const low = decimal(bar.low);
+    const close = decimal(bar.close);
+    const volume = decimal(bar.volume);
+    if (!Number.isFinite(time) || !Number.isFinite(open) || !Number.isFinite(high)
+        || !Number.isFinite(low) || !Number.isFinite(close)) {
+      continue;
+    }
+    candleData.push({ time, open, high, low, close });
+    if (Number.isFinite(volume)) {
+      volumeData.push({
+        time,
+        value: volume,
+        color: close >= open ? 'rgba(127,209,162,0.45)' : 'rgba(239,138,138,0.45)'
+      });
+    }
+  }
+  if (candleData.length === 0) return false;
+
+  const chart = lib.createChart(container, {
+    width: Math.max(320, container.clientWidth || 640),
+    height: 360,
+    layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
+    grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
+    timeScale: { timeVisible: true, secondsVisible: false },
+    rightPriceScale: { borderColor: '#33404e' }
+  });
+  const candles = chart.addCandlestickSeries({
+    upColor: '#7fd1a2', downColor: '#ef8a8a', borderVisible: false, wickUpColor: '#7fd1a2', wickDownColor: '#ef8a8a'
+  });
+  candles.setData(candleData);
+
+  if (volumeData.length > 0) {
+    const volumes = chart.addHistogramSeries({
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'volume',
+      color: '#64b5f6'
+    });
+    chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    volumes.setData(volumeData);
+  }
+
+  const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
+  let colorIndex = 0;
+  for (const family of indicators) {
+    const seriesList = Array.isArray(family.series) ? family.series : [];
+    for (const series of seriesList) {
+      const values = Array.isArray(series.values) ? series.values : [];
+      const points = [];
+      for (const sample of values) {
+        if (points.length >= MaxPlotPoints) break;
+        const time = parseUtcSeconds(sample.timeUtc);
+        const value = decimal(sample.value);
+        if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
+        points.push({ time, value });
+      }
+      if (points.length === 0) continue;
+      const line = chart.addLineSeries({
+        color: overlayColors[colorIndex % overlayColors.length],
+        lineWidth: 2,
+        title: text(series.name || family.name || 'indicator')
+      });
+      colorIndex += 1;
+      line.setData(points);
+    }
+  }
+
+  const markerShapes = [];
+  for (const marker of markers) {
+    const time = parseUtcSeconds(marker.timeUtc);
+    if (!Number.isFinite(time)) continue;
+    const quantity = decimal(marker.quantity);
+    const side = text(marker.side).toLowerCase();
+    const buy = side === 'buy' || quantity > 0;
+    const attach = text(marker.attachment, 'unknown');
+    markerShapes.push({
+      time,
+      position: buy ? 'belowBar' : 'aboveBar',
+      color: buy ? '#7fd1a2' : '#ef8a8a',
+      shape: buy ? 'arrowUp' : 'arrowDown',
+      text: `${buy ? 'B' : 'S'} (${attach})`
+    });
+  }
+  if (markerShapes.length > 0) {
+    markerShapes.sort((a, b) => a.time - b.time);
+    candles.setMarkers(markerShapes);
+  }
+
+  chart.timeScale().fitContent();
+  const observer = new ResizeObserver(() => {
+    chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+  });
+  observer.observe(container);
+  container._wlResizeObserver = observer;
+  return true;
+}
+
+async function loadList(id) {
+  return listCharts(id);
+}
+
+async function loadArtifact(id, key) {
+  return getChart(id, key);
+}
+
+/**
+ * Mount the Charts tab for a selected result. Mirrors the Optimizer sub-tab lifecycle.
+ * @returns {{ destroy(): void }}
+ */
+export async function mountCharts(panel, { id } = {}) {
   clear(panel);
-  const card = section('Price chart');
+  const card = section('Charts');
   panel.append(card);
-
-  const chart = doc.priceChart || {};
-  const bars = pick(chart, 'bars', 'Bars') || [];
-  if (pick(chart, 'availability', 'Availability') !== 'available' || !Array.isArray(bars) || bars.length === 0) {
-    card.append(unavailable('Per-symbol price bars', 'per-symbol bar artifact', sourceReason(chart)));
-    return;
+  if (!id) {
+    card.append(unavailable('Charts', 'Select a result to load chart artifacts.'));
+    return { destroy() { clear(panel); } };
   }
   if (!chartAvailable()) {
     card.append(unavailable('Chart library (vendored Lightweight Charts file)', 'vendor/lightweight-charts'));
-    return;
+    return { destroy() { clear(panel); } };
   }
 
-  const symbols = [...new Set(bars.map((bar) => pick(bar, 'symbol', 'Symbol')))];
-  for (const symbol of symbols) {
-    const label = document.createElement('p');
-    label.className = 'chart-label';
-    label.textContent = symbol;
-    const canvas = document.createElement('div');
-    canvas.className = 'chart';
-    card.append(label, canvas);
-    candlestickChart(canvas, priceBars(bars, symbol));
+  let list;
+  try {
+    list = await loadList(id);
+  } catch (error) {
+    const reason = error instanceof ApiError ? error.message : String(error && error.message || error);
+    card.append(unavailable('Charts', reason));
+    return { destroy() { clear(panel); } };
   }
+
+  if (!list || list.availability !== 'available') {
+    card.append(unavailable('Charts', text(list && list.reason, 'not available')));
+    return { destroy() { clear(panel); } };
+  }
+
+  const symbols = Array.isArray(list.symbols) ? list.symbols : [];
+  if (symbols.length === 0) {
+    card.append(unavailable('Charts', 'not available'));
+    return { destroy() { clear(panel); } };
+  }
+
+  const picker = document.createElement('label');
+  picker.className = 'field-inline chart-symbol-picker';
+  picker.textContent = 'Symbol ';
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', 'Chart symbol');
+  for (const entry of symbols) {
+    const option = document.createElement('option');
+    option.value = text(entry.key);
+    const status = text(entry.status, 'unknown');
+    const label = text(entry.symbol || entry.key);
+    option.textContent = `${label} · ${status}`;
+    select.append(option);
+  }
+  picker.append(select);
+  card.append(picker);
+
+  const statusHost = document.createElement('div');
+  statusHost.className = 'chart-status-host';
+  const canvas = document.createElement('div');
+  canvas.className = 'chart';
+  card.append(statusHost, canvas);
+
+  let generation = 0;
+  async function showSelected() {
+    const mine = ++generation;
+    clear(statusHost);
+    if (canvas._wlResizeObserver) {
+      canvas._wlResizeObserver.disconnect();
+      canvas._wlResizeObserver = null;
+    }
+    clear(canvas);
+    const key = select.value;
+    const meta = symbols.find((entry) => entry.key === key) || {};
+    if (meta.status === 'unavailable') {
+      statusHost.append(noteBox('Unavailable', text(meta.reason, 'not available')));
+      return;
+    }
+    let artifact;
+    try {
+      artifact = await loadArtifact(id, key);
+    } catch (error) {
+      const reason = error instanceof ApiError ? error.message : String(error && error.message || error);
+      statusHost.append(noteBox('Unavailable', reason));
+      return;
+    }
+    if (mine !== generation) return;
+
+    const status = text(artifact.status, 'unknown');
+    statusHost.append(noteBox(
+      `Status: ${status}`,
+      truncationSummary(artifact.truncations)));
+    if (status === 'truncated') {
+      statusHost.append(noteBox(
+        'Truncated chart',
+        truncationSummary(artifact.truncations)));
+    }
+    if (!buildChart(canvas, artifact)) {
+      statusHost.append(noteBox('No plottable bars', 'The artifact has no usable OHLC rows.'));
+    }
+  }
+
+  select.addEventListener('change', () => { showSelected().catch(() => {}); });
+  await showSelected();
+  return {
+    destroy() {
+      generation += 1;
+      if (canvas._wlResizeObserver) {
+        canvas._wlResizeObserver.disconnect();
+        canvas._wlResizeObserver = null;
+      }
+      clear(panel);
+    }
+  };
+}
+
+/** @deprecated Prefer mountCharts; kept so older imports keep resolving during the switch. */
+export async function renderChart(panel, doc, id) {
+  return mountCharts(panel, { id: id || (doc && doc.run && (doc.run.id || doc.run.Id)) || '' });
 }

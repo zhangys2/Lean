@@ -142,9 +142,19 @@ dl h3 { grid-column: 1 / -1; }
 .unavailable code { font-family: var(--mono); color: var(--accent); }
 .unavailable-reason { margin-top: 6px; font-size: 11px; }
 
-.chart { height: 320px; width: 100%; }
+.chart { height: 360px; width: 100%; }
 .chart + .chart { margin-top: 10px; }
 .chart-label { color: var(--muted); font-size: 11px; margin: 0 0 4px; }
+.chart-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.chart-note strong { display: block; margin-bottom: 4px; }
+.chart-note-body { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
+.chart-symbol-picker { display: inline-flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+.chart-status-host { margin-bottom: 8px; }
 
 .error {
   border: 1px solid var(--bad);

@@ -7,12 +7,14 @@ import { renderTrades } from './sections/trades.js';
 import { renderNsf } from './sections/nsf.js';
 import { renderReturns } from './sections/returns.js';
 import { mountOptimizer } from '/optimizer/optimizer.js';
-import { renderChart } from './sections/chart.js';
+import { mountCharts } from './sections/chart.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set() };
 let optimizerController = null;
 let optimizerMountGeneration = 0;
+let chartsController = null;
+let chartsMountGeneration = 0;
 const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
 const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
 
@@ -44,6 +46,20 @@ async function mountOptimizerTab(panel) {
     return;
   }
   optimizerController = controller;
+}
+
+async function mountChartsTab(panel) {
+  const mine = ++chartsMountGeneration;
+  if (chartsController) {
+    chartsController.destroy();
+    chartsController = null;
+  }
+  const controller = await mountCharts(panel, { id: state.id });
+  if (mine !== chartsMountGeneration) {
+    controller.destroy();
+    return;
+  }
+  chartsController = controller;
 }
 
 function activeTab() {
@@ -86,7 +102,7 @@ async function renderTab(tab) {
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
-    else if (tab === 'chart') renderChart(panels.get(tab), doc);
+    else if (tab === 'chart') await mountChartsTab(panels.get(tab));
     state.rendered.add(key);
   } catch (error) {
     showError(`Could not render ${tab}: ${error.message}`);
@@ -163,8 +179,9 @@ async function populateList(selected) {
 
 async function choose(id, { refresh = false } = {}) {
   clearError();
-  // Invalidate any optimizer mount still loading for the previous result.
+  // Invalidate any optimizer/charts mount still loading for the previous result.
   optimizerMountGeneration++;
+  chartsMountGeneration++;
   const select = document.getElementById('result-select');
   select.value = id || '';
   document.getElementById('result-status').textContent = refresh ? 'Refreshing…' : 'Loading…';
