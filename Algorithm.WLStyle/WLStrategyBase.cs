@@ -108,6 +108,9 @@ namespace QuantConnect.Algorithm.WLStyle
         public override void PostInitialize()
         {
             ApplyStudioOverrides();
+            // P5-F: validate chart parameters after overrides set the effective window,
+            // before QCAlgorithm.PostInitialize starts warmup / locks settings.
+            InitializeWLStudioCharts();
             base.PostInitialize();
         }
 
@@ -485,6 +488,9 @@ namespace QuantConnect.Algorithm.WLStyle
             // Final report, summary and artifacts are published once, before BacktestComplete
             // reads them and before the engine flushes the final results packet.
             FinalizeWLScoreCard();
+            // P5-F opt-in Studio chart artifacts: one serialization point at run end.
+            // Parameter validation happens in the partial's PostInitialize override.
+            FinalizeWLStudioCharts();
             if (!_backtestCompleted)
             {
                 _backtestCompleted = true;
