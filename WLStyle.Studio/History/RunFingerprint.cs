@@ -58,7 +58,7 @@ internal static class RunFingerprint
     /// <param name="rootRecord">
     /// Optional metadata used only for the <c>.</c> directory frame. After <c>renameat2</c> the
     /// run directory's ctime changes; pass the confirmed <see cref="FsStat"/> so a post-move
-    /// capture can still match the confirmed fingerprint when only that ctime moved.
+    /// capture hashes the live <c>named</c> record with only ctime copied from the confirmation.
     /// </param>
     public static RunSnapshot Capture(Fd root, string id, FsStat? rootRecord = null)
     {
@@ -83,7 +83,11 @@ internal static class RunFingerprint
         var state = new CaptureState(named);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Frame(hash, "studio-run-fingerprint/v2");
-        Record(hash, ".", "dir", rootRecord ?? named, null);
+        // Post-move: keep live mode/mtime/nlink/size; only ctime is pinned (renameat2 updates it).
+        var rootFrame = rootRecord is { } confirmed
+            ? named with { CtimeSeconds = confirmed.CtimeSeconds, CtimeNanos = confirmed.CtimeNanos }
+            : named;
+        Record(hash, ".", "dir", rootFrame, null);
         Walk(run, string.Empty, 0, state, hash);
         return new RunSnapshot(Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
             named, state.Entries, state.Bytes);
@@ -143,6 +147,11 @@ internal static class RunFingerprint
             }
             else if (entry.IsRegular)
             {
+                if (entry.Links > 1)
+                {
+                    throw new UnauthorizedAccessException(
+                        "A hard-linked file in a run is not deletable through Studio.");
+                }
                 if ((long)entry.Size > MaxHashBytes - state.Bytes)
                 {
                     throw DeleteRefusedException.TooLarge("the run's files exceed the delete hashing budget");

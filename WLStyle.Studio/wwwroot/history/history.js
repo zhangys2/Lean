@@ -43,9 +43,15 @@ function showError(error) {
     return;
   }
   box.hidden = false;
-  box.textContent = error instanceof ApiError
-    ? `Request failed (${error.status}): ${error.body?.error || error.body?.reason || 'see server log'}`
-    : String(error);
+  if (!(error instanceof ApiError)) {
+    box.textContent = String(error);
+    return;
+  }
+  const code = error.body?.error || 'see server log';
+  const reason = error.body?.reason;
+  box.textContent = reason && reason !== code
+    ? `Request failed (${error.status}): ${code} — ${reason}`
+    : `Request failed (${error.status}): ${code}`;
 }
 
 function clearError() { $('error').hidden = true; }
@@ -156,9 +162,9 @@ async function renderList() {
       del.disabled = true;
       try {
         clearError();
-        if (!confirm(`Delete run ${run.id}? Its folder is moved into the Studio trash (.studio-trash), which Studio never empties.`)) return;
+        if (!confirm(`Delete run ${run.id}? Delete moves the run to .studio-trash and never purges; the confirmation detects changes made before the move; a process that still holds a writable handle can write to the trashed copy afterwards. The server may still refuse (symlink, hard link, over budget, activity).`)) return;
         const issued = await request(`/api/history/${encodeURIComponent(run.id)}/delete-token`, 'POST', {});
-        if (!confirm(`Confirm deletion of ${run.id}?`)) return;
+        if (!confirm(`Confirm deletion of ${run.id}? Studio may still refuse after this step.`)) return;
         // Token travels only in the header. It is never placed in the URL or a dialog.
         await requestWithToken(`/api/history/${encodeURIComponent(run.id)}`, issued.data.token);
         await renderList();
@@ -245,7 +251,7 @@ async function renderCompare() {
   host.appendChild(config);
 
   const curves = el('section');
-  curves.appendChild(el('h3', {}, `Equity / drawdown aligned by time — ${data.curves.comparable ? 'comparable' : 'coverage differs'}`));
+  curves.appendChild(el('h3', {}, `Equity / drawdown aligned by time — ${data.curves.comparable ? 'comparable' : 'not comparable'}`));
   curves.appendChild(el('p', { class: data.curves.truncated ? 'warning' : 'muted' },
     `Showing ${data.curves.points.length} of ${data.curves.totalPoints} aligned points at offset ${data.curves.offset}${data.curves.truncated ? ' (truncated)' : ''}; ` +
     `${data.curves.gaps.length} of ${data.curves.totalGaps} gap segment(s) in this window${data.curves.gapsTruncated ? ' (truncated)' : ''}.`));

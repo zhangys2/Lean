@@ -67,6 +67,8 @@ internal static class NativeRunFs
     private const int OReadOnly = 0;
     private const int ONonBlock = 0x800;
     private const int OCloseOnExec = 0x80000;
+    /// <summary>Linux <c>O_PATH</c> (same value on x86-64 and aarch64): fstat without read access.</summary>
+    private const int OPath = 0x200000;
 
     private static readonly int ODirectory;
     private static readonly int ONoFollow;
@@ -119,15 +121,17 @@ internal static class NativeRunFs
         Open(AtFdCwd, absolutePath, OReadOnly | ODirectory | OCloseOnExec, "open root");
 
     /// <summary>
-    /// Opens an absolute path for fstat (e.g. <c>/proc/&lt;pid&gt;/fd/N</c>). Does not use
-    /// <see cref="CheckName"/>; callers must pass a trusted absolute path.
+    /// Opens an absolute path for fstat (e.g. <c>/proc/&lt;pid&gt;/fd/N</c> or
+    /// <c>/proc/&lt;pid&gt;/cwd</c>). Uses <c>O_PATH</c> so an unreadable inode can still be
+    /// link-counted. Does not use <see cref="CheckName"/>; callers must pass a trusted path.
     /// </summary>
     public static Fd OpenAbsolute(string absolutePath) =>
-        Open(AtFdCwd, absolutePath, OReadOnly | ONonBlock | OCloseOnExec, "open absolute");
+        Open(AtFdCwd, absolutePath, OPath | ONonBlock | OCloseOnExec, "open absolute");
 
     /// <summary>
     /// Link count of the open file behind <paramref name="absolutePath"/> (typically a
-    /// <c>/proc/.../fd/N</c> entry). Null when the path cannot be opened or statted.
+    /// <c>/proc/.../fd/N</c> or <c>/proc/.../cwd</c> entry). Null when the path cannot be opened
+    /// or statted.
     /// </summary>
     public static uint? TryLinkCount(string absolutePath)
     {

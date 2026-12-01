@@ -202,8 +202,9 @@ public sealed class HistoryCatalog
     }
 
     /// <summary>
-    /// List <c>deletable</c> means the run is terminal enough to ask for a confirmation token.
-    /// Confirmation may still refuse (symlink/special file, over budget, process activity, fingerprint).
+    /// List <c>deletable</c> means the run is terminal enough to ask for a confirmation token
+    /// (owned terminal statuses, or an imported Completed result). Confirmation may still refuse
+    /// (symlink/special/hard-linked file, over budget, process activity, fingerprint drift).
     /// </summary>
     private static (bool, string) DeleteOffer(EligibilityVerdict ownership, Contract.StudioResultDocument document)
     {

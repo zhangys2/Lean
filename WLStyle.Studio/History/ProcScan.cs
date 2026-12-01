@@ -70,7 +70,8 @@ internal static class ProcScan
                 continue;
             }
             var processDirectory = Path.Combine(ProcRoot, pid);
-            var cwd = NativeRunFs.ReadLink(Path.Combine(processDirectory, "cwd"), out var errno);
+            var cwdPath = Path.Combine(processDirectory, "cwd");
+            var cwd = NativeRunFs.ReadLink(cwdPath, out var errno);
             if (cwd == null)
             {
                 if (errno is NativeRunFs.ENOENT or NativeRunFs.ESRCH)
@@ -84,14 +85,15 @@ internal static class ProcScan
                 }
                 return new ProcScanResult(ProcScanStatus.Incomplete, "a process cwd could not be read", inspected, uninspectable);
             }
-            switch (Classify(cwd, run, null))
+            // Pass /proc/<pid>/cwd so a " (deleted)" target can be link-counted (O_PATH open).
+            switch (Classify(cwd, run, cwdPath))
             {
                 case MatchKind.Active:
                     return new ProcScanResult(ProcScanStatus.Active,
                         "a process has its working directory in the run", inspected, uninspectable);
                 case MatchKind.Incomplete:
                     return new ProcScanResult(ProcScanStatus.Incomplete,
-                        "a process cwd could not be classified", inspected, uninspectable);
+                        "a process cwd ending in (deleted) could not be classified", inspected, uninspectable);
             }
 
             var descriptors = Path.Combine(processDirectory, "fd");
@@ -148,13 +150,14 @@ internal static class ProcScan
     /// <summary>
     /// Live paths: the run directory itself or a separator-delimited descendant. Kernel
     /// <c> (deleted)</c> suffixes mark unlinked inodes (indexers often retain those); a live file
-    /// may also be named with that suffix. Distinguish via the fd's link count
-    /// (<c>st_nlink == 0</c> ⇒ unlinked). A failed link-count lookup fails closed as incomplete.
+    /// or directory may also be named with that suffix. Distinguish via the open
+    /// <c>/proc/.../fd/N</c> or <c>/proc/.../cwd</c> link count (<c>st_nlink == 0</c> ⇒ unlinked).
+    /// A failed link-count lookup fails closed as incomplete.
     /// </summary>
-    internal static bool Matches(string target, string run, string procFdPath = null) =>
-        Classify(target, run, procFdPath) == MatchKind.Active;
+    internal static bool Matches(string target, string run, string procPath = null) =>
+        Classify(target, run, procPath) == MatchKind.Active;
 
-    private static MatchKind Classify(string target, string run, string procFdPath)
+    private static MatchKind Classify(string target, string run, string procPath)
     {
         if (!target.StartsWith('/'))
         {
@@ -174,11 +177,11 @@ internal static class ProcScan
             {
                 return MatchKind.None;
             }
-            if (procFdPath == null)
+            if (procPath == null)
             {
                 return MatchKind.Incomplete;
             }
-            var links = LinkCount(procFdPath);
+            var links = LinkCount(procPath);
             if (links == null)
             {
                 // /proc race or unreadable fd: refuse rather than treat as clear.

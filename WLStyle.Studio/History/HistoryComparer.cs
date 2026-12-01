@@ -504,32 +504,10 @@ public sealed class HistoryComparer
         Contract.StudioResultDocument a, Contract.StudioResultDocument b, Alignment alignment)
     {
         var entries = new List<CoverageEntry>();
-        foreach (var document in new[] { a, b })
-        {
-            var curve = document.ScoreCard.EquityAndDrawdownCurve;
-            var trades = document.ScoreCard.ClosedTrades;
-            var hasParameters = document.Strategy.Parameters.Count > 0;
-            var config = CountEffectiveConfiguration(document);
-            entries.Add(new CoverageEntry(document.Run.Id, "equityAndDrawdownCurve", curve.Availability,
-                curve.Reason, curve.Value?.Count ?? 0,
-                curve.Value?.Count > 0 ? curve.Value.Min(point => point.TimeUtc) : null,
-                curve.Value?.Count > 0 ? curve.Value.Max(point => point.TimeUtc) : null));
-            entries.Add(new CoverageEntry(document.Run.Id, "closedTrades", trades.Availability,
-                trades.Reason, trades.Value?.Count ?? 0, null, null));
-            entries.Add(new CoverageEntry(document.Run.Id, "leanStatistics", document.LeanStatistics.Availability,
-                null, document.LeanStatistics.Values.Count, null, null));
-            entries.Add(new CoverageEntry(document.Run.Id, "wlStatistics", document.WLStatistics.Availability,
-                null, document.WLStatistics.Values.Count, null, null));
-            entries.Add(new CoverageEntry(document.Run.Id, "parameters",
-                hasParameters ? "available" : "unavailable",
-                hasParameters ? null : Importer.NotRecorded, document.Strategy.Parameters.Count, null, null));
-            entries.Add(new CoverageEntry(document.Run.Id, "configuration",
-                config == 0 ? "unavailable"
-                    : config == HistoryFieldNames.ConfigurationFields.Length ? "available" : "partial",
-                config == 0 ? Importer.NotRecorded : null, config, null, null));
-        }
+        AddRunCoverage(entries, a, alignment.A);
+        AddRunCoverage(entries, b, alignment.B);
 
-        // Every coverage warning below is derived from the exact join, not a second estimate.
+        // Every coverage warning below is derived from the exact (windowed) join, not a second estimate.
         var warnings = new List<string>();
         if (!alignment.AAvailable)
         {
@@ -551,19 +529,17 @@ public sealed class HistoryComparer
         {
             if (alignment.ACount != alignment.BCount)
             {
-                warnings.Add($"COVERAGE_MISMATCH: equity curves have {alignment.ACount} and "
+                warnings.Add($"COVERAGE_MISMATCH: windowed equity curves have {alignment.ACount} and "
                              + $"{alignment.BCount} samples; the difference is visible before comparison.");
             }
-            var aCurve = a.ScoreCard.EquityAndDrawdownCurve.Value;
-            var bCurve = b.ScoreCard.EquityAndDrawdownCurve.Value;
-            var aFirst = aCurve?.Count > 0 ? aCurve.Min(point => point.TimeUtc) : (DateTime?)null;
-            var aLast = aCurve?.Count > 0 ? aCurve.Max(point => point.TimeUtc) : (DateTime?)null;
-            var bFirst = bCurve?.Count > 0 ? bCurve.Min(point => point.TimeUtc) : (DateTime?)null;
-            var bLast = bCurve?.Count > 0 ? bCurve.Max(point => point.TimeUtc) : (DateTime?)null;
+            var aFirst = WindowFirst(alignment.A);
+            var aLast = WindowLast(alignment.A);
+            var bFirst = WindowFirst(alignment.B);
+            var bLast = WindowLast(alignment.B);
             if (aFirst != bFirst || aLast != bLast)
             {
                 warnings.Add($"TIME_RANGE_MISMATCH: {FormatTime(aFirst)}–{FormatTime(aLast)} versus "
-                             + $"{FormatTime(bFirst)}–{FormatTime(bLast)}.");
+                             + $"{FormatTime(bFirst)}–{FormatTime(bLast)} (windowed join index).");
             }
         }
         if (alignment.Ambiguous > 0)
@@ -605,6 +581,37 @@ public sealed class HistoryComparer
             entries, alignment.Comparable, parametersComparable, configurationComparable,
             alignment.Common, alignment.OnlyA, alignment.OnlyB, alignment.Ambiguous, warnings);
     }
+
+    /// <summary>Coverage rows for one run; equity sample count/first/last come from the windowed index.</summary>
+    private static void AddRunCoverage(
+        List<CoverageEntry> entries, Contract.StudioResultDocument document, IndexedSeries windowed)
+    {
+        var curve = document.ScoreCard.EquityAndDrawdownCurve;
+        var trades = document.ScoreCard.ClosedTrades;
+        var hasParameters = document.Strategy.Parameters.Count > 0;
+        var config = CountEffectiveConfiguration(document);
+        entries.Add(new CoverageEntry(document.Run.Id, "equityAndDrawdownCurve", curve.Availability,
+            curve.Reason, windowed.Count, WindowFirst(windowed), WindowLast(windowed)));
+        entries.Add(new CoverageEntry(document.Run.Id, "closedTrades", trades.Availability,
+            trades.Reason, trades.Value?.Count ?? 0, null, null));
+        entries.Add(new CoverageEntry(document.Run.Id, "leanStatistics", document.LeanStatistics.Availability,
+            null, document.LeanStatistics.Values.Count, null, null));
+        entries.Add(new CoverageEntry(document.Run.Id, "wlStatistics", document.WLStatistics.Availability,
+            null, document.WLStatistics.Values.Count, null, null));
+        entries.Add(new CoverageEntry(document.Run.Id, "parameters",
+            hasParameters ? "available" : "unavailable",
+            hasParameters ? null : Importer.NotRecorded, document.Strategy.Parameters.Count, null, null));
+        entries.Add(new CoverageEntry(document.Run.Id, "configuration",
+            config == 0 ? "unavailable"
+                : config == HistoryFieldNames.ConfigurationFields.Length ? "available" : "partial",
+            config == 0 ? Importer.NotRecorded : null, config, null, null));
+    }
+
+    private static DateTime? WindowFirst(IndexedSeries series) =>
+        series.Count > 0 ? series.Keys.Min() : null;
+
+    private static DateTime? WindowLast(IndexedSeries series) =>
+        series.Count > 0 ? series.Keys.Max() : null;
 
     private static int CountEffectiveConfiguration(Contract.StudioResultDocument document)
     {

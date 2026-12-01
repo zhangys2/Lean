@@ -44,7 +44,7 @@ Every refusal uses the history error shape: `{"error": code, "reason": text, "id
 
 | Status | Code | Meaning |
 |---|---|---|
-| 400 | `Path rejected.` | The run, or something inside it, is a symlink or a special file. |
+| 400 | `Path rejected.` | The run, or something inside it, is a symlink, a special file, or a hard-linked regular file (`st_nlink > 1`). |
 | 400 | `confirmation token required` | The `X-Confirm-Token` header is absent. |
 | 400 | `invalid filter` | A compare query is malformed, or either equity curve exceeds the compare join budget (narrow `from`/`to`). |
 | 403 | `invalid confirmation token` | The token is present but malformed, unknown, expired, already used, issued for another run, or bound to another session. It is checked before any run I/O. |
@@ -67,11 +67,21 @@ processes, and of this user's non-dumpable processes (for example `ssh-agent`), 
 scan can exclude a writer that opens the run after the scan. P5-B's terminal manifest is the
 coordination contract for runs that Studio owns.
 
-Kernel `readlink` targets ending in ` (deleted)` are checked via the fd's link count (`st_nlink`):
-an unlinked child (desktop indexers) does not block delete; a live file whose name ends with that
-suffix still does. The process scan fails closed under `/proc` races or load: a delete can be
-refused with `run-active-unknown`; retry. After `renameat2`, Studio re-fingerprints the trash
-entry against the confirmed hash and restores the directory (when the old name is free) on mismatch.
+Kernel `readlink` targets ending in ` (deleted)` are checked via the open `/proc/.../fd/N` or
+`/proc/.../cwd` link count (`st_nlink`, opened with `O_PATH`): an unlinked child or unlinked cwd
+subdir (desktop indexers, a shell still `cd`'d there) does not block delete; a live file or
+directory whose name ends with that suffix still does. The process scan fails closed under `/proc`
+races or load: a delete can be refused with `run-active-unknown`; retry.
+
+### Fingerprint is a best-effort stale-confirmation guard
+
+Delete is a move into `.studio-trash`, never a purge. The whole-run fingerprint confirms the
+inventory has not changed between the token and the `renameat2`; after the move, Studio
+re-fingerprints the trash entry and restores with `RENAME_NOREPLACE` when the old name is free (or
+names the retained trash entry when it is not). No code can freeze a writer that already holds an
+open writable fd: such a process can rewrite the trashed copy after a matching post-move capture.
+Regular files with `st_nlink > 1` are refused so an external hard-link alias is not an invisible
+writer path. Treat the fingerprint as a stale-confirmation guard, not a lock.
 
 ### Known limits (compare)
 
@@ -79,4 +89,5 @@ entry against the confirmed hash and restores the directory (when the old name i
 `MaxCompareIndexedPoints` (100,000) retained timestamps per side. The ScoreCard equity artifact is
 still fully deserialized by A2's importer first (default row cap 1,000,000 per curve) on the
 request thread; windowing while reading that JSON is not implemented. This is a local single-user
-tool bounded by that importer limit.
+tool bounded by that importer limit. Coverage sample counts, first/last times, and
+`TIME_RANGE_MISMATCH` use that same windowed join index.

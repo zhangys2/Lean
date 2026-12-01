@@ -25,6 +25,8 @@ public sealed class RunFolderDeleter
     /// <summary>Test seams; production never sets them.</summary>
     internal static Action<string> BeforeRenameHook { get; set; }
     internal static Action<string> AtRenameBoundaryHook { get; set; }
+    /// <summary>Invoked after a successful trash rename with (runPath, trashAbsolutePath).</summary>
+    internal static Action<string, string> AfterRenameHook { get; set; }
     internal static Func<string, bool?> LeaseActive { get; set; }
     internal static Func<int> RenameErrnoOverride { get; set; }
 
@@ -126,34 +128,58 @@ public sealed class RunFolderDeleter
             };
         }
         store.InvalidateRun(id, runPath);
+        AfterRenameHook?.Invoke(runPath, root + "/" + TrashName + "/" + entry);
 
         var moved = NativeRunFs.StatAt(trash, entry);
         if (!moved.SameObject(snapshot.Run))
         {
             // Something else was swapped in at the last instant. It is never deleted: put it back
             // if its name is still free, otherwise leave it in the trash for the operator.
-            var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
-            _logger?.LogWarning("Run {RunId} changed at the rename boundary; restored={Restored}", id, restored);
-            throw DeleteRefusedException.Changed(restored
-                ? "the run changed at the move boundary; the moved folder was put back"
-                : "the run changed at the move boundary; the moved folder is retained in the trash");
+            throw RefuseAfterMove(id, entry, trash, rootFd, "identity", null);
         }
-        // A writer holding an open fd can rewrite bytes after the final Capture and before/during
-        // renameat2. Re-fingerprint the trash entry (root directory times pinned to the confirmed
-        // stat, because renameat2 updates ctime) and restore on mismatch.
-        var postMove = RunFingerprint.Capture(trash, entry, snapshot.Run);
+        // Best-effort stale-confirmation: re-fingerprint the trash entry (root directory ctime
+        // pinned to the confirmed value, because renameat2 updates ctime) and restore on mismatch
+        // or on any capture failure. A writer holding an open fd can still rewrite afterwards.
+        RunSnapshot postMove;
+        try
+        {
+            postMove = RunFingerprint.Capture(trash, entry, snapshot.Run);
+        }
+        catch (Exception exception)
+        {
+            throw RefuseAfterMove(id, entry, trash, rootFd, "capture", exception);
+        }
         if (!string.Equals(postMove.Fingerprint, snapshot.Fingerprint, StringComparison.Ordinal)
             || !postMove.Run.SameObject(snapshot.Run))
         {
-            var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
-            _logger?.LogWarning(
-                "Run {RunId} content changed across the rename boundary; restored={Restored}", id, restored);
-            throw DeleteRefusedException.Changed(restored
-                ? "the run changed at the move boundary; the moved folder was put back"
-                : "the run changed at the move boundary; the moved folder is retained in the trash");
+            throw RefuseAfterMove(id, entry, trash, rootFd, "content", null);
         }
         _logger?.LogInformation("Run {RunId} moved to the Studio trash as {Entry}", id, entry);
         return new DeleteResult(id, true, TrashName + "/" + entry);
+    }
+
+    /// <summary>
+    /// Restore the trash entry under the old name when free; otherwise keep it and name the entry.
+    /// </summary>
+    private DeleteRefusedException RefuseAfterMove(
+        string id, string entry, Fd trash, Fd rootFd, string kind, Exception cause)
+    {
+        var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
+        if (cause != null)
+        {
+            _logger?.LogWarning(cause,
+                "Run {RunId} post-move {Kind} failed; restored={Restored}; trash={Entry}",
+                id, kind, restored, entry);
+        }
+        else
+        {
+            _logger?.LogWarning(
+                "Run {RunId} changed at the rename boundary ({Kind}); restored={Restored}; trash={Entry}",
+                id, kind, restored, entry);
+        }
+        return DeleteRefusedException.Changed(restored
+            ? "the run changed at the move boundary; the moved folder was put back"
+            : $"the run changed at the move boundary; the moved folder is retained in {TrashName} as {entry}");
     }
 
     /// <summary>Eligibility, whole-run fingerprint and activity, all under the caller's gate.</summary>
