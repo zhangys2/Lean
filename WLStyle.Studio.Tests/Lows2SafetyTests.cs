@@ -218,15 +218,18 @@ public class Lows2SafetyTests
             Assert.AreEqual(HttpStatusCode.OK, detailResponse.StatusCode, detailText);
             using (var doc = JsonDocument.Parse(detailText))
             {
-                Assert.AreEqual(RunView.Unavailable, doc.RootElement.GetProperty("status").GetString());
+                Assert.AreEqual(RunStatus.Failed, doc.RootElement.GetProperty("status").GetString());
                 Assert.AreEqual("projection-failed", doc.RootElement.GetProperty("failureCode").GetString());
             }
 
-            // SSE opener: the stream must open (200), not 500.
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            // SSE opener: the stream must open (200) and end with one terminal frame (the request
+            // completes), not 500 and not an endless non-terminal stream.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var sseResponse = await host.Client.GetAsync(
                 "/api/runs/boom/events", HttpCompletionOption.ResponseHeadersRead, cts.Token);
             Assert.AreEqual(HttpStatusCode.OK, sseResponse.StatusCode);
+            var sseBody = await sseResponse.Content.ReadAsStringAsync(cts.Token);
+            StringAssert.Contains("terminal", sseBody);
 
             // Non-active cancel: a stored throwing run must be 409, not 500.
             var cancel = await host.PostAsync("/api/runs/boom/cancel", new { });

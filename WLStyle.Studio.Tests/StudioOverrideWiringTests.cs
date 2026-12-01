@@ -461,14 +461,19 @@ public class StudioOverrideWiringTests
     public async Task ChunkedBodyOverCapIsRejected()
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring4-chunked"));
+        var csrf = await host.CsrfAsync();
         var body = new string('a', (int)BacktestsEndpoints.MaxBodyBytes + 4096);
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/backtests")
         {
             Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
             Headers = { TransferEncodingChunked = true }
         };
+        request.Headers.Add("Origin", "http://localhost");
+        request.Headers.Add("Cookie", StudioSecurityMiddleware.CsrfCookie + "=" + csrf);
+        request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
         var response = await host.Client.SendAsync(request);
-        Assert.AreNotEqual(HttpStatusCode.Accepted, response.StatusCode, "a chunked body over the cap must not be accepted");
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
     }
 
     private static string ForgedSymbolsArrayManifest(string id, string symbolsJson) => $$"""

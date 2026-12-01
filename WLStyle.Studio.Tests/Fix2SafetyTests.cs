@@ -385,7 +385,7 @@ public class Fix2SafetyTests
         Assert.AreEqual(HttpStatusCode.OK, detailResponse.StatusCode, detailBody);
         using (var json = JsonDocument.Parse(detailBody))
         {
-            Assert.AreEqual(RunView.Unavailable, json.RootElement.GetProperty("status").GetString());
+            Assert.AreEqual(RunStatus.Failed, json.RootElement.GetProperty("status").GetString());
             Assert.AreEqual("projection-failed", json.RootElement.GetProperty("failureCode").GetString());
         }
         foreach (var marker in LegacyMarkers.Append("Exception").Append("/home/"))
@@ -554,13 +554,7 @@ public class Fix2SafetyTests
         File.CreateSymbolicLink(Path.Combine(alias, "manifest.json"), Path.Combine(roots.Results, "alias-target", "manifest.json"));
         await using var host = await BacktestHostFixture.StartAsync(roots);
         var response = await host.Client.GetAsync("/api/runs/alias-run");
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
-        using (var view = JsonDocument.Parse(body))
-        {
-            Assert.AreEqual(RunView.Unavailable, view.RootElement.GetProperty("status").GetString(),
-                "a linked manifest must not be served as another run");
-        }
+        Assert.AreNotEqual(HttpStatusCode.OK, response.StatusCode, "a linked manifest was served as run 'alias-run'");
         using var list = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs"));
         Assert.AreEqual(1, list.RootElement.GetArrayLength(), "the aliased manifest was listed twice");
     }

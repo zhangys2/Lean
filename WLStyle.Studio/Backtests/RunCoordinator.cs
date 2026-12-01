@@ -90,6 +90,7 @@ public sealed class RunCoordinator
 
     private readonly object _admission = new();
     private readonly List<Task> _workers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _projectionLogged = new();
     private RunState _current;
     private RunState _quarantine;
     private string _quarantineCode;
@@ -222,12 +223,21 @@ public sealed class RunCoordinator
             var manifest = Get(id);
             return manifest == null ? null : RunView.From(manifest, id, Context(), false);
         }
+        catch (UnauthorizedAccessException)
+        {
+            // Path rejection (symlinked manifest, illegal id) stays 403 path-rejected.
+            throw;
+        }
         catch (Exception exception)
         {
-            // Detail, SSE and non-active cancel all call View: a manifest that cannot be projected
-            // must yield the same fixed unavailable row (and keep the id visible), never a 500.
-            _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
-            return RunView.ProjectionFailed(id);
+            // Detail, SSE and non-active cancel all call View: a real projection/parse failure must
+            // yield a fixed row (id visible), never a 500. Log once per run id, not per poll.
+            var terminal = ActiveState(id) == null;
+            if (_projectionLogged.TryAdd(id, true))
+            {
+                _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
+            }
+            return RunView.ProjectionFailed(id, terminal);
         }
     }
 

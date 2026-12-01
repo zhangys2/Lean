@@ -211,11 +211,12 @@ async function renderCompare() {
   const coverage = el('section', { class: 'card' });
   coverage.appendChild(el('h3', {}, `Coverage — ${a} vs ${b}`));
   coverage.appendChild(table(
-    ['Run', 'Section', 'Availability', 'Reason', 'Samples (equity windowed)', 'First (UTC)', 'Last (UTC)'],
+    ['Run', 'Section', 'Availability', 'Reason', 'Samples', 'First (UTC)', 'Last (UTC)'],
     data.coverage.runs.map((entry) => row([
       entry.runId, entry.section, entry.availability, entry.reason,
       entry.sampleCount, entry.firstUtc, entry.lastUtc
     ]))));
+  coverage.appendChild(el('p', {}, 'Only the equityAndDrawdownCurve row\'s sample count, first, and last are windowed; other rows report full counts.'));
   coverage.appendChild(el('p', {}, `Exact join: ${data.coverage.curveCommonCount} common, ` +
     `${data.coverage.curveOnlyInA} only in A, ${data.coverage.curveOnlyInB} only in B, ` +
     `${data.coverage.curveAmbiguousTimes} ambiguous. Comparable: ${data.coverage.curvesComparable}.`));

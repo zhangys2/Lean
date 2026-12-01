@@ -93,11 +93,13 @@ public sealed record RunView
     /// Fixed listing row when projecting a stored or active manifest throws. Keeps the id visible
     /// so the UI can still target cancel / detail; every other field is unavailable.
     /// </summary>
-    public static RunView ProjectionFailed(string requestedId) => new()
+    public static RunView ProjectionFailed(string requestedId, bool terminal = false) => new()
     {
         Id = IsValidId(requestedId) ? requestedId : Unavailable,
-        Status = Unavailable,
-        Phase = Unavailable,
+        // A non-active run uses a terminal status so one frame ends the stream and the page stops
+        // polling; the active run stays non-terminal so Cancel stays enabled.
+        Status = terminal ? RunStatus.Failed : Unavailable,
+        Phase = terminal ? RunStatus.Failed : Unavailable,
         Strategy = Unavailable,
         Dataset = Unavailable,
         Symbols = Array.Empty<string>(),

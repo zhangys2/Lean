@@ -161,25 +161,26 @@ public sealed class RunFolderDeleter
 
     /// <summary>
     /// Restore the trash entry under the old name when free; otherwise keep it and name the entry.
-    /// Verification failures (StatAt/Capture throw, identity swap) use different reason text from a
-    /// real post-move content mismatch; both are still 409 <c>run-changed</c>.
+    /// Verification failures (StatAt/Capture throw) use different reason text from a real post-move
+    /// content mismatch; an identity swap is a content change. Both are still 409 <c>run-changed</c>.
     /// </summary>
     private DeleteRefusedException RefuseAfterMove(
         string id, string entry, Fd trash, Fd rootFd, bool verification, Exception cause)
     {
         var restoreErrno = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id);
         var restored = restoreErrno == 0;
+        var kind = verification ? "verification failed" : "content changed";
         if (cause != null)
         {
             _logger?.LogWarning(cause,
-                "Run {RunId} post-move verification failed; restored={Restored}; trash={Entry}",
-                id, restored, entry);
+                "Run {RunId} post-move {Kind}; restored={Restored}; trash={Entry}",
+                id, kind, restored, entry);
         }
         else
         {
             _logger?.LogWarning(
                 "Run {RunId} post-move {Kind}; restored={Restored}; trash={Entry}",
-                id, verification ? "verification failed" : "content changed", restored, entry);
+                id, kind, restored, entry);
         }
         // A restore ENOENT means the trash entry is gone (not retained); keep "retained" for a
         // rename that failed because the old name is taken.
