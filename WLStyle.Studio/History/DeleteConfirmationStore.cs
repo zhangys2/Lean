@@ -19,7 +19,7 @@ public sealed class DeleteConfirmationStore
     private readonly Dictionary<string, IssuedToken> _tokens = new(StringComparer.Ordinal);
 
     private sealed record IssuedToken(
-        string Id, string CanonicalPath, string Fingerprint, DateTimeOffset ExpiresUtc);
+        string Id, string CanonicalPath, string Fingerprint, string SessionId, DateTimeOffset ExpiresUtc);
 
     /// <summary>Deterministic clock seam; only test infrastructure replaces it.</summary>
     internal static Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
@@ -27,7 +27,8 @@ public sealed class DeleteConfirmationStore
     public static DeleteConfirmationStore ForRoot(string canonicalRoot) =>
         Stores.GetOrAdd(canonicalRoot, _ => new DeleteConfirmationStore());
 
-    public DeleteTokenResponse Issue(string id, string canonicalPath, string fingerprint)
+    /// <param name="sessionId">Remote <c>studio-session</c> cookie, or empty for local mode.</param>
+    public DeleteTokenResponse Issue(string id, string canonicalPath, string fingerprint, string sessionId)
     {
         lock (_gate)
         {
@@ -38,7 +39,7 @@ public sealed class DeleteConfirmationStore
             }
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             var expires = Clock().Add(Lifetime);
-            _tokens[token] = new IssuedToken(id, canonicalPath, fingerprint, expires);
+            _tokens[token] = new IssuedToken(id, canonicalPath, fingerprint, sessionId ?? string.Empty, expires);
             return new DeleteTokenResponse(
                 id, token, expires,
                 "This token confirms moving one run into the Studio trash. Studio never purges the trash.");
@@ -47,9 +48,10 @@ public sealed class DeleteConfirmationStore
 
     /// <summary>
     /// Pre-I/O check of the token alone: null when it is a live token issued for exactly this run
-    /// id and canonical path, otherwise "missing", "format", "invalid", "expired" or "wrong run".
+    /// id, canonical path and session, otherwise "missing", "format", "invalid", "expired",
+    /// "wrong run" or "wrong session".
     /// </summary>
-    public string Precheck(string token, string id, string canonicalPath)
+    public string Precheck(string token, string id, string canonicalPath, string sessionId)
     {
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -69,10 +71,14 @@ public sealed class DeleteConfirmationStore
             {
                 return "expired";
             }
-            return string.Equals(issued.Id, id, StringComparison.Ordinal)
-                   && string.Equals(issued.CanonicalPath, canonicalPath, StringComparison.Ordinal)
+            if (!string.Equals(issued.Id, id, StringComparison.Ordinal)
+                || !string.Equals(issued.CanonicalPath, canonicalPath, StringComparison.Ordinal))
+            {
+                return "wrong run";
+            }
+            return string.Equals(issued.SessionId, sessionId ?? string.Empty, StringComparison.Ordinal)
                 ? null
-                : "wrong run";
+                : "wrong session";
         }
     }
 
@@ -80,9 +86,9 @@ public sealed class DeleteConfirmationStore
     /// Non-consuming check under the run gate: the precheck, then "changed" when the run's
     /// whole-inventory fingerprint no longer matches the confirmed one.
     /// </summary>
-    public string Check(string token, string id, string canonicalPath, string fingerprint)
+    public string Check(string token, string id, string canonicalPath, string fingerprint, string sessionId)
     {
-        var precheck = Precheck(token, id, canonicalPath);
+        var precheck = Precheck(token, id, canonicalPath, sessionId);
         if (precheck != null)
         {
             return precheck;

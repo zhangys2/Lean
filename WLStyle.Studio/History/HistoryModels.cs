@@ -109,10 +109,10 @@ public sealed record TradeCoverage(string RunId, string Availability, string? Re
 /// </summary>
 public sealed record TradeComparison(
     IReadOnlyList<TradeCoverage> Runs,
-    int? CommonKeys,
-    int? OnlyInA,
-    int? OnlyInB,
-    int? DifferingFields,
+    int? CommonTrades,
+    int? OnlyTradesInA,
+    int? OnlyTradesInB,
+    int? DifferingKeys,
     int? AmbiguousMatches,
     bool Truncated,
     bool Comparable,

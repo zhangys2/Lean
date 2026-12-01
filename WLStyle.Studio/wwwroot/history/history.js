@@ -225,7 +225,7 @@ async function renderCompare() {
   metrics.appendChild(table(
     ['Key', `A (${a})`, 'Unit A', `B (${b})`, 'Unit B', 'Delta', 'Comparable', 'Reason', 'Warnings'],
     data.metrics.map((m) => row([
-      `${m.source}:${m.key}`, m.aValue, m.aUnit || 'unspecified', m.bValue,
+      m.key, m.aValue, m.aUnit || 'unspecified', m.bValue,
       m.bUnit || 'unspecified', m.delta, m.comparable ? 'yes' : 'no', m.reason,
       m.warnings.join('; ')
     ], m.comparable ? '' : 'warning'))));
@@ -268,10 +268,10 @@ async function renderCompare() {
   trades.appendChild(table(['Run', 'Availability', 'Reason', 'Rows'],
     data.trades.runs.map((t) => row([t.runId, t.availability, t.reason, t.count ?? 'unavailable']))));
   const counts = (value) => (value === null || value === undefined ? 'unknown' : value);
-  if (data.trades.commonKeys !== null && data.trades.commonKeys !== undefined) {
+  if (data.trades.commonTrades !== null && data.trades.commonTrades !== undefined) {
     trades.appendChild(el('p', { class: data.trades.comparable ? '' : 'warning' },
-      `Common ${data.trades.commonKeys}; only in A ${data.trades.onlyInA}; only in B ${data.trades.onlyInB}; ` +
-      `keys with differing details ${counts(data.trades.differingFields)} (${counts(data.trades.differingDetails)} trade(s)); ` +
+      `Common trades ${data.trades.commonTrades}; only in A ${data.trades.onlyTradesInA}; only in B ${data.trades.onlyTradesInB}; ` +
+      `keys with differing details ${counts(data.trades.differingKeys)} (${counts(data.trades.differingDetails)} trade(s)); ` +
       `ambiguous keys ${data.trades.ambiguousMatches}${data.trades.truncated ? '; truncated' : ''}.`));
   }
   if (!data.trades.comparable) {

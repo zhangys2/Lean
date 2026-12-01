@@ -18,6 +18,9 @@ public sealed class HistoryComparer
         new(@"^-?\$([0-9]+|[1-9][0-9]{0,2}(,[0-9]{3})+)(\.[0-9]+)?$", RegexOptions.Compiled);
     private static readonly Regex PlainPattern = new(@"^-?[0-9]+(\.[0-9]+)?$", RegexOptions.Compiled);
 
+    /// <summary>Test seam: join input budget (default <see cref="HistoryBounds.MaxCompareIndexedPoints"/>).</summary>
+    internal static int MaxIndexedPoints { get; set; } = HistoryBounds.MaxCompareIndexedPoints;
+
     public HistoryCompareResponse Compare(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b,
         int pointOffset = 0, int pointLimit = HistoryBounds.DefaultComparePoints,
@@ -27,7 +30,7 @@ public sealed class HistoryComparer
         var metrics = CompareMetrics(a, b, warnings, out var metricsTruncated);
         var parameters = CompareParameters(a, b, warnings, out var parametersTruncated);
         var configuration = CompareConfiguration(a, b, warnings);
-        var alignment = AlignCurves(a, b);
+        var alignment = AlignCurves(a, b, windowStart, windowEnd);
         var coverage = BuildCoverage(a, b, alignment);
         var curves = PageCurves(alignment, pointOffset, pointLimit, windowStart, windowEnd,
             out var curveTruncated);
@@ -359,7 +362,8 @@ public sealed class HistoryComparer
         int ACount, int BCount, bool Comparable);
 
     private static Alignment AlignCurves(
-        Contract.StudioResultDocument a, Contract.StudioResultDocument b)
+        Contract.StudioResultDocument a, Contract.StudioResultDocument b,
+        DateBound? windowStart, DateBound? windowEnd)
     {
         var sectionA = a.ScoreCard.EquityAndDrawdownCurve;
         var sectionB = b.ScoreCard.EquityAndDrawdownCurve;
@@ -369,8 +373,9 @@ public sealed class HistoryComparer
             ? null : a.Configuration.AccountCurrency;
         var currencyB = string.IsNullOrEmpty(b.Configuration.AccountCurrency)
             ? null : b.Configuration.AccountCurrency;
-        var mapA = Index(sectionA.Value, availableA);
-        var mapB = Index(sectionB.Value, availableB);
+        // Index only the requested window so a narrow from/to does not retain both full curves.
+        var mapA = Index(sectionA.Value, availableA, windowStart, windowEnd);
+        var mapB = Index(sectionB.Value, availableB, windowStart, windowEnd);
         var times = mapA.Keys.Concat(mapB.Keys).Distinct().ToArray();
         Array.Sort(times);
 
@@ -387,7 +392,10 @@ public sealed class HistoryComparer
             else onlyB++;
         }
         var ambiguous = mapA.Ambiguous + mapB.Ambiguous;
-        var comparable = availableA && availableB && common > 0 && totalGaps == 0 && ambiguous == 0;
+        var currencyOk = currencyA != null && currencyB != null
+                         && string.Equals(currencyA, currencyB, StringComparison.Ordinal);
+        var comparable = availableA && availableB && common > 0 && totalGaps == 0 && ambiguous == 0
+                         && currencyOk;
         return new Alignment(times, mapA, mapB, currencyA, currencyB, gaps, totalGaps,
             common, onlyA, onlyB, ambiguous, availableA, availableB, mapA.Count, mapB.Count, comparable);
     }
@@ -451,15 +459,39 @@ public sealed class HistoryComparer
     }
 
     private static IndexedSeries Index(
-        IReadOnlyList<Contract.EquityPoint> points, bool available)
+        IReadOnlyList<Contract.EquityPoint> points, bool available,
+        DateBound? windowStart, DateBound? windowEnd)
     {
         var result = new IndexedSeries();
         if (!available)
         {
             return result;
         }
+        var budget = MaxIndexedPoints;
         foreach (var point in points)
         {
+            if (windowStart.HasValue)
+            {
+                var instant = new DateTimeOffset(DateTime.SpecifyKind(point.TimeUtc, DateTimeKind.Utc));
+                if (!windowStart.Value.AdmitsAtOrAfter(instant))
+                {
+                    continue;
+                }
+            }
+            if (windowEnd.HasValue)
+            {
+                var instant = new DateTimeOffset(DateTime.SpecifyKind(point.TimeUtc, DateTimeKind.Utc));
+                if (!windowEnd.Value.AdmitsAtOrBefore(instant))
+                {
+                    continue;
+                }
+            }
+            if (result.Points.Count >= budget && !result.Points.ContainsKey(point.TimeUtc))
+            {
+                throw new HistoryQueryException("curves",
+                    $"either equity curve exceeds the compare join budget of {budget} points; "
+                    + "narrow the from/to window");
+            }
             if (!result.Points.TryAdd(point.TimeUtc, point))
             {
                 result.Ambiguous++;
@@ -492,7 +524,8 @@ public sealed class HistoryComparer
                 hasParameters ? "available" : "unavailable",
                 hasParameters ? null : Importer.NotRecorded, document.Strategy.Parameters.Count, null, null));
             entries.Add(new CoverageEntry(document.Run.Id, "configuration",
-                config == 0 ? "unavailable" : "partial",
+                config == 0 ? "unavailable"
+                    : config == HistoryFieldNames.ConfigurationFields.Length ? "available" : "partial",
                 config == 0 ? Importer.NotRecorded : null, config, null, null));
         }
 
@@ -505,6 +538,14 @@ public sealed class HistoryComparer
         if (!alignment.BAvailable)
         {
             warnings.Add("CURVE_UNAVAILABLE_IN_B: " + (b.ScoreCard.EquityAndDrawdownCurve.Reason ?? "no artifact"));
+        }
+        if (alignment.AAvailable && alignment.BAvailable
+            && (alignment.CurrencyA == null || alignment.CurrencyB == null
+                || !string.Equals(alignment.CurrencyA, alignment.CurrencyB, StringComparison.Ordinal)))
+        {
+            warnings.Add($"CURRENCY_MISMATCH: equity curves use "
+                         + $"'{alignment.CurrencyA ?? "unknown"}' and '{alignment.CurrencyB ?? "unknown"}'; "
+                         + "no conversion is applied and the series are not comparable.");
         }
         if (alignment.AAvailable && alignment.BAvailable)
         {
@@ -628,7 +669,8 @@ public sealed class HistoryComparer
         }
         if (!alignment.Comparable)
         {
-            warnings.Add("CURVES_NOT_ALIGNED: coverage differs, duplicates exist, or a series is unavailable.");
+            warnings.Add("CURVES_NOT_ALIGNED: coverage differs, currency differs or is unknown, "
+                         + "duplicates exist, or a series is unavailable.");
         }
         return new CurveComparison(alignment.Comparable, windowCount, offset,
             limit, truncated, alignment.Ambiguous, warnings, gaps, page, windowGaps, gapsTruncated);

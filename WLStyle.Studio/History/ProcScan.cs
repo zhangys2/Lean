@@ -124,7 +124,12 @@ internal static class ProcScan
         return new ProcScanResult(ProcScanStatus.Clear, null, inspected, uninspectable);
     }
 
-    /// <summary>The run directory itself or a separator-delimited descendant; deleted targets too.</summary>
+    /// <summary>
+    /// Live paths: the run directory itself or a separator-delimited descendant. A
+    /// <c> (deleted)</c> fd is an unlinked inode — desktop indexers (e.g. localsearch) often keep
+    /// handles on recently removed children; those must not block delete of the live run. Only a
+    /// deleted handle whose path is exactly the run directory still counts as activity.
+    /// </summary>
     internal static bool Matches(string target, string run)
     {
         if (!target.StartsWith('/'))
@@ -134,6 +139,7 @@ internal static class ProcScan
         if (target.EndsWith(DeletedSuffix, StringComparison.Ordinal))
         {
             target = target[..^DeletedSuffix.Length];
+            return string.Equals(target, run, StringComparison.Ordinal);
         }
         return string.Equals(target, run, StringComparison.Ordinal)
                || target.StartsWith(run + "/", StringComparison.Ordinal);

@@ -242,9 +242,9 @@ public class HistoryBoundsTests
 
         var diff = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=trade-a&b=trade-b")).Get("trades");
-        Assert.AreEqual(1, diff.Get("commonKeys").GetInt32());
-        Assert.AreEqual(1, diff.Get("onlyInA").GetInt32());
-        Assert.AreEqual(1, diff.Get("differingFields").GetInt32());
+        Assert.AreEqual(1, diff.Get("commonTrades").GetInt32());
+        Assert.AreEqual(1, diff.Get("onlyTradesInA").GetInt32());
+        Assert.AreEqual(1, diff.Get("differingKeys").GetInt32());
         Assert.AreEqual(3, diff.Get("differingDetails").GetInt32(),
             "two A copies of detail X vs one B copy of detail Y is three unmatched multiset rows");
         Assert.AreEqual(1, diff.Get("ambiguousMatches").GetInt32());
@@ -253,14 +253,14 @@ public class HistoryBoundsTests
 
         var priceOnly = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=trade-b&b=price-only")).Get("trades");
-        Assert.AreEqual(1, priceOnly.Get("differingFields").GetInt32(),
+        Assert.AreEqual(1, priceOnly.Get("differingKeys").GetInt32(),
             "a price-only change is still a differing detail, not zero");
         Assert.AreEqual(2, priceOnly.Get("differingDetails").GetInt32());
 
         var unknown = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=no-trades&b=trade-a")).Get("trades");
-        Assert.IsTrue(unknown.Get("commonKeys").ValueKind == JsonValueKind.Null);
-        Assert.IsTrue(unknown.Get("onlyInA").ValueKind == JsonValueKind.Null);
+        Assert.IsTrue(unknown.Get("commonTrades").ValueKind == JsonValueKind.Null);
+        Assert.IsTrue(unknown.Get("onlyTradesInA").ValueKind == JsonValueKind.Null);
         Assert.IsFalse(unknown.Get("comparable").GetBoolean());
         Assert.IsTrue(unknown.Get("unavailableReasons").Strings()
             .Any(reason => reason.Contains("unavailable")));

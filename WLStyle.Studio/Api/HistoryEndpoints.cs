@@ -121,7 +121,8 @@ public static class HistoryEndpoints
             var logger = loggerFactory.CreateLogger(nameof(HistoryEndpoints));
             return Guarded(id, logger, "Delete confirmation failed", () =>
             {
-                var issued = new RunFolderDeleter(importer, roots, logger).IssueToken(id);
+                var session = context.Request.Cookies[StudioSecurityMiddleware.SessionCookie] ?? string.Empty;
+                var issued = new RunFolderDeleter(importer, roots, logger).IssueToken(id, session);
                 context.Response.Headers["Cache-Control"] = "no-store";
                 return Results.Json(issued, json);
             });
@@ -149,8 +150,9 @@ public static class HistoryEndpoints
                     "exactly one X-Confirm-Token header is allowed", id: id);
             }
             var token = headers[0];
+            var session = context.Request.Cookies[StudioSecurityMiddleware.SessionCookie] ?? string.Empty;
             return Guarded(id, logger, "History delete failed",
-                () => Results.Json(new RunFolderDeleter(importer, roots, logger).Delete(id, token), json));
+                () => Results.Json(new RunFolderDeleter(importer, roots, logger).Delete(id, token, session), json));
         });
 
         return endpoints;

@@ -39,7 +39,7 @@ public sealed class RunFolderDeleter
         _logger = logger;
     }
 
-    public DeleteTokenResponse IssueToken(string id)
+    public DeleteTokenResponse IssueToken(string id, string sessionId = "")
     {
         CheckId(id);
         var root = CanonicalRoot();
@@ -49,17 +49,17 @@ public sealed class RunFolderDeleter
         using var gate = RunGate.TryAcquire(runPath)
                          ?? throw DeleteRefusedException.Active("a delete of this run is already in progress");
         var snapshot = Inspect(rootFd, id, runPath);
-        return DeleteConfirmationStore.ForRoot(root).Issue(id, runPath, snapshot.Fingerprint);
+        return DeleteConfirmationStore.ForRoot(root).Issue(id, runPath, snapshot.Fingerprint, sessionId);
     }
 
-    public DeleteResult Delete(string id, string token)
+    public DeleteResult Delete(string id, string token, string sessionId = "")
     {
         CheckId(id);
         var root = CanonicalRoot();
         var runPath = root + "/" + id;
         var store = DeleteConfirmationStore.ForRoot(root);
         // Unknown, malformed, expired or mismatched tokens are refused before any run I/O.
-        var precheck = store.Precheck(token, id, runPath);
+        var precheck = store.Precheck(token, id, runPath, sessionId);
         if (precheck != null)
         {
             throw new DeleteRefusedException(403, "invalid confirmation token", precheck);
@@ -70,7 +70,7 @@ public sealed class RunFolderDeleter
                          ?? throw DeleteRefusedException.Active("a delete of this run is already in progress");
 
         var snapshot = Inspect(rootFd, id, runPath);
-        var verdict = store.Check(token, id, runPath, snapshot.Fingerprint);
+        var verdict = store.Check(token, id, runPath, snapshot.Fingerprint, sessionId);
         if (verdict == "changed")
         {
             throw DeleteRefusedException.Changed("the run changed after it was confirmed");
@@ -99,6 +99,14 @@ public sealed class RunFolderDeleter
         if (!current.IsDirectory || !current.SameVersion(snapshot.Run))
         {
             throw DeleteRefusedException.Changed("the run folder was replaced or modified before the move");
+        }
+        // SameVersion only sees the directory inode/mtime/ctime. An in-place rewrite of a child
+        // file leaves those unchanged; re-hash immediately before renameat2.
+        var preRename = RunFingerprint.Capture(rootFd, id);
+        if (!string.Equals(preRename.Fingerprint, snapshot.Fingerprint, StringComparison.Ordinal)
+            || !preRename.Run.SameObject(snapshot.Run))
+        {
+            throw DeleteRefusedException.Changed("the run changed after it was confirmed");
         }
 
         var entry = id + "-" + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture)

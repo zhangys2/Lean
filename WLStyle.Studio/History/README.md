@@ -8,7 +8,8 @@ importer. Listing and comparing never write a file.
 Deleting takes two steps, and both pass A1's origin/CSRF/session gate:
 
 1. `POST /api/history/{id}/delete-token` returns a single-use token that lives for two minutes. It
-   is bound to the run id, the canonical path and a whole-run fingerprint.
+   is bound to the run id, the canonical path, a whole-run fingerprint, and the authenticated
+   session (remote mode) or the empty local session binder.
 2. `DELETE /api/history/{id}` with the token in the `X-Confirm-Token` header, never in the URL.
 
 Only these folders count as runs:
@@ -44,9 +45,11 @@ Every refusal uses the history error shape: `{"error": code, "reason": text, "id
 | Status | Code | Meaning |
 |---|---|---|
 | 400 | `Path rejected.` | The run, or something inside it, is a symlink or a special file. |
-| 403 | `invalid confirmation token` | The token is missing, malformed, unknown, expired, already used or issued for another run. It is checked before any run I/O. |
+| 400 | `confirmation token required` | The `X-Confirm-Token` header is absent. |
+| 400 | `invalid filter` | A compare query is malformed, or either equity curve exceeds the compare join budget (narrow `from`/`to`). |
+| 403 | `invalid confirmation token` | The token is present but malformed, unknown, expired, already used, issued for another run, or bound to another session. It is checked before any run I/O. |
 | 404 | `not found` / `not-a-run` | The folder doesn't exist, or it isn't a run as defined above. |
-| 409 | `run-active` | An owned manifest isn't terminal, or is missing or invalid. Or an imported result isn't completed, a process uses the run, the lease holds it, or another delete holds it. |
+| 409 | `run-active` | An owned manifest isn't terminal, or is missing or invalid. Or an imported result isn't completed, a live process holds a path in the run, or another delete holds the per-run gate. |
 | 409 | `run-active-unknown` | The `/proc` scan couldn't finish. An incomplete scan never counts as clear. |
 | 409 | `run-changed` | The inventory, file contents or directory identity changed after confirmation, or at the rename boundary. |
 | 409 | `trash-unavailable` | The trash isn't a private, user-owned directory on the run's filesystem. Or the rename failed with `EXDEV`/`EBUSY`, or the platform isn't Linux x86-64/arm64. Nothing is moved or copied. |

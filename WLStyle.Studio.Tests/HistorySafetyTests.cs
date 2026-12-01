@@ -448,9 +448,17 @@ public class HistorySafetyTests
             File.SetUnixFileMode(fds, Open);
             File.CreateSymbolicLink(Path.Combine(fds, "7"), run + " (deleted)");
             var deletedTarget = await Post(host, "unknown", csrf);
-            Assert.AreEqual("run-active", await Code(deletedTarget), "a deleted-target suffix still matches the run");
+            Assert.AreEqual("run-active", await Code(deletedTarget),
+                "a deleted handle on the run directory itself still matches");
 
             File.Delete(Path.Combine(fds, "7"));
+            File.CreateSymbolicLink(Path.Combine(fds, "8"), run + "/bulk (deleted)");
+            var deletedChild = await Post(host, "unknown", csrf);
+            Assert.AreEqual(HttpStatusCode.OK, deletedChild.StatusCode,
+                await deletedChild.Content.ReadAsStringAsync()
+                + " — unlinked child fds (indexers) must not block the live run");
+
+            File.Delete(Path.Combine(fds, "8"));
             Assert.AreEqual(HttpStatusCode.OK, (await Post(host, "unknown", csrf)).StatusCode,
                 "a complete scan with no match is clear");
         }

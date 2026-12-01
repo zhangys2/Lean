@@ -299,6 +299,56 @@ internal static class HistoryTestSupport
             return response.StatusCode;
         }
 
+        /// <summary>
+        /// Remote mode: a second cookie jar + login so delete-token session binding can be proven
+        /// across two authenticated principals on the same host.
+        /// </summary>
+        public async Task<(HttpClient Client, Func<HttpMethod, string, string, string, object, HttpRequestMessage> Mutate, Func<Task<string>> Csrf)>
+            LoginSecondSessionAsync()
+        {
+            var credential = _app.Services.GetRequiredService<RemoteCredentialStore>().Credential;
+            var cookies = new CookieContainer();
+            var handler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true };
+            var client = new HttpClient(handler) { BaseAddress = new Uri(BaseUrl) };
+            await client.GetAsync("/api/health");
+            var csrfCookie = cookies.GetCookies(new Uri(BaseUrl))
+                .Cast<Cookie>().First(cookie => cookie.Name == StudioSecurityMiddleware.CsrfCookie).Value;
+            using (var login = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login"))
+            {
+                login.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrfCookie);
+                login.Headers.Add("Origin", Origin);
+                login.Content = JsonContent.Create(new { credential });
+                var response = await client.SendAsync(login);
+                Assert.IsTrue(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent,
+                    await response.Content.ReadAsStringAsync());
+            }
+            await client.GetAsync("/api/health");
+            async Task<string> Csrf()
+            {
+                var stored = cookies.GetCookies(new Uri(BaseUrl))
+                    .Cast<Cookie>().FirstOrDefault(cookie =>
+                        cookie.Name == StudioSecurityMiddleware.CsrfCookie);
+                Assert.IsNotNull(stored);
+                return stored.Value;
+            }
+            HttpRequestMessage Mutate(HttpMethod method, string path, string csrf, string confirmToken, object body)
+            {
+                var request = new HttpRequestMessage(method, path);
+                request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
+                request.Headers.Add("Origin", Origin);
+                if (confirmToken != null)
+                {
+                    request.Headers.Add("X-Confirm-Token", confirmToken);
+                }
+                if (body != null)
+                {
+                    request.Content = JsonContent.Create(body);
+                }
+                return request;
+            }
+            return (client, Mutate, Csrf);
+        }
+
         /// <summary>Sends an unnormalized request target so A1's raw guard can be exercised.</summary>
         public async Task<HttpStatusCode> SendRawPostAsync(string target, string csrf)
         {

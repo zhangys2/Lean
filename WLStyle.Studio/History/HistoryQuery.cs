@@ -21,6 +21,11 @@ public static class HistoryBounds
     public const int MaxScannedRuns = 2000;
     public const int DefaultComparePoints = 1000;
     public const int MaxComparePoints = 5000;
+    /// <summary>
+    /// Hard cap on equity points retained for the compare join (below the importer's default
+    /// 1,000,000-row ceiling). Narrow <c>from</c>/<c>to</c> before this budget is reached.
+    /// </summary>
+    public const int MaxCompareIndexedPoints = 100_000;
     public const int MaxWarnings = 50;
     public const int MaxMetricRows = 500;
     public const int MaxTradeKeys = 5000;

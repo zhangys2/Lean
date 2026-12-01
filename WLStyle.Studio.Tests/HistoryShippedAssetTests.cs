@@ -78,6 +78,16 @@ public class HistoryShippedAssetTests
         Assert.AreEqual(1, Regex.Matches(script, @"method: 'DELETE'").Count);
         StringAssert.DoesNotContain("location.search", script, "no behaviour is driven from the URL");
         StringAssert.DoesNotContain("location.hash", script);
+        StringAssert.DoesNotContain("${m.source}:${m.key}", script, "metric key already includes the source prefix");
+        StringAssert.Contains("m.key", script);
+    }
+
+    [Test]
+    public void ShellTopBarLinksToHistory()
+    {
+        var html = File.ReadAllText(Path.Combine(WebRoot, "index.html"));
+        StringAssert.Contains("href=\"/history/\"", html);
+        StringAssert.Contains("id=\"view-link-history\"", html);
     }
 
     [Test]

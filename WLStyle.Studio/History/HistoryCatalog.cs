@@ -201,7 +201,10 @@ public sealed class HistoryCatalog
         }
     }
 
-    /// <summary>The UI offers Delete only where the server would accept a confirmation request.</summary>
+    /// <summary>
+    /// List <c>deletable</c> means the run is terminal enough to ask for a confirmation token.
+    /// Confirmation may still refuse (symlink/special file, over budget, process activity, fingerprint).
+    /// </summary>
     private static (bool, string) DeleteOffer(EligibilityVerdict ownership, Contract.StudioResultDocument document)
     {
         if (ownership != null)
