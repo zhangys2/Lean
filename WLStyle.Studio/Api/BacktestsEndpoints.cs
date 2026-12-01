@@ -11,12 +11,18 @@ namespace QuantConnect.WLStyle.Studio.Api;
 /// </summary>
 public static class BacktestsEndpoints
 {
+    public const long MaxBodyBytes = 6_300_000;
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static IEndpointRouteBuilder MapBacktestsEndpoints(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapPost("/api/backtests", async (HttpContext context, RunCoordinator coordinator) =>
         {
+            if (context.Request.ContentLength is { } bodyLength && bodyLength > MaxBodyBytes)
+            {
+                return Results.BadRequest(new { errors = new[] { new ValidationError("request", "Request body is too large.") } });
+            }
             BacktestSettings settings;
             try
             {

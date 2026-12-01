@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Net.Http.Json;
 using System.Text.Json;
 using NUnit.Framework;
@@ -276,4 +277,134 @@ public class StudioOverrideWiringTests
             && error.Message.Contains("between 1 and 50", StringComparison.Ordinal)),
             "51 must be refused server side with the 1-50 range");
     }
+
+    [Test]
+    public void AttributeVersionMismatchIsNotOffered()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring2-version");
+        var catalog = new StrategyCatalog(roots.Paths, new RootedPathResolver(roots.Paths),
+            BacktestTestSupport.FixtureOptions());
+        // Reflection keeps this test compiling on the base (the reader type is new).
+        var readerType = Type.GetType(
+            "QuantConnect.WLStyle.Studio.Backtests.StudioCapabilityReader, QuantConnect.WLStyle.Studio");
+        Assert.NotNull(readerType, "the capability reader must exist");
+        var method = readerType!.GetMethod("TryReadOptInKeys",
+            BindingFlags.Public | BindingFlags.Static);
+        Assert.NotNull(method);
+        var args = new object[] { catalog.AssemblyPath, StudioStrategy, 2, null };
+        Assert.IsFalse((bool)method!.Invoke(null, args)!, "a version mismatch must fail closed");
+        args[2] = 1;
+        Assert.IsTrue((bool)method.Invoke(null, args)!);
+        CollectionAssert.Contains((IReadOnlyList<string>)args[3]!, "wl-symbols");
+    }
+
+    [Test]
+    public void LeftoverDebugEngineAssemblyIsIgnored()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring2-debug");
+        var fixturesEngine = Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.WLStyle.dll");
+        if (File.Exists(fixturesEngine)) File.Delete(fixturesEngine);
+        var debugDir = Path.Combine(roots.Lean, "Algorithm.WLStyle", "bin", "Debug");
+        Directory.CreateDirectory(debugDir);
+        File.WriteAllText(Path.Combine(debugDir, "QuantConnect.Algorithm.WLStyle.dll"), "not an assembly");
+        var options = new BacktestRunOptions
+        {
+            LauncherConfig = "fixtures/base-config.json",
+            AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
+            LauncherAssembly = "fixtures/hang-launcher.py"
+        };
+        var catalog = new StrategyCatalog(roots.Paths, new RootedPathResolver(roots.Paths), options);
+        Assert.AreEqual(0, catalog.ReadContractVersion(), "the Debug probe must be ignored (fail closed)");
+    }
+
+    [Test]
+    public async Task PublishedLowercaseSymbolDefaultIsAccepted()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-spy"));
+        var studio = await GetJson(host, "/api/strategies/" + StudioStrategy);
+        var symbols = studio.GetProperty("capabilities").EnumerateArray()
+            .First(item => item.GetProperty("key").GetString() == "wl-symbols")
+            .GetProperty("fixedValue").GetString();
+        StringAssert.Contains("spy", symbols);
+        var id = await Start(host, new
+        {
+            strategy = StudioStrategy, dataset = "local-lean", symbols = new[] { symbols },
+            resolution = "Minute", startDate = "2013-10-07", endDate = "2013-10-11",
+            startingCapital = 100000m, marginFactor = 1m, sizer = "Quantity",
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        Assert.IsNotEmpty(id);
+    }
+
+    [Test]
+    public async Task ChangedSizerWithBlankAmountIsRejected()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-sizer"));
+        var errors = await Rejected(host, new
+        {
+            strategy = StudioStrategy, dataset = "local-lean", symbols = new[] { "SPY" },
+            resolution = "Minute", startDate = "2013-10-07", endDate = "2013-10-11",
+            startingCapital = 100000m, marginFactor = 1m, sizer = "PercentEquity",
+            commissionPerShare = 0m, slippagePercent = 0m,
+            parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        });
+        Assert.IsTrue(HasField(errors.GetProperty("errors"), "sizerAmount", "requires an explicit sizer amount"));
+    }
+
+    [Test]
+    public async Task ForgedPassedSymbolsAreBoundToTheAdmittingUniverse()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring2-sym-universe");
+        WriteOwnedManifest(roots, "forged-symbols", ForgedSymbolsManifest("forged-symbols", "MARKERHOST"));
+        WriteOwnedManifest(roots, "valid-symbols", ForgedSymbolsManifest("valid-symbols", "SPY"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        using (var forged = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-symbols")))
+        {
+            var passed = forged.RootElement.GetProperty("passedParameters");
+            Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _), "a forged symbol outside the universe must be hidden");
+        }
+        using (var valid = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/valid-symbols")))
+        {
+            var passed = valid.RootElement.GetProperty("passedParameters");
+            Assert.AreEqual("SPY", passed.GetProperty("wl-symbols").GetString());
+        }
+    }
+
+    private static string ForgedSymbolsManifest(string id, string symbol) => $$"""
+        {
+          "schemaVersion": 2,
+          "id": "{{id}}",
+          "status": "completed",
+          "phase": "completed",
+          "strategy": "QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle",
+          "dataset": "local-lean",
+          "symbols": ["SPY"],
+          "resolution": "Minute",
+          "startDate": "2013-10-07",
+          "endDate": "2013-10-11",
+          "sizer": "Quantity",
+          "parameters": {},
+          "passedParameters": { "wl-symbols": "{{symbol}}" },
+          "passedProvenance": "validated request; written to config/lean.json parameters after the config is durable",
+          "requested": { "symbols": ["SPY"], "resolution": "Minute", "start": "2013-10-07", "end": "2013-10-11",
+                         "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
+                         "commission": "0", "slippage": "0", "parameters": {} },
+          "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",
+                         "cash": "unknown", "margin": "unknown", "sizer": "unknown", "commission": "unknown",
+                         "slippage": "unknown", "source": "result", "tradedSymbols": "unknown",
+                         "tradedSymbolsSource": "unknown" },
+          "buildAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "launchedAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "configPath": "config/lean.json",
+          "failureReason": "none",
+          "lastEventSequence": 1,
+          "createdUtc": "2026-11-01T00:00:00+00:00",
+          "updatedUtc": "2026-11-01T00:00:00+00:00",
+          "completedUtc": "2026-11-01T00:01:00+00:00",
+          "events": [ { "sequence": 1, "atUtc": "2026-11-01T00:01:00+00:00", "phase": "completed", "level": "info",
+                        "code": "run-completed", "counters": {} } ]
+        }
+        """;
+
 }

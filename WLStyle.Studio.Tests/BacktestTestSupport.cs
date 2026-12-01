@@ -58,6 +58,13 @@ internal static class BacktestTestSupport
             {
                 File.Copy(pdb, Path.Combine(fixtures, "QuantConnect.Algorithm.CSharp.pdb"), overwrite: true);
             }
+            // The engine assembly next to the launcher carries the capability attribute type; the
+            // catalog probes it (fail closed) exactly as the real host does.
+            var engine = Path.Combine(RepoRoot, "Launcher", "bin", "Release", "QuantConnect.Algorithm.WLStyle.dll");
+            if (File.Exists(engine))
+            {
+                File.Copy(engine, Path.Combine(fixtures, "QuantConnect.Algorithm.WLStyle.dll"), overwrite: true);
+            }
             digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 File.ReadAllBytes(builtAssembly))).ToLowerInvariant();
         }
@@ -90,7 +97,9 @@ internal static class BacktestTestSupport
     {
         LauncherConfig = "fixtures/base-config.json",
         AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
-        LauncherAssembly = "fixtures/hang-launcher.py"
+        LauncherAssembly = "fixtures/hang-launcher.py",
+        // Explicit test seam: fixtures have no engine assembly, so trust the P5-G contract version.
+        ContractVersionOverride = StrategyCatalog.P5GContractVersion
     };
 
     private static void CopyIfPresent(string source, string destination)

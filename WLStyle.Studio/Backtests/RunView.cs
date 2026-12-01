@@ -124,7 +124,7 @@ public sealed record RunView
             Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
             Strategy = legacy ? Unavailable : CatalogType(manifest.Strategy, context),
             Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = BoundSymbols(manifest.Symbols, descriptor),
+            Symbols = BoundSymbols(manifest.Symbols, descriptor, string.Join(",", manifest.Symbols)),
             Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
             StartDate = legacy ? Unavailable : Date(manifest.StartDate),
             EndDate = legacy ? Unavailable : Date(manifest.EndDate),
@@ -136,12 +136,12 @@ public sealed record RunView
             Parameters = BoundParameters(manifest.Parameters, descriptor),
             PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
-                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters),
+                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor),
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
             Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
-            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
+            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor, string.Join(",", manifest.Symbols)),
             BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
                 ? manifest.BuildAssembly : Unavailable,
             LaunchedAssembly = !legacy && string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal)
@@ -172,19 +172,31 @@ public sealed record RunView
     private static string CatalogType(string value, ProjectionContext context) =>
         value != null && TypeNamePattern.IsMatch(value) && context.Strategies.ContainsKey(value) ? value : Unavailable;
 
-    private static HashSet<string> Universe(StrategyDescriptor descriptor)
+    private static HashSet<string> Universe(StrategyDescriptor descriptor, string overrideSymbols = null)
     {
-        var fixedSymbols = descriptor?.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Symbols)?.FixedValue;
+        var symbolsCap = descriptor?.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Symbols);
+        // An overridden universe is trusted only when the descriptor declares wl-symbols opt-in and
+        // the stored value is a valid symbol list; otherwise the fixed universe is used.
+        if (symbolsCap?.Applicable == true && !string.IsNullOrEmpty(overrideSymbols))
+        {
+            var list = SymbolList(overrideSymbols);
+            if (list != Unavailable && list != EffectiveSettings.UnknownValue)
+            {
+                return list.Split(',').Select(item => item.Trim().ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+            }
+        }
+        var fixedSymbols = symbolsCap?.FixedValue;
         return fixedSymbols == null
             ? new HashSet<string>(StringComparer.Ordinal)
             : fixedSymbols.Split(',').Select(item => item.Trim().ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
     }
 
     /// <summary>Requested symbols are shown only when they are exactly the admitting strategy's universe.</summary>
-    private static string[] BoundSymbols(IEnumerable<string> symbols, StrategyDescriptor descriptor)
+    private static string[] BoundSymbols(IEnumerable<string> symbols, StrategyDescriptor descriptor,
+        string overrideSymbols = null)
     {
         var list = SafeSymbols(symbols);
-        var universe = Universe(descriptor);
+        var universe = Universe(descriptor, overrideSymbols);
         return universe.Count != 0 && list.Length == universe.Count
                && list.All(symbol => universe.Contains(symbol.ToUpperInvariant()))
             ? list
@@ -204,14 +216,14 @@ public sealed record RunView
     }
 
     /// <summary>Traded symbols are result-derived; they are shown only inside the admitting universe.</summary>
-    private static string TradedWithin(string value, StrategyDescriptor descriptor)
+    private static string TradedWithin(string value, StrategyDescriptor descriptor, string overrideSymbols = null)
     {
         var checkedList = SymbolList(value);
         if (checkedList is EffectiveSettings.UnknownValue or Unavailable)
         {
             return checkedList;
         }
-        var universe = Universe(descriptor);
+        var universe = Universe(descriptor, overrideSymbols);
         return checkedList.Split(',').All(symbol => universe.Contains(symbol.ToUpperInvariant())) ? checkedList : Unavailable;
     }
 
@@ -289,10 +301,11 @@ public sealed record RunView
     /// sizer enum and the paired sizer amount are projected canonically; symbols are accepted only
     /// against the run-bound universe. A broad character regex is never used for stored text.
     /// </summary>
-    private static IReadOnlyDictionary<string, string> SafePassed(IReadOnlyDictionary<string, string> passed)
+    private static IReadOnlyDictionary<string, string> SafePassed(IReadOnlyDictionary<string, string> passed,
+        StrategyDescriptor descriptor, string overrideSymbols = null)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var pair in (passed ?? new Dictionary<string, string>()).Take(SettingKeys.All.Length))
+        foreach (var pair in (passed ?? new Dictionary<string, string>()))
         {
             var key = pair.Key;
             var value = pair.Value;
@@ -318,7 +331,13 @@ public sealed record RunView
                     break;
                 case SettingKeys.Symbols:
                     var symbols = SymbolList(value);
-                    if (symbols != Unavailable && symbols != EffectiveSettings.UnknownValue) result[key] = symbols;
+                    if (symbols == Unavailable || symbols == EffectiveSettings.UnknownValue) break;
+                    var universe = Universe(descriptor, overrideSymbols);
+                    var parts = symbols.Split(',');
+                    if (universe.Count != 0 && parts.All(part => universe.Contains(part.ToUpperInvariant())))
+                    {
+                        result[key] = string.Join(",", parts.Select(part => part.ToUpperInvariant()));
+                    }
                     break;
             }
         }
@@ -356,13 +375,14 @@ public sealed record RunView
             new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal));
     }
 
-    private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor)
+    private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor,
+        string overrideSymbols = null)
     {
         var safe = SafeEffective(effective);
         return safe with
         {
             Symbols = safe.Symbols == EffectiveSettings.UnknownValue ? safe.Symbols : Unavailable,
-            TradedSymbols = TradedWithin(effective?.TradedSymbols, descriptor)
+            TradedSymbols = TradedWithin(effective?.TradedSymbols, descriptor, overrideSymbols)
         };
     }
 
@@ -387,6 +407,8 @@ public sealed record RunView
             KnownOr(effective.Source, value => value == "result" ? value : Unavailable),
             KnownOr(effective.TradedSymbols, SymbolList),
             KnownOr(effective.TradedSymbolsSource,
-                value => value == EffectiveSettings.TradedSymbolsProvenance ? value : Unavailable));
+                value => value == EffectiveSettings.TradedSymbolsProvenance
+                    || value == "derived from result events/trades; not the configured universe"
+                        ? value : Unavailable));
     }
 }

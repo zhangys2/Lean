@@ -6,11 +6,13 @@ loads a strategy assembly into the host process.
 
 ## Capability declaration (P5-G)
 
-An opt-in capability (`wl-symbols`, `wl-sizer` / `wl-sizer-amount`) is **declared by a build-bound
-declaration authored alongside the strategy**, because there is **no engine-emitted shared contract
-file yet**. The catalog reads that declaration (and the engine build's metadata) without executing
-user code and without decoding IL. Anything not declared is reported as **`unknown`** and is never
-guessed; the six base keys are advertised only when the configured engine build satisfies the P5-G
+An opt-in capability (`wl-symbols`, `wl-sizer` / `wl-sizer-amount`) is **declared on the strategy
+itself** with a small additive attribute (`WLStudioCapabilitiesAttribute`) in the engine assembly,
+because there is **no engine-emitted shared contract file yet**. The catalog reads that attribute
+with `System.Reflection.Metadata` from the strategy DLL next to the configured launcher — no
+`Assembly.Load`, no execution, no IL decoding. A missing/unreadable DLL, a missing attribute, a
+`BadImageFormatException` or a version mismatch fails **closed** to **`unknown`**: the opt-in keys
+are not offered. The six base keys are advertised only when the engine build satisfies the P5-G
 adapter contract. **Lean stays authoritative at runtime**: it still rejects a supplied key the running
 strategy does not honour.
 

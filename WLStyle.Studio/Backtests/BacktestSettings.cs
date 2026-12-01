@@ -102,6 +102,12 @@ public sealed class BacktestRunOptions
     public int DrainMilliseconds { get; init; } = 2000;
     public int ReapHardCapMilliseconds { get; init; } = 15000;
 
+    /// <summary>
+    /// Explicit test-only seam: when set, the catalog trusts this contract version instead of
+    /// probing the engine assembly. Production load leaves it null and always probes (fail closed).
+    /// </summary>
+    internal int? ContractVersionOverride { get; init; }
+
     public static BacktestRunOptions Load(Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
         var section = configuration.GetSection("Studio:Backtests");
@@ -195,6 +201,7 @@ public sealed class BacktestSettings
     public string Sizer { get; set; } = "Quantity";
     /// <summary>Explicit opt-in for the wl-sizer/wl-sizer-amount pair; null means no sizer key is sent.</summary>
     public decimal? SizerAmount { get; set; }
+    /// <summary>Flat fee per order in account currency (ConstantFeeModel); not a per-share rate.</summary>
     public decimal CommissionPerShare { get; set; }
     public decimal SlippagePercent { get; set; }
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
@@ -212,6 +219,7 @@ public static class BacktestValidation
     public const string LocalDataset = "local-lean";
     public const string RequiresOverrides = "requires Studio overrides (P5-G)";
     public const int MaxParameterText = 64;
+    public const int MaxParameterCount = 64;
     public const int MaxDecimalScale = 6;
     public const decimal MaxMarginFactor = 50m;
 
@@ -255,6 +263,10 @@ public static class BacktestValidation
         foreach (var name in settings.Unknown?.Keys ?? new Dictionary<string, JsonElement>().Keys)
         {
             errors.Add(new ValidationError(SafeField(name), "Unrecognized setting."));
+        }
+        if ((settings.Parameters?.Count ?? 0) > MaxParameterCount)
+        {
+            errors.Add(new ValidationError("parameters", $"At most {MaxParameterCount} parameters are allowed."));
         }
 
         if (string.IsNullOrWhiteSpace(settings.Strategy))
@@ -377,12 +389,24 @@ public static class BacktestValidation
     private static void CheckPlannedRange(StrategyDescriptor descriptor, BacktestSettings settings,
         DateOnly? start, DateOnly? end, List<ValidationError> errors)
     {
+        // A date is overridden only when it differs from the published value (or is applicable with
+        // no published value); an unchanged window is the strategy's own and Lean owns its range.
         var startCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Start);
         var endCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.End);
-        var startOverridden = startCap?.Applicable == true
-            || (startCap?.FixedValue is string sf && !string.Equals(settings.StartDate, sf, StringComparison.Ordinal));
-        var endOverridden = endCap?.Applicable == true
-            || (endCap?.FixedValue is string ef && !string.Equals(settings.EndDate, ef, StringComparison.Ordinal));
+        var startOverridden = startCap?.FixedValue is string sf
+            ? !string.Equals(settings.StartDate, sf, StringComparison.Ordinal)
+            : startCap?.Applicable == true;
+        var endOverridden = endCap?.FixedValue is string ef
+            ? !string.Equals(settings.EndDate, ef, StringComparison.Ordinal)
+            : endCap?.Applicable == true;
+
+        // The standalone margin check runs whether or not a date differs.
+        if (descriptor.StandaloneMarginFactor is { } standalone && settings.MarginFactor != standalone)
+        {
+            errors.Add(new ValidationError("marginFactor",
+                $"{descriptor.DisplayName} is admitted with a standalone margin factor of {standalone}; the requested margin conflicts."));
+        }
+
         if (!startOverridden && !endOverridden)
         {
             return; // Both dates are the strategy's own job window; Lean owns the range.
@@ -407,12 +431,6 @@ public static class BacktestValidation
         {
             errors.Add(new ValidationError("dateRange",
                 "The effective date range must be strictly increasing (startDate < endDate) when a date override is supplied."));
-        }
-
-        if (descriptor.StandaloneMarginFactor is { } standalone && settings.MarginFactor != standalone)
-        {
-            errors.Add(new ValidationError("marginFactor",
-                $"{descriptor.DisplayName} is admitted with a standalone margin factor of {standalone}; the requested margin conflicts."));
         }
     }
 
@@ -500,8 +518,17 @@ public static class BacktestValidation
             errors.Add(new ValidationError("sizerAmount",
                 $"{descriptor.DisplayName} does not declare the sizer capability; {RequiresOverrides}"));
         }
+        // A changed sizer is only meaningful as a complete pair: reject a blank amount.
+        var sizerCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Sizer);
+        if (sizerCap?.Applicable == true && sizerCap.FixedValue is string defaultSizer
+            && !string.Equals(settings.Sizer ?? string.Empty, defaultSizer, StringComparison.Ordinal)
+            && settings.SizerAmount == null)
+        {
+            errors.Add(new ValidationError("sizerAmount",
+                "A changed position sizer requires an explicit sizer amount."));
+        }
         if (declared.Contains(SettingKeys.Symbols) && symbolsValid
-            && settings.Symbols.Any(symbol => !IsEngineSymbol(symbol)))
+            && settings.Symbols.Any(symbol => !IsEngineSymbol((symbol ?? string.Empty).ToUpperInvariant())))
         {
             errors.Add(new ValidationError("symbols", "Declared wl-symbols requires uppercase engine tickers."));
         }
@@ -652,7 +679,7 @@ public static class BacktestValidation
         var fixedParts = fixedText.Split(',');
         var list = symbols as IList<string> ?? symbols.ToArray();
         return list.Count == fixedParts.Length
-            && !list.Where((symbol, index) => !string.Equals(symbol, fixedParts[index], StringComparison.Ordinal)).Any();
+            && !list.Where((symbol, index) => !string.Equals(symbol, fixedParts[index], StringComparison.OrdinalIgnoreCase)).Any();
     }
 
     /// <summary>Exact typed equality: decimal equality ignores scale only (1.0 == 1), never rounds.</summary>
