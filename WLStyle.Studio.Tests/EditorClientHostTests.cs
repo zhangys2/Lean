@@ -68,7 +68,6 @@ public sealed class EditorClientHostTests
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            node.ArgumentList.Add("--experimental-default-type=module");
             node.ArgumentList.Add(Path.Combine(TestProjectRoot(), "editor-client-host-smoke.mjs"));
             node.ArgumentList.Add(app.Urls.First());
             node.ArgumentList.Add(origin);
