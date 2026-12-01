@@ -542,4 +542,87 @@ public class StudioOverrideWiringTests
         }
         """;
 
+    [Test]
+    public async Task ForgedMatchingSymbolsAreNotEchoed()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring5-matching");
+        WriteOwnedManifest(roots, "forged-match", ForgedMatchingManifest("forged-match"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        var list = await host.Client.GetStringAsync("/api/runs");
+        StringAssert.DoesNotContain("MARKERHOST", list);
+        using var view = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-match"));
+        var symbols = view.RootElement.GetProperty("symbols");
+        Assert.AreEqual(0, symbols.GetArrayLength(), "a forged symbol array must not be echoed");
+        var passed = view.RootElement.GetProperty("passedParameters");
+        Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _), "a forged wl-symbols value must be hidden");
+    }
+
+    [Test]
+    public async Task EngineDigestRecheckAtLaunchFailsBuildChanged()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring5-launch-digest");
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        var coordinator = host.Services.GetService(typeof(RunCoordinator));
+        Assert.NotNull(coordinator, "host-owned coordinator seam missing");
+        var gateProp = coordinator!.GetType().GetProperty("Gate");
+        Assert.NotNull(gateProp, "deterministic gate seam missing");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<string, Task> gate = async name =>
+        {
+            if (string.Equals(name, "launch", StringComparison.Ordinal))
+            {
+                entered.TrySetResult();
+                // Replace the engine DLL after admission but before the final launch gate.
+                var engine = Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.WLStyle.dll");
+                File.WriteAllText(engine, "changed engine bytes after admission");
+                await release.Task.ConfigureAwait(false);
+            }
+        };
+        gateProp!.SetValue(coordinator, gate);
+        var id = await Start(host, BacktestTestSupport.Settings());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        release.TrySetResult();
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 30);
+        Assert.AreEqual(RunStatus.Failed, manifest.Status, manifest.FailureCode);
+        Assert.AreEqual("build-changed", manifest.FailureCode);
+        Assert.IsFalse(File.Exists(Path.Combine(host.Roots.Results, id, "result.json")), "no child should start");
+    }
+
+    private static string ForgedMatchingManifest(string id) => $$"""
+        {
+          "schemaVersion": 2,
+          "id": "{{id}}",
+          "status": "completed",
+          "phase": "completed",
+          "strategy": "QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle",
+          "dataset": "local-lean",
+          "symbols": ["MARKERHOST"],
+          "resolution": "Minute",
+          "startDate": "2013-10-07",
+          "endDate": "2013-10-11",
+          "sizer": "Quantity",
+          "parameters": {},
+          "passedParameters": { "wl-symbols": "MARKERHOST" },
+          "passedProvenance": "validated request; written to config/lean.json parameters after the config is durable",
+          "requested": { "symbols": ["MARKERHOST"], "resolution": "Minute", "start": "2013-10-07", "end": "2013-10-11",
+                         "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
+                         "commission": "0", "slippage": "0", "parameters": {} },
+          "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",
+                         "cash": "unknown", "margin": "unknown", "sizer": "unknown", "commission": "unknown",
+                         "slippage": "unknown", "source": "result", "tradedSymbols": "MARKERHOST",
+                         "tradedSymbolsSource": "derived from result events/trades; not the configured universe" },
+          "buildAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "launchedAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "configPath": "config/lean.json",
+          "failureReason": "none",
+          "lastEventSequence": 1,
+          "createdUtc": "2026-11-01T00:00:00+00:00",
+          "updatedUtc": "2026-11-01T00:00:00+00:00",
+          "completedUtc": "2026-11-01T00:01:00+00:00",
+          "events": [ { "sequence": 1, "atUtc": "2026-11-01T00:01:00+00:00", "phase": "completed", "level": "info",
+                        "code": "run-completed", "counters": {} } ]
+        }
+        """;
+
 }

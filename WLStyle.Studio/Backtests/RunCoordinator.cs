@@ -338,17 +338,6 @@ public sealed class RunCoordinator
                     }
                     throw new BuildChangedException(manifest.Id);
                 }
-                // Pin the engine contract to the bytes that will load at launch: fail the run if the
-                // engine DLL changed between catalog listing and process start.
-                if (manifest.EngineDigest.StartsWith("sha256:", StringComparison.Ordinal)
-                    && !string.Equals(_catalog.ReadContract().EngineDigest, manifest.EngineDigest, StringComparison.Ordinal))
-                {
-                    lock (state.Gate)
-                    {
-                        CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
-                    }
-                    throw new BuildChangedException(manifest.Id);
-                }
                 lock (state.Gate)
                 {
                     if (WriteLocked(state) != PersistResult.Durable)
@@ -508,6 +497,15 @@ public sealed class RunCoordinator
                 // The digest is re-taken at launch, under the gate, from the exact file Lean loads.
                 var launchedDigest = "sha256:" + StrategyCatalog.Digest(_store.Leaf(state.Id, state.Manifest.LaunchedAssembly));
                 if (!string.Equals(launchedDigest, state.Manifest.BuildDigest, StringComparison.Ordinal))
+                {
+                    CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
+                    return;
+                }
+                // Pin the engine contract to the bytes that will load at launch, under the same gate
+                // and immediately before process creation. The "unavailable" skip is only the test seam;
+                // every production descriptor carries a sha256 engine digest.
+                if (!string.Equals(state.Manifest.EngineDigest, "unavailable", StringComparison.Ordinal)
+                    && !string.Equals(_catalog.ReadContract().EngineDigest, state.Manifest.EngineDigest, StringComparison.Ordinal))
                 {
                     CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     return;

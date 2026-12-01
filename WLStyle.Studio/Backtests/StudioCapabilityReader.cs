@@ -226,14 +226,14 @@ public static class StudioCapabilityReader
         {
             return false;
         }
-        if (reference.ResolutionScope.Kind == HandleKind.AssemblyReference)
+        // Require an exact assembly identity: a non-AssemblyReference scope (module, nested type)
+        // is rejected (fail closed) rather than accepted on namespace + name alone.
+        if (reference.ResolutionScope.Kind != HandleKind.AssemblyReference)
         {
-            var assembly = reader.GetAssemblyReference((AssemblyReferenceHandle)reference.ResolutionScope);
-            return string.Equals(reader.GetString(assembly.Name), AttributeAssembly, StringComparison.Ordinal);
+            return false;
         }
-        // No resolvable assembly identity (for example a nested TypeReference): the exact
-        // namespace + name still uniquely identifies the attribute type.
-        return true;
+        var assembly = reader.GetAssemblyReference((AssemblyReferenceHandle)reference.ResolutionScope);
+        return string.Equals(reader.GetString(assembly.Name), AttributeAssembly, StringComparison.Ordinal);
     }
 
     private static bool TryDecodeAttribute(MetadataReader reader, CustomAttribute attribute,

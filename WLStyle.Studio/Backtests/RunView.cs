@@ -116,13 +116,8 @@ public sealed record RunView
         {
             descriptor = null;
         }
-        // The admitting universe is established only from the validated durable passed wl-symbols
-        // value (which must agree with the manifest's requested symbols); never from the stored
-        // symbol list itself. Null-coalesce before any join.
-        var passedSymbols = !legacy && manifest.PassedParameters != null
-            && manifest.PassedParameters.TryGetValue(SettingKeys.Symbols, out var storedPassed)
-                ? storedPassed : null;
-        var admittedSymbols = AdmittedSymbols(manifest.Symbols, passedSymbols);
+        // The run view shows the catalog universe, not manifest text: symbols, traded symbols and
+        // the wl-symbols passed value are projected only against the catalog fixed set.
         return new RunView
         {
             Legacy = legacy,
@@ -131,7 +126,7 @@ public sealed record RunView
             Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
             Strategy = legacy ? Unavailable : CatalogType(manifest.Strategy, context),
             Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = BoundSymbols(manifest.Symbols, descriptor, admittedSymbols),
+            Symbols = BoundSymbols(manifest.Symbols, descriptor),
             Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
             StartDate = legacy ? Unavailable : Date(manifest.StartDate),
             EndDate = legacy ? Unavailable : Date(manifest.EndDate),
@@ -143,12 +138,12 @@ public sealed record RunView
             Parameters = BoundParameters(manifest.Parameters, descriptor),
             PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
-                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor, admittedSymbols),
+                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor),
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
             Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
-            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor, admittedSymbols),
+            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
             BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
                 ? manifest.BuildAssembly : Unavailable,
             LaunchedAssembly = !legacy && string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal)
@@ -179,52 +174,11 @@ public sealed record RunView
     private static string CatalogType(string value, ProjectionContext context) =>
         value != null && TypeNamePattern.IsMatch(value) && context.Strategies.ContainsKey(value) ? value : Unavailable;
 
-    /// <summary>
-    /// The run's admitted symbol override: the durable passed wl-symbols value, accepted only when
-    /// it is a valid list and agrees (ordered, case-insensitive) with the manifest's requested
-    /// symbols. Returns null when there is no trustworthy override.
-    /// </summary>
-    private static string AdmittedSymbols(IEnumerable<string> symbols, string passedSymbols)
-    {
-        var requested = SafeSymbols(symbols);
-        if (requested.Length == 0 || string.IsNullOrEmpty(passedSymbols))
-        {
-            return null;
-        }
-        var passed = SymbolList(passedSymbols);
-        if (passed == Unavailable || passed == EffectiveSettings.UnknownValue)
-        {
-            return null;
-        }
-        var passedParts = passed.Split(',');
-        if (requested.Length != passedParts.Length)
-        {
-            return null;
-        }
-        for (var index = 0; index < requested.Length; index++)
-        {
-            if (!string.Equals(requested[index].ToUpperInvariant(),
-                    passedParts[index].Trim().ToUpperInvariant(), StringComparison.Ordinal))
-            {
-                return null;
-            }
-        }
-        return string.Join(",", passedParts.Select(part => part.Trim().ToUpperInvariant()));
-    }
 
-    private static HashSet<string> Universe(StrategyDescriptor descriptor, string overrideSymbols = null)
+
+    private static HashSet<string> Universe(StrategyDescriptor descriptor)
     {
         var symbolsCap = descriptor?.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Symbols);
-        // An overridden universe is trusted only when the descriptor declares wl-symbols opt-in and
-        // the stored value is a valid symbol list; otherwise the fixed universe is used.
-        if (symbolsCap?.Applicable == true && !string.IsNullOrEmpty(overrideSymbols))
-        {
-            var list = SymbolList(overrideSymbols);
-            if (list != Unavailable && list != EffectiveSettings.UnknownValue)
-            {
-                return list.Split(',').Select(item => item.Trim().ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
-            }
-        }
         var fixedSymbols = symbolsCap?.FixedValue;
         return fixedSymbols == null
             ? new HashSet<string>(StringComparer.Ordinal)
@@ -232,11 +186,10 @@ public sealed record RunView
     }
 
     /// <summary>Requested symbols are shown only when they are exactly the admitting strategy's universe.</summary>
-    private static string[] BoundSymbols(IEnumerable<string> symbols, StrategyDescriptor descriptor,
-        string overrideSymbols = null)
+    private static string[] BoundSymbols(IEnumerable<string> symbols, StrategyDescriptor descriptor)
     {
         var list = SafeSymbols(symbols);
-        var universe = Universe(descriptor, overrideSymbols);
+        var universe = Universe(descriptor);
         return universe.Count != 0 && list.Length == universe.Count
                && list.All(symbol => universe.Contains(symbol.ToUpperInvariant()))
             ? list
@@ -256,14 +209,14 @@ public sealed record RunView
     }
 
     /// <summary>Traded symbols are result-derived; they are shown only inside the admitting universe.</summary>
-    private static string TradedWithin(string value, StrategyDescriptor descriptor, string overrideSymbols = null)
+    private static string TradedWithin(string value, StrategyDescriptor descriptor)
     {
         var checkedList = SymbolList(value);
         if (checkedList is EffectiveSettings.UnknownValue or Unavailable)
         {
             return checkedList;
         }
-        var universe = Universe(descriptor, overrideSymbols);
+        var universe = Universe(descriptor);
         return checkedList.Split(',').All(symbol => universe.Contains(symbol.ToUpperInvariant())) ? checkedList : Unavailable;
     }
 
@@ -342,7 +295,7 @@ public sealed record RunView
     /// against the run-bound universe. A broad character regex is never used for stored text.
     /// </summary>
     private static IReadOnlyDictionary<string, string> SafePassed(IReadOnlyDictionary<string, string> passed,
-        StrategyDescriptor descriptor, string overrideSymbols = null)
+        StrategyDescriptor descriptor)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in (passed ?? new Dictionary<string, string>()))
@@ -372,7 +325,7 @@ public sealed record RunView
                 case SettingKeys.Symbols:
                     var symbols = SymbolList(value);
                     if (symbols == Unavailable || symbols == EffectiveSettings.UnknownValue) break;
-                    var universe = Universe(descriptor, overrideSymbols);
+                    var universe = Universe(descriptor);
                     var parts = symbols.Split(',');
                     if (universe.Count != 0 && parts.All(part => universe.Contains(part.ToUpperInvariant())))
                     {
@@ -415,14 +368,13 @@ public sealed record RunView
             new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal));
     }
 
-    private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor,
-        string overrideSymbols = null)
+    private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor)
     {
         var safe = SafeEffective(effective);
         return safe with
         {
             Symbols = safe.Symbols == EffectiveSettings.UnknownValue ? safe.Symbols : Unavailable,
-            TradedSymbols = TradedWithin(effective?.TradedSymbols, descriptor, overrideSymbols)
+            TradedSymbols = TradedWithin(effective?.TradedSymbols, descriptor)
         };
     }
 

@@ -205,11 +205,15 @@ public sealed class StrategyCatalog
         }
         try
         {
+            if (new FileInfo(enginePath).Length > StudioCapabilityReader.MaxAssemblyBytes)
+            {
+                return (0, "unavailable"); // size check BEFORE any read
+            }
             var engineBytes = File.ReadAllBytes(enginePath);
             var digest = "sha256:" + Digest(engineBytes);
             return (StudioCapabilityReader.HasEngineContract(engineBytes) ? P5GContractVersion : 0, digest);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OutOfMemoryException)
         {
             return (0, "unavailable");
         }
@@ -238,7 +242,19 @@ public sealed class StrategyCatalog
         {
             return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
         }
-        var bytes = File.ReadAllBytes(path);
+        if (new FileInfo(path).Length > StudioCapabilityReader.MaxAssemblyBytes)
+        {
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
+        }
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OutOfMemoryException)
+        {
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
+        }
         var typeNames = ReadStrategyTypeNames(bytes);
         // Parse each strategy's attribute from the SAME bytes whose digest is stored below.
         var optIn = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);

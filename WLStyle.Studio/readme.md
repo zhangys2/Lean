@@ -14,7 +14,9 @@ with `System.Reflection.Metadata` from the strategy DLL next to the configured l
 `BadImageFormatException` or a version mismatch fails **closed** to **`unknown`**: the opt-in keys
 are not offered. The six base keys are advertised only when the engine build satisfies the P5-G
 adapter contract. **Lean stays authoritative at runtime**: it still rejects a supplied key the running
-strategy does not honour.
+strategy does not honour. The run view shows the **catalog universe, not manifest text**: symbols,
+traded symbols and the recorded `wl-symbols` value are projected only against the catalog fixed set, so
+a forged manifest cannot choose its own universe.
 
 ### Limits of the declaration check
 
