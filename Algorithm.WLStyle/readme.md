@@ -331,20 +331,19 @@ Subordinate keys are ignored when the switch is absent or explicitly `false`.
 | `wl-charts-max-run-points` | 1–1000000 combined points for all artifacts | 50000 |
 | `wl-charts-max-run-bytes` | 256–268435456 UTF-8 bytes for all artifacts | 8388608 |
 
-Budgets are enforced while rows are appended: fills are collected first and
-reserved their budget, then **price buckets**, then indicator values.
+Budgets follow one deterministic order with no restore passes: **price rows
+first** (up to `max-bars` / `max-points`, never dropped for overlays); if the
+price-only document exceeds `max-bytes`, binary-search the longest oldest-first
+prefix that fits (reject when even one bar cannot fit); then indicator series
+only for surviving bar timestamps (whole family or nothing for the remaining
+byte/point room); then markers with leftover points and bytes. The final UTF-8
+size is measured once; `truncations[].bytes.kept` equals that size.
 `wl-charts-max-indicators` is a single per-symbol total across every family and
-component (not per family). Indicator points can never block or evict price
-buckets; a zero or exhausted indicator budget drops overlays with a truncation
-record and leaves the price series intact. Composite families (BB, MACD) drop
-whole bucket timestamps together so their components stay aligned. The final
-UTF-8 size is measured on the real payload; if it exceeds `wl-charts-max-bytes`,
-markers are dropped first, then indicator timestamps, and only then the newest
-price buckets. Tag text is capped at 128 characters. **Every** saved payload
-counts toward the run byte budget, including fixed-size `status: "rejected"`
-documents (keyed by SID, capped at **512** UTF-8 bytes — the same
-`RejectionPayloadBytes` constant the producer and tests assert). Once the run
-budget cannot admit another write, the producer saves one fixed-size run-level
+component. Tag text is capped at 128 characters. **Every** saved payload counts
+toward the run byte budget, including fixed-size `status: "rejected"` documents
+(keyed by SID, capped at **512** UTF-8 bytes — the same `RejectionPayloadBytes`
+constant the producer and tests assert). Once the run budget cannot admit
+another write, the producer saves one fixed-size run-level
 `wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and writes nothing
 more. Chart I/O or build failures after initialization record
 `status: "unavailable"` when possible and never fail the backtest or skip the
@@ -438,7 +437,9 @@ Bar row: `timeLocal` (string with offset), `timeUtc` (`...Z`), `open`, `high`,
 `low`, `close`, `volume` (each a **canonical decimal string** via
 `CultureInfo.InvariantCulture`, never a JSON number), `fillForward` (bool),
 `sourceBars` (int). Prices and volume are Lean decimals, never recomputed
-signals and never widened through IEEE double on the wire.
+signals and never widened through IEEE double on the wire. Consumers must parse
+these decimal fields as strings (the importer's canonical-decimal-string
+convention); treating them as JSON numbers loses precision.
 
 Marker row: `timeLocal`, `timeUtc`, `orderId` (int), `eventId` (int, unique only
 per order; identity is the pair), `symbol` (string), `side` (`Buy`/`Sell`, from

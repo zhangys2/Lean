@@ -487,7 +487,7 @@ namespace QuantConnect.Algorithm.WLStyle
             var droppedPointRows = 0;
             var droppedByteRows = 0;
 
-            // Markers first: reserved before price so fills are not starved by bars.
+            // Stage fills; they only consume leftover points/bytes after price (and indicators).
             CollectMarkers(symbol, timeZone, options, markers, ref droppedMarkers);
 
             long bucketTicks = TimeSpan.TicksPerMinute;
@@ -508,17 +508,21 @@ namespace QuantConnect.Algorithm.WLStyle
                 bucketTicks = ChooseBucketSpan(history, warmup, options, inRange);
             }
 
-            // Price buckets have priority: indicators never block or evict them.
             if (history != null && inRange > 0)
             {
                 var buckets = new Dictionary<long, StudioBar>();
                 var lastIndicatorTime = DateTime.MinValue;
-                if (options.Indicators.Count > 0)
+                if (options.Indicators.Count > 0 && options.MaxIndicators > 0)
                 {
                     foreach (var name in options.Indicators)
                     {
                         series.Add(new StudioIndicatorState(name));
                     }
+                }
+                else if (options.Indicators.Count > 0)
+                {
+                    // Zero indicator budget: drop every staged value, keep price intact.
+                    droppedIndicators = Math.Max(1, options.Indicators.Count);
                 }
 
                 for (var index = 0; index < history.Count; index++)
@@ -540,8 +544,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     {
                         continue;
                     }
-                    // When the series fits, keep one bucket per delivered bar (exact end time).
-                    // Flooring to an irregular native gap would shift timestamps (e.g. 09:30 → 09:00).
+                    // Fit path: one bucket per delivered bar. Downsample path: floor to span.
                     var bucketStart = downsample
                         ? local.Ticks / bucketTicks * bucketTicks
                         : local.Ticks;
@@ -557,18 +560,11 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     bucket.Add(history, index, history.FillForward[index]);
 
-                    // Indicator staging is separate from price. The per-symbol max-indicators
-                    // cap is shared across every family/component for this symbol.
                     for (var i = 0; i < series.Count; i++)
                     {
                         var values = series[i].LastReady();
                         if (values == null)
                         {
-                            continue;
-                        }
-                        if (options.MaxIndicators <= 0)
-                        {
-                            droppedIndicators += values.Count;
                             continue;
                         }
                         series[i].Capture(
@@ -581,21 +577,10 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                 }
 
-                // Markers are reserved before price, but never consume the entire point budget:
-                // leave at least one slot for a price row so fills past max-points truncate
-                // markers instead of rejecting the symbol or publishing empty bars.
-                var markerCap = Math.Max(0, options.MaxPoints - 1);
-                while (markers.Count > markerCap)
-                {
-                    markers.RemoveAt(markers.Count - 1);
-                    droppedMarkers++;
-                    droppedPointRows++;
-                }
-
-                var markerPoints = markers.Count;
+                // (a) Price rows first up to max-points. Markers never displace bars.
                 foreach (var bucket in buckets.Values.OrderBy(value => value.BucketLocal))
                 {
-                    if (bars.Count + markerPoints + 1 > options.MaxPoints)
+                    if (bars.Count + 1 > options.MaxPoints)
                     {
                         droppedPointRows++;
                         droppedBars++;
@@ -603,64 +588,136 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     bars.Add(bucket);
                 }
+            }
 
-                // Indicators may only consume leftover point/indicator budget; drop whole
-                // composite timestamps together and count every component against the shared cap.
-                if (options.MaxIndicators > 0 && series.Count > 0)
+            var emptyMarkers = new List<StudioMarker>();
+            var emptySeries = new List<StudioIndicatorState>();
+
+            // (b) Binary-search the longest price prefix that fits alone. Never cut for overlays.
+            if (bars.Count > 0)
+            {
+                var built = bars.Count;
+                var keep = LongestFittingBarPrefix(
+                    options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
+                    truncations, bars, emptyMarkers, emptySeries,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows);
+                if (keep <= 0)
                 {
-                    var indicatorRoom = Math.Max(0, options.MaxPoints - bars.Count - markers.Count);
-                    var pointDrops = 0;
-                    StudioIndicatorState.EnforceSharedBudgets(
-                        series, options.MaxIndicators, indicatorRoom,
-                        ref droppedIndicators, ref pointDrops);
-                    droppedPointRows += pointDrops;
+                    return Rejection(
+                        request, "total-budget-exceeded", options,
+                        $"points=0/{options.MaxPoints}, bytes=price-only");
                 }
-                else if (options.MaxIndicators <= 0)
+                if (keep < built)
                 {
-                    series.Clear();
+                    var remove = built - keep;
+                    bars.RemoveRange(keep, remove);
+                    droppedBars += remove;
+                    droppedByteRows += remove;
                 }
             }
 
+            // (c) Indicators only for surviving bar timestamps; whole series or nothing for bytes.
+            if (series.Count > 0)
+            {
+                var keptTicks = new HashSet<long>(bars.Select(bar => bar.BucketLocalTicks));
+                foreach (var state in series)
+                {
+                    droppedIndicators += state.KeepOnlyBuckets(keptTicks);
+                }
+
+                var pointRoom = Math.Max(0, options.MaxPoints - bars.Count);
+                while (series.Sum(state => state.ValueCount) > pointRoom
+                    || series.Sum(state => state.ValueCount) > options.MaxIndicators)
+                {
+                    // Drop the last family entirely rather than re-trimming timestamps.
+                    var last = series[series.Count - 1];
+                    var removed = last.ClearAll();
+                    series.RemoveAt(series.Count - 1);
+                    droppedIndicators += removed;
+                    droppedPointRows += removed;
+                    if (removed <= 0 && series.Count == 0)
+                    {
+                        break;
+                    }
+                }
+
+                for (var i = 0; i < series.Count;)
+                {
+                    var trial = series.GetRange(0, i + 1);
+                    var size = MeasurePayload(
+                        options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
+                        truncations, bars, emptyMarkers, trial,
+                        droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows);
+                    if (size <= options.MaxBytes)
+                    {
+                        i++;
+                        continue;
+                    }
+                    var removed = series[i].ClearAll();
+                    series.RemoveAt(i);
+                    droppedIndicators += removed;
+                    droppedByteRows += removed;
+                }
+            }
+
+            // (d) Markers take leftover points/bytes only; never displace a bar.
+            var markerRoom = Math.Max(0, options.MaxPoints - bars.Count
+                - series.Sum(state => state.ValueCount));
+            while (markers.Count > markerRoom)
+            {
+                markers.RemoveAt(markers.Count - 1);
+                droppedMarkers++;
+                droppedPointRows++;
+            }
             AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
 
-            // Byte gate: first ensure the price series alone fits (overlays cleared temporarily).
-            // Only reject when price rows by themselves cannot meet max-bytes.
-            var heldMarkers = markers.ToList();
-            var heldSeries = series.ToList();
-            markers.Clear();
-            series.Clear();
-            string json = null;
-            var bytesTotal = 0;
-            var points = 0;
-            if (!TrimToByteBudget(
-                    options, history, display, identity, resolvedSecurity, warmup,
-                    timeZone, bucketTicks, truncations, bars, markers, series,
-                    ref droppedBars, ref droppedMarkers, ref droppedIndicators, ref droppedByteRows,
-                    ref droppedPointRows, allowDropBars: true, out json, out bytesTotal, out points,
-                    out usedBytes))
+            // (e) Measure. Overlays that do not fit are dropped whole (markers, then series).
+            // Truncation records can grow past the price-only slack: re-fit the bar prefix once
+            // with the final counters, still never restoring overlays over price.
+            var json = SerializeWithTruncations(
+                history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                truncations, bars, markers, series,
+                droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                out var bytesTotal, out var points, out usedBytes);
+
+            if (bytesTotal > options.MaxBytes && markers.Count > 0)
             {
-                return Rejection(
-                    request, "total-budget-exceeded", options,
-                    $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}");
+                droppedMarkers += markers.Count;
+                droppedByteRows += markers.Count;
+                markers.Clear();
+            }
+            if (bytesTotal > options.MaxBytes && series.Count > 0)
+            {
+                // Will remeasure after the optional bar re-fit below.
+                foreach (var state in series)
+                {
+                    droppedIndicators += state.ClearAll();
+                    droppedByteRows++;
+                }
+                series.Clear();
+            }
+            if (bytesTotal > options.MaxBytes && bars.Count > 0)
+            {
+                var built = bars.Count;
+                var keep = LongestFittingBarPrefix(
+                    options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
+                    truncations, bars, emptyMarkers, emptySeries,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows);
+                if (keep <= 0)
+                {
+                    return Rejection(
+                        request, "total-budget-exceeded", options,
+                        $"points=0/{options.MaxPoints}, bytes=price-only");
+                }
+                if (keep < built)
+                {
+                    var remove = built - keep;
+                    bars.RemoveRange(keep, remove);
+                    droppedBars += remove;
+                    droppedByteRows += remove;
+                }
             }
 
-            // Price fits: restore overlays and trim markers then indicators before price.
-            markers.AddRange(heldMarkers);
-            series.AddRange(heldSeries);
-            AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
-            if (!TrimToByteBudget(
-                    options, history, display, identity, resolvedSecurity, warmup,
-                    timeZone, bucketTicks, truncations, bars, markers, series,
-                    ref droppedBars, ref droppedMarkers, ref droppedIndicators, ref droppedByteRows,
-                    ref droppedPointRows, allowDropBars: true, out json, out bytesTotal, out points,
-                    out usedBytes))
-            {
-                return Rejection(
-                    request, "total-budget-exceeded", options,
-                    $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}");
-            }
-
-            // Publish bytes.kept from the UTF-8 length of the document that is saved.
             json = SerializeWithTruncations(
                 history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
                 truncations, bars, markers, series,
@@ -686,11 +743,10 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         /// <summary>
-        /// Drop markers, then indicator timestamps, then newest price rows (when allowed) until
-        /// the measured UTF-8 payload fits <paramref name="options"/>.MaxBytes. Always measures
-        /// after each drop span. Returns false when a single remaining price row still cannot fit.
+        /// Longest prefix of <paramref name="bars"/> whose price-only document fits max-bytes.
+        /// Returns 0 when even a single bar cannot fit.
         /// </summary>
-        private bool TrimToByteBudget(
+        private int LongestFittingBarPrefix(
             WLStudioChartOptions options,
             BarHistory history,
             string display,
@@ -703,82 +759,84 @@ namespace QuantConnect.Algorithm.WLStyle
             List<StudioBar> bars,
             List<StudioMarker> markers,
             List<StudioIndicatorState> series,
-            ref int droppedBars,
-            ref int droppedMarkers,
-            ref int droppedIndicators,
-            ref int droppedByteRows,
-            ref int droppedPointRows,
-            bool allowDropBars,
-            out string json,
-            out int bytesTotal,
-            out int points,
-            out int usedBytes)
+            int droppedBars,
+            int droppedMarkers,
+            int droppedIndicators,
+            int droppedPointRows,
+            int droppedByteRows)
         {
-            json = null;
-            bytesTotal = 0;
-            points = 0;
-            usedBytes = 0;
-            while (true)
+            if (bars.Count == 0)
             {
-                json = SerializeWithTruncations(
-                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
-                    truncations, bars, markers, series,
-                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
-                    out bytesTotal, out points, out usedBytes);
-                if (bytesTotal <= options.MaxBytes)
+                return 0;
+            }
+            var emptyMarkers = markers ?? new List<StudioMarker>();
+            var emptySeries = series ?? new List<StudioIndicatorState>();
+            bool Fits(int count)
+            {
+                if (count <= 0)
                 {
                     return true;
                 }
-
-                if (markers.Count > 0)
-                {
-                    var remove = Math.Max(1, markers.Count / 2);
-                    markers.RemoveRange(markers.Count - remove, remove);
-                    droppedMarkers += remove;
-                    droppedByteRows += remove;
-                    continue;
-                }
-                if (series.Any(state => state.ValueCount > 0))
-                {
-                    var removed = 0;
-                    var target = Math.Max(1, series.Sum(state => state.ValueCount) / 2);
-                    while (removed < target)
-                    {
-                        var step = StudioIndicatorState.DropNewestTimestamp(series);
-                        if (step <= 0)
-                        {
-                            break;
-                        }
-                        removed += step;
-                    }
-                    if (removed <= 0)
-                    {
-                        break;
-                    }
-                    droppedIndicators += removed;
-                    droppedByteRows += removed;
-                    continue;
-                }
-                if (allowDropBars && bars.Count > 1)
-                {
-                    var remove = Math.Max(1, bars.Count / 2);
-                    // Keep at least one price row so the price-only path can still be measured.
-                    remove = Math.Min(remove, bars.Count - 1);
-                    bars.RemoveRange(bars.Count - remove, remove);
-                    droppedBars += remove;
-                    droppedByteRows += remove;
-                    droppedPointRows += remove;
-                    continue;
-                }
-                break;
+                var prefix = bars.GetRange(0, count);
+                var extraDropped = bars.Count - count;
+                return MeasurePayload(
+                    options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
+                    truncations, prefix, emptyMarkers, emptySeries,
+                    droppedBars + extraDropped, droppedMarkers, droppedIndicators, droppedPointRows,
+                    droppedByteRows + extraDropped) <= options.MaxBytes;
             }
 
-            json = SerializeWithTruncations(
+            if (!Fits(1))
+            {
+                return 0;
+            }
+            if (Fits(bars.Count))
+            {
+                return bars.Count;
+            }
+
+            var lo = 1;
+            var hi = bars.Count - 1;
+            while (lo < hi)
+            {
+                var mid = (lo + hi + 1) / 2;
+                if (Fits(mid))
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+            return lo;
+        }
+
+        private int MeasurePayload(
+            WLStudioChartOptions options,
+            BarHistory history,
+            string display,
+            string identity,
+            Security resolvedSecurity,
+            int warmup,
+            DateTimeZone timeZone,
+            long bucketTicks,
+            List<object> truncations,
+            List<StudioBar> bars,
+            List<StudioMarker> markers,
+            List<StudioIndicatorState> series,
+            int droppedBars,
+            int droppedMarkers,
+            int droppedIndicators,
+            int droppedPointRows,
+            int droppedByteRows)
+        {
+            SerializeWithTruncations(
                 history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
                 truncations, bars, markers, series,
                 droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
-                out bytesTotal, out points, out usedBytes);
-            return bytesTotal <= options.MaxBytes;
+                out var bytesTotal, out _, out _);
+            return bytesTotal;
         }
 
         private string SerializeWithTruncations(
@@ -1544,69 +1602,18 @@ namespace QuantConnect.Algorithm.WLStyle
                 return removed;
             }
 
-            public static void EnforceSharedBudgets(
-                List<StudioIndicatorState> series,
-                int maxIndicators,
-                int pointRoom,
-                ref int dropped,
-                ref int pointDrops)
-            {
-                // Drop newest timestamps across families until the shared per-symbol caps hold,
-                // removing every component of a composite at the same bucket together.
-                while (true)
-                {
-                    var total = series.Sum(state => state.ValueCount);
-                    if (total <= maxIndicators && total <= pointRoom)
-                    {
-                        return;
-                    }
-                    var removed = DropNewestTimestamp(series);
-                    if (removed <= 0)
-                    {
-                        return;
-                    }
-                    dropped += removed;
-                    if (total > pointRoom)
-                    {
-                        pointDrops += removed;
-                    }
-                }
-            }
-
-            public static int DropNewestTimestamp(List<StudioIndicatorState> series)
-            {
-                long newest = long.MinValue;
-                StudioIndicatorState owner = null;
-                foreach (var state in series)
-                {
-                    foreach (var points in state._series.Values)
-                    {
-                        if (points.Count == 0)
-                        {
-                            continue;
-                        }
-                        var key = points.Keys.Max();
-                        if (key >= newest)
-                        {
-                            newest = key;
-                            owner = state;
-                        }
-                    }
-                }
-                if (owner == null || newest == long.MinValue)
-                {
-                    return 0;
-                }
-                return owner.RemoveTimestamp(newest);
-            }
-
-            private int RemoveTimestamp(long bucketTicks)
+            /// <summary>
+            /// Drops every sample whose bucket is not in the kept price series.
+            /// </summary>
+            public int KeepOnlyBuckets(HashSet<long> kept)
             {
                 var removed = 0;
                 foreach (var points in _series.Values)
                 {
-                    if (points.Remove(bucketTicks))
+                    var stale = points.Keys.Where(key => !kept.Contains(key)).ToList();
+                    foreach (var key in stale)
                     {
+                        points.Remove(key);
                         removed++;
                     }
                 }

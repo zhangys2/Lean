@@ -314,8 +314,10 @@ namespace QuantConnect.Tests.Algorithm
                 .Where(row => row.Value<string>("status") == "filled")
                 .ToList();
             Assert.AreEqual(2, fills.Count);
-            Assert.AreEqual(fills.Count, markers.Count, "markers are reserved before price points");
-            Assert.LessOrEqual(((JArray)document["bars"]).Count, 8);
+            var bars = (JArray)document["bars"];
+            Assert.GreaterOrEqual(bars.Count, 1);
+            Assert.LessOrEqual(bars.Count + markers.Count, 10, "price rows take points first");
+            Assert.LessOrEqual(markers.Count, Math.Min(fills.Count, 10 - bars.Count));
             foreach (var marker in markers)
             {
                 Assert.That(marker.Value<string>("attachment"), Is.EqualTo("exact").Or.EqualTo("nearest"));

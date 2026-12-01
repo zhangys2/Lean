@@ -96,10 +96,10 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreNotEqual("rejected", document.Value<string>("status"));
             Assert.AreEqual("truncated", document.Value<string>("status"));
             var bars = (JArray)document["bars"];
-            Assert.GreaterOrEqual(bars.Count, 1, "excess fills must not wipe price rows");
             var markers = (JArray)document["markers"];
-            Assert.LessOrEqual(markers.Count, 3, "markers leave at least one point slot for price");
-            Assert.LessOrEqual(bars.Count + markers.Count, 4);
+            // Price first: 6 bars and 5 fills at max-points 4 => 4 bars and 0 markers.
+            Assert.AreEqual(4, bars.Count, "price rows take the point budget before markers");
+            Assert.AreEqual(0, markers.Count, "fills past the leftover point room are dropped");
             Assert.IsTrue(((JArray)document["truncations"])
                 .Any(row => row.Value<string>("budget") == "markers"
                     || row.Value<string>("budget") == "points"));
