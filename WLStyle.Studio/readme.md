@@ -16,6 +16,12 @@ are not offered. The six base keys are advertised only when the engine build sat
 adapter contract. **Lean stays authoritative at runtime**: it still rejects a supplied key the running
 strategy does not honour.
 
+### Limits of the declaration check
+
+- The strategy and engine assemblies are read with a **64 MiB ceiling** (`StudioCapabilityReader.MaxAssemblyBytes`); a larger file is treated as unreadable and fails closed to `unknown`.
+- A start request body is capped at **6.3 MB** (`BacktestsEndpoints.MaxBodyBytes`), also for chunked bodies.
+- The engine DLL is **re-verified by digest at launch**; a replacement between that check and the child's load is not excluded. This is a same-user local race on a single-user tool, and running the launcher from a pinned copy of the tree is deliberately not done.
+
 ## Tests
 
 The real-engine integration tests are **not hermetic**: they need the checkout's **Release** artifacts
