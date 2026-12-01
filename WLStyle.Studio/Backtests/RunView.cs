@@ -115,8 +115,8 @@ public sealed record RunView
         BuildDigest = Unavailable,
         SourceRevision = Unavailable,
         BuiltType = Unavailable,
-        FailureCode = FailureCodes.UnknownError,
-        FailureReason = "projection-failed",
+        FailureCode = FailureCodes.ProjectionFailed,
+        FailureReason = FailureCodes.ProjectionFailed,
         Events = Array.Empty<RunEventView>()
     };
 

@@ -339,7 +339,9 @@ for surviving bar timestamps (**whole family** or nothing for the remaining
 byte/point room); then **markers** with leftover points and bytes. After that
 admission, a final UTF-8 measure may shed markers first and then whole indicator
 families if the packed document is still over `max-bytes` (never a restore of
-earlier overlays). `truncations[].bytes.kept` equals the final size.
+earlier overlays). A document that is **still** over `max-bytes` after that is
+re-measured **price-only** and may binary-search a **shorter oldest-first prefix**
+(reject when even one bar cannot fit). `truncations[].bytes.kept` equals the final size.
 `wl-charts-max-indicators` is a single per-symbol total across every family and
 component. Tag text is capped at 128 characters. **Every** saved payload counts
 toward the run byte budget, including fixed-size `status: "rejected"` documents

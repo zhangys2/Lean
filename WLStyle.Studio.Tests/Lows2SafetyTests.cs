@@ -135,9 +135,9 @@ public class Lows2SafetyTests
         Stage(host.Scratch, new HistoryRunSpec("eq-b", Curve: curve));
         var data = Parse(await host.Client.GetStringAsync("/api/history/compare?a=eq-a&b=eq-b"));
         Assert.IsTrue(data.Get("coverage").Get("runs").EnumerateArray()
-            .Any(entry => entry.GetProperty("section").GetString() == "Equity samples"));
-        Assert.IsFalse(data.Get("coverage").Get("runs").EnumerateArray()
             .Any(entry => entry.GetProperty("section").GetString() == "equityAndDrawdownCurve"));
+        Assert.IsFalse(data.Get("coverage").Get("runs").EnumerateArray()
+            .Any(entry => entry.GetProperty("section").GetString() == "Equity samples"));
     }
 
     private static async Task<string> Start(BacktestHostFixture host, object body)
@@ -192,4 +192,51 @@ public class Lows2SafetyTests
                         "code": "run-completed", "counters": {} } ]
         }
         """;
+    [Test]
+    public async Task ThrowingManifestDetailSseAndCancelShowUnavailable()
+    {
+        var probe = typeof(RunView).GetProperty("ProjectionProbe",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert.IsNotNull(probe, "ProjectionProbe seam missing on this build");
+
+        var roots = BacktestTestSupport.NewScratch("lows2-proj-detail");
+        WriteOwned(roots, "boom", ForgedCompleted("boom"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        Action<RunManifest> thrower = manifest =>
+        {
+            if (string.Equals(manifest.Id, "boom", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("forced projection failure");
+            }
+        };
+        probe.SetValue(null, thrower);
+        try
+        {
+            // Detail: GET /api/runs/{id} must be 200 with the fixed unavailable row.
+            var detailResponse = await host.Client.GetAsync("/api/runs/boom");
+            var detailText = await detailResponse.Content.ReadAsStringAsync();
+            Assert.AreEqual(HttpStatusCode.OK, detailResponse.StatusCode, detailText);
+            using (var doc = JsonDocument.Parse(detailText))
+            {
+                Assert.AreEqual(RunView.Unavailable, doc.RootElement.GetProperty("status").GetString());
+                Assert.AreEqual("projection-failed", doc.RootElement.GetProperty("failureCode").GetString());
+            }
+
+            // SSE opener: the stream must open (200), not 500.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var sseResponse = await host.Client.GetAsync(
+                "/api/runs/boom/events", HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            Assert.AreEqual(HttpStatusCode.OK, sseResponse.StatusCode);
+
+            // Non-active cancel: a stored throwing run must be 409, not 500.
+            var cancel = await host.PostAsync("/api/runs/boom/cancel", new { });
+            Assert.AreEqual(HttpStatusCode.Conflict, cancel.StatusCode,
+                await cancel.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            probe.SetValue(null, null);
+        }
+    }
+
 }

@@ -156,7 +156,7 @@ public class HistoryCompareTests
         Assert.IsTrue(data.Get("warnings").Strings().Any(w => w.Contains("CURVE_UNAVAILABLE_IN_B")));
         Assert.IsTrue(data.Get("coverage").Get("runs").EnumerateArray()
             .Any(entry => entry.Get("runId").GetString() == "no-curve"
-                          && entry.Get("section").GetString() == "Equity samples"
+                          && entry.Get("section").GetString() == "equityAndDrawdownCurve"
                           && entry.Get("availability").GetString() == "unavailable"));
     }
 

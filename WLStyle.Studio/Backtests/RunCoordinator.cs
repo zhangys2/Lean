@@ -200,25 +200,35 @@ public sealed class RunCoordinator
     /// </summary>
     public RunView View(string id)
     {
-        var active = ActiveState(id);
-        if (active != null)
+        try
         {
-            lock (active.Gate)
+            var active = ActiveState(id);
+            if (active != null)
             {
-                if (active.PersistenceFault)
+                lock (active.Gate)
                 {
-                    return RunView.From(active.Manifest, id, Context(), true);
-                }
-                if (active.Terminal && !active.Durable && active.PreTerminal != null)
-                {
-                    // Committing: the rename may be visible before it is durable, so the last
-                    // nonterminal record is reported until the commit outcome is known.
-                    return RunView.From(active.PreTerminal, id, Context(), false);
+                    if (active.PersistenceFault)
+                    {
+                        return RunView.From(active.Manifest, id, Context(), true);
+                    }
+                    if (active.Terminal && !active.Durable && active.PreTerminal != null)
+                    {
+                        // Committing: the rename may be visible before it is durable, so the last
+                        // nonterminal record is reported until the commit outcome is known.
+                        return RunView.From(active.PreTerminal, id, Context(), false);
+                    }
                 }
             }
+            var manifest = Get(id);
+            return manifest == null ? null : RunView.From(manifest, id, Context(), false);
         }
-        var manifest = Get(id);
-        return manifest == null ? null : RunView.From(manifest, id, Context(), false);
+        catch (Exception exception)
+        {
+            // Detail, SSE and non-active cancel all call View: a manifest that cannot be projected
+            // must yield the same fixed unavailable row (and keep the id visible), never a 500.
+            _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
+            return RunView.ProjectionFailed(id);
+        }
     }
 
     public IReadOnlyList<RunView> Views()

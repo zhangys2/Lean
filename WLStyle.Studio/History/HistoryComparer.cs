@@ -590,7 +590,7 @@ public sealed class HistoryComparer
         var trades = document.ScoreCard.ClosedTrades;
         var hasParameters = document.Strategy.Parameters.Count > 0;
         var config = CountEffectiveConfiguration(document);
-        entries.Add(new CoverageEntry(document.Run.Id, "Equity samples", curve.Availability,
+        entries.Add(new CoverageEntry(document.Run.Id, "equityAndDrawdownCurve", curve.Availability,
             curve.Reason, windowed.Count, WindowFirst(windowed), WindowLast(windowed)));
         entries.Add(new CoverageEntry(document.Run.Id, "closedTrades", trades.Availability,
             trades.Reason, trades.Value?.Count ?? 0, null, null));

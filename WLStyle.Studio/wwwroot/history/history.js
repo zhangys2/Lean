@@ -211,7 +211,7 @@ async function renderCompare() {
   const coverage = el('section', { class: 'card' });
   coverage.appendChild(el('h3', {}, `Coverage — ${a} vs ${b}`));
   coverage.appendChild(table(
-    ['Run', 'Section', 'Availability', 'Reason', 'Samples', 'First (UTC)', 'Last (UTC)'],
+    ['Run', 'Section', 'Availability', 'Reason', 'Samples (equity windowed)', 'First (UTC)', 'Last (UTC)'],
     data.coverage.runs.map((entry) => row([
       entry.runId, entry.section, entry.availability, entry.reason,
       entry.sampleCount, entry.firstUtc, entry.lastUtc

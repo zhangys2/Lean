@@ -146,7 +146,9 @@ public sealed class RunFolderDeleter
         }
         catch (Exception exception)
         {
-            throw RefuseAfterMove(id, entry, trash, rootFd, verification: true, exception);
+            // An identity mismatch is a content change at the boundary, not a verification failure.
+            throw RefuseAfterMove(id, entry, trash, rootFd,
+                verification: exception is not InvalidOperationException, exception);
         }
         if (!string.Equals(postMove.Fingerprint, snapshot.Fingerprint, StringComparison.Ordinal)
             || !postMove.Run.SameObject(snapshot.Run))
@@ -165,7 +167,8 @@ public sealed class RunFolderDeleter
     private DeleteRefusedException RefuseAfterMove(
         string id, string entry, Fd trash, Fd rootFd, bool verification, Exception cause)
     {
-        var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
+        var restoreErrno = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id);
+        var restored = restoreErrno == 0;
         if (cause != null)
         {
             _logger?.LogWarning(cause,
@@ -178,15 +181,20 @@ public sealed class RunFolderDeleter
                 "Run {RunId} post-move {Kind}; restored={Restored}; trash={Entry}",
                 id, verification ? "verification failed" : "content changed", restored, entry);
         }
+        // A restore ENOENT means the trash entry is gone (not retained); keep "retained" for a
+        // rename that failed because the old name is taken.
+        var retainedText = restoreErrno == NativeRunFs.ENOENT
+            ? "the trash entry is no longer present"
+            : $"the moved folder is retained in {TrashName} as {entry}";
         if (verification)
         {
             return DeleteRefusedException.Changed(restored
                 ? "post-move verification failed; the moved folder was put back"
-                : $"post-move verification failed; the moved folder is retained in {TrashName} as {entry}");
+                : $"post-move verification failed; {retainedText}");
         }
         return DeleteRefusedException.Changed(restored
             ? "the run changed at the move boundary; the moved folder was put back"
-            : $"the run changed at the move boundary; the moved folder is retained in {TrashName} as {entry}");
+            : $"the run changed at the move boundary; {retainedText}");
     }
 
     /// <summary>Eligibility, whole-run fingerprint and activity, all under the caller's gate.</summary>

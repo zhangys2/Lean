@@ -230,7 +230,7 @@ public class HistoryFix6SafetyTests
         var data = Parse(await host.Client.GetStringAsync(
             "/api/history/compare?a=win-a&b=win-b&from=2013-10-07T10:00:00Z&to=2013-10-07T11:59:59Z"));
         var equity = data.Get("coverage").Get("runs").EnumerateArray()
-            .Where(entry => entry.GetProperty("section").GetString() == "Equity samples")
+            .Where(entry => entry.GetProperty("section").GetString() == "equityAndDrawdownCurve")
             .ToArray();
         Assert.AreEqual(2, equity.Length);
         foreach (var entry in equity)
