@@ -432,9 +432,18 @@ public sealed class RunCoordinator
             try
             {
                 var configPath = _configWriter.Write(_store, state.Id, state.Manifest.Strategy,
-                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), LeanParameters(state.Manifest));
+                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), LeanParameters(state.Manifest),
+                    state.Manifest.PassedParameters);
                 lock (state.Gate)
                 {
+                    // "Passed" is published only after the config is durable, and is exactly what was written.
+                    var written = LeanParameters(state.Manifest);
+                    foreach (var pair in state.Manifest.PassedParameters)
+                    {
+                        written[pair.Key] = pair.Value;
+                    }
+                    state.Manifest.PassedParameters = written;
+                    state.Manifest.PassedProvenance = SettingKeys.PassedProvenance;
                     state.Manifest.ConfigPath = RunConfigWriter.ConfigLeaf;
                     state.Manifest.StdoutPath = "stdout.log";
                     state.Manifest.StderrPath = "stderr.log";
@@ -852,10 +861,13 @@ public sealed class RunCoordinator
             CommissionPerShare = settings.CommissionPerShare,
             SlippagePercent = settings.SlippagePercent,
             Parameters = parameters,
+            PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
+            PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
                 settings.Symbols.ToArray(), settings.Resolution, settings.StartDate, settings.EndDate,
                 settings.StartingCapital.ToString(CultureInfo.InvariantCulture),
                 settings.MarginFactor.ToString(CultureInfo.InvariantCulture), settings.Sizer,
+                settings.SizerAmount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture),
                 settings.SlippagePercent.ToString(CultureInfo.InvariantCulture),
                 new Dictionary<string, string>(parameters, StringComparer.Ordinal)),

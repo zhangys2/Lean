@@ -57,6 +57,9 @@ public sealed record RunView
     public decimal? CommissionPerShare { get; init; }
     public decimal? SlippagePercent { get; init; }
     public IReadOnlyDictionary<string, string> Parameters { get; init; } = new Dictionary<string, string>();
+    /// <summary>The exact wl-* parameters written to the run config; never the raw request.</summary>
+    public IReadOnlyDictionary<string, string> PassedParameters { get; init; } = new Dictionary<string, string>();
+    public string PassedProvenance { get; init; } = Unavailable;
     public RequestedSettings Requested { get; init; }
     public EffectiveSettings Effective { get; init; }
     public string BuildAssembly { get; init; } = Unavailable;
@@ -131,6 +134,12 @@ public sealed record RunView
             CommissionPerShare = legacy ? null : manifest.CommissionPerShare,
             SlippagePercent = legacy ? null : manifest.SlippagePercent,
             Parameters = BoundParameters(manifest.Parameters, descriptor),
+            PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
+                SettingKeys.PassedProvenance, StringComparison.Ordinal)
+                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters),
+            PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
+                SettingKeys.PassedProvenance, StringComparison.Ordinal)
+                    ? SettingKeys.PassedProvenance : Unavailable,
             Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
             Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
             BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
@@ -275,6 +284,47 @@ public sealed record RunView
             .Take(64)
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
 
+    /// <summary>
+    /// Per-key typed allowlist for the recorded wl-* set. Dates, bounded invariant numbers, the
+    /// sizer enum and the paired sizer amount are projected canonically; symbols are accepted only
+    /// against the run-bound universe. A broad character regex is never used for stored text.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> SafePassed(IReadOnlyDictionary<string, string> passed)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in (passed ?? new Dictionary<string, string>()).Take(SettingKeys.All.Length))
+        {
+            var key = pair.Key;
+            var value = pair.Value;
+            if (key == null || value == null || !SettingKeys.IsEngineKey(key)) continue;
+            switch (key)
+            {
+                case SettingKeys.Start:
+                case SettingKeys.End:
+                    var date = Date(value);
+                    if (date != Unavailable) result[key] = date;
+                    break;
+                case SettingKeys.Cash:
+                case SettingKeys.Margin:
+                case SettingKeys.Commission:
+                case SettingKeys.Slippage:
+                case SettingKeys.SizerAmount:
+                    var number = Number(value);
+                    if (number != Unavailable) result[key] = number;
+                    break;
+                case SettingKeys.Sizer:
+                    var sizer = OneOf(value, BacktestValidation.Sizers);
+                    if (sizer != Unavailable) result[key] = sizer;
+                    break;
+                case SettingKeys.Symbols:
+                    var symbols = SymbolList(value);
+                    if (symbols != Unavailable && symbols != EffectiveSettings.UnknownValue) result[key] = symbols;
+                    break;
+            }
+        }
+        return result;
+    }
+
     private static RequestedSettings SafeRequested(RequestedSettings requested, StrategyDescriptor descriptor)
     {
         var safe = SafeRequested(requested);
@@ -290,7 +340,7 @@ public sealed record RunView
         if (requested == null)
         {
             return new RequestedSettings(Array.Empty<string>(), Unavailable, Unavailable, Unavailable, Unavailable,
-                Unavailable, Unavailable, Unavailable, Unavailable, new Dictionary<string, string>());
+                Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, new Dictionary<string, string>());
         }
         return new RequestedSettings(
             SafeSymbols(requested.Symbols),
@@ -300,6 +350,7 @@ public sealed record RunView
             Number(requested.Cash),
             Number(requested.Margin),
             OneOf(requested.Sizer, BacktestValidation.Sizers),
+            string.IsNullOrEmpty(requested.SizerAmount) ? string.Empty : Number(requested.SizerAmount),
             Number(requested.Commission),
             Number(requested.Slippage),
             new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal));
