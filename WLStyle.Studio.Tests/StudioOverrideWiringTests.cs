@@ -234,4 +234,46 @@ public class StudioOverrideWiringTests
         File.WriteAllText(Path.Combine(run, ".run-owned"), string.Empty);
         File.WriteAllText(Path.Combine(run, "manifest.json"), json);
     }
+
+    [Test]
+    public void MarginFactor50PassesAnd51IsRefusedClientAndServer()
+    {
+        // Client side: the shipped form caps the margin factor at 50.
+        var form = File.ReadAllText(Path.Combine(
+            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "index.html"));
+        StringAssert.Contains("id=\"marginFactor\"", form);
+        StringAssert.Contains("max=\"50\"", form);
+
+        // Server side: a strategy whose margin capability is declared accepts 50 and refuses 51.
+        var roots = BacktestTestSupport.NewScratch("wiring2-margin50");
+        var resolver = new RootedPathResolver(roots.Paths);
+        var descriptor = new StrategyDescriptor(
+            FixedStrategy, "ScoreCard", Array.Empty<ParameterDescriptor>(), false,
+            new[]
+            {
+                new SettingCapability("wl-start", false, "2013-10-07", null),
+                new SettingCapability("wl-end", false, "2013-10-07", null),
+                new SettingCapability("wl-cash", false, "100000", null),
+                new SettingCapability("wl-margin-factor", true, "1", null),
+                new SettingCapability("wl-commission", false, "0", null),
+                new SettingCapability("wl-slippage", false, "0", null),
+                new SettingCapability("wl-resolution", false, "Minute", null),
+                new SettingCapability("wl-symbols", false, "spy", null),
+                new SettingCapability("wl-sizer", false, "Quantity", null)
+            },
+            StrategyCatalog.MetadataAvailable, null, true, null, "digest", 1, null);
+
+        var at50 = BacktestTestSupport.Settings();
+        at50.MarginFactor = 50m;
+        var okErrors = BacktestValidation.Validate(at50, descriptor, resolver);
+        Assert.IsFalse(okErrors.Any(error => error.Field == "marginFactor"),
+            "50 must pass: " + string.Join("; ", okErrors.Select(error => error.Field + ": " + error.Message)));
+
+        var at51 = BacktestTestSupport.Settings();
+        at51.MarginFactor = 51m;
+        var badErrors = BacktestValidation.Validate(at51, descriptor, resolver);
+        Assert.IsTrue(badErrors.Any(error => error.Field == "marginFactor"
+            && error.Message.Contains("between 1 and 50", StringComparison.Ordinal)),
+            "51 must be refused server side with the 1-50 range");
+    }
 }

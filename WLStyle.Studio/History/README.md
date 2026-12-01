@@ -91,3 +91,11 @@ still fully deserialized by A2's importer first (default row cap 1,000,000 per c
 request thread; windowing while reading that JSON is not implemented. This is a local single-user
 tool bounded by that importer limit. Coverage sample counts, first/last times, and
 `TIME_RANGE_MISMATCH` use that same windowed join index.
+
+### Known limits (delete inventory)
+
+On a dev box with a desktop file indexer (GNOME `localsearch-3`), the indexer can briefly hold a
+run file open while it scans the results tree. When that happens the delete inventory refuses the
+run as too large / changed (`FlatOverBudgetInventoryIsRefusedAsTooLarge`) about 1 in 15 full runs.
+This is a transient contention, not a Studio defect: rerun the delete once the indexer releases the
+file.

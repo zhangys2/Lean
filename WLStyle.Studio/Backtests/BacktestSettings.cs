@@ -213,7 +213,7 @@ public static class BacktestValidation
     public const string RequiresOverrides = "requires Studio overrides (P5-G)";
     public const int MaxParameterText = 64;
     public const int MaxDecimalScale = 6;
-    public const decimal MaxMarginFactor = 100m;
+    public const decimal MaxMarginFactor = 50m;
 
     public static readonly string[] Resolutions = { "Tick", "Second", "Minute", "Hour", "Daily" };
     public static readonly string[] Sizers = { "Quantity", "FixedValue", "PercentEquity", "MaxRiskPercent" };
