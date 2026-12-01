@@ -45,12 +45,13 @@ public static class FailureCodes
     public const string ReapTimeout = "reap-timeout";
     public const string PersistenceFault = "persistence-fault";
     public const string Shutdown = "shutdown";
+    public const string ProjectionFailed = "projection-failed";
     public const string UnknownError = "unknown-error";
 
     public static readonly string[] All =
     {
         None, LaunchFailed, ConfigFailed, BuildChanged, Timeout, Cancelled, EngineError, ResultMissing,
-        ResultIncomplete, ReapTimeout, PersistenceFault, Shutdown, UnknownError
+        ResultIncomplete, ReapTimeout, PersistenceFault, Shutdown, ProjectionFailed, UnknownError
     };
 }
 

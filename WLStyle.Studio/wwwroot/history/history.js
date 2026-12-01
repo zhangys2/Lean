@@ -216,6 +216,7 @@ async function renderCompare() {
       entry.runId, entry.section, entry.availability, entry.reason,
       entry.sampleCount, entry.firstUtc, entry.lastUtc
     ]))));
+  coverage.appendChild(el('p', {}, 'Only the equityAndDrawdownCurve row\'s sample count, first, and last are windowed; other rows report full counts.'));
   coverage.appendChild(el('p', {}, `Exact join: ${data.coverage.curveCommonCount} common, ` +
     `${data.coverage.curveOnlyInA} only in A, ${data.coverage.curveOnlyInB} only in B, ` +
     `${data.coverage.curveAmbiguousTimes} ambiguous. Comparable: ${data.coverage.curvesComparable}.`));

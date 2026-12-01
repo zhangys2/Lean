@@ -77,6 +77,10 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(0, ((JArray)document["markers"]).Count, "markers must be shed first");
             Assert.Greater(((JArray)document["indicators"]).Count, 0,
                 "remeasure after clearing markers must keep indicators that still fit");
+            Assert.AreEqual(25, ((JArray)document["bars"]).Count,
+                "price bar count must stay at the first successful prefix (no re-cut)");
+            Assert.AreEqual(25, document["budget"]?.Value<int>("barCount"),
+                "budget.barCount must match the kept price prefix");
             var markersRow = ((JArray)document["truncations"])
                 .Single(row => row.Value<string>("budget") == "markers");
             Assert.Greater(markersRow.Value<int>("dropped"), 0);

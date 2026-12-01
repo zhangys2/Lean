@@ -130,29 +130,30 @@ public sealed class RunFolderDeleter
         store.InvalidateRun(id, runPath);
         AfterRenameHook?.Invoke(runPath, root + "/" + TrashName + "/" + entry);
 
-        var moved = NativeRunFs.StatAt(trash, entry);
-        if (!moved.SameObject(snapshot.Run))
-        {
-            // Something else was swapped in at the last instant. It is never deleted: put it back
-            // if its name is still free, otherwise leave it in the trash for the operator.
-            throw RefuseAfterMove(id, entry, trash, rootFd, "identity", null);
-        }
-        // Best-effort stale-confirmation: re-fingerprint the trash entry (root directory ctime
-        // pinned to the confirmed value, because renameat2 updates ctime) and restore on mismatch
-        // or on any capture failure. A writer holding an open fd can still rewrite afterwards.
+        // Best-effort stale-confirmation: StatAt + Capture share one restore try so a trash StatAt
+        // failure does not leave a misleading Path rejected / generic error with the run already moved.
+        // Root directory ctime is pinned for Capture because renameat2 updates it.
         RunSnapshot postMove;
         try
         {
+            var moved = NativeRunFs.StatAt(trash, entry);
+            if (!moved.SameObject(snapshot.Run))
+            {
+                // Something else was swapped in at the last instant.
+                throw new InvalidOperationException("post-move identity mismatch");
+            }
             postMove = RunFingerprint.Capture(trash, entry, snapshot.Run);
         }
         catch (Exception exception)
         {
-            throw RefuseAfterMove(id, entry, trash, rootFd, "capture", exception);
+            // An identity mismatch is a content change at the boundary, not a verification failure.
+            throw RefuseAfterMove(id, entry, trash, rootFd,
+                verification: exception is not InvalidOperationException, exception);
         }
         if (!string.Equals(postMove.Fingerprint, snapshot.Fingerprint, StringComparison.Ordinal)
             || !postMove.Run.SameObject(snapshot.Run))
         {
-            throw RefuseAfterMove(id, entry, trash, rootFd, "content", null);
+            throw RefuseAfterMove(id, entry, trash, rootFd, verification: false, null);
         }
         _logger?.LogInformation("Run {RunId} moved to the Studio trash as {Entry}", id, entry);
         return new DeleteResult(id, true, TrashName + "/" + entry);
@@ -160,26 +161,41 @@ public sealed class RunFolderDeleter
 
     /// <summary>
     /// Restore the trash entry under the old name when free; otherwise keep it and name the entry.
+    /// Verification failures (StatAt/Capture throw) use different reason text from a real post-move
+    /// content mismatch; an identity swap is a content change. Both are still 409 <c>run-changed</c>.
     /// </summary>
     private DeleteRefusedException RefuseAfterMove(
-        string id, string entry, Fd trash, Fd rootFd, string kind, Exception cause)
+        string id, string entry, Fd trash, Fd rootFd, bool verification, Exception cause)
     {
-        var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
+        var restoreErrno = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id);
+        var restored = restoreErrno == 0;
+        var kind = verification ? "verification failed" : "content changed";
         if (cause != null)
         {
             _logger?.LogWarning(cause,
-                "Run {RunId} post-move {Kind} failed; restored={Restored}; trash={Entry}",
+                "Run {RunId} post-move {Kind}; restored={Restored}; trash={Entry}",
                 id, kind, restored, entry);
         }
         else
         {
             _logger?.LogWarning(
-                "Run {RunId} changed at the rename boundary ({Kind}); restored={Restored}; trash={Entry}",
+                "Run {RunId} post-move {Kind}; restored={Restored}; trash={Entry}",
                 id, kind, restored, entry);
+        }
+        // A restore ENOENT means the trash entry is gone (not retained); keep "retained" for a
+        // rename that failed because the old name is taken.
+        var retainedText = restoreErrno == NativeRunFs.ENOENT
+            ? "the trash entry is no longer present"
+            : $"the moved folder is retained in {TrashName} as {entry}";
+        if (verification)
+        {
+            return DeleteRefusedException.Changed(restored
+                ? "post-move verification failed; the moved folder was put back"
+                : $"post-move verification failed; {retainedText}");
         }
         return DeleteRefusedException.Changed(restored
             ? "the run changed at the move boundary; the moved folder was put back"
-            : $"the run changed at the move boundary; the moved folder is retained in {TrashName} as {entry}");
+            : $"the run changed at the move boundary; {retainedText}");
     }
 
     /// <summary>Eligibility, whole-run fingerprint and activity, all under the caller's gate.</summary>

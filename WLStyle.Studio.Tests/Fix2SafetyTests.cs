@@ -380,18 +380,22 @@ public class Fix2SafetyTests
         File.WriteAllText(Path.Combine(run, "manifest.json"),
             "{\"id\":\"broken-run\",\"status\":\"failed\",\"failureReason\":\"marker-host.example.internal /home/marker-user");
         await using var host = await BacktestHostFixture.StartAsync(roots, args: new[] { "--environment=Development" });
-        foreach (var path in new[] { "/api/runs/broken-run", "/api/runs/broken-run/events" })
+        var detailResponse = await host.Client.GetAsync("/api/runs/broken-run");
+        var detailBody = await detailResponse.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.OK, detailResponse.StatusCode, detailBody);
+        using (var json = JsonDocument.Parse(detailBody))
         {
-            var response = await host.Client.GetAsync(path);
-            var body = await response.Content.ReadAsStringAsync();
-            Assert.AreEqual(HttpStatusCode.InternalServerError, response.StatusCode, path);
-            using var json = JsonDocument.Parse(body);
-            Assert.AreEqual("run-unavailable", json.RootElement.GetProperty("error").GetString(), path);
-            foreach (var marker in LegacyMarkers.Append("Exception").Append("/home/"))
-            {
-                Assert.IsFalse(body.Contains(marker, StringComparison.Ordinal), $"{path} leaked '{marker}'");
-            }
+            Assert.AreEqual(RunStatus.Failed, json.RootElement.GetProperty("status").GetString());
+            Assert.AreEqual("projection-failed", json.RootElement.GetProperty("failureCode").GetString());
         }
+        foreach (var marker in LegacyMarkers.Append("Exception").Append("/home/"))
+        {
+            Assert.IsFalse(detailBody.Contains(marker, StringComparison.Ordinal), $"detail leaked '{marker}'");
+        }
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var sseResponse = await host.Client.GetAsync(
+            "/api/runs/broken-run/events", HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        Assert.AreEqual(HttpStatusCode.OK, sseResponse.StatusCode, "the SSE opener must not 500");
         var list = await host.Client.GetAsync("/api/runs");
         Assert.AreEqual(HttpStatusCode.OK, list.StatusCode);
         StringAssert.DoesNotContain("marker-host", await list.Content.ReadAsStringAsync());

@@ -41,7 +41,9 @@ public class HistoryFix6SafetyTests
             var body = Parse(await refused.Content.ReadAsStringAsync());
             Assert.AreEqual(HttpStatusCode.Conflict, refused.StatusCode, body.ToString());
             Assert.AreEqual("run-changed", body.Get("error").GetString());
-            StringAssert.Contains("put back", body.Get("reason").GetString());
+            var reason = body.Get("reason").GetString();
+            StringAssert.Contains("post-move verification failed", reason);
+            StringAssert.Contains("put back", reason);
             Assert.IsTrue(Directory.Exists(run), "trash entry must be restored under the old name");
             Assert.IsTrue((File.GetAttributes(artifact) & FileAttributes.ReparsePoint) != 0,
                 "the symlink stays in the restored directory");
@@ -86,6 +88,7 @@ public class HistoryFix6SafetyTests
             Assert.AreEqual(HttpStatusCode.Conflict, refused.StatusCode, bodyText);
             Assert.AreEqual("run-changed", body.Get("error").GetString());
             var reason = body.Get("reason").GetString();
+            StringAssert.Contains("post-move verification failed", reason);
             StringAssert.Contains("retained in .studio-trash as", reason);
             StringAssert.Contains("taken-", reason);
             var trash = Path.Combine(host.Scratch.Results, ".studio-trash");
@@ -198,7 +201,11 @@ public class HistoryFix6SafetyTests
             var body = Parse(await refused.Content.ReadAsStringAsync());
             Assert.AreEqual(HttpStatusCode.Conflict, refused.StatusCode, body.ToString());
             Assert.AreEqual("run-changed", body.Get("error").GetString());
-            StringAssert.Contains("put back", body.Get("reason").GetString());
+            var reason = body.Get("reason").GetString();
+            StringAssert.Contains("the run changed at the move boundary", reason);
+            StringAssert.Contains("put back", reason);
+            Assert.IsFalse(reason.Contains("verification failed", StringComparison.Ordinal),
+                "a matching StatAt/Capture that disagrees on hash is a content change, not a verification throw");
             Assert.IsTrue(Directory.Exists(run), "mode drift must restore the run under its old name");
         }
         finally

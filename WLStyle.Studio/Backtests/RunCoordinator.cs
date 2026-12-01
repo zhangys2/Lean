@@ -90,6 +90,7 @@ public sealed class RunCoordinator
 
     private readonly object _admission = new();
     private readonly List<Task> _workers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _projectionLogged = new();
     private RunState _current;
     private RunState _quarantine;
     private string _quarantineCode;
@@ -200,25 +201,44 @@ public sealed class RunCoordinator
     /// </summary>
     public RunView View(string id)
     {
-        var active = ActiveState(id);
-        if (active != null)
+        try
         {
-            lock (active.Gate)
+            var active = ActiveState(id);
+            if (active != null)
             {
-                if (active.PersistenceFault)
+                lock (active.Gate)
                 {
-                    return RunView.From(active.Manifest, id, Context(), true);
-                }
-                if (active.Terminal && !active.Durable && active.PreTerminal != null)
-                {
-                    // Committing: the rename may be visible before it is durable, so the last
-                    // nonterminal record is reported until the commit outcome is known.
-                    return RunView.From(active.PreTerminal, id, Context(), false);
+                    if (active.PersistenceFault)
+                    {
+                        return RunView.From(active.Manifest, id, Context(), true);
+                    }
+                    if (active.Terminal && !active.Durable && active.PreTerminal != null)
+                    {
+                        // Committing: the rename may be visible before it is durable, so the last
+                        // nonterminal record is reported until the commit outcome is known.
+                        return RunView.From(active.PreTerminal, id, Context(), false);
+                    }
                 }
             }
+            var manifest = Get(id);
+            return manifest == null ? null : RunView.From(manifest, id, Context(), false);
         }
-        var manifest = Get(id);
-        return manifest == null ? null : RunView.From(manifest, id, Context(), false);
+        catch (UnauthorizedAccessException)
+        {
+            // Path rejection (symlinked manifest, illegal id) stays 403 path-rejected.
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // Detail, SSE and non-active cancel all call View: a real projection/parse failure must
+            // yield a fixed row (id visible), never a 500. Log once per run id, not per poll.
+            var terminal = ActiveState(id) == null;
+            if (_projectionLogged.TryAdd(id, true))
+            {
+                _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
+            }
+            return RunView.ProjectionFailed(id, terminal);
+        }
     }
 
     public IReadOnlyList<RunView> Views()
@@ -237,12 +257,14 @@ public sealed class RunCoordinator
                 {
                     return RunView.From(manifest, manifest.Id, context, false);
                 }
-                catch (Exception)
+                catch (Exception exception)
                 {
-                    return null; // one malformed manifest must not fail the whole listing
+                    // One bad projection must not fail the listing or hide the run silently.
+                    _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
+                        manifest.Id);
+                    return RunView.ProjectionFailed(manifest.Id);
                 }
             })
-            .Where(view => view != null)
             .ToList();
         if (active != null)
         {
@@ -253,9 +275,11 @@ public sealed class RunCoordinator
                     views.Insert(0, current);
                 }
             }
-            catch (Exception)
+            catch (Exception exception)
             {
-                // skip a malformed active manifest
+                _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
+                    active.Id);
+                views.Insert(0, RunView.ProjectionFailed(active.Id));
             }
         }
         return views;
@@ -502,10 +526,12 @@ public sealed class RunCoordinator
                     return;
                 }
                 // Pin the engine contract to the bytes that will load at launch, under the same gate
-                // and immediately before process creation. The "unavailable" skip is only the test seam;
-                // every production descriptor carries a sha256 engine digest.
+                // and immediately before process creation. Always force-refresh (ignore List stamp
+                // cache) so a same-length+mtime rewrite is still build-changed. The "unavailable"
+                // skip is only the test seam; every production descriptor carries a sha256 digest.
                 if (!string.Equals(state.Manifest.EngineDigest, "unavailable", StringComparison.Ordinal)
-                    && !string.Equals(_catalog.ReadContract().EngineDigest, state.Manifest.EngineDigest, StringComparison.Ordinal))
+                    && !string.Equals(_catalog.ReadContract(forceRefresh: true).EngineDigest,
+                        state.Manifest.EngineDigest, StringComparison.Ordinal))
                 {
                     CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     return;

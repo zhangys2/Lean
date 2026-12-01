@@ -89,5 +89,14 @@ writer path. Treat the fingerprint as a stale-confirmation guard, not a lock.
 `MaxCompareIndexedPoints` (100,000) retained timestamps per side. The ScoreCard equity artifact is
 still fully deserialized by A2's importer first (default row cap 1,000,000 per curve) on the
 request thread; windowing while reading that JSON is not implemented. This is a local single-user
-tool bounded by that importer limit. Coverage sample counts, first/last times, and
-`TIME_RANGE_MISMATCH` use that same windowed join index.
+tool bounded by that importer limit. Only the `equityAndDrawdownCurve` coverage row's
+sample count, first/last times, and `TIME_RANGE_MISMATCH` use the windowed join index;
+the `closedTrades`, `leanStatistics`, `wlStatistics`, `parameters`, and `configuration`
+rows report full (unwindowed) counts.
+
+### Known limits (delete tests on a desktop)
+
+On a developer box with a desktop file indexer (for example GNOME `localsearch-3`),
+`FlatOverBudgetInventoryIsRefusedAsTooLarge` can fail about 1 in 15 full Studio suite runs because
+the indexer briefly holds a run file open and the `/proc` scan reports `run-active`. Rerun the
+test or the suite; this is an environment flake, not a delete-path regression.
