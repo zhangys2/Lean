@@ -26,7 +26,6 @@ public sealed class EditorClientAuthTests
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        start.ArgumentList.Add("--experimental-default-type=module");
         start.ArgumentList.Add(Path.Combine(testRoot, "editor-shell-auth-smoke.mjs"));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "js", "shell.js"));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "editor", "editor.js"));
