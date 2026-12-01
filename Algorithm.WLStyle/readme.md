@@ -342,12 +342,14 @@ UTF-8 size is measured on the real payload; if it exceeds `wl-charts-max-bytes`,
 markers are dropped first, then indicator timestamps, and only then the newest
 price buckets. Tag text is capped at 128 characters. **Every** saved payload
 counts toward the run byte budget, including fixed-size `status: "rejected"`
-documents (keyed by SID, capped at 512 UTF-8 bytes). Once the run budget cannot
-admit another write, the producer saves one fixed-size run-level
+documents (keyed by SID, capped at **512** UTF-8 bytes — the same
+`RejectionPayloadBytes` constant the producer and tests assert). Once the run
+budget cannot admit another write, the producer saves one fixed-size run-level
 `wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and writes nothing
 more. Chart I/O or build failures after initialization record
 `status: "unavailable"` when possible and never fail the backtest or skip the
-final results flush.
+final results flush. A failed save still charges the run point/byte budgets for
+the admitted artifact size (see chart known limits).
 
 ### Warmup, identity and time
 
@@ -401,13 +403,16 @@ ready after replaying every delivered bar including warmup.
 `truncations` is an array; an entry exists only when at least one eligible point
 was actually dropped. Each entry names the budget (`bars`, `markers`,
 `indicators`, `points`, or `bytes`), its `limit`, `kept`, `dropped`, and the
-inclusive range covered in both local (with offset) and UTC. `points.dropped`
-counts price rows removed for the point cap **and** indicator values removed for
-that same point remainder; indicator-only overflows also appear on the
-`indicators` entry. Exact capacity is not truncation: `kept == limit` with
-`dropped == 0` leaves the array empty. When `truncations` is non-empty the root
-`status` is `truncated` (not `complete`). Only in-range, post-warmup bars are
-candidates.
+inclusive range covered in both local (with offset) and UTC. For `bytes`,
+`kept` is the UTF-8 length of the artifact that is saved (equal to
+`budget.usedBytes`, and always `<= max-bytes` when status is not `rejected`);
+`dropped` remains a row-count of items removed for the byte gate.
+`points.dropped` counts price rows removed for the point cap **and** indicator
+values removed for that same point remainder; marker overflows for the point
+cap appear on `markers` as well. Exact capacity is not truncation:
+`kept == limit` with `dropped == 0` leaves the array empty. When `truncations`
+is non-empty the root `status` is `truncated` (not `complete`). Only in-range,
+post-warmup bars are candidates.
 
 ### Exact v1 wire contract
 
@@ -430,24 +435,27 @@ Root object (all field names are exact; `null` means JSON `null`):
 | `bars[]`, `markers[]`, `indicators[]` | arrays | may be empty; never fabricated |
 
 Bar row: `timeLocal` (string with offset), `timeUtc` (`...Z`), `open`, `high`,
-`low`, `close`, `volume`, `fillForward` (bool), `sourceBars` (int). Prices and
-volume are Lean decimal values, never recomputed signals.
+`low`, `close`, `volume` (each a **canonical decimal string** via
+`CultureInfo.InvariantCulture`, never a JSON number), `fillForward` (bool),
+`sourceBars` (int). Prices and volume are Lean decimals, never recomputed
+signals and never widened through IEEE double on the wire.
 
 Marker row: `timeLocal`, `timeUtc`, `orderId` (int), `eventId` (int, unique only
 per order; identity is the pair), `symbol` (string), `side` (`Buy`/`Sell`, from
-the signed fill quantity), `quantity` (signed decimal), `fillPrice` (decimal),
-`fillPriceCurrency` (string), `orderType` (string or null), `status` (`Filled`
-or `PartiallyFilled`), `tag` (string or null, the final ticket tag truncated to
-128 characters), `fee` (decimal in `feeCurrency`), `feeCurrency` (string),
-`bucketLocal` (string with offset, or `null`), `attachment` (`exact` /
-`nearest` / `null`), `attachmentReason` (string or `null`, e.g.
-`no-price-data`). Only real non-zero fills are markers; submitted, canceled and
-rejected events are not. The run-level `budget-exhausted` document uses
-`status: "budget-exhausted"` with `reason`, `maxRunBytes` and `usedRunBytes`.
+the signed fill quantity), `quantity` / `fillPrice` / `fee` (canonical decimal
+strings), `fillPriceCurrency` (string), `orderType` (string or null), `status`
+(`Filled` or `PartiallyFilled`), `tag` (string or null, the final ticket tag
+truncated to 128 characters), `feeCurrency` (string), `bucketLocal` (string with
+offset, or `null`), `attachment` (`exact` / `nearest` / `null`),
+`attachmentReason` (string or `null`, e.g. `no-price-data`). Only real non-zero
+fills are markers; submitted, canceled and rejected events are not. The
+run-level `budget-exhausted` document uses `status: "budget-exhausted"` with
+`reason`, `maxRunBytes` and `usedRunBytes`.
 
 Indicator family: `name`, `parameters`, `series[]`; each series has `name`,
-`parameters` and `values[]` of `{timeLocal,timeUtc,value}`. Composite families
-emit `BBUpper`/`BBMiddle`/`BBLower` and `MACD`/`MACDSignal`/`MACDHistogram`.
+`parameters` and `values[]` of `{timeLocal,timeUtc,value}` where `value` is a
+canonical decimal string. Composite families emit `BBUpper`/`BBMiddle`/`BBLower`
+and `MACD`/`MACDSignal`/`MACDHistogram`.
 
 Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
 
@@ -476,9 +484,9 @@ Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
     {
       "timeLocal": "2013-10-07T09:31:00-04:00",
       "timeUtc": "2013-10-07T13:31:00Z",
-      "open": 144.764431638, "high": 144.842248032,
-      "low": 144.747139106, "close": 144.773077904,
-      "volume": 944284, "fillForward": false, "sourceBars": 1
+      "open": "144.764431638", "high": "144.842248032",
+      "low": "144.747139106", "close": "144.773077904",
+      "volume": "944284", "fillForward": false, "sourceBars": 1
     }
   ],
   "markers": [
@@ -486,9 +494,9 @@ Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
       "timeLocal": "2013-10-07T09:32:00-04:00",
       "timeUtc": "2013-10-07T13:32:00Z",
       "orderId": 1, "eventId": 2, "symbol": "SPY", "side": "Buy",
-      "quantity": 1, "fillPrice": 144.799016702,
+      "quantity": "1", "fillPrice": "144.799016702",
       "fillPriceCurrency": "USD", "orderType": "Market", "status": "Filled",
-      "tag": "studio-chart-entry", "fee": 1, "feeCurrency": "USD",
+      "tag": "studio-chart-entry", "fee": "1", "feeCurrency": "USD",
       "bucketLocal": "2013-10-07T09:31:00-04:00"
     }
   ],
@@ -504,6 +512,14 @@ Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
   stored on the double-backed history path beyond NodaTime's earlier-offset rule.
 - A half-day chart window is inclusive exchange-local bounds only; it does not
   consult the exchange early-close calendar by itself.
+- A failed `SaveString` (false or throw) still leaves the admitted artifact's
+  points/bytes charged on the run budgets; only the fallback `unavailable`
+  document is stored. Refund-on-failure was not a one-line change this round.
+- Fit-path daily precise-end candles (`DailyPreciseEndTime`) end at session
+  close; `bucketSpanTicks` is the close-to-close gap whose floor grid is
+  midnight, so fills at the close attach as `nearest` rather than `exact`.
+- Indicator replay still feeds the double OHLC series (and ATR as a one-minute
+  `TradeBar`); plotted overlays may differ from decimals in `bars[]`.
 
 The Studio API/UI side (`WLStyle.Studio/MarketData/`, `Api/MarketData*.cs`,
 `wwwroot/market-chart/`) remains a separate consumer of this engine contract.

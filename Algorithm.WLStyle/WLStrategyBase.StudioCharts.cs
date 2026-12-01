@@ -330,6 +330,13 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         /// <summary>
+        /// Importer canonical decimal string: invariant culture, no scientific notation tricks.
+        /// Chart JSON emits every Lean decimal this way so readers never widen through IEEE double.
+        /// </summary>
+        private static string DecimalString(decimal value) =>
+            value.ToString(CultureInfo.InvariantCulture);
+
+        /// <summary>
         /// Serializes once per configured symbol at algorithm end. The off path returns before
         /// any flag write, parameter lookup or allocation. Chart I/O failures never fail the
         /// backtest or skip the final results flush: they record <c>unavailable</c> when possible.
@@ -574,8 +581,17 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                 }
 
-                // Admit price rows against remaining point budget after markers — never charge
-                // staged indicators against this pass.
+                // Markers are reserved before price, but never consume the entire point budget:
+                // leave at least one slot for a price row so fills past max-points truncate
+                // markers instead of rejecting the symbol or publishing empty bars.
+                var markerCap = Math.Max(0, options.MaxPoints - 1);
+                while (markers.Count > markerCap)
+                {
+                    markers.RemoveAt(markers.Count - 1);
+                    droppedMarkers++;
+                    droppedPointRows++;
+                }
+
                 var markerPoints = markers.Count;
                 foreach (var bucket in buckets.Values.OrderBy(value => value.BucketLocal))
                 {
@@ -607,68 +623,50 @@ namespace QuantConnect.Algorithm.WLStyle
 
             AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
 
-            // Final size gate: measure the real UTF-8 payload including truncation records.
-            // Drop lowest-priority data (markers, then indicator timestamps) before price.
+            // Byte gate: first ensure the price series alone fits (overlays cleared temporarily).
+            // Only reject when price rows by themselves cannot meet max-bytes.
+            var heldMarkers = markers.ToList();
+            var heldSeries = series.ToList();
+            markers.Clear();
+            series.Clear();
             string json = null;
             var bytesTotal = 0;
             var points = 0;
-            for (var trimPass = 0; trimPass < 100000; trimPass++)
+            if (!TrimToByteBudget(
+                    options, history, display, identity, resolvedSecurity, warmup,
+                    timeZone, bucketTicks, truncations, bars, markers, series,
+                    ref droppedBars, ref droppedMarkers, ref droppedIndicators, ref droppedByteRows,
+                    ref droppedPointRows, allowDropBars: true, out json, out bytesTotal, out points,
+                    out usedBytes))
             {
-                truncations.Clear();
-                AddTruncation(truncations, "bars", options.MaxBars, bars.Count, droppedBars,
-                    options, timeZone);
-                AddTruncation(truncations, "markers", options.MaxMarkers, markers.Count, droppedMarkers,
-                    options, timeZone);
-                AddTruncation(truncations, "indicators", options.MaxIndicators,
-                    series.Sum(state => state.ValueCount), droppedIndicators, options, timeZone);
-                points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
-                AddTruncation(truncations, "points", options.MaxPoints, points,
-                    droppedPointRows, options, timeZone);
-                AddTruncation(truncations, "bytes", options.MaxBytes, bytesTotal,
-                    droppedByteRows, options, timeZone);
-
-                var status = history == null || history.Count == 0
-                    ? "missing"
-                    : truncations.Count > 0 ? "truncated" : "complete";
-                json = SerializeArtifact(
-                    status, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
-                    truncations, bars, markers, series, out usedBytes);
-                bytesTotal = Encoding.UTF8.GetByteCount(json);
-                if (bytesTotal <= options.MaxBytes)
-                {
-                    break;
-                }
-
-                if (markers.Count > 0)
-                {
-                    markers.RemoveAt(markers.Count - 1);
-                    droppedMarkers++;
-                    droppedByteRows++;
-                    continue;
-                }
-                if (series.Any(state => state.ValueCount > 0))
-                {
-                    var removed = StudioIndicatorState.DropNewestTimestamp(series);
-                    if (removed <= 0)
-                    {
-                        break;
-                    }
-                    droppedIndicators += removed;
-                    droppedByteRows += removed;
-                    continue;
-                }
-                if (bars.Count > 1)
-                {
-                    bars.RemoveAt(bars.Count - 1);
-                    droppedBars++;
-                    droppedByteRows++;
-                    continue;
-                }
-                break;
+                return Rejection(
+                    request, "total-budget-exceeded", options,
+                    $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}");
             }
 
-            // After trimming markers then indicators (then newest price as last resort), reject
-            // only if the payload still cannot meet the hard budgets.
+            // Price fits: restore overlays and trim markers then indicators before price.
+            markers.AddRange(heldMarkers);
+            series.AddRange(heldSeries);
+            AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
+            if (!TrimToByteBudget(
+                    options, history, display, identity, resolvedSecurity, warmup,
+                    timeZone, bucketTicks, truncations, bars, markers, series,
+                    ref droppedBars, ref droppedMarkers, ref droppedIndicators, ref droppedByteRows,
+                    ref droppedPointRows, allowDropBars: true, out json, out bytesTotal, out points,
+                    out usedBytes))
+            {
+                return Rejection(
+                    request, "total-budget-exceeded", options,
+                    $"points={points}/{options.MaxPoints}, bytes={bytesTotal}/{options.MaxBytes}");
+            }
+
+            // Publish bytes.kept from the UTF-8 length of the document that is saved.
+            json = SerializeWithTruncations(
+                history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                truncations, bars, markers, series,
+                droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                out bytesTotal, out points, out usedBytes);
+
             if (bytesTotal > options.MaxBytes
                 || points > options.MaxPoints
                 || runPoints + points > options.MaxRunPoints
@@ -685,6 +683,159 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             return new StudioChartArtifact(identity, json, points);
+        }
+
+        /// <summary>
+        /// Drop markers, then indicator timestamps, then newest price rows (when allowed) until
+        /// the measured UTF-8 payload fits <paramref name="options"/>.MaxBytes. Always measures
+        /// after each drop span. Returns false when a single remaining price row still cannot fit.
+        /// </summary>
+        private bool TrimToByteBudget(
+            WLStudioChartOptions options,
+            BarHistory history,
+            string display,
+            string identity,
+            Security resolvedSecurity,
+            int warmup,
+            DateTimeZone timeZone,
+            long bucketTicks,
+            List<object> truncations,
+            List<StudioBar> bars,
+            List<StudioMarker> markers,
+            List<StudioIndicatorState> series,
+            ref int droppedBars,
+            ref int droppedMarkers,
+            ref int droppedIndicators,
+            ref int droppedByteRows,
+            ref int droppedPointRows,
+            bool allowDropBars,
+            out string json,
+            out int bytesTotal,
+            out int points,
+            out int usedBytes)
+        {
+            json = null;
+            bytesTotal = 0;
+            points = 0;
+            usedBytes = 0;
+            while (true)
+            {
+                json = SerializeWithTruncations(
+                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, markers, series,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                    out bytesTotal, out points, out usedBytes);
+                if (bytesTotal <= options.MaxBytes)
+                {
+                    return true;
+                }
+
+                if (markers.Count > 0)
+                {
+                    var remove = Math.Max(1, markers.Count / 2);
+                    markers.RemoveRange(markers.Count - remove, remove);
+                    droppedMarkers += remove;
+                    droppedByteRows += remove;
+                    continue;
+                }
+                if (series.Any(state => state.ValueCount > 0))
+                {
+                    var removed = 0;
+                    var target = Math.Max(1, series.Sum(state => state.ValueCount) / 2);
+                    while (removed < target)
+                    {
+                        var step = StudioIndicatorState.DropNewestTimestamp(series);
+                        if (step <= 0)
+                        {
+                            break;
+                        }
+                        removed += step;
+                    }
+                    if (removed <= 0)
+                    {
+                        break;
+                    }
+                    droppedIndicators += removed;
+                    droppedByteRows += removed;
+                    continue;
+                }
+                if (allowDropBars && bars.Count > 1)
+                {
+                    var remove = Math.Max(1, bars.Count / 2);
+                    // Keep at least one price row so the price-only path can still be measured.
+                    remove = Math.Min(remove, bars.Count - 1);
+                    bars.RemoveRange(bars.Count - remove, remove);
+                    droppedBars += remove;
+                    droppedByteRows += remove;
+                    droppedPointRows += remove;
+                    continue;
+                }
+                break;
+            }
+
+            json = SerializeWithTruncations(
+                history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                truncations, bars, markers, series,
+                droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                out bytesTotal, out points, out usedBytes);
+            return bytesTotal <= options.MaxBytes;
+        }
+
+        private string SerializeWithTruncations(
+            BarHistory history,
+            string display,
+            string identity,
+            Security resolvedSecurity,
+            int warmup,
+            WLStudioChartOptions options,
+            DateTimeZone timeZone,
+            long bucketTicks,
+            List<object> truncations,
+            List<StudioBar> bars,
+            List<StudioMarker> markers,
+            List<StudioIndicatorState> series,
+            int droppedBars,
+            int droppedMarkers,
+            int droppedIndicators,
+            int droppedPointRows,
+            int droppedByteRows,
+            out int bytesTotal,
+            out int points,
+            out int usedBytes)
+        {
+            // Converge bytes.kept with the UTF-8 length of the document that includes it.
+            bytesTotal = 0;
+            usedBytes = 0;
+            points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
+            var json = string.Empty;
+            for (var pass = 0; pass < 4; pass++)
+            {
+                truncations.Clear();
+                AddTruncation(truncations, "bars", options.MaxBars, bars.Count, droppedBars,
+                    options, timeZone);
+                AddTruncation(truncations, "markers", options.MaxMarkers, markers.Count, droppedMarkers,
+                    options, timeZone);
+                AddTruncation(truncations, "indicators", options.MaxIndicators,
+                    series.Sum(state => state.ValueCount), droppedIndicators, options, timeZone);
+                points = bars.Count + markers.Count + series.Sum(state => state.ValueCount);
+                AddTruncation(truncations, "points", options.MaxPoints, points,
+                    droppedPointRows, options, timeZone);
+                // kept is the size of the artifact about to be written (converges with usedBytes).
+                AddTruncation(truncations, "bytes", options.MaxBytes, bytesTotal,
+                    droppedByteRows, options, timeZone);
+                var status = history == null || history.Count == 0
+                    ? "missing"
+                    : truncations.Count > 0 ? "truncated" : "complete";
+                json = SerializeArtifact(
+                    status, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, markers, series, out usedBytes);
+                if (usedBytes == bytesTotal)
+                {
+                    break;
+                }
+                bytesTotal = usedBytes;
+            }
+            return json;
         }
 
         private string SerializeArtifact(
@@ -1168,11 +1319,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 {
                     timeLocal = stamp.Local,
                     timeUtc = stamp.Utc,
-                    open = Open,
-                    high = High,
-                    low = Low,
-                    close = Close,
-                    volume = Volume,
+                    open = DecimalString(Open),
+                    high = DecimalString(High),
+                    low = DecimalString(Low),
+                    close = DecimalString(Close),
+                    volume = DecimalString(Volume),
                     fillForward = FillForward,
                     sourceBars = Count
                 };
@@ -1227,13 +1378,13 @@ namespace QuantConnect.Algorithm.WLStyle
                     eventId = EventId,
                     symbol = Symbol,
                     side = Quantity > 0m ? "Buy" : "Sell",
-                    quantity = Quantity,
-                    fillPrice = Price,
+                    quantity = DecimalString(Quantity),
+                    fillPrice = DecimalString(Price),
                     fillPriceCurrency = Currency,
                     orderType = Type,
                     status = Status,
                     tag = Tag,
-                    fee = Fee,
+                    fee = DecimalString(Fee),
                     feeCurrency = FeeCurrency,
                     bucketLocal = BucketLocal.HasValue
                         ? StudioTime.Stamp(BucketLocal.Value, zone).Local
@@ -1478,7 +1629,7 @@ namespace QuantConnect.Algorithm.WLStyle
                             {
                                 timeLocal = stamp.Local,
                                 timeUtc = stamp.Utc,
-                                value = value.Value
+                                value = DecimalString(value.Value)
                             });
                         }
                     }

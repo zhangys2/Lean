@@ -237,14 +237,12 @@ namespace QuantConnect.Tests.Algorithm
             algorithm.Complete();
 
             var raw = Encoding.UTF8.GetString(store.ReadBytes(store.Keys.Single()));
-            // System.Text.Json emits the full decimal; Newtonsoft's default parse would widen via double.
-            Assert.That(raw, Does.Contain(price.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-            using var reader = new JsonTextReader(new System.IO.StringReader(raw))
-            {
-                FloatParseHandling = FloatParseHandling.Decimal
-            };
-            var document = JObject.Load(reader);
+            var text = price.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            // Canonical decimal strings on the wire (importer convention).
+            Assert.That(raw, Does.Contain("\"open\":\"" + text + "\""));
+            var document = JObject.Parse(raw);
             var bar = ((JArray)document["bars"]).Single();
+            Assert.AreEqual(JTokenType.String, bar["open"].Type);
             Assert.AreEqual(price, bar.Value<decimal>("open"));
             Assert.AreEqual(price, bar.Value<decimal>("close"));
             Assert.AreNotEqual(viaDouble, bar.Value<decimal>("open"));
