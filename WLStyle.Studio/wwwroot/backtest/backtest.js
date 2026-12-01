@@ -90,8 +90,9 @@ function renderSettings() {
     }
     element.readOnly = !capability.applicable;
     if (element.tagName === 'SELECT') element.disabled = !capability.applicable;
-    // Required only when the user can/must supply a value (applicable or published fixed).
-    element.required = capability.applicable || capability.fixedValue != null;
+    // Required only for a non-applicable key whose published value the request must echo.
+    // Applicable blanks are the omit path (engine default), so they stay optional.
+    element.required = !capability.applicable && capability.fixedValue != null;
   }
   $('start').disabled = !strategy.runnable;
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');

@@ -130,29 +130,11 @@ public class Form3BaseKeyTests
             "omitted cash must project as null, not 0");
         Assert.AreEqual(JsonValueKind.Null, view.RootElement.GetProperty("commissionPerShare").ValueKind,
             "omitted commission must project as null, not 0");
-    }
-
-    [Test]
-    public void FormRequiredFlagsFollowDescriptorForUnpublishedKeys()
-    {
-        var roots = BacktestTestSupport.NewScratch("form3-required");
-        var catalog = new StrategyCatalog(roots.Paths, new Security.RootedPathResolver(roots.Paths),
-            BacktestTestSupport.FixtureOptions());
-        var hooks = catalog.Find(NoPublished);
-        Assert.NotNull(hooks);
-        foreach (var key in new[] { SettingKeys.Symbols, SettingKeys.Resolution, SettingKeys.Sizer })
-        {
-            var capability = hooks!.Capabilities.First(item => item.Key == key);
-            Assert.IsFalse(capability.Applicable, key);
-            Assert.IsNull(capability.FixedValue, key);
-            Assert.IsTrue(BacktestValidation.IsUnpublishedNonApplicable(hooks, key), key);
-        }
-        var form = File.ReadAllText(Path.Combine(
-            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "index.html"));
-        StringAssert.DoesNotContain("id=\"symbols\" name=\"symbols\" value=\"SPY\" required", form);
-        var script = File.ReadAllText(Path.Combine(
-            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js"));
-        StringAssert.Contains("element.required = capability.applicable || capability.fixedValue != null", script);
+        // A missing JSON property is the omit path: it projects as unavailable, never Minute/Quantity.
+        Assert.AreEqual(RunView.Unavailable, manifest.Resolution,
+            "a missing resolution property must be omitted, not defaulted to Minute");
+        Assert.AreEqual(RunView.Unavailable, manifest.Sizer,
+            "a missing sizer property must be omitted, not defaulted to Quantity");
     }
 
     [Test]

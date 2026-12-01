@@ -193,14 +193,14 @@ public sealed class BacktestSettings
     public string Strategy { get; set; } = string.Empty;
     public string Dataset { get; set; } = BacktestValidation.LocalDataset;
     public string[] Symbols { get; set; } = Array.Empty<string>();
-    public string Resolution { get; set; } = "Minute";
+    public string Resolution { get; set; } = string.Empty;
     public string StartDate { get; set; } = string.Empty;
     public string EndDate { get; set; } = string.Empty;
     /// <summary>Null/omitted means no wl-cash override; the engine's strategy default applies.</summary>
     public decimal? StartingCapital { get; set; }
     /// <summary>Null/omitted means no wl-margin-factor override; the engine's strategy default applies.</summary>
     public decimal? MarginFactor { get; set; }
-    public string Sizer { get; set; } = "Quantity";
+    public string Sizer { get; set; } = string.Empty;
     /// <summary>Explicit opt-in for the wl-sizer/wl-sizer-amount pair; null means no sizer key is sent.</summary>
     public decimal? SizerAmount { get; set; }
     /// <summary>Flat fee per order in account currency (ConstantFeeModel); not a per-share rate.
@@ -333,6 +333,8 @@ public static class BacktestValidation
             if (start == null) errors.Add(new ValidationError("startDate", "Expected yyyy-MM-dd."));
             else if (start.Value < new DateOnly(1900, 1, 1))
                 errors.Add(new ValidationError("startDate", "StartDate must not be before 1900-01-01."));
+            else if (start.Value > AlgorithmToday())
+                errors.Add(new ValidationError("startDate", "StartDate must not be in the future."));
         }
         if (!string.IsNullOrWhiteSpace(settings.EndDate))
         {
@@ -806,11 +808,12 @@ public static class BacktestValidation
     /// Yesterday in the Lean equity algorithm zone (America/New_York), matching
     /// <c>WLStrategyBase</c> StudioOverrides date parsing — not UTC yesterday.
     /// </summary>
-    internal static DateOnly AlgorithmYesterday()
+    internal static DateOnly AlgorithmToday()
     {
         var zone = TimeZoneInfo.FindSystemTimeZoneById(
             OperatingSystem.IsWindows() ? "Eastern Standard Time" : "America/New_York");
-        var today = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date;
-        return DateOnly.FromDateTime(today.AddDays(-1));
+        return DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date);
     }
+
+    internal static DateOnly AlgorithmYesterday() => AlgorithmToday().AddDays(-1);
 }

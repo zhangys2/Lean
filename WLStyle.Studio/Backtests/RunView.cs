@@ -368,7 +368,7 @@ public sealed record RunView
                     // Full admitting set, no duplicates (same rule as BoundSymbols).
                     if (universe.Count != 0 && set.Count == parts.Length && set.SetEquals(universe))
                     {
-                        result[key] = string.Join(",", set.OrderBy(part => part, StringComparer.Ordinal));
+                        result[key] = string.Join(",", parts.Select(part => part.ToUpperInvariant()));
                     }
                     break;
             }

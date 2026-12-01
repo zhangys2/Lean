@@ -361,6 +361,7 @@ public class StudioOverrideWiringTests
         WriteOwnedManifest(roots, "subset-symbols", ForgedParitySymbolsManifest("subset-symbols", "SPY"));
         WriteOwnedManifest(roots, "dup-symbols", ForgedParitySymbolsManifest("dup-symbols", "SPY,SPY,SPY"));
         WriteOwnedManifest(roots, "full-symbols", ForgedParitySymbolsManifest("full-symbols", "IWM,QQQ,SPY"));
+        WriteOwnedManifest(roots, "perm-symbols", ForgedParitySymbolsManifest("perm-symbols", "SPY,IWM,QQQ"));
         await using var host = await BacktestHostFixture.StartAsync(roots);
         using (var forged = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-symbols")))
         {
@@ -388,6 +389,12 @@ public class StudioOverrideWiringTests
         {
             var passed = full.RootElement.GetProperty("passedParameters");
             Assert.AreEqual("IWM,QQQ,SPY", passed.GetProperty("wl-symbols").GetString());
+        }
+        using (var perm = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/perm-symbols")))
+        {
+            var passed = perm.RootElement.GetProperty("passedParameters");
+            Assert.AreEqual("SPY,IWM,QQQ", passed.GetProperty("wl-symbols").GetString(),
+                "the echo must keep the stored order, uppercased, not sort the set");
         }
     }
 
