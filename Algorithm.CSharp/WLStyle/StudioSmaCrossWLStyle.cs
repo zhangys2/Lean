@@ -27,6 +27,7 @@ namespace QuantConnect.Algorithm.CSharp.WLStyle
     /// but resolves symbols and the Phase 4 size rule through the WLStudio helpers.
     /// With no overrides it trades one share of SPY exactly as the original does.
     /// </summary>
+    [WLStudioCapabilities(1, "wl-symbols", "wl-sizer", "wl-sizer-amount")]
     public sealed class StudioSmaCrossWLStyle : WLStrategyBase
     {
         private readonly Dictionary<Symbol, TimeSeries> _fast = new();

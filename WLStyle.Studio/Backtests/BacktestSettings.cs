@@ -6,7 +6,12 @@ using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
-/// <summary>Capability keys are the switches P5-G will flip when Lean supports general overrides.</summary>
+/// <summary>
+/// Capability keys are the exact Lean parameter names defined by the P5-G adapter contract.
+/// Resolution has no engine counterpart and can never be declared. The six base keys are applied
+/// by the engine for every strategy; <c>wl-symbols</c> and the <c>wl-sizer</c>/<c>wl-sizer-amount</c>
+/// pair are opt-in and only declared by a build-bound capability declaration.
+/// </summary>
 public static class SettingKeys
 {
     public const string Symbols = "wl-symbols";
@@ -16,23 +21,53 @@ public static class SettingKeys
     public const string Cash = "wl-cash";
     public const string Margin = "wl-margin-factor";
     public const string Sizer = "wl-sizer";
+    public const string SizerAmount = "wl-sizer-amount";
     public const string Commission = "wl-commission";
     public const string Slippage = "wl-slippage";
 
     public static readonly string[] All =
     {
-        Symbols, Resolution, Start, End, Cash, Margin, Sizer, Commission, Slippage
+        Symbols, Resolution, Start, End, Cash, Margin, Sizer, SizerAmount, Commission, Slippage
     };
+
+    /// <summary>Keys the WLStrategyBase applies for every strategy without an opt-in declaration.</summary>
+    public static readonly string[] BaseKeys =
+    {
+        Start, End, Cash, Margin, Commission, Slippage
+    };
+
+    /// <summary>Opt-in keys that require a build-bound declaration and helper consumption.</summary>
+    public static readonly string[] OptInKeys =
+    {
+        Symbols, Sizer, SizerAmount
+    };
+
+    public static bool IsEngineKey(string key) =>
+        key != null && key != Resolution && All.Contains(key, StringComparer.Ordinal);
+
+    /// <summary>Provenance attached to the manifest's record of parameters actually written.</summary>
+    public const string PassedProvenance =
+        "validated request; written to config/lean.json parameters after the config is durable";
 }
 
 /// <summary>
-/// One setting's capability. <see cref="FixedValue"/> is null when the catalog does not know the
-/// value the strategy hard-codes; such a strategy is not runnable until P5-G overrides land.
+/// One build-bound capability declaration. <see cref="ContractVersion"/> is the P5-G adapter
+/// contract the engine build must satisfy; a strategy whose declaration is missing or unbound is
+/// reported as unknown and is not runnable. Studio never decodes IL: it only reads this
+/// declaration and the engine build's metadata, and Lean stays authoritative at runtime.
 /// </summary>
 public sealed record SettingCapability(string Key, bool Applicable, string? FixedValue, string? Reason);
 
-/// <summary>
-/// Values actually observed in the produced result; "unknown" when the source lacks them. Traded
+public sealed record CapabilityDeclaration(
+    string Key, bool OptIn, string? FixedValue, decimal? SizerAmountDefault);
+
+public sealed record StudioDeclarationContract(
+    int ContractVersion, string Strategy, string BuildHash,
+    IReadOnlyList<CapabilityDeclaration> Capabilities,
+    DateOnly? JobStart, DateOnly? JobEnd, string? TimeZone,
+    decimal? StandaloneMarginFactor);
+
+/// <summary>Values actually observed in the produced result; "unknown" when the source lacks them. Traded
 /// symbols are reported separately because A2 derives them from events/trades, not the universe.
 /// </summary>
 public sealed record EffectiveSettings(
@@ -41,11 +76,12 @@ public sealed record EffectiveSettings(
     string TradedSymbols, string TradedSymbolsSource)
 {
     public const string UnknownValue = "unknown";
-    public const string TradedSymbolsProvenance = "derived from result events/trades; not the configured universe";
+    public const string TradedSymbolsProvenance = "result events/trades; not the configured universe";
 
     public static EffectiveSettings Unknown() => new(
-        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue,
-        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue);
+        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue,
+        UnknownValue, UnknownValue, UnknownValue, UnknownValue, UnknownValue,
+        UnknownValue, UnknownValue);
 }
 
 /// <summary>Runner options with explicit ceilings; invalid or excessive values fall back to safe defaults.</summary>
@@ -65,6 +101,12 @@ public sealed class BacktestRunOptions
     public int TeardownMilliseconds { get; init; } = 3000;
     public int DrainMilliseconds { get; init; } = 2000;
     public int ReapHardCapMilliseconds { get; init; } = 15000;
+
+    /// <summary>
+    /// Explicit test-only seam: when set, the catalog trusts this contract version instead of
+    /// probing the engine assembly. Production load leaves it null and always probes (fail closed).
+    /// </summary>
+    internal int? ContractVersionOverride { get; init; }
 
     public static BacktestRunOptions Load(Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
@@ -157,6 +199,9 @@ public sealed class BacktestSettings
     public decimal StartingCapital { get; set; } = 100000m;
     public decimal MarginFactor { get; set; } = 1m;
     public string Sizer { get; set; } = "Quantity";
+    /// <summary>Explicit opt-in for the wl-sizer/wl-sizer-amount pair; null means no sizer key is sent.</summary>
+    public decimal? SizerAmount { get; set; }
+    /// <summary>Flat fee per order in account currency (ConstantFeeModel); not a per-share rate.</summary>
     public decimal CommissionPerShare { get; set; }
     public decimal SlippagePercent { get; set; }
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
@@ -167,17 +212,44 @@ public sealed record ValidationError(string Field, string Message);
 /// <summary>
 /// Boundary validation. A setting the strategy cannot apply must equal its declared fixed value
 /// exactly (typed comparison); otherwise the request is rejected instead of being silently ignored.
+/// The actual planned override pair is validated before a run is allocated.
 /// </summary>
 public static class BacktestValidation
 {
     public const string LocalDataset = "local-lean";
     public const string RequiresOverrides = "requires Studio overrides (P5-G)";
     public const int MaxParameterText = 64;
+    public const int MaxParameterCount = 64;
+    public const int MaxDecimalScale = 6;
+    public const decimal MaxMarginFactor = 50m;
 
     public static readonly string[] Resolutions = { "Tick", "Second", "Minute", "Hour", "Daily" };
     public static readonly string[] Sizers = { "Quantity", "FixedValue", "PercentEquity", "MaxRiskPercent" };
 
     internal static readonly Regex SymbolPattern = new("^[A-Za-z][A-Za-z0-9._-]{0,19}$", RegexOptions.Compiled);
+
+    /// <summary>Exact ticker grammar accepted by the engine's wl-symbols parser (uppercase, ≤16).</summary>
+    internal static readonly Regex EngineSymbolPattern = new("^[A-Z0-9][A-Z0-9.\\-]{0,15}$", RegexOptions.Compiled);
+
+    internal static bool IsEngineSymbol(string symbol) =>
+        symbol != null && EngineSymbolPattern.IsMatch(symbol)
+        && !symbol.Split('.').Any(part => part.Length == 0 || part.All(character => !char.IsAsciiLetterOrDigit(character)));
+
+    /// <summary>
+    /// Studio accepts only values it can round-trip through the manifest and the engine without
+    /// losing precision; sub-rounding decimals are rejected instead of being silently ignored.
+    /// Trailing zeros do not count against the scale (1.0000000 == 1).
+    /// </summary>
+    internal static bool HasStudioScale(decimal value)
+    {
+        var unscaled = decimal.GetBits(value);
+        var scale = (unscaled[3] >> 16) & 0x7f;
+        if (scale <= MaxDecimalScale) return true;
+        // Strip trailing zeros: 1.0000000 has scale 7 but no lost precision.
+        var text = value.ToString(CultureInfo.InvariantCulture);
+        var fraction = text.Contains('.') ? text[(text.IndexOf('.') + 1)..] : string.Empty;
+        return fraction.TrimEnd('0').Length <= MaxDecimalScale;
+    }
 
     public static IReadOnlyList<ValidationError> Validate(
         BacktestSettings settings, StrategyDescriptor descriptor, RootedPathResolver resolver)
@@ -191,6 +263,10 @@ public static class BacktestValidation
         foreach (var name in settings.Unknown?.Keys ?? new Dictionary<string, JsonElement>().Keys)
         {
             errors.Add(new ValidationError(SafeField(name), "Unrecognized setting."));
+        }
+        if ((settings.Parameters?.Count ?? 0) > MaxParameterCount)
+        {
+            errors.Add(new ValidationError("parameters", $"At most {MaxParameterCount} parameters are allowed."));
         }
 
         if (string.IsNullOrWhiteSpace(settings.Strategy))
@@ -237,6 +313,10 @@ public static class BacktestValidation
         var end = ParseDate(settings.EndDate);
         if (start == null) errors.Add(new ValidationError("startDate", "Expected yyyy-MM-dd."));
         if (end == null) errors.Add(new ValidationError("endDate", "Expected yyyy-MM-dd."));
+        if (start != null && start.Value < new DateOnly(1900, 1, 1))
+            errors.Add(new ValidationError("startDate", "StartDate must not be before 1900-01-01."));
+        if (end != null && end.Value > DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-1)))
+            errors.Add(new ValidationError("endDate", "EndDate must not be in the future."));
         if (start != null && end != null)
         {
             if (start > end) errors.Add(new ValidationError("dateRange", "startDate must not be after endDate."));
@@ -246,15 +326,31 @@ public static class BacktestValidation
 
         if (settings.StartingCapital < 1m || settings.StartingCapital > 1_000_000_000m)
             errors.Add(new ValidationError("startingCapital", "Starting capital must be between 1 and 1000000000."));
+        else if (!HasStudioScale(settings.StartingCapital))
+            errors.Add(new ValidationError("startingCapital", $"Starting capital has more than {MaxDecimalScale} decimal places."));
         // P5-G / WLPortfolioRules require at least 1x; Studio passes wl-margin-factor into Lean.
-        if (settings.MarginFactor < 1m || settings.MarginFactor > 50m)
-            errors.Add(new ValidationError("marginFactor", "Margin factor must be between 1 and 50."));
+        if (settings.MarginFactor < 1m || settings.MarginFactor > MaxMarginFactor)
+            errors.Add(new ValidationError("marginFactor", $"Margin factor must be between 1 and {MaxMarginFactor}."));
+        else if (!HasStudioScale(settings.MarginFactor))
+            errors.Add(new ValidationError("marginFactor", $"Margin factor has more than {MaxDecimalScale} decimal places."));
         if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
             errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
         if (settings.CommissionPerShare < 0m || settings.CommissionPerShare > 100m)
-            errors.Add(new ValidationError("commissionPerShare", "Commission per share must be between 0 and 100."));
+            errors.Add(new ValidationError("commissionPerShare", "Commission per order must be between 0 and 100."));
+        else if (!HasStudioScale(settings.CommissionPerShare))
+            errors.Add(new ValidationError("commissionPerShare",
+                $"Commission per order has more than {MaxDecimalScale} decimal places."));
         if (settings.SlippagePercent < 0m || settings.SlippagePercent > 10m)
             errors.Add(new ValidationError("slippagePercent", "Slippage percent must be between 0 and 10."));
+        else if (!HasStudioScale(settings.SlippagePercent))
+            errors.Add(new ValidationError("slippagePercent", $"Slippage percent has more than {MaxDecimalScale} decimal places."));
+        if (settings.SizerAmount.HasValue)
+        {
+            if (settings.SizerAmount.Value < 0m || settings.SizerAmount.Value > 1_000_000_000m)
+                errors.Add(new ValidationError("sizerAmount", "Sizer amount must be between 0 and 1000000000."));
+            else if (!HasStudioScale(settings.SizerAmount.Value))
+                errors.Add(new ValidationError("sizerAmount", $"Sizer amount has more than {MaxDecimalScale} decimal places."));
+        }
 
         if (descriptor != null)
         {
@@ -266,6 +362,7 @@ public static class BacktestValidation
             else
             {
                 CheckCapabilities(descriptor, settings, symbolsValid, errors);
+                CheckPlannedRange(descriptor, settings, start, end, errors);
             }
             CheckParameters(descriptor, settings, errors);
         }
@@ -282,6 +379,59 @@ public static class BacktestValidation
             }
         }
         return errors;
+    }
+
+    /// <summary>
+    /// Validates the actual planned override pair before a run is allocated: strict effective
+    /// range when either date is overridden, one-sided edits against the fixed bound, and margin
+    /// eligibility from the strategy metadata. Lean remains authoritative for runtime-only facts.
+    /// </summary>
+    private static void CheckPlannedRange(StrategyDescriptor descriptor, BacktestSettings settings,
+        DateOnly? start, DateOnly? end, List<ValidationError> errors)
+    {
+        // A date is overridden only when it differs from the published value (or is applicable with
+        // no published value); an unchanged window is the strategy's own and Lean owns its range.
+        var startCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Start);
+        var endCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.End);
+        var startOverridden = startCap?.FixedValue is string sf
+            ? !string.Equals(settings.StartDate, sf, StringComparison.Ordinal)
+            : startCap?.Applicable == true;
+        var endOverridden = endCap?.FixedValue is string ef
+            ? !string.Equals(settings.EndDate, ef, StringComparison.Ordinal)
+            : endCap?.Applicable == true;
+
+        // The standalone margin check runs whether or not a date differs.
+        if (descriptor.StandaloneMarginFactor is { } standalone && settings.MarginFactor != standalone)
+        {
+            errors.Add(new ValidationError("marginFactor",
+                $"{descriptor.DisplayName} is admitted with a standalone margin factor of {standalone}; the requested margin conflicts."));
+        }
+
+        if (!startOverridden && !endOverridden)
+        {
+            return; // Both dates are the strategy's own job window; Lean owns the range.
+        }
+        if (start == null || end == null)
+        {
+            return; // A malformed date already has its own field error.
+        }
+        var effectiveStart = start.Value;
+        var effectiveEnd = end.Value;
+        if (startOverridden && !endOverridden && endCap?.FixedValue != null
+            && DateOnly.TryParseExact(endCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedEnd))
+        {
+            effectiveEnd = fixedEnd;
+        }
+        if (endOverridden && !startOverridden && startCap?.FixedValue != null
+            && DateOnly.TryParseExact(startCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedStart))
+        {
+            effectiveStart = fixedStart;
+        }
+        if (effectiveStart >= effectiveEnd)
+        {
+            errors.Add(new ValidationError("dateRange",
+                "The effective date range must be strictly increasing (startDate < endDate) when a date override is supplied."));
+        }
     }
 
     private static void CheckParameters(StrategyDescriptor descriptor, BacktestSettings settings,
@@ -358,13 +508,43 @@ public static class BacktestValidation
     private static void CheckCapabilities(StrategyDescriptor descriptor, BacktestSettings settings,
         bool symbolsValid, List<ValidationError> errors)
     {
+        var declared = descriptor.Capabilities.Where(capability => capability.Applicable)
+            .Select(capability => capability.Key).ToHashSet(StringComparer.Ordinal);
+
+        // Presence is explicit: an amount without a declared sizer capability is rejected, and a
+        // declared sizer without an amount is "use the strategy's behavior" (no pair is sent).
+        if (settings.SizerAmount.HasValue && !declared.Contains(SettingKeys.Sizer))
+        {
+            errors.Add(new ValidationError("sizerAmount",
+                $"{descriptor.DisplayName} does not declare the sizer capability; {RequiresOverrides}"));
+        }
+        // A changed sizer is only meaningful as a complete pair: reject a blank amount.
+        var sizerCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Sizer);
+        if (sizerCap?.Applicable == true && sizerCap.FixedValue is string defaultSizer
+            && !string.Equals(settings.Sizer ?? string.Empty, defaultSizer, StringComparison.Ordinal)
+            && settings.SizerAmount == null)
+        {
+            errors.Add(new ValidationError("sizerAmount",
+                "A changed position sizer requires an explicit sizer amount."));
+        }
+        if (declared.Contains(SettingKeys.Symbols) && symbolsValid
+            && settings.Symbols.Any(symbol => !IsEngineSymbol((symbol ?? string.Empty).ToUpperInvariant())))
+        {
+            errors.Add(new ValidationError("symbols", "Declared wl-symbols requires uppercase engine tickers."));
+        }
+
         foreach (var capability in descriptor.Capabilities)
         {
             if (capability.Applicable)
             {
                 continue;
             }
-            var fixedValue = capability.FixedValue ?? string.Empty;
+            // An unknown (unpublished) capability imposes no equality constraint; Lean is authoritative.
+            if (capability.FixedValue == null)
+            {
+                continue;
+            }
+            var fixedValue = capability.FixedValue;
             bool equal;
             switch (capability.Key)
             {
@@ -374,6 +554,8 @@ public static class BacktestValidation
                         // The malformed list already has its own field error.
                         continue;
                     }
+                    // A fixed universe is a set; the opt-in wl-symbols override is order-sensitive
+                    // and is validated when the pair is planned (PassedParameters uses ordered equality).
                     equal = SymbolSet(settings.Symbols).SetEquals(SymbolSet(fixedValue.Split(',')));
                     break;
                 case SettingKeys.Resolution:
@@ -421,10 +603,84 @@ public static class BacktestValidation
         SettingKeys.Cash => "startingCapital",
         SettingKeys.Margin => "marginFactor",
         SettingKeys.Sizer => "sizer",
+        SettingKeys.SizerAmount => "sizerAmount",
         SettingKeys.Commission => "commissionPerShare",
         SettingKeys.Slippage => "slippagePercent",
         _ => "settings"
     };
+
+    /// <summary>
+    /// The exact wl-* parameter set for one run. A declared key is sent only when its requested
+    /// value differs from the strategy's published default, so an unchanged request keeps the
+    /// engine's no-override behaviour. The sizer pair is sent together, and only on explicit opt-in.
+    /// </summary>
+    public static Dictionary<string, string> PassedParameters(BacktestSettings settings, StrategyDescriptor descriptor)
+    {
+        var passed = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (settings == null || descriptor == null)
+        {
+            return passed;
+        }
+        foreach (var capability in descriptor.Capabilities.Where(item => item.Applicable))
+        {
+            var text = capability.FixedValue ?? string.Empty;
+            switch (capability.Key)
+            {
+                case SettingKeys.Start:
+                    if (!string.Equals(settings.StartDate, text, StringComparison.Ordinal))
+                        passed[SettingKeys.Start] = settings.StartDate;
+                    break;
+                case SettingKeys.End:
+                    if (!string.Equals(settings.EndDate, text, StringComparison.Ordinal))
+                        passed[SettingKeys.End] = settings.EndDate;
+                    break;
+                case SettingKeys.Cash:
+                    if (!DecimalEquals(settings.StartingCapital, text))
+                        passed[SettingKeys.Cash] = settings.StartingCapital.ToString(CultureInfo.InvariantCulture);
+                    break;
+                case SettingKeys.Margin:
+                    if (!DecimalEquals(settings.MarginFactor, text))
+                        passed[SettingKeys.Margin] = settings.MarginFactor.ToString(CultureInfo.InvariantCulture);
+                    break;
+                case SettingKeys.Commission:
+                    if (!DecimalEquals(settings.CommissionPerShare, text))
+                        passed[SettingKeys.Commission] = settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture);
+                    break;
+                case SettingKeys.Slippage:
+                    if (!DecimalEquals(settings.SlippagePercent, text))
+                        passed[SettingKeys.Slippage] =
+                            (settings.SlippagePercent / 100m).ToString(CultureInfo.InvariantCulture);
+                    break;
+                case SettingKeys.Symbols:
+                    var symbols = settings.Symbols ?? Array.Empty<string>();
+                    if (symbols.Length != 0 && !OrderedEquals(symbols, text))
+                    {
+                        passed[SettingKeys.Symbols] =
+                            string.Join(",", symbols.Select(symbol => symbol.ToUpperInvariant()));
+                    }
+                    break;
+                case SettingKeys.Sizer:
+                case SettingKeys.SizerAmount:
+                    // The pair is emitted once, from either capability, and only on explicit opt-in.
+                    if (settings.SizerAmount.HasValue && !passed.ContainsKey(SettingKeys.Sizer))
+                    {
+                        passed[SettingKeys.Sizer] = settings.Sizer;
+                        passed[SettingKeys.SizerAmount] =
+                            settings.SizerAmount.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                    break;
+            }
+        }
+        return passed;
+    }
+
+    private static bool OrderedEquals(IEnumerable<string> symbols, string fixedText)
+    {
+        var fixedParts = fixedText.Split(',');
+        var list = symbols as IList<string> ?? symbols.ToArray();
+        return list.Count == fixedParts.Length
+            && !list.Where((symbol, index) => !string.Equals(symbol, fixedParts[index], StringComparison.OrdinalIgnoreCase)).Any();
+    }
 
     /// <summary>Exact typed equality: decimal equality ignores scale only (1.0 == 1), never rounds.</summary>
     private static bool DecimalEquals(decimal requested, string fixedText) =>

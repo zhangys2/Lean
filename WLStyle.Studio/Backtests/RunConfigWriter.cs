@@ -37,8 +37,9 @@ public sealed class RunConfigWriter
     }
 
     /// <param name="algorithmLocation">The run's own immutable build snapshot (a run-owned leaf).</param>
+    /// <param name="studioParameters">Validated P5-G wl-* overrides; no other key can reach Lean.</param>
     public string Write(RunStore store, string id, string fullyQualifiedType, string algorithmLocation,
-        IReadOnlyDictionary<string, string> parameters)
+        IReadOnlyDictionary<string, string> parameters, IReadOnlyDictionary<string, string> studioParameters = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         var runDirectory = store.RunDirectory(id);
@@ -71,6 +72,15 @@ public sealed class RunConfigWriter
         foreach (var (name, value) in (parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
                      .OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
+            values[name] = value;
+        }
+        foreach (var (name, value) in (studioParameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
+                     .OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            if (!SettingKeys.IsEngineKey(name) || value == null)
+            {
+                throw new ArgumentException("An unrecognized Studio override reached the config writer.");
+            }
             values[name] = value;
         }
         config["parameters"] = values;

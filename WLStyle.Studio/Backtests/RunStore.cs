@@ -74,7 +74,7 @@ public sealed record RunEvent(
 
 public sealed record RequestedSettings(
     string[] Symbols, string Resolution, string Start, string End, string Cash,
-    string Margin, string Sizer, string Commission, string Slippage,
+    string Margin, string Sizer, string SizerAmount, string Commission, string Slippage,
     Dictionary<string, string> Parameters);
 
 /// <summary>On-disk manifest. It is never serialized to the browser directly; see <see cref="RunView"/>.</summary>
@@ -97,12 +97,17 @@ public sealed record RunManifest
     public decimal CommissionPerShare { get; set; }
     public decimal SlippagePercent { get; set; }
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Exact wl-* parameters written to this run's config, with their provenance.</summary>
+    public Dictionary<string, string> PassedParameters { get; set; } = new(StringComparer.Ordinal);
+    public string PassedProvenance { get; set; } = string.Empty;
     public RequestedSettings Requested { get; set; } = new(
-        Array.Empty<string>(), "", "", "", "", "", "", "", "", new Dictionary<string, string>());
+        Array.Empty<string>(), "", "", "", "", "", "", "", "", "", new Dictionary<string, string>());
     public EffectiveSettings Effective { get; set; } = EffectiveSettings.Unknown();
     public string BuildAssembly { get; set; } = string.Empty;
     public string LaunchedAssembly { get; set; } = string.Empty;
     public string BuildDigest { get; set; } = "unavailable";
+    /// <summary>Digest of the engine (WLStyle) DLL bytes used for the capability contract probe.</summary>
+    public string EngineDigest { get; set; } = "unavailable";
     public string SourceRevision { get; set; } = "unavailable";
     public string BuiltType { get; set; } = string.Empty;
     public string ConfigPath { get; set; } = string.Empty;

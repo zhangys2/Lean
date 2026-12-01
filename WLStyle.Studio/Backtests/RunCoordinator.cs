@@ -231,10 +231,32 @@ public sealed class RunCoordinator
         }
         var views = _store.List()
             .Where(manifest => active == null || !string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
-            .Select(manifest => RunView.From(manifest, manifest.Id, context, false)).ToList();
-        if (active != null && View(active.Id) is { } current)
+            .Select(manifest =>
+            {
+                try
+                {
+                    return RunView.From(manifest, manifest.Id, context, false);
+                }
+                catch (Exception)
+                {
+                    return null; // one malformed manifest must not fail the whole listing
+                }
+            })
+            .Where(view => view != null)
+            .ToList();
+        if (active != null)
         {
-            views.Insert(0, current);
+            try
+            {
+                if (View(active.Id) is { } current)
+                {
+                    views.Insert(0, current);
+                }
+            }
+            catch (Exception)
+            {
+                // skip a malformed active manifest
+            }
         }
         return views;
     }
@@ -432,9 +454,18 @@ public sealed class RunCoordinator
             try
             {
                 var configPath = _configWriter.Write(_store, state.Id, state.Manifest.Strategy,
-                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), LeanParameters(state.Manifest));
+                    _store.Leaf(state.Id, state.Manifest.LaunchedAssembly), LeanParameters(state.Manifest),
+                    state.Manifest.PassedParameters);
                 lock (state.Gate)
                 {
+                    // "Passed" is published only after the config is durable, and is exactly what was written.
+                    var written = LeanParameters(state.Manifest);
+                    foreach (var pair in state.Manifest.PassedParameters)
+                    {
+                        written[pair.Key] = pair.Value;
+                    }
+                    state.Manifest.PassedParameters = written;
+                    state.Manifest.PassedProvenance = SettingKeys.PassedProvenance;
                     state.Manifest.ConfigPath = RunConfigWriter.ConfigLeaf;
                     state.Manifest.StdoutPath = "stdout.log";
                     state.Manifest.StderrPath = "stderr.log";
@@ -466,6 +497,15 @@ public sealed class RunCoordinator
                 // The digest is re-taken at launch, under the gate, from the exact file Lean loads.
                 var launchedDigest = "sha256:" + StrategyCatalog.Digest(_store.Leaf(state.Id, state.Manifest.LaunchedAssembly));
                 if (!string.Equals(launchedDigest, state.Manifest.BuildDigest, StringComparison.Ordinal))
+                {
+                    CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
+                    return;
+                }
+                // Pin the engine contract to the bytes that will load at launch, under the same gate
+                // and immediately before process creation. The "unavailable" skip is only the test seam;
+                // every production descriptor carries a sha256 engine digest.
+                if (!string.Equals(state.Manifest.EngineDigest, "unavailable", StringComparison.Ordinal)
+                    && !string.Equals(_catalog.ReadContract().EngineDigest, state.Manifest.EngineDigest, StringComparison.Ordinal))
                 {
                     CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     return;
@@ -852,16 +892,20 @@ public sealed class RunCoordinator
             CommissionPerShare = settings.CommissionPerShare,
             SlippagePercent = settings.SlippagePercent,
             Parameters = parameters,
+            PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
+            PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
                 settings.Symbols.ToArray(), settings.Resolution, settings.StartDate, settings.EndDate,
                 settings.StartingCapital.ToString(CultureInfo.InvariantCulture),
                 settings.MarginFactor.ToString(CultureInfo.InvariantCulture), settings.Sizer,
+                settings.SizerAmount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture),
                 settings.SlippagePercent.ToString(CultureInfo.InvariantCulture),
                 new Dictionary<string, string>(parameters, StringComparer.Ordinal)),
             Effective = EffectiveSettings.Unknown(),
             BuildAssembly = _options.AlgorithmAssembly,
             BuiltType = descriptor.TypeName,
+            EngineDigest = descriptor.EngineDigest,
             SourceRevision = "unavailable",
             CreatedUtc = now,
             UpdatedUtc = now,

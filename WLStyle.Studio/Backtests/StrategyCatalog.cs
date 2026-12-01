@@ -11,7 +11,7 @@ namespace QuantConnect.WLStyle.Studio.Backtests;
 
 /// <summary>
 /// One declared parameter. <see cref="Applicable"/> is true only when this exact declaration is
-/// bound to the strategy and build by a valid P4 export; otherwise the strategy's own declared
+/// bound to this strategy and build by a valid P4 export; otherwise the strategy's own declared
 /// default is shown and no override is accepted.
 /// </summary>
 public sealed record ParameterDescriptor(
@@ -28,13 +28,20 @@ public sealed record StrategyDescriptor(
     string? MetadataReason,
     bool Runnable,
     string? RunnableReason,
-    string BuildDigest);
+    string BuildDigest,
+    int ContractVersion,
+    decimal? StandaloneMarginFactor,
+    string EngineDigest);
 
 /// <summary>
 /// Read-only catalog of WLStyle strategies in the configured build. Type names come from assembly
-/// metadata (no assembly is loaded). The catalog is keyed by the build's bytes: discovery, metadata
-/// binding and the digest all come from one read of the file, and a changed build is re-read.
-/// Ranges come only from a P4 export sidecar that names this strategy and this build's digest.
+/// metadata (no assembly is loaded and no IL is decoded). The catalog is keyed by the build's bytes:
+/// discovery, metadata binding and the digest all come from one read of the file, and a changed build
+/// is re-read. Ranges come only from a P4 export sidecar that names this strategy and this build's
+/// digest. Capabilities come from a build-bound, versioned declaration: the six base keys require the
+/// engine build to satisfy the P5-G adapter contract (checked from metadata, not IL); the opt-in
+/// keys are only advertised when a build-bound declaration names them. Anything unverifiable is
+/// reported as unknown, and Lean stays authoritative at runtime.
 /// </summary>
 public sealed class StrategyCatalog
 {
@@ -44,6 +51,13 @@ public sealed class StrategyCatalog
     public const string UnknownType = "unknown";
     public const string FixedByStrategy = "fixed by strategy";
     public const string FixedValueUnpublished = "fixed by strategy; value not published by the catalog";
+    public const string UnknownCapability = "unknown; not declared by a build-bound contract";
+    public const string PreP5GReason = "the configured engine build predates the P5-G adapter contract";
+
+    /// <summary>Contract version the engine build must satisfy for the base keys to be advertised.</summary>
+    public const int P5GContractVersion = 1;
+    public const long MaxMetadataBytes = 1_048_576;
+    public const int MaxMetadataParameters = 64;
 
     // Declared AddParameter name/type/default in the public Phase 4 example strategies. Types match
     // the strategy's AddParameter type argument; a range is shown only when a valid, build-bound
@@ -56,6 +70,10 @@ public sealed class StrategyCatalog
                 ("riskPct", "decimal", "2"), ("stopPct", "decimal", "5"), ("lookback", "decimal", "20")
             },
             ["QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle"] = new[]
+            {
+                ("Fast", "int", "10"), ("Slow", "int", "30")
+            },
+            ["QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle"] = new[]
             {
                 ("Fast", "int", "10"), ("Slow", "int", "30")
             },
@@ -76,13 +94,24 @@ public sealed class StrategyCatalog
                 "spy", "Minute", "2013-10-07", "2013-10-11", "100000", "1", "Quantity", "0", "0"),
             ["QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle"] = Fixed(
                 "spy", "Minute", "2013-10-07", "2013-10-11", "100000", "1", "Quantity", "0", "0"),
+            ["QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle"] = Fixed(
+                "spy", "Minute", "2013-10-07", "2013-10-11", "100000", "1", "Quantity", "0", "0"),
             ["QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo"] = Fixed(
                 "iwm,qqq,spy", "Daily", "2010-01-01", "2020-12-31", "100000", "1", "Quantity", "0", "0")
         };
 
+    // Strategies admitted with a standalone margin factor: the requested margin must equal it.
+    private static readonly Dictionary<string, decimal> StandaloneMargins =
+        new(StringComparer.Ordinal)
+        {
+            ["QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo"] = 1m
+        };
+
     private readonly RootedPathResolver _resolver;
     private readonly string _configuredAssembly;
+    private readonly string _launcherAssembly;
     private readonly string _metadataFileName;
+    private readonly int? _contractVersionOverride;
     private readonly object _sync = new();
     private Snapshot _snapshot;
 
@@ -93,10 +122,38 @@ public sealed class StrategyCatalog
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
         ArgumentNullException.ThrowIfNull(options);
         _configuredAssembly = options.AlgorithmAssembly;
+        _launcherAssembly = options.LauncherAssembly;
         _metadataFileName = options.MetadataFileName;
+        _contractVersionOverride = options.ContractVersionOverride;
     }
 
     public string AssemblyPath => _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _configuredAssembly);
+
+    /// <summary>The WLStyle engine assembly next to the configured launcher (no Debug/Release guess).</summary>
+    public string EngineAssemblyPath
+    {
+        get => TryResolveEngineAssembly(out var path) ? path : string.Empty;
+    }
+
+    /// <summary>
+    /// Resolves the complete engine DLL path through <see cref="RootedPathResolver"/> (symlinks
+    /// resolved, containment enforced). Returns false when the final target escapes the root.
+    /// </summary>
+    public bool TryResolveEngineAssembly(out string path)
+    {
+        path = string.Empty;
+        try
+        {
+            var relative = Path.Combine(
+                Path.GetDirectoryName(_launcherAssembly) ?? string.Empty, "QuantConnect.Algorithm.WLStyle.dll");
+            path = _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, relative);
+            return true;
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException or IOException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Discovery (type names, digest) is cached per build file; sidecar metadata is re-read on
@@ -105,7 +162,10 @@ public sealed class StrategyCatalog
     public IReadOnlyList<StrategyDescriptor> List()
     {
         var discovery = Current();
-        return discovery.TypeNames.Select(typeName => Describe(typeName, discovery.Digest)).ToArray();
+        var (contractVersion, engineDigest) = ReadContract();
+        return discovery.TypeNames
+            .Select(typeName => Describe(typeName, discovery.Digest, contractVersion, engineDigest, discovery.OptIn))
+            .ToArray();
     }
 
     public StrategyDescriptor Find(string typeName) => string.IsNullOrWhiteSpace(typeName)
@@ -119,6 +179,44 @@ public sealed class StrategyCatalog
     {
         using var stream = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Contract version for the base keys. An explicit test seam wins; otherwise the engine's
+    /// WLStyle assembly next to the configured launcher must expose the capability attribute type.
+    /// A missing/unreadable/invalid engine assembly returns 0 (fail closed) — no Debug/Release guess.
+    /// </summary>
+    public int ReadContractVersion() => ReadContract().Version;
+
+    /// <summary>
+    /// Contract version and the digest of the engine DLL bytes used for the probe. An explicit test
+    /// seam wins; otherwise the engine assembly is resolved through the root resolver and hashed.
+    /// A missing/unreadable/escaping/invalid engine assembly returns version 0 (fail closed).
+    /// </summary>
+    public (int Version, string EngineDigest) ReadContract()
+    {
+        if (_contractVersionOverride is { } overrideVersion)
+        {
+            return (overrideVersion, "unavailable");
+        }
+        if (!TryResolveEngineAssembly(out var enginePath))
+        {
+            return (0, "unavailable");
+        }
+        try
+        {
+            if (new FileInfo(enginePath).Length > StudioCapabilityReader.MaxAssemblyBytes)
+            {
+                return (0, "unavailable"); // size check BEFORE any read
+            }
+            var engineBytes = File.ReadAllBytes(enginePath);
+            var digest = "sha256:" + Digest(engineBytes);
+            return (StudioCapabilityReader.HasEngineContract(engineBytes) ? P5GContractVersion : 0, digest);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OutOfMemoryException)
+        {
+            return (0, "unavailable");
+        }
     }
 
     private Snapshot Current()
@@ -139,31 +237,87 @@ public sealed class StrategyCatalog
 
     private static Snapshot Load(string path, (long, long) stamp)
     {
+        var empty = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (stamp.Item1 < 0)
         {
-            return new Snapshot(stamp, string.Empty, Array.Empty<string>());
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
         }
-        var bytes = File.ReadAllBytes(path);
-        return new Snapshot(stamp, Digest(bytes), ReadStrategyTypeNames(bytes));
+        if (new FileInfo(path).Length > StudioCapabilityReader.MaxAssemblyBytes)
+        {
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
+        }
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OutOfMemoryException)
+        {
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
+        }
+        var typeNames = ReadStrategyTypeNames(bytes);
+        // Parse each strategy's attribute from the SAME bytes whose digest is stored below.
+        var optIn = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var typeName in typeNames)
+        {
+            if (StudioCapabilityReader.TryReadOptInKeys(bytes, typeName, P5GContractVersion, out var keys))
+            {
+                optIn[typeName] = keys;
+            }
+        }
+        return new Snapshot(stamp, Digest(bytes), typeNames, optIn);
     }
 
-    private StrategyDescriptor Describe(string typeName, string digest)
+    private StrategyDescriptor Describe(string typeName, string digest, int contractVersion,
+        string engineDigest, IReadOnlyDictionary<string, IReadOnlyList<string>> optInMap)
     {
         var (parameters, availability, reason) = ReadParameters(typeName, digest);
         var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
         FixedSettings.TryGetValue(typeName, out var fixedValues);
+        decimal? standaloneMargin = StandaloneMargins.TryGetValue(typeName, out var marginValue) ? marginValue : null;
+        // Opt-in keys come from the strategy's own build-bound attribute, parsed from the same bytes
+        // as the descriptor digest. Missing attribute / version mismatch => unknown.
+        IReadOnlyList<string> optIn = optInMap != null && optInMap.TryGetValue(typeName, out var declaredKeys)
+            ? declaredKeys : null;
+        var contractKnown = contractVersion >= P5GContractVersion;
         var capabilities = SettingKeys.All.Select(key =>
         {
-            var known = fixedValues != null && fixedValues.TryGetValue(key, out _);
-            return new SettingCapability(key, false, known ? fixedValues[key] : null,
-                known ? FixedByStrategy : FixedValueUnpublished);
+            var isOptIn = SettingKeys.OptInKeys.Contains(key, StringComparer.Ordinal);
+            string fixedValue = null;
+            var fixedKnown = fixedValues != null && fixedValues.TryGetValue(key, out fixedValue);
+            if (isOptIn)
+            {
+                // Opt-in keys are applicable only when a build-bound declaration names them; otherwise
+                // they keep the strategy's fixed default when one is published, or stay unknown.
+                if (optIn != null && optIn.Contains(key))
+                {
+                    return new SettingCapability(key, true, fixedKnown ? fixedValue : null, FixedByStrategy);
+                }
+                if (fixedKnown)
+                {
+                    return new SettingCapability(key, false, fixedValue, FixedByStrategy);
+                }
+                return new SettingCapability(key, false, null, UnknownCapability);
+            }
+            if (!contractKnown)
+            {
+                return new SettingCapability(key, false, null, UnknownCapability);
+            }
+            return new SettingCapability(key, false, fixedKnown ? fixedValue : null,
+                fixedKnown ? FixedByStrategy : FixedValueUnpublished);
         }).ToArray();
-        var runnable = capabilities.All(capability => capability.Applicable || capability.FixedValue != null);
+        // Unknown opt-in capabilities are optional and never block a run; only the base keys and
+        // resolution must be fixed (or declared) for the strategy to be runnable.
+        var runnable = contractKnown
+            && capabilities.Where(capability => !SettingKeys.OptInKeys.Contains(capability.Key, StringComparer.Ordinal))
+                .All(capability => capability.Applicable || capability.FixedValue != null);
         return new StrategyDescriptor(
             typeName, shortName, parameters, parameters.Any(parameter => parameter.Applicable),
             capabilities, availability, reason, runnable,
-            runnable ? null : $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}.",
-            digest);
+            runnable ? null
+                : contractKnown ? $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}."
+                : PreP5GReason,
+            digest, contractVersion, standaloneMargin, engineDigest);
     }
 
     public static IReadOnlyList<string> ReadStrategyTypeNames(string assemblyPath) =>
@@ -274,6 +428,11 @@ public sealed class StrategyCatalog
             return (FromDeclared(declared, "P4 parameter export metadata not present."), MetadataUnavailable,
                 "P4 parameter export metadata not present.");
         }
+        if (new FileInfo(metadataPath).Length > MaxMetadataBytes)
+        {
+            const string reason = "P4 parameter export metadata is too large.";
+            return (FromDeclared(declared, reason), MetadataUnavailable, reason);
+        }
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllText(metadataPath));
@@ -330,7 +489,8 @@ public sealed class StrategyCatalog
         if (root.ValueKind != JsonValueKind.Object
             || !TryString(root, "strategy", out var strategy) || !string.Equals(strategy, typeName, StringComparison.Ordinal)
             || !TryString(root, "buildHash", out var hash) || !string.Equals(hash, buildDigest, StringComparison.Ordinal)
-            || !root.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Array)
+            || !root.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Array
+            || parameters.GetArrayLength() > MaxMetadataParameters)
         {
             return null;
         }
@@ -435,5 +595,7 @@ public sealed class StrategyCatalog
         return string.Empty;
     }
 
-    private sealed record Snapshot((long, long) Stamp, string Digest, IReadOnlyList<string> TypeNames);
+    private sealed record Snapshot(
+        (long, long) Stamp, string Digest, IReadOnlyList<string> TypeNames,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> OptIn);
 }
