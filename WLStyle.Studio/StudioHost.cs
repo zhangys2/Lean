@@ -73,6 +73,7 @@ public static class StudioHost
         app.UseStaticFiles();
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
+        app.MapHistoryEndpoints();
         app.MapBacktestsEndpoints().MapStrategiesEndpoints();
         app.MapOptimizationsEndpoints();
         // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
