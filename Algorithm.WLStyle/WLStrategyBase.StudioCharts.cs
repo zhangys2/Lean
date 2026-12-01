@@ -384,20 +384,29 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
 
                     var payloadBytes = Encoding.UTF8.GetByteCount(artifact.Json);
-                    if (!TryAdmitWrite(payloadBytes, options.MaxRunBytes, ref runBytes))
+                    // Room check only: charge runPoints/runBytes after a save that lands.
+                    if (runBytes + payloadBytes > options.MaxRunBytes)
                     {
                         TryWriteBudgetExhaustedMarker(options, ref runBytes);
                         break;
                     }
 
-                    runPoints += artifact.Points;
                     var key = $"{StudioChartsKeyPrefix}/{ChartKey(artifact.KeyIdentity)}.json";
                     try
                     {
-                        if (!ObjectStore.SaveString(key, artifact.Json))
+                        if (ObjectStore.SaveString(key, artifact.Json))
                         {
-                            var unavailable = Unavailable(request, "save-failed", "ObjectStore.SaveString returned false");
-                            ObjectStore.SaveString(key, unavailable.Json);
+                            runBytes += payloadBytes;
+                            runPoints += artifact.Points;
+                        }
+                        else
+                        {
+                            var unavailable = Unavailable(
+                                request, "save-failed", "ObjectStore.SaveString returned false");
+                            if (ObjectStore.SaveString(key, unavailable.Json))
+                            {
+                                runBytes += Encoding.UTF8.GetByteCount(unavailable.Json);
+                            }
                         }
                     }
                     catch (Exception saveError)
@@ -406,11 +415,14 @@ namespace QuantConnect.Algorithm.WLStyle
                         {
                             var unavailable = Unavailable(
                                 request, "save-failed", TruncateForError(saveError.Message));
-                            ObjectStore.SaveString(key, unavailable.Json);
+                            if (ObjectStore.SaveString(key, unavailable.Json))
+                            {
+                                runBytes += Encoding.UTF8.GetByteCount(unavailable.Json);
+                            }
                         }
                         catch
                         {
-                            // Still do not fail the backtest.
+                            // Still do not fail the backtest; nothing charged.
                         }
                     }
                 }
@@ -419,16 +431,6 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 // Chart capture is optional after initialization.
             }
-        }
-
-        private bool TryAdmitWrite(int payloadBytes, int maxRunBytes, ref int runBytes)
-        {
-            if (runBytes + payloadBytes > maxRunBytes)
-            {
-                return false;
-            }
-            runBytes += payloadBytes;
-            return true;
         }
 
         private void TryWriteBudgetExhaustedMarker(WLStudioChartOptions options, ref int runBytes)
@@ -611,7 +613,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 {
                     var remove = built - keep;
                     bars.RemoveRange(keep, remove);
-                    droppedBars += remove;
+                    // Byte-prefix cuts are not a bars-budget truncation.
                     droppedByteRows += remove;
                 }
             }
@@ -669,11 +671,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 droppedMarkers++;
                 droppedPointRows++;
             }
-            AttachMarkersToPublishedBuckets(markers, bars, bucketTicks);
+            AttachMarkersToPublishedBuckets(markers, bars, bucketTicks, downsample);
 
-            // (e) Measure. Overlays that do not fit are dropped whole (markers, then series).
-            // Truncation records can grow past the price-only slack: re-fit the bar prefix once
-            // with the final counters, still never restoring overlays over price.
+            // (e) Measure. Remeasure after clearing markers; drop an indicator family only when
+            // still over. Fallback after shedding uses the FINAL counters (never a pre-admission
+            // snapshot); if that price-only document is still over, re-fit the bar prefix once.
             var json = SerializeWithTruncations(
                 history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
                 truncations, bars, markers, series,
@@ -685,44 +687,61 @@ namespace QuantConnect.Algorithm.WLStyle
                 droppedMarkers += markers.Count;
                 droppedByteRows += markers.Count;
                 markers.Clear();
+                json = SerializeWithTruncations(
+                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, markers, series,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                    out bytesTotal, out points, out usedBytes);
             }
-            if (bytesTotal > options.MaxBytes && series.Count > 0)
+            while (bytesTotal > options.MaxBytes && series.Count > 0)
             {
-                // Will remeasure after the optional bar re-fit below.
-                foreach (var state in series)
-                {
-                    droppedIndicators += state.ClearAll();
-                    droppedByteRows++;
-                }
-                series.Clear();
+                var last = series[series.Count - 1];
+                var removed = last.ClearAll();
+                series.RemoveAt(series.Count - 1);
+                droppedIndicators += removed;
+                droppedByteRows += removed;
+                json = SerializeWithTruncations(
+                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
+                    truncations, bars, markers, series,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                    out bytesTotal, out points, out usedBytes);
             }
-            if (bytesTotal > options.MaxBytes && bars.Count > 0)
+            if (bytesTotal > options.MaxBytes)
             {
-                var built = bars.Count;
-                var keep = LongestFittingBarPrefix(
-                    options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
+                // Overlays are shed; rebuild price-only with the final drop counters so
+                // markers/indicators truncation records survive (no pre-admission snapshot).
+                json = SerializeWithTruncations(
+                    history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
                     truncations, bars, emptyMarkers, emptySeries,
-                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows);
-                if (keep <= 0)
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
+                    out bytesTotal, out points, out usedBytes);
+                if (bytesTotal > options.MaxBytes && bars.Count > 0)
                 {
-                    return Rejection(
-                        request, "total-budget-exceeded", options,
-                        $"points=0/{options.MaxPoints}, bytes=price-only");
-                }
-                if (keep < built)
-                {
-                    var remove = built - keep;
-                    bars.RemoveRange(keep, remove);
-                    droppedBars += remove;
-                    droppedByteRows += remove;
+                    var built = bars.Count;
+                    var keep = LongestFittingBarPrefix(
+                        options, history, display, identity, resolvedSecurity, warmup, timeZone,
+                        bucketTicks, truncations, bars, emptyMarkers, emptySeries,
+                        droppedBars, droppedMarkers, droppedIndicators, droppedPointRows,
+                        droppedByteRows);
+                    if (keep <= 0)
+                    {
+                        return Rejection(
+                            request, "total-budget-exceeded", options,
+                            $"points=0/{options.MaxPoints}, bytes=price-only");
+                    }
+                    if (keep < built)
+                    {
+                        var remove = built - keep;
+                        bars.RemoveRange(keep, remove);
+                        droppedByteRows += remove;
+                    }
+                    json = SerializeWithTruncations(
+                        history, display, identity, resolvedSecurity, warmup, options, timeZone,
+                        bucketTicks, truncations, bars, emptyMarkers, emptySeries,
+                        droppedBars, droppedMarkers, droppedIndicators, droppedPointRows,
+                        droppedByteRows, out bytesTotal, out points, out usedBytes);
                 }
             }
-
-            json = SerializeWithTruncations(
-                history, display, identity, resolvedSecurity, warmup, options, timeZone, bucketTicks,
-                truncations, bars, markers, series,
-                droppedBars, droppedMarkers, droppedIndicators, droppedPointRows, droppedByteRows,
-                out bytesTotal, out points, out usedBytes);
 
             if (bytesTotal > options.MaxBytes
                 || points > options.MaxPoints
@@ -779,10 +798,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 }
                 var prefix = bars.GetRange(0, count);
                 var extraDropped = bars.Count - count;
+                // Byte-prefix probes count toward bytes.dropped only, not bars.dropped.
                 return MeasurePayload(
                     options, history, display, identity, resolvedSecurity, warmup, timeZone, bucketTicks,
                     truncations, prefix, emptyMarkers, emptySeries,
-                    droppedBars + extraDropped, droppedMarkers, droppedIndicators, droppedPointRows,
+                    droppedBars, droppedMarkers, droppedIndicators, droppedPointRows,
                     droppedByteRows + extraDropped) <= options.MaxBytes;
             }
 
@@ -1001,7 +1021,8 @@ namespace QuantConnect.Algorithm.WLStyle
         private static void AttachMarkersToPublishedBuckets(
             List<StudioMarker> markers,
             List<StudioBar> bars,
-            long bucketTicks)
+            long bucketTicks,
+            bool downsample)
         {
             if (markers.Count == 0)
             {
@@ -1023,13 +1044,25 @@ namespace QuantConnect.Algorithm.WLStyle
             var orderedTicks = byTicks.Keys.OrderBy(ticks => ticks).ToArray();
             foreach (var marker in markers)
             {
-                var floor = marker.LocalTime.Ticks / span * span;
-                if (byTicks.TryGetValue(floor, out var exact))
+                // Fit path: exact-match a fill on a published bar end time (daily precise-end
+                // closes are not on the midnight floor grid). Floor only when downsampling.
+                if (byTicks.TryGetValue(marker.LocalTime.Ticks, out var exactBar))
                 {
-                    marker.BucketLocal = exact.BucketLocal;
+                    marker.BucketLocal = exactBar.BucketLocal;
                     marker.Attachment = "exact";
                     marker.AttachmentReason = null;
                     continue;
+                }
+                if (downsample)
+                {
+                    var floor = marker.LocalTime.Ticks / span * span;
+                    if (byTicks.TryGetValue(floor, out var floored))
+                    {
+                        marker.BucketLocal = floored.BucketLocal;
+                        marker.Attachment = "exact";
+                        marker.AttachmentReason = null;
+                        continue;
+                    }
                 }
 
                 var target = marker.LocalTime.Ticks;
