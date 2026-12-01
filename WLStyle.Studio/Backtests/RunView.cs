@@ -364,7 +364,9 @@ public sealed record RunView
                     if (symbols == Unavailable || symbols == EffectiveSettings.UnknownValue) break;
                     var universe = Universe(descriptor);
                     var parts = symbols.Split(',');
-                    if (universe.Count != 0 && parts.All(part => universe.Contains(part.ToUpperInvariant())))
+                    // Require the full admitting set (same rule as BoundSymbols); a subset is hidden.
+                    if (universe.Count != 0 && parts.Length == universe.Count
+                        && parts.All(part => universe.Contains(part.ToUpperInvariant())))
                     {
                         result[key] = string.Join(",", parts.Select(part => part.ToUpperInvariant()));
                     }

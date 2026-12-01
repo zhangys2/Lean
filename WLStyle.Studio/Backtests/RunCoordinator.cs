@@ -259,10 +259,13 @@ public sealed class RunCoordinator
                 }
                 catch (Exception exception)
                 {
-                    // One bad projection must not fail the listing or hide the run silently.
-                    _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
-                        manifest.Id);
-                    return RunView.ProjectionFailed(manifest.Id);
+                    // Stored list rows match detail: terminal failed, log once per id.
+                    if (_projectionLogged.TryAdd(manifest.Id, true))
+                    {
+                        _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
+                            manifest.Id);
+                    }
+                    return RunView.ProjectionFailed(manifest.Id, terminal: true);
                 }
             })
             .ToList();
@@ -277,8 +280,12 @@ public sealed class RunCoordinator
             }
             catch (Exception exception)
             {
-                _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
-                    active.Id);
+                // Active stays non-terminal so Cancel remains enabled; still log once per id.
+                if (_projectionLogged.TryAdd(active.Id, true))
+                {
+                    _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
+                        active.Id);
+                }
                 views.Insert(0, RunView.ProjectionFailed(active.Id));
             }
         }

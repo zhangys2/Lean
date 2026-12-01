@@ -113,7 +113,9 @@ public class Lows2SafetyTests
             var boom = doc.RootElement.EnumerateArray()
                 .SingleOrDefault(entry => entry.GetProperty("id").GetString() == "boom");
             Assert.AreNotEqual(default(JsonElement), boom, "throwing projection must not drop the run");
-            Assert.AreEqual(RunView.Unavailable, boom.GetProperty("status").GetString());
+            Assert.AreEqual(RunStatus.Failed, boom.GetProperty("status").GetString(),
+                "a stored projection failure in the list must be terminal failed like detail");
+            Assert.AreEqual("projection-failed", boom.GetProperty("failureCode").GetString());
             Assert.AreEqual("projection-failed", boom.GetProperty("failureReason").GetString());
         }
         finally
