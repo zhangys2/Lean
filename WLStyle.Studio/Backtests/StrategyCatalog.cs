@@ -114,6 +114,13 @@ public sealed class StrategyCatalog
     private readonly int? _contractVersionOverride;
     private readonly object _sync = new();
     private Snapshot _snapshot;
+    /// <summary>Stamp-keyed engine contract cache for <see cref="List"/> / <see cref="Find"/>.</summary>
+    private (long Length, long MtimeTicks) _engineStamp;
+    private (int Version, string EngineDigest)? _engineContract;
+    private int _engineDigestReads;
+
+    /// <summary>Test seam: how many times the engine DLL bytes were hashed for ReadContract.</summary>
+    internal int EngineDigestReads => Volatile.Read(ref _engineDigestReads);
 
     /// <summary>Does no disk I/O; the build is read on first use and whenever its file changes.</summary>
     public StrategyCatalog(StudioRootPaths roots, RootedPathResolver resolver, BacktestRunOptions options)
@@ -193,7 +200,12 @@ public sealed class StrategyCatalog
     /// seam wins; otherwise the engine assembly is resolved through the root resolver and hashed.
     /// A missing/unreadable/escaping/invalid engine assembly returns version 0 (fail closed).
     /// </summary>
-    public (int Version, string EngineDigest) ReadContract()
+    /// <param name="forceRefresh">
+    /// When false (catalog List/Find), reuse a cached (version, digest) keyed on the engine file's
+    /// length+mtime. When true (launch gate), always re-read and re-hash so a same-stamp content
+    /// rewrite is still detected.
+    /// </param>
+    public (int Version, string EngineDigest) ReadContract(bool forceRefresh = false)
     {
         if (_contractVersionOverride is { } overrideVersion)
         {
@@ -205,13 +217,33 @@ public sealed class StrategyCatalog
         }
         try
         {
-            if (new FileInfo(enginePath).Length > StudioCapabilityReader.MaxAssemblyBytes)
+            var info = new FileInfo(enginePath);
+            if (!info.Exists)
+            {
+                return (0, "unavailable");
+            }
+            if (info.Length > StudioCapabilityReader.MaxAssemblyBytes)
             {
                 return (0, "unavailable"); // size check BEFORE any read
             }
+            var stamp = (info.Length, info.LastWriteTimeUtc.Ticks);
+            lock (_sync)
+            {
+                if (!forceRefresh && _engineContract is { } cached && _engineStamp == stamp)
+                {
+                    return cached;
+                }
+            }
             var engineBytes = File.ReadAllBytes(enginePath);
-            var digest = "sha256:" + Digest(engineBytes);
-            return (StudioCapabilityReader.HasEngineContract(engineBytes) ? P5GContractVersion : 0, digest);
+            Interlocked.Increment(ref _engineDigestReads);
+            var result = (StudioCapabilityReader.HasEngineContract(engineBytes) ? P5GContractVersion : 0,
+                "sha256:" + Digest(engineBytes));
+            lock (_sync)
+            {
+                _engineStamp = stamp;
+                _engineContract = result;
+            }
+            return result;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OutOfMemoryException)
         {

@@ -237,12 +237,14 @@ public sealed class RunCoordinator
                 {
                     return RunView.From(manifest, manifest.Id, context, false);
                 }
-                catch (Exception)
+                catch (Exception exception)
                 {
-                    return null; // one malformed manifest must not fail the whole listing
+                    // One bad projection must not fail the listing or hide the run silently.
+                    _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
+                        manifest.Id);
+                    return RunView.ProjectionFailed(manifest.Id);
                 }
             })
-            .Where(view => view != null)
             .ToList();
         if (active != null)
         {
@@ -253,9 +255,11 @@ public sealed class RunCoordinator
                     views.Insert(0, current);
                 }
             }
-            catch (Exception)
+            catch (Exception exception)
             {
-                // skip a malformed active manifest
+                _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
+                    active.Id);
+                views.Insert(0, RunView.ProjectionFailed(active.Id));
             }
         }
         return views;
@@ -502,10 +506,12 @@ public sealed class RunCoordinator
                     return;
                 }
                 // Pin the engine contract to the bytes that will load at launch, under the same gate
-                // and immediately before process creation. The "unavailable" skip is only the test seam;
-                // every production descriptor carries a sha256 engine digest.
+                // and immediately before process creation. Always force-refresh (ignore List stamp
+                // cache) so a same-length+mtime rewrite is still build-changed. The "unavailable"
+                // skip is only the test seam; every production descriptor carries a sha256 digest.
                 if (!string.Equals(state.Manifest.EngineDigest, "unavailable", StringComparison.Ordinal)
-                    && !string.Equals(_catalog.ReadContract().EngineDigest, state.Manifest.EngineDigest, StringComparison.Ordinal))
+                    && !string.Equals(_catalog.ReadContract(forceRefresh: true).EngineDigest,
+                        state.Manifest.EngineDigest, StringComparison.Ordinal))
                 {
                     CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     return;

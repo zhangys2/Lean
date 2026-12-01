@@ -331,13 +331,15 @@ Subordinate keys are ignored when the switch is absent or explicitly `false`.
 | `wl-charts-max-run-points` | 1–1000000 combined points for all artifacts | 50000 |
 | `wl-charts-max-run-bytes` | 256–268435456 UTF-8 bytes for all artifacts | 8388608 |
 
-Budgets follow one deterministic order with no restore passes: **price rows
-first** (up to `max-bars` / `max-points`, never dropped for overlays); if the
-price-only document exceeds `max-bytes`, binary-search the longest oldest-first
-prefix that fits (reject when even one bar cannot fit); then indicator series
-only for surviving bar timestamps (whole family or nothing for the remaining
-byte/point room); then markers with leftover points and bytes. The final UTF-8
-size is measured once; `truncations[].bytes.kept` equals that size.
+Budgets follow one deterministic admission order: **price rows first** (up to
+`max-bars` / `max-points`, never dropped for overlays); if the price-only
+document exceeds `max-bytes`, binary-search the **longest oldest-first prefix**
+that fits (reject when even one bar cannot fit); then **indicator series** only
+for surviving bar timestamps (**whole family** or nothing for the remaining
+byte/point room); then **markers** with leftover points and bytes. After that
+admission, a final UTF-8 measure may shed markers first and then whole indicator
+families if the packed document is still over `max-bytes` (never a restore of
+earlier overlays). `truncations[].bytes.kept` equals the final size.
 `wl-charts-max-indicators` is a single per-symbol total across every family and
 component. Tag text is capped at 128 characters. **Every** saved payload counts
 toward the run byte budget, including fixed-size `status: "rejected"` documents

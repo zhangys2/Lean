@@ -86,10 +86,45 @@ public sealed record RunView
     public static bool IsValidId(string id) =>
         id != null && IdPattern.IsMatch(id);
 
+    /// <summary>Test seam: invoked at the start of <see cref="From"/>; production never sets it.</summary>
+    internal static Action<RunManifest> ProjectionProbe { get; set; }
+
+    /// <summary>
+    /// Fixed listing row when projecting a stored or active manifest throws. Keeps the id visible
+    /// so the UI can still target cancel / detail; every other field is unavailable.
+    /// </summary>
+    public static RunView ProjectionFailed(string requestedId) => new()
+    {
+        Id = IsValidId(requestedId) ? requestedId : Unavailable,
+        Status = Unavailable,
+        Phase = Unavailable,
+        Strategy = Unavailable,
+        Dataset = Unavailable,
+        Symbols = Array.Empty<string>(),
+        Resolution = Unavailable,
+        StartDate = Unavailable,
+        EndDate = Unavailable,
+        Sizer = Unavailable,
+        PassedProvenance = Unavailable,
+        Requested = new RequestedSettings(
+            Array.Empty<string>(), Unavailable, Unavailable, Unavailable, Unavailable,
+            Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, new Dictionary<string, string>()),
+        Effective = EffectiveSettings.Unknown(),
+        BuildAssembly = Unavailable,
+        LaunchedAssembly = Unavailable,
+        BuildDigest = Unavailable,
+        SourceRevision = Unavailable,
+        BuiltType = Unavailable,
+        FailureCode = FailureCodes.UnknownError,
+        FailureReason = "projection-failed",
+        Events = Array.Empty<RunEventView>()
+    };
+
     public static RunView From(RunManifest manifest, string requestedId, ProjectionContext context, bool persistenceFault)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(context);
+        ProjectionProbe?.Invoke(manifest);
         var id = IsValidId(requestedId) ? requestedId : Unavailable;
         var legacy = manifest.SchemaVersion < RunStore.CurrentSchema;
         var status = OneOf(manifest.Status, RunStatus.All);
