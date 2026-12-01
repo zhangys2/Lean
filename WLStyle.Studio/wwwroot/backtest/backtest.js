@@ -9,7 +9,8 @@ const maxEvents = 50;
 const fields = {
   'wl-symbols': 'symbols', 'wl-resolution': 'resolution', 'wl-start': 'startDate',
   'wl-end': 'endDate', 'wl-cash': 'startingCapital', 'wl-margin-factor': 'marginFactor',
-  'wl-sizer': 'sizer', 'wl-commission': 'commissionPerShare', 'wl-slippage': 'slippagePercent'
+  'wl-sizer': 'sizer', 'wl-sizer-amount': 'sizerAmount',
+  'wl-commission': 'commissionPerShare', 'wl-slippage': 'slippagePercent'
 };
 let strategies = [];
 // The watcher (SSE + polling) of the run shown in the panel. A start request has its own
@@ -72,6 +73,7 @@ function renderSettings() {
     const element = $(fields[capability.key]);
     if (!element) continue;
     // An unpublished fixed value is shown as unknown, never as the previous strategy's value.
+    // Presence is explicit: an unpublished value is blank, never the previous strategy's value.
     element.value = capability.fixedValue ?? '';
     element.placeholder = capability.fixedValue == null ? 'unknown (not published)' : '';
     element.readOnly = !capability.applicable;
@@ -123,6 +125,7 @@ function payload() {
     startingCapital: Number($('startingCapital').value),
     marginFactor: Number($('marginFactor').value),
     sizer: $('sizer').value,
+    sizerAmount: $('sizerAmount').value === '' ? null : Number($('sizerAmount').value),
     commissionPerShare: Number($('commissionPerShare').value),
     slippagePercent: Number($('slippagePercent').value),
     parameters
@@ -172,6 +175,7 @@ function renderManifest(manifest) {
     'traded symbols (from result events/trades, not the universe)': manifest.effective?.tradedSymbols,
     'requested dates': `${manifest.requested?.start} → ${manifest.requested?.end}`,
     'effective dates': `${manifest.effective?.start} → ${manifest.effective?.end}`,
+    'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none',
