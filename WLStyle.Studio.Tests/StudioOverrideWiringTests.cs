@@ -75,13 +75,16 @@ public class StudioOverrideWiringTests
         CollectionAssert.Contains(declared, "wl-symbols");
         CollectionAssert.Contains(declared, "wl-sizer");
         CollectionAssert.Contains(declared, "wl-sizer-amount");
-        // Base keys stay fixed (the engine applies them); they are not opt-in.
-        CollectionAssert.DoesNotContain(declared, "wl-start");
+        // Base keys are applicable for every verified WLStrategyBase strategy (form v3).
+        CollectionAssert.Contains(declared, "wl-start");
+        CollectionAssert.Contains(declared, "wl-cash");
+        CollectionAssert.Contains(declared, "wl-margin-factor");
 
         var fixedDescriptor = catalog.Find(FixedStrategy);
         Assert.NotNull(fixedDescriptor);
         var fixedDeclared = fixedDescriptor!.Capabilities.Where(item => item.Applicable).Select(item => item.Key)
             .ToHashSet(StringComparer.Ordinal);
+        CollectionAssert.Contains(fixedDeclared, "wl-start");
         CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer");
         CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer-amount");
     }
@@ -159,13 +162,17 @@ public class StudioOverrideWiringTests
     public async Task PassedParametersAreProjectedTypedAndOnlyAfterTheConfigExists()
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-passed"));
-        var id = await Start(host, BacktestTestSupport.Settings());
+        var settings = BacktestTestSupport.Settings();
+        settings.StartingCapital = 123456m;
+        var id = await Start(host, settings);
         var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
         Assert.AreEqual(RunStatus.Completed, manifest.Status, manifest.FailureCode);
         var view = await GetJson(host, "/api/runs/" + id);
         Assert.IsTrue(view.TryGetProperty("passedParameters", out var passed), "passedParameters missing");
-        Assert.AreEqual("1", passed.GetProperty("wl-margin-factor").GetString(),
-            "the recorded wl-margin-factor must be the typed value actually written");
+        Assert.AreEqual("123456", passed.GetProperty("wl-cash").GetString(),
+            "the recorded wl-cash must be the typed override actually written");
+        Assert.IsFalse(passed.TryGetProperty("wl-margin-factor", out _),
+            "unchanged catalog margin must not appear as a user override in passedParameters");
         Assert.IsTrue(view.TryGetProperty("passedProvenance", out var provenance));
         Assert.AreNotEqual("unavailable", provenance.GetString(),
             "a completed run with a durable config must carry a confirmed provenance");

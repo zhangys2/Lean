@@ -22,7 +22,7 @@
         <label>Symbols (comma separated)
           <input id="symbols" name="symbols" value="SPY" required readonly>
         </label>
-        <label>Resolution (fixed by strategy)
+        <label>Resolution
           <select id="resolution" name="resolution" disabled>
             <option value="Minute" selected>Minute</option>
             <option value="Second">Second</option>
@@ -31,17 +31,17 @@
             <option value="Tick">Tick</option>
           </select>
         </label>
-        <label>Start date (fixed by strategy)
-          <input id="startDate" name="startDate" type="date" value="2013-10-07" required readonly>
+        <label>Start date
+          <input id="startDate" name="startDate" type="date" value="">
         </label>
-        <label>End date (fixed by strategy)
-          <input id="endDate" name="endDate" type="date" value="2013-10-07" required readonly>
+        <label>End date
+          <input id="endDate" name="endDate" type="date" value="">
         </label>
-        <label>Starting capital (fixed by strategy)
-          <input id="startingCapital" name="startingCapital" type="number" min="1" step="any" value="100000" required readonly>
+        <label>Starting capital
+          <input id="startingCapital" name="startingCapital" type="number" min="1" step="any" value="">
         </label>
-        <label>Margin factor (fixed by strategy)
-          <input id="marginFactor" name="marginFactor" type="number" min="1" max="50" step="any" value="1" required readonly>
+        <label>Margin factor
+          <input id="marginFactor" name="marginFactor" type="number" min="1" max="50" step="any" value="">
         </label>
         <label>Position sizer
           <select id="sizer" name="sizer" disabled>
@@ -54,11 +54,11 @@
         <label>Sizer amount (opt-in; blank = use strategy behavior)
           <input id="sizerAmount" name="sizerAmount" type="number" min="0" max="1000000000" step="any" placeholder="use strategy default" readonly>
         </label>
-        <label>Commission / order (fixed by strategy)
-          <input id="commissionPerShare" name="commissionPerShare" type="number" min="0" max="100" step="any" value="0" readonly>
+        <label>Commission / order
+          <input id="commissionPerShare" name="commissionPerShare" type="number" min="0" max="100" step="any" value="">
         </label>
-        <label>Slippage % (fixed by strategy)
-          <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="any" value="0" readonly>
+        <label>Slippage %
+          <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="any" value="">
         </label>
 
         <fieldset id="parameters">

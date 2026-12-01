@@ -65,6 +65,12 @@ async function loadStrategies() {
   renderSettings();
 }
 
+function optionalNumber(id) {
+  const text = $(id).value;
+  if (text === '') return null;
+  return Number(text);
+}
+
 function renderSettings() {
   const strategy = strategies.find((item) => item.typeName === $('strategy').value);
   const note = $('parameter-note');
@@ -72,10 +78,16 @@ function renderSettings() {
   for (const capability of strategy.capabilities || []) {
     const element = $(fields[capability.key]);
     if (!element) continue;
-    // An unpublished fixed value is shown as unknown, never as the previous strategy's value.
-    // Presence is explicit: an unpublished value is blank, never the previous strategy's value.
+    // Unpublished: blank + "strategy default (not published)". Unknown: blank + unknown note.
+    // Presence is explicit: never carry the previous strategy's value into an unpublished field.
     element.value = capability.fixedValue ?? '';
-    element.placeholder = capability.fixedValue == null ? 'unknown (not published)' : '';
+    if (capability.fixedValue == null) {
+      element.placeholder = capability.applicable
+        ? 'strategy default (not published)'
+        : 'unknown (not published)';
+    } else {
+      element.placeholder = '';
+    }
     element.readOnly = !capability.applicable;
     if (element.tagName === 'SELECT') element.disabled = !capability.applicable;
   }
@@ -115,21 +127,42 @@ function payload() {
   document.querySelectorAll('[data-parameter]').forEach((input) => {
     if (input.value !== '') parameters[input.dataset.parameter] = input.value;
   });
+  // Blank fields are omitted (null): the engine default of that strategy applies.
   return {
     strategy: $('strategy').value,
     dataset: 'local-lean',
     symbols: $('symbols').value.split(',').map((value) => value.trim()).filter(Boolean),
     resolution: $('resolution').value,
-    startDate: $('startDate').value,
-    endDate: $('endDate').value,
-    startingCapital: Number($('startingCapital').value),
-    marginFactor: Number($('marginFactor').value),
+    startDate: $('startDate').value || null,
+    endDate: $('endDate').value || null,
+    startingCapital: optionalNumber('startingCapital'),
+    marginFactor: optionalNumber('marginFactor'),
     sizer: $('sizer').value,
-    sizerAmount: $('sizerAmount').value === '' ? null : Number($('sizerAmount').value),
-    commissionPerShare: Number($('commissionPerShare').value),
-    slippagePercent: Number($('slippagePercent').value),
+    sizerAmount: optionalNumber('sizerAmount'),
+    commissionPerShare: optionalNumber('commissionPerShare'),
+    slippagePercent: optionalNumber('slippagePercent'),
     parameters
   };
+}
+
+function clientErrors(body) {
+  const errors = [];
+  const start = body.startDate;
+  const end = body.endDate;
+  if (start && end && start > end) errors.push('dateRange: startDate must not be after endDate');
+  if (body.startingCapital != null && !(body.startingCapital > 0)) {
+    errors.push('startingCapital: Starting capital must be greater than 0');
+  }
+  if (body.marginFactor != null && (body.marginFactor < 1 || body.marginFactor > 50)) {
+    errors.push('marginFactor: Margin factor must be between 1 and 50');
+  }
+  if (body.commissionPerShare != null && body.commissionPerShare < 0) {
+    errors.push('commissionPerShare: Commission per order must be between 0 and 100');
+  }
+  if (body.slippagePercent != null && (body.slippagePercent < 0 || body.slippagePercent > 10)) {
+    errors.push('slippagePercent: Slippage percent must be between 0 and 10');
+  }
+  return errors;
 }
 
 function resetPanel() {
@@ -264,9 +297,17 @@ $('run-form').addEventListener('submit', async (event) => {
   $('form-error').textContent = '';
   const start = $('start');
   start.disabled = true;
+  const body = payload();
+  const local = clientErrors(body);
+  if (local.length) {
+    $('form-error').textContent = local.join('; ');
+    const strategy = strategies.find((item) => item.typeName === $('strategy').value);
+    start.disabled = !(strategy?.runnable);
+    return;
+  }
   const request = new AbortController();
   try {
-    const result = await api('/api/backtests', { method: 'POST', body: JSON.stringify(payload()) }, request.signal);
+    const result = await api('/api/backtests', { method: 'POST', body: JSON.stringify(body) }, request.signal);
     // Only an accepted start replaces the watched run.
     watch(result.id);
   } catch (error) {

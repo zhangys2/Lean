@@ -482,13 +482,10 @@ public sealed class RunCoordinator
                     state.Manifest.PassedParameters);
                 lock (state.Gate)
                 {
-                    // "Passed" is published only after the config is durable, and is exactly what was written.
-                    var written = LeanParameters(state.Manifest);
-                    foreach (var pair in state.Manifest.PassedParameters)
-                    {
-                        written[pair.Key] = pair.Value;
-                    }
-                    state.Manifest.PassedParameters = written;
+                    // "Passed" is only the user overrides written as wl-* studio parameters — not the
+                    // LeanParameters defaults (strategy knobs / injected catalog margin).
+                    state.Manifest.PassedParameters = new Dictionary<string, string>(
+                        state.Manifest.PassedParameters, StringComparer.Ordinal);
                     state.Manifest.PassedProvenance = SettingKeys.PassedProvenance;
                     state.Manifest.ConfigPath = RunConfigWriter.ConfigLeaf;
                     state.Manifest.StdoutPath = "stdout.log";
@@ -910,23 +907,24 @@ public sealed class RunCoordinator
             Dataset = settings.Dataset,
             Symbols = settings.Symbols.ToArray(),
             Resolution = settings.Resolution,
-            StartDate = settings.StartDate,
-            EndDate = settings.EndDate,
-            StartingCapital = settings.StartingCapital,
-            MarginFactor = settings.MarginFactor,
+            StartDate = settings.StartDate ?? string.Empty,
+            EndDate = settings.EndDate ?? string.Empty,
+            StartingCapital = settings.StartingCapital ?? 0m,
+            MarginFactor = settings.MarginFactor ?? 0m,
             Sizer = settings.Sizer,
-            CommissionPerShare = settings.CommissionPerShare,
-            SlippagePercent = settings.SlippagePercent,
+            CommissionPerShare = settings.CommissionPerShare ?? 0m,
+            SlippagePercent = settings.SlippagePercent ?? 0m,
             Parameters = parameters,
             PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
             PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
-                settings.Symbols.ToArray(), settings.Resolution, settings.StartDate, settings.EndDate,
-                settings.StartingCapital.ToString(CultureInfo.InvariantCulture),
-                settings.MarginFactor.ToString(CultureInfo.InvariantCulture), settings.Sizer,
+                settings.Symbols.ToArray(), settings.Resolution,
+                settings.StartDate ?? string.Empty, settings.EndDate ?? string.Empty,
+                settings.StartingCapital?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                settings.MarginFactor?.ToString(CultureInfo.InvariantCulture) ?? string.Empty, settings.Sizer,
                 settings.SizerAmount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-                settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture),
-                settings.SlippagePercent.ToString(CultureInfo.InvariantCulture),
+                settings.CommissionPerShare?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                settings.SlippagePercent?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 new Dictionary<string, string>(parameters, StringComparer.Ordinal)),
             Effective = EffectiveSettings.Unknown(),
             BuildAssembly = _options.AlgorithmAssembly,
@@ -1074,7 +1072,12 @@ public sealed class RunCoordinator
     {
         var parameters = new Dictionary<string, string>(
             manifest.Parameters ?? new Dictionary<string, string>(), StringComparer.Ordinal);
-        parameters[SettingKeys.Margin] = manifest.MarginFactor.ToString(CultureInfo.InvariantCulture);
+        // Inject catalog/request margin only when the request carried a factor (>= 1). A blank
+        // omission leaves the engine default alone; PassedParameters still carries user overrides.
+        if (manifest.MarginFactor >= 1m)
+        {
+            parameters[SettingKeys.Margin] = manifest.MarginFactor.ToString(CultureInfo.InvariantCulture);
+        }
         return parameters;
     }
 
