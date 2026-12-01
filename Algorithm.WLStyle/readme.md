@@ -347,8 +347,9 @@ another write, the producer saves one fixed-size run-level
 `wl-studio-chart/budget-exhausted.json` marker (pre-reserved) and writes nothing
 more. Chart I/O or build failures after initialization record
 `status: "unavailable"` when possible and never fail the backtest or skip the
-final results flush. A failed save still charges the run point/byte budgets for
-the admitted artifact size (see chart known limits).
+final results flush. Run point/byte budgets are charged only after a save that
+lands; a failed chart save that writes the fallback `unavailable` document
+charges that document's UTF-8 length (0 points).
 
 ### Warmup, identity and time
 
@@ -389,13 +390,15 @@ keeps its exact UTC/local time, signed fill quantity, price, fee and event
 identity. Each marker's `bucketLocal` always references a bucket that exists in
 the emitted price series, or is JSON `null` with `attachmentReason:
 "no-price-data"` when there is no price series (never a default year-1
-timestamp). When the fill's floored bucket is missing (open print, gap, or a
-dropped candle), the marker attaches to the **nearest** published bucket with
-`attachment: "nearest"` and keeps its original timestamp; an exact floor match
-uses `attachment: "exact"`. Indicator values are **downsampled by
-last-ready-value per component per bucket**; they are not recomputed on
-aggregated bars. All values are emitted only when the native Lean indicator is
-ready after replaying every delivered bar including warmup.
+timestamp). On the fit path (no downsample), a fill whose timestamp equals a published bar
+end attaches with `attachment: "exact"`; otherwise it attaches to the nearest
+published bucket with `attachment: "nearest"` and keeps its original timestamp.
+On the downsample path, an exact floor match uses `attachment: "exact"`, and a
+missing floor (open print, gap, or a dropped candle) uses nearest. Indicator
+values are **downsampled by last-ready-value per component per bucket**; they
+are not recomputed on aggregated bars. All values are emitted only when the
+native Lean indicator is ready after replaying every delivered bar including
+warmup.
 
 ### Truncation record
 
@@ -408,10 +411,11 @@ inclusive range covered in both local (with offset) and UTC. For `bytes`,
 `dropped` remains a row-count of items removed for the byte gate.
 `points.dropped` counts price rows removed for the point cap **and** indicator
 values removed for that same point remainder; marker overflows for the point
-cap appear on `markers` as well. Exact capacity is not truncation:
-`kept == limit` with `dropped == 0` leaves the array empty. When `truncations`
-is non-empty the root `status` is `truncated` (not `complete`). Only in-range,
-post-warmup bars are candidates.
+cap appear on `markers` as well. A pure byte-prefix cut of newest bars does
+**not** emit a `bars` truncation (those drops are on `bytes` only). Exact
+capacity is not truncation: `kept == limit` with `dropped == 0` leaves the array
+empty. When `truncations` is non-empty the root `status` is `truncated` (not
+`complete`). Only in-range, post-warmup bars are candidates.
 
 ### Exact v1 wire contract
 
@@ -513,12 +517,6 @@ Example (`wl-studio-chart/SPY_R735QTJ8XC9X.json`, abbreviated):
   stored on the double-backed history path beyond NodaTime's earlier-offset rule.
 - A half-day chart window is inclusive exchange-local bounds only; it does not
   consult the exchange early-close calendar by itself.
-- A failed `SaveString` (false or throw) still leaves the admitted artifact's
-  points/bytes charged on the run budgets; only the fallback `unavailable`
-  document is stored. Refund-on-failure was not a one-line change this round.
-- Fit-path daily precise-end candles (`DailyPreciseEndTime`) end at session
-  close; `bucketSpanTicks` is the close-to-close gap whose floor grid is
-  midnight, so fills at the close attach as `nearest` rather than `exact`.
 - Indicator replay still feeds the double OHLC series (and ATR as a one-minute
   `TradeBar`); plotted overlays may differ from decimals in `bars[]`.
 
