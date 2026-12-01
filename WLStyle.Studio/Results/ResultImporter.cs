@@ -180,23 +180,22 @@ public sealed class ResultImporter
             {
                 return false;
             }
-            JsonDocument document;
             try
             {
                 using var boundedManifest = new BoundedReadStream(
                     manifestStream, MaxManifestBytes, "manifest.json is too large");
-                document = JsonDocument.Parse(boundedManifest);
+                using var document = JsonDocument.Parse(boundedManifest);
+                if (!document.RootElement.TryGetProperty("status", out var statusProperty)
+                    || statusProperty.ValueKind != JsonValueKind.String)
+                {
+                    return false;
+                }
+                return string.Equals(statusProperty.GetString(), "completed", StringComparison.Ordinal);
             }
             catch (ResultLimitException)
             {
                 return false;
             }
-            if (!document.RootElement.TryGetProperty("status", out var statusProperty)
-                || statusProperty.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
-            return string.Equals(statusProperty.GetString(), "completed", StringComparison.Ordinal);
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
         {

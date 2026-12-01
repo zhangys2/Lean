@@ -345,6 +345,45 @@ public class ChartsApiTests
     }
 
     [Test]
+    public async Task NodeChartLayoutTestPasses()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Ignore("The Node chart-layout harness is Linux-only.");
+            return;
+        }
+
+        var testsRoot = Path.GetFullPath(Path.Combine(
+            AppContext.BaseDirectory, "..", "..", "..", "..", "WLStyle.Studio.Tests"));
+        var start = new ProcessStartInfo("node")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        start.ArgumentList.Add("--test");
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-layout.test.mjs"));
+
+        using var process = Process.Start(start)
+            ?? throw new AssertionException("Unable to start Node for the chart layout test.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            throw new AssertionException("The chart layout test exceeded its 15-second timeout.");
+        }
+
+        Assert.That(process.ExitCode, Is.Zero,
+            $"Chart layout test failed. stdout: {await stdout}; stderr: {await stderr}");
+    }
+
+    [Test]
     public void IndexHtmlLoadsNoInlineScript()
     {
         var index = Path.GetFullPath(Path.Combine(

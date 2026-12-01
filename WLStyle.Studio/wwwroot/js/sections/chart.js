@@ -4,6 +4,7 @@
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable } from '../charts.js';
 import { ApiError, getChart, listCharts } from '../api.js';
+import { oscillatorLayout } from './chart-layout.js';
 
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
@@ -109,6 +110,11 @@ function buildChart(container, artifact) {
   }
   if (candleData.length === 0) return { ok: false, dropped: droppedBars };
 
+  const oscillatorFamilies = [...new Set(indicators
+    .map((family) => text(family.name).toUpperCase())
+    .filter((name) => name && !PriceFamilies.has(name)))];
+  const layout = oscillatorLayout(oscillatorFamilies, volumeData.length > 0);
+
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
     height: 360,
@@ -128,23 +134,29 @@ function buildChart(container, artifact) {
       priceScaleId: 'volume',
       color: '#64b5f6'
     });
-    chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    chart.priceScale('volume').applyOptions({
+      scaleMargins: { top: layout.volume.top, bottom: layout.volume.bottom }
+    });
     volumes.setData(volumeData);
   }
 
-  // Candles keep the upper band; the oscillator pane sits between candles and volume.
+  // Candles keep the upper band; each present oscillator family owns one band below it.
   chart.priceScale('right').applyOptions({
-    scaleMargins: { top: 0.08, bottom: volumeData.length > 0 ? 0.28 : 0.1 }
+    scaleMargins: { top: layout.candle.top, bottom: layout.candle.bottom }
   });
-  const oscillatorScale = 'studio-oscillators';
-  chart.priceScale(oscillatorScale).applyOptions({ scaleMargins: { top: 0.72, bottom: 0.2 } });
+  for (const band of layout.bands) {
+    chart.priceScale(band.scaleId).applyOptions({
+      scaleMargins: { top: band.top, bottom: band.bottom }
+    });
+  }
 
   const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
   let colorIndex = 0;
   let droppedPoints = 0;
   for (const family of indicators) {
     const familyName = text(family.name).toUpperCase();
-    const priceScaleId = PriceFamilies.has(familyName) ? undefined : oscillatorScale;
+    const band = layout.bands.find((entry) => entry.family === familyName);
+    const priceScaleId = PriceFamilies.has(familyName) ? undefined : band.scaleId;
     const seriesList = Array.isArray(family.series) ? family.series : [];
     for (const series of seriesList) {
       const values = Array.isArray(series.values) ? series.values : [];
