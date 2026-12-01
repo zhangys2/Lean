@@ -40,7 +40,6 @@ public sealed class EditorClientBufferTests
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        start.ArgumentList.Add("--experimental-default-type=module");
         start.ArgumentList.Add(Path.Combine(testRoot, scriptName));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "editor", "editor.js"));
         start.ArgumentList.Add(scenario);
