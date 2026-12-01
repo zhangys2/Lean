@@ -4,19 +4,25 @@ Local, single-user research host for WLStyle strategies: a read-only results vie
 runner, an optimizer viewer, a strategy editor and run history. It binds to loopback only and never
 loads a strategy assembly into the host process.
 
-## Capability declaration (P5-G)
+## Capability declaration (P5-G / form v3)
 
-An opt-in capability (`wl-symbols`, `wl-sizer` / `wl-sizer-amount`) is **declared on the strategy
-itself** with a small additive attribute (`WLStudioCapabilitiesAttribute`) in the engine assembly,
-because there is **no engine-emitted shared contract file yet**. The catalog reads that attribute
-with `System.Reflection.Metadata` from the strategy DLL next to the configured launcher — no
-`Assembly.Load`, no execution, no IL decoding. A missing/unreadable DLL, a missing attribute, a
-`BadImageFormatException` or a version mismatch fails **closed** to **`unknown`**: the opt-in keys
-are not offered. The six base keys are advertised only when the engine build satisfies the P5-G
-adapter contract. **Lean stays authoritative at runtime**: it still rejects a supplied key the running
-strategy does not honour. The run view shows the **catalog universe, not manifest text**: symbols,
-traded symbols and the recorded `wl-symbols` value are projected only against the catalog fixed set, so
-a forged manifest cannot choose its own universe.
+The catalog verifies `WLStrategyBase` subclasses with `System.Reflection.Metadata` (base-type walk;
+no `Assembly.Load`, no execution). When the engine build satisfies the P5-G adapter contract, the
+**six base keys** (`wl-start`, `wl-end`, `wl-cash`, `wl-margin-factor`, `wl-commission`, `wl-slippage`)
+are **applicable** for every verified type: a blank field means **omit the override** (engine default).
+Date overrides are **shorten-only** against the published job window (same rule as
+`ValidateEffectiveWindow`); the future end cap uses the algorithm equity zone (`America/New_York`),
+not UTC yesterday.
+
+Opt-in keys (`wl-symbols`, `wl-sizer` / `wl-sizer-amount`) still require
+`[WLStudioCapabilities]` on the strategy; a missing attribute / version mismatch fails **closed** to
+**unknown**. Lean rejects a supplied opt-in key the running strategy does not honour. Resolution,
+symbols and sizer that are non-applicable and unpublished are not required by the form or the
+server (engine defaults); the local-data gate runs only when an effective window and a checkable
+universe/resolution are known.
+
+The run view shows the **catalog universe, not manifest text**: symbols, traded symbols and the
+recorded `wl-symbols` value are projected only as the full admitting set (no subsets or duplicates).
 
 ### Limits of the declaration check
 

@@ -90,6 +90,8 @@ function renderSettings() {
     }
     element.readOnly = !capability.applicable;
     if (element.tagName === 'SELECT') element.disabled = !capability.applicable;
+    // Required only when the user can/must supply a value (applicable or published fixed).
+    element.required = capability.applicable || capability.fixedValue != null;
   }
   $('start').disabled = !strategy.runnable;
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
@@ -127,17 +129,18 @@ function payload() {
   document.querySelectorAll('[data-parameter]').forEach((input) => {
     if (input.value !== '') parameters[input.dataset.parameter] = input.value;
   });
-  // Blank fields are omitted (null): the engine default of that strategy applies.
+  // Blank fields are omitted (null / empty): the engine default of that strategy applies.
+  const symbols = $('symbols').value.split(',').map((value) => value.trim()).filter(Boolean);
   return {
     strategy: $('strategy').value,
     dataset: 'local-lean',
-    symbols: $('symbols').value.split(',').map((value) => value.trim()).filter(Boolean),
-    resolution: $('resolution').value,
+    symbols,
+    resolution: $('resolution').value || null,
     startDate: $('startDate').value || null,
     endDate: $('endDate').value || null,
     startingCapital: optionalNumber('startingCapital'),
     marginFactor: optionalNumber('marginFactor'),
-    sizer: $('sizer').value,
+    sizer: $('sizer').value || null,
     sizerAmount: optionalNumber('sizerAmount'),
     commissionPerShare: optionalNumber('commissionPerShare'),
     slippagePercent: optionalNumber('slippagePercent'),

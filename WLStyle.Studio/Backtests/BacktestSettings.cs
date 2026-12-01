@@ -287,16 +287,27 @@ public static class BacktestValidation
             errors.Add(new ValidationError("dataset", $"Only the '{LocalDataset}' local Lean dataset is supported."));
         }
 
+        var symbolsOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Symbols);
+        var resolutionOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Resolution);
+        var sizerOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Sizer);
+
         var resolution = settings.Resolution ?? string.Empty;
         var resolutionValid = Resolutions.Contains(resolution, StringComparer.Ordinal);
-        if (!resolutionValid)
+        if (!resolutionValid && !(resolutionOptional && string.IsNullOrEmpty(resolution)))
         {
             errors.Add(new ValidationError("resolution", "Unsupported resolution."));
         }
 
         var symbols = settings.Symbols ?? Array.Empty<string>();
         var symbolsValid = false;
-        if (symbols.Length == 0 || symbols.Length > 20)
+        if (symbols.Length == 0)
+        {
+            if (!symbolsOptional)
+            {
+                errors.Add(new ValidationError("symbols", "Between 1 and 20 symbols are required."));
+            }
+        }
+        else if (symbols.Length > 20)
         {
             errors.Add(new ValidationError("symbols", "Between 1 and 20 symbols are required."));
         }
@@ -313,7 +324,7 @@ public static class BacktestValidation
             symbolsValid = true;
         }
 
-        // Blank dates are omissions (engine default), not parse errors.
+        // Blank dates are omissions (engine default), not malformed dates.
         DateOnly? start = null;
         DateOnly? end = null;
         if (!string.IsNullOrWhiteSpace(settings.StartDate))
@@ -327,14 +338,8 @@ public static class BacktestValidation
         {
             end = ParseDate(settings.EndDate);
             if (end == null) errors.Add(new ValidationError("endDate", "Expected yyyy-MM-dd."));
-            else if (end.Value > DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-1)))
+            else if (end.Value > AlgorithmYesterday())
                 errors.Add(new ValidationError("endDate", "EndDate must not be in the future."));
-        }
-        if (start != null && end != null)
-        {
-            if (start > end) errors.Add(new ValidationError("dateRange", "startDate must not be after endDate."));
-            var span = end.Value.ToDateTime(TimeOnly.MinValue) - start.Value.ToDateTime(TimeOnly.MinValue);
-            if (span.Days > 20000) errors.Add(new ValidationError("dateRange", "A run cannot span more than 20000 days."));
         }
 
         if (settings.StartingCapital is { } cash)
@@ -352,8 +357,11 @@ public static class BacktestValidation
             else if (!HasStudioScale(margin))
                 errors.Add(new ValidationError("marginFactor", $"Margin factor has more than {MaxDecimalScale} decimal places."));
         }
-        if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
+        if (!(sizerOptional && string.IsNullOrEmpty(settings.Sizer))
+            && !Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
+        {
             errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
+        }
         if (settings.CommissionPerShare is { } commission)
         {
             if (commission < 0m || commission > 100m)
@@ -377,6 +385,8 @@ public static class BacktestValidation
                 errors.Add(new ValidationError("sizerAmount", $"Sizer amount has more than {MaxDecimalScale} decimal places."));
         }
 
+        DateOnly? effectiveStart = null;
+        DateOnly? effectiveEnd = null;
         if (descriptor != null)
         {
             if (!descriptor.Runnable)
@@ -387,16 +397,30 @@ public static class BacktestValidation
             else
             {
                 CheckCapabilities(descriptor, settings, symbolsValid, errors);
-                CheckPlannedRange(descriptor, settings, start, end, errors);
+                var window = ResolveEffectiveWindow(descriptor, start, end);
+                effectiveStart = window.Start;
+                effectiveEnd = window.End;
+                CheckPlannedRange(descriptor, settings, window, errors);
             }
             CheckParameters(descriptor, settings, errors);
         }
+        else
+        {
+            effectiveStart = start;
+            effectiveEnd = end;
+            if (effectiveStart != null && effectiveEnd != null && effectiveStart > effectiveEnd)
+            {
+                errors.Add(new ValidationError("dateRange", "startDate must not be after endDate."));
+            }
+        }
 
-        if (errors.Count == 0 && start != null && end != null && symbolsValid && resolutionValid)
+        // Local-data gate when the effective window is known and the request carries a checkable
+        // universe/resolution (unpublished symbols/resolution skip the gate — known limit).
+        if (errors.Count == 0 && effectiveStart != null && effectiveEnd != null && symbolsValid && resolutionValid)
         {
             foreach (var symbol in symbols)
             {
-                var check = LocalDataCatalog.Check(resolver, symbol, resolution, start.Value, end.Value);
+                var check = LocalDataCatalog.Check(resolver, symbol, resolution, effectiveStart.Value, effectiveEnd.Value);
                 if (!check.DataFound)
                 {
                     errors.Add(new ValidationError("symbols", check.Reason ?? "Local data could not be established."));
@@ -407,27 +431,27 @@ public static class BacktestValidation
     }
 
     /// <summary>
-    /// Validates the actual planned override pair before a run is allocated: strict effective
-    /// range when either date is overridden, one-sided edits against the fixed bound, and margin
-    /// eligibility from the strategy metadata. Lean remains authoritative for runtime-only facts.
+    /// One place for the planned Studio window: request value, otherwise the published FixedValue.
+    /// A blank request is an omission, not a missing side of the window.
+    /// </summary>
+    internal static (DateOnly? Start, DateOnly? End, DateOnly? PublishedStart, DateOnly? PublishedEnd)
+        ResolveEffectiveWindow(StrategyDescriptor descriptor, DateOnly? requestedStart, DateOnly? requestedEnd)
+    {
+        var publishedStart = ParseFixedDate(descriptor?.Capabilities
+            .FirstOrDefault(item => item.Key == SettingKeys.Start)?.FixedValue);
+        var publishedEnd = ParseFixedDate(descriptor?.Capabilities
+            .FirstOrDefault(item => item.Key == SettingKeys.End)?.FixedValue);
+        return (requestedStart ?? publishedStart, requestedEnd ?? publishedEnd, publishedStart, publishedEnd);
+    }
+
+    /// <summary>
+    /// Shorten-only window before allocate: effective start/end (request else published), start &lt; end,
+    /// start ≥ published start, end ≤ published end. Margin standalone check stays here.
     /// </summary>
     private static void CheckPlannedRange(StrategyDescriptor descriptor, BacktestSettings settings,
-        DateOnly? start, DateOnly? end, List<ValidationError> errors)
+        (DateOnly? Start, DateOnly? End, DateOnly? PublishedStart, DateOnly? PublishedEnd) window,
+        List<ValidationError> errors)
     {
-        // A date is overridden only when the request supplies a value that differs from the published
-        // default (blank = omit). An unchanged or omitted window is the strategy's own.
-        var startCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Start);
-        var endCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.End);
-        var startProvided = !string.IsNullOrWhiteSpace(settings.StartDate);
-        var endProvided = !string.IsNullOrWhiteSpace(settings.EndDate);
-        var startOverridden = startProvided && (startCap?.FixedValue is string sf
-            ? !string.Equals(settings.StartDate, sf, StringComparison.Ordinal)
-            : startCap?.Applicable == true);
-        var endOverridden = endProvided && (endCap?.FixedValue is string ef
-            ? !string.Equals(settings.EndDate, ef, StringComparison.Ordinal)
-            : endCap?.Applicable == true);
-
-        // The standalone margin check runs only when a margin override is supplied.
         if (descriptor.StandaloneMarginFactor is { } standalone
             && settings.MarginFactor is { } requestedMargin
             && requestedMargin != standalone)
@@ -436,30 +460,54 @@ public static class BacktestValidation
                 $"{descriptor.DisplayName} is admitted with a standalone margin factor of {standalone}; the requested margin conflicts."));
         }
 
+        var (effectiveStart, effectiveEnd, publishedStart, publishedEnd) = window;
+        if (effectiveStart == null || effectiveEnd == null)
+        {
+            return; // No known window (e.g. unpublished dates with blanks); Lean owns the range.
+        }
+
+        // Engine ValidateEffectiveWindow only shapes the range when an override is supplied.
+        // An unchanged published job window (including same-day ScoreCard) is left to Lean.
+        var startText = settings.StartDate;
+        var endText = settings.EndDate;
+        var startOverridden = !string.IsNullOrWhiteSpace(startText)
+            && (publishedStart == null || ParseDate(startText) != publishedStart);
+        var endOverridden = !string.IsNullOrWhiteSpace(endText)
+            && (publishedEnd == null || ParseDate(endText) != publishedEnd);
         if (!startOverridden && !endOverridden)
         {
-            return; // Both dates are the strategy's own job window; Lean owns the range.
+            return;
         }
-        if (start == null || end == null)
-        {
-            return; // A malformed date already has its own field error.
-        }
-        var effectiveStart = start.Value;
-        var effectiveEnd = end.Value;
-        if (startOverridden && !endOverridden && endCap?.FixedValue != null
-            && DateOnly.TryParseExact(endCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedEnd))
-        {
-            effectiveEnd = fixedEnd;
-        }
-        if (endOverridden && !startOverridden && startCap?.FixedValue != null
-            && DateOnly.TryParseExact(startCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedStart))
-        {
-            effectiveStart = fixedStart;
-        }
+
         if (effectiveStart >= effectiveEnd)
         {
             errors.Add(new ValidationError("dateRange",
-                "The effective date range must be strictly increasing (startDate < endDate) when a date override is supplied."));
+                "The effective date range must be strictly increasing (startDate < endDate)."));
+        }
+        else
+        {
+            var span = effectiveEnd.Value.ToDateTime(TimeOnly.MinValue)
+                - effectiveStart.Value.ToDateTime(TimeOnly.MinValue);
+            if (span.Days > 20000)
+            {
+                errors.Add(new ValidationError("dateRange", "A run cannot span more than 20000 days."));
+            }
+        }
+        // Shorten-only against the published job window (engine ValidateEffectiveWindow).
+        if (publishedStart != null && effectiveStart < publishedStart)
+        {
+            errors.Add(new ValidationError("startDate",
+                $"StartDate cannot be before the strategy's published start {publishedStart:yyyy-MM-dd}."));
+        }
+        if (publishedEnd != null && effectiveEnd > publishedEnd)
+        {
+            errors.Add(new ValidationError("endDate",
+                $"EndDate cannot extend past the strategy's published end {publishedEnd:yyyy-MM-dd}."));
+        }
+        if (publishedEnd != null && effectiveStart > publishedEnd)
+        {
+            errors.Add(new ValidationError("startDate",
+                $"StartDate cannot be after the strategy's published end {publishedEnd:yyyy-MM-dd}."));
         }
     }
 
@@ -580,8 +628,14 @@ public static class BacktestValidation
                 case SettingKeys.Symbols:
                     if (!symbolsValid)
                     {
-                        // The malformed list already has its own field error.
-                        continue;
+                        // Empty vs a published fixed universe must still fail equality; a malformed
+                        // non-empty list already has its own field error.
+                        if ((settings.Symbols?.Length ?? 0) != 0)
+                        {
+                            continue;
+                        }
+                        equal = false;
+                        break;
                     }
                     // A fixed universe is a set; the opt-in wl-symbols override is order-sensitive
                     // and is validated when the pair is planned (PassedParameters uses ordered equality).
@@ -733,4 +787,30 @@ public static class BacktestValidation
     private static DateOnly? ParseDate(string text) =>
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
             ? value : null;
+
+    private static DateOnly? ParseFixedDate(string text) =>
+        string.IsNullOrWhiteSpace(text) ? null : ParseDate(text);
+
+    /// <summary>
+    /// Non-applicable key with no published FixedValue: the form leaves it blank and the server
+    /// does not require a dummy value (engine default applies).
+    /// </summary>
+    internal static bool IsUnpublishedNonApplicable(StrategyDescriptor descriptor, string key)
+    {
+        if (descriptor == null) return false;
+        var capability = descriptor.Capabilities.FirstOrDefault(item => item.Key == key);
+        return capability != null && !capability.Applicable && capability.FixedValue == null;
+    }
+
+    /// <summary>
+    /// Yesterday in the Lean equity algorithm zone (America/New_York), matching
+    /// <c>WLStrategyBase</c> StudioOverrides date parsing — not UTC yesterday.
+    /// </summary>
+    internal static DateOnly AlgorithmYesterday()
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(
+            OperatingSystem.IsWindows() ? "Eastern Standard Time" : "America/New_York");
+        var today = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date;
+        return DateOnly.FromDateTime(today.AddDays(-1));
+    }
 }

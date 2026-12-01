@@ -77,6 +77,9 @@ public class Form3BaseKeyTests
         Assert.IsTrue(StrategyCatalog.DerivesFromWlStrategyBase(bytes, SmaCross));
         Assert.IsFalse(StrategyCatalog.DerivesFromWlStrategyBase(bytes, "System.Object"),
             "a type outside the assembly must fail closed");
+        Assert.IsFalse(StrategyCatalog.DerivesFromWlStrategyBase(bytes,
+                "QuantConnect.Algorithm.CSharp.BasicTemplateDailyAlgorithm"),
+            "a public QCAlgorithm in the same assembly that is not WLStrategyBase must fail closed");
     }
 
     [Test]
@@ -106,13 +109,11 @@ public class Form3BaseKeyTests
     public async Task BlankOverridesAreNotPassedAndUnpublishedStrategyStarts()
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("form3-blank"));
+        // What the form can send for an unpublished strategy: strategy + dataset only.
         var settings = new BacktestSettings
         {
             Strategy = NoPublished,
-            Dataset = "local-lean",
-            Symbols = new[] { "SPY" },
-            Resolution = "Minute",
-            Sizer = "Quantity"
+            Dataset = "local-lean"
         };
         var response = await host.PostAsync("/api/backtests", settings);
         Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
@@ -125,6 +126,78 @@ public class Form3BaseKeyTests
         Assert.AreEqual(JsonValueKind.Object, passed.ValueKind);
         Assert.IsFalse(passed.EnumerateObject().Any(),
             "a blank request must not record wl-* overrides: " + passed);
+        Assert.AreEqual(JsonValueKind.Null, view.RootElement.GetProperty("startingCapital").ValueKind,
+            "omitted cash must project as null, not 0");
+        Assert.AreEqual(JsonValueKind.Null, view.RootElement.GetProperty("commissionPerShare").ValueKind,
+            "omitted commission must project as null, not 0");
+    }
+
+    [Test]
+    public void FormRequiredFlagsFollowDescriptorForUnpublishedKeys()
+    {
+        var roots = BacktestTestSupport.NewScratch("form3-required");
+        var catalog = new StrategyCatalog(roots.Paths, new Security.RootedPathResolver(roots.Paths),
+            BacktestTestSupport.FixtureOptions());
+        var hooks = catalog.Find(NoPublished);
+        Assert.NotNull(hooks);
+        foreach (var key in new[] { SettingKeys.Symbols, SettingKeys.Resolution, SettingKeys.Sizer })
+        {
+            var capability = hooks!.Capabilities.First(item => item.Key == key);
+            Assert.IsFalse(capability.Applicable, key);
+            Assert.IsNull(capability.FixedValue, key);
+            Assert.IsTrue(BacktestValidation.IsUnpublishedNonApplicable(hooks, key), key);
+        }
+        var form = File.ReadAllText(Path.Combine(
+            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "index.html"));
+        StringAssert.DoesNotContain("id=\"symbols\" name=\"symbols\" value=\"SPY\" required", form);
+        var script = File.ReadAllText(Path.Combine(
+            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js"));
+        StringAssert.Contains("element.required = capability.applicable || capability.fixedValue != null", script);
+    }
+
+    [Test]
+    public async Task EffectiveWindowShortenOnlyAndClearedPublishedDatesStillDataGated()
+    {
+        var roots = BacktestTestSupport.NewScratch("form3-window");
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+
+        // One-sided start after the fixed end (published end 2013-10-11).
+        var afterEnd = SmaSettings();
+        afterEnd.StartDate = "2013-10-12";
+        afterEnd.EndDate = null;
+        var afterResponse = await host.PostAsync("/api/backtests", afterEnd);
+        Assert.AreEqual(HttpStatusCode.BadRequest, afterResponse.StatusCode, await afterResponse.Content.ReadAsStringAsync());
+        using (var body = JsonDocument.Parse(await afterResponse.Content.ReadAsStringAsync()))
+        {
+            Assert.IsTrue(body.RootElement.GetProperty("errors").EnumerateArray()
+                .Any(error => error.GetProperty("field").GetString() is "startDate" or "dateRange"));
+        }
+
+        // End past the published end inside a plausible minute window.
+        var pastEnd = SmaSettings();
+        pastEnd.EndDate = "2013-10-18";
+        var pastResponse = await host.PostAsync("/api/backtests", pastEnd);
+        Assert.AreEqual(HttpStatusCode.BadRequest, pastResponse.StatusCode, await pastResponse.Content.ReadAsStringAsync());
+        using (var body = JsonDocument.Parse(await pastResponse.Content.ReadAsStringAsync()))
+        {
+            Assert.IsTrue(body.RootElement.GetProperty("errors").EnumerateArray()
+                .Any(error => error.GetProperty("field").GetString() == "endDate"
+                    && error.GetProperty("message").GetString()!.Contains("published end", StringComparison.Ordinal)));
+        }
+
+        // Cleared published dates still resolve the FixedValue window for the local-data gate.
+        var cleared = SmaSettings();
+        cleared.StartDate = null;
+        cleared.EndDate = null;
+        cleared.Symbols = new[] { "ZZZZ" };
+        var clearedResponse = await host.PostAsync("/api/backtests", cleared);
+        Assert.AreEqual(HttpStatusCode.BadRequest, clearedResponse.StatusCode, await clearedResponse.Content.ReadAsStringAsync());
+        using (var body = JsonDocument.Parse(await clearedResponse.Content.ReadAsStringAsync()))
+        {
+            Assert.IsTrue(body.RootElement.GetProperty("errors").EnumerateArray()
+                .Any(error => error.GetProperty("field").GetString() == "symbols"),
+                "cleared dates on a published window must still hit the local-data gate");
+        }
     }
 
     [Test]
@@ -222,10 +295,7 @@ public class Form3BaseKeyTests
         var settings = new BacktestSettings
         {
             Strategy = NoPublished,
-            Dataset = "local-lean",
-            Symbols = new[] { "SPY" },
-            Resolution = "Minute",
-            Sizer = "Quantity"
+            Dataset = "local-lean"
         };
         var response = await host.PostAsync("/api/backtests", settings);
         Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
@@ -240,5 +310,6 @@ public class Form3BaseKeyTests
             "defaults run must not pass wl-* overrides");
         Assert.AreEqual("100000", view.RootElement.GetProperty("effective").GetProperty("cash").GetString(),
             "run view must show the cash the engine actually used");
+        Assert.AreEqual(JsonValueKind.Null, view.RootElement.GetProperty("startingCapital").ValueKind);
     }
 }

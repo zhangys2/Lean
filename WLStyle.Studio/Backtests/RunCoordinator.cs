@@ -912,20 +912,20 @@ public sealed class RunCoordinator
             Phase = RunStatus.Queued,
             Strategy = descriptor.TypeName,
             Dataset = settings.Dataset,
-            Symbols = settings.Symbols.ToArray(),
-            Resolution = settings.Resolution,
+            Symbols = (settings.Symbols ?? Array.Empty<string>()).ToArray(),
+            Resolution = settings.Resolution ?? string.Empty,
             StartDate = settings.StartDate ?? string.Empty,
             EndDate = settings.EndDate ?? string.Empty,
-            StartingCapital = settings.StartingCapital ?? 0m,
-            MarginFactor = settings.MarginFactor ?? 0m,
-            Sizer = settings.Sizer,
-            CommissionPerShare = settings.CommissionPerShare ?? 0m,
-            SlippagePercent = settings.SlippagePercent ?? 0m,
+            StartingCapital = settings.StartingCapital,
+            MarginFactor = settings.MarginFactor,
+            Sizer = settings.Sizer ?? string.Empty,
+            CommissionPerShare = settings.CommissionPerShare,
+            SlippagePercent = settings.SlippagePercent,
             Parameters = parameters,
             PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
             PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
-                settings.Symbols.ToArray(), settings.Resolution,
+                (settings.Symbols ?? Array.Empty<string>()).ToArray(), settings.Resolution ?? string.Empty,
                 settings.StartDate ?? string.Empty, settings.EndDate ?? string.Empty,
                 settings.StartingCapital?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 settings.MarginFactor?.ToString(CultureInfo.InvariantCulture) ?? string.Empty, settings.Sizer,
@@ -1080,10 +1080,10 @@ public sealed class RunCoordinator
         var parameters = new Dictionary<string, string>(
             manifest.Parameters ?? new Dictionary<string, string>(), StringComparer.Ordinal);
         // Inject catalog/request margin only when the request carried a factor (>= 1). A blank
-        // omission leaves the engine default alone; PassedParameters still carries user overrides.
-        if (manifest.MarginFactor >= 1m)
+        // omission (null) leaves the engine default alone; PassedParameters still carries overrides.
+        if (manifest.MarginFactor is { } margin && margin >= 1m)
         {
-            parameters[SettingKeys.Margin] = manifest.MarginFactor.ToString(CultureInfo.InvariantCulture);
+            parameters[SettingKeys.Margin] = margin.ToString(CultureInfo.InvariantCulture);
         }
         return parameters;
     }

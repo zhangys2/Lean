@@ -359,6 +359,7 @@ public class StudioOverrideWiringTests
         WriteOwnedManifest(roots, "valid-symbols", ForgedSymbolsManifest("valid-symbols", "SPY"));
         // ParityDemo's fixed universe is iwm,qqq,spy: a single-symbol subset must not be echoed.
         WriteOwnedManifest(roots, "subset-symbols", ForgedParitySymbolsManifest("subset-symbols", "SPY"));
+        WriteOwnedManifest(roots, "dup-symbols", ForgedParitySymbolsManifest("dup-symbols", "SPY,SPY,SPY"));
         WriteOwnedManifest(roots, "full-symbols", ForgedParitySymbolsManifest("full-symbols", "IWM,QQQ,SPY"));
         await using var host = await BacktestHostFixture.StartAsync(roots);
         using (var forged = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-symbols")))
@@ -376,6 +377,12 @@ public class StudioOverrideWiringTests
             var passed = subset.RootElement.GetProperty("passedParameters");
             Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _),
                 "a subset of the admitting wl-symbols set must be hidden");
+        }
+        using (var dupes = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/dup-symbols")))
+        {
+            var passed = dupes.RootElement.GetProperty("passedParameters");
+            Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _),
+                "a duplicate multiset of equal length must be hidden");
         }
         using (var full = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/full-symbols")))
         {

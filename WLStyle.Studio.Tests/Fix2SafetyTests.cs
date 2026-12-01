@@ -436,14 +436,11 @@ public class Fix2SafetyTests
             .First(capability => capability.GetProperty("key").GetString() == "wl-cash");
         Assert.IsTrue(cash.GetProperty("applicable").GetBoolean());
         Assert.AreEqual(StrategyCatalog.StrategyDefaultUnpublished, cash.GetProperty("reason").GetString());
-        // Blank overrides: only symbols/resolution required for the request shape; engine defaults apply.
+        // Form-shaped blank request: no dummy symbols/resolution/sizer; engine defaults apply.
         var settings = new BacktestSettings
         {
             Strategy = unmapped.GetProperty("typeName").GetString()!,
-            Dataset = "local-lean",
-            Symbols = new[] { "SPY" },
-            Resolution = "Minute",
-            Sizer = "Quantity"
+            Dataset = "local-lean"
         };
         var response = await host.PostAsync("/api/backtests", settings);
         Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
