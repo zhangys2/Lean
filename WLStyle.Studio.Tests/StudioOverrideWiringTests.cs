@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Net.Http.Json;
 using System.Text.Json;
 using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.Security;
 
@@ -262,7 +263,7 @@ public class StudioOverrideWiringTests
                 new SettingCapability("wl-symbols", false, "spy", null),
                 new SettingCapability("wl-sizer", false, "Quantity", null)
             },
-            StrategyCatalog.MetadataAvailable, null, true, null, "digest", 1, null);
+            StrategyCatalog.MetadataAvailable, null, true, null, "digest", 1, null, "unavailable");
 
         var at50 = BacktestTestSupport.Settings();
         at50.MarginFactor = 50m;
@@ -289,9 +290,10 @@ public class StudioOverrideWiringTests
             "QuantConnect.WLStyle.Studio.Backtests.StudioCapabilityReader, QuantConnect.WLStyle.Studio");
         Assert.NotNull(readerType, "the capability reader must exist");
         var method = readerType!.GetMethod("TryReadOptInKeys",
-            BindingFlags.Public | BindingFlags.Static);
+            BindingFlags.Public | BindingFlags.Static, null,
+            new[] { typeof(byte[]), typeof(string), typeof(int), typeof(IReadOnlyList<string>).MakeByRefType() }, null);
         Assert.NotNull(method);
-        var args = new object[] { catalog.AssemblyPath, StudioStrategy, 2, null };
+        var args = new object[] { File.ReadAllBytes(catalog.AssemblyPath), StudioStrategy, 2, null };
         Assert.IsFalse((bool)method!.Invoke(null, args)!, "a version mismatch must fail closed");
         args[2] = 1;
         Assert.IsTrue((bool)method.Invoke(null, args)!);
@@ -371,6 +373,139 @@ public class StudioOverrideWiringTests
         }
     }
 
+    [Test]
+    public async Task ForgedSymbolsArrayIsNotEchoed()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring4-symbols-array");
+        WriteOwnedManifest(roots, "forged-array", ForgedSymbolsArrayManifest("forged-array", "[\"MARKERHOST\"]"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        var list = await host.Client.GetStringAsync("/api/runs");
+        StringAssert.DoesNotContain("MARKERHOST", list);
+        using (var view = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-array")))
+        {
+            var symbols = view.RootElement.GetProperty("symbols");
+            Assert.AreEqual(JsonValueKind.Array, symbols.ValueKind);
+            Assert.AreEqual(0, symbols.GetArrayLength(), "a forged symbol array must not be echoed");
+        }
+    }
+
+    [Test]
+    public async Task NullSymbolsManifestDoesNotFailListing()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring4-null-symbols");
+        WriteOwnedManifest(roots, "null-symbols", ForgedSymbolsArrayManifest("null-symbols", "null"));
+        await using var host = await BacktestHostFixture.StartAsync(roots);
+        var response = await host.Client.GetAsync("/api/runs");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    [Test]
+    public void EngineAssemblySymlinkEscapeFailsClosed()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring4-symlink");
+        var engine = Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.WLStyle.dll");
+        var outside = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "tmp", "lean-p5", "gw4-outside-engine.dll");
+        File.Copy(Path.Combine(BacktestTestSupport.RepoRoot, "Launcher", "bin", "Release",
+            "QuantConnect.Algorithm.WLStyle.dll"), outside, overwrite: true);
+        if (File.Exists(engine)) File.Delete(engine);
+        File.CreateSymbolicLink(engine, outside);
+        var options = new BacktestRunOptions
+        {
+            LauncherConfig = "fixtures/base-config.json",
+            AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
+            LauncherAssembly = "fixtures/hang-launcher.py"
+        };
+        var catalog = new StrategyCatalog(roots.Paths, new RootedPathResolver(roots.Paths), options);
+        Assert.AreEqual(0, catalog.ReadContractVersion(), "a symlink escaping the root must fail closed");
+    }
+
+    [Test]
+    public void EngineDigestChangesWithEngineBytes()
+    {
+        var roots = BacktestTestSupport.NewScratch("wiring4-engine-digest");
+        var options = new BacktestRunOptions
+        {
+            LauncherConfig = "fixtures/base-config.json",
+            AlgorithmAssembly = "fixtures/QuantConnect.Algorithm.CSharp.dll",
+            LauncherAssembly = "fixtures/hang-launcher.py"
+        };
+        var catalog = new StrategyCatalog(roots.Paths, new RootedPathResolver(roots.Paths), options);
+        var before = catalog.ReadContract().EngineDigest;
+        var engine = Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.WLStyle.dll");
+        File.WriteAllText(engine, "changed engine bytes");
+        var after = catalog.ReadContract().EngineDigest;
+        Assert.AreNotEqual(before, after, "the engine digest must track the engine DLL bytes");
+    }
+
+    [Test]
+    public void OversizedAssemblyIsRejected()
+    {
+        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "tmp", "gw4-oversized.dll");
+        try
+        {
+            using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.SetLength(StudioCapabilityReader.MaxAssemblyBytes + 1);
+            }
+            Assert.IsFalse(StudioCapabilityReader.TryReadOptInKeys(path, "X", 1, out _),
+                "an assembly over the size ceiling must be rejected");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async Task ChunkedBodyOverCapIsRejected()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring4-chunked"));
+        var body = new string('a', (int)BacktestsEndpoints.MaxBodyBytes + 4096);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/backtests")
+        {
+            Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
+            Headers = { TransferEncodingChunked = true }
+        };
+        var response = await host.Client.SendAsync(request);
+        Assert.AreNotEqual(HttpStatusCode.Accepted, response.StatusCode, "a chunked body over the cap must not be accepted");
+    }
+
+    private static string ForgedSymbolsArrayManifest(string id, string symbolsJson) => $$"""
+        {
+          "schemaVersion": 2,
+          "id": "{{id}}",
+          "status": "completed",
+          "phase": "completed",
+          "strategy": "QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle",
+          "dataset": "local-lean",
+          "symbols": {{symbolsJson}},
+          "resolution": "Minute",
+          "startDate": "2013-10-07",
+          "endDate": "2013-10-11",
+          "sizer": "Quantity",
+          "parameters": {},
+          "passedParameters": {},
+          "passedProvenance": "",
+          "requested": { "symbols": [], "resolution": "Minute", "start": "2013-10-07", "end": "2013-10-11",
+                         "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
+                         "commission": "0", "slippage": "0", "parameters": {} },
+          "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",
+                         "cash": "unknown", "margin": "unknown", "sizer": "unknown", "commission": "unknown",
+                         "slippage": "unknown", "source": "result", "tradedSymbols": "unknown",
+                         "tradedSymbolsSource": "unknown" },
+          "buildAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "launchedAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "configPath": "config/lean.json",
+          "failureReason": "none",
+          "lastEventSequence": 1,
+          "createdUtc": "2026-11-01T00:00:00+00:00",
+          "updatedUtc": "2026-11-01T00:00:00+00:00",
+          "completedUtc": "2026-11-01T00:01:00+00:00",
+          "events": [ { "sequence": 1, "atUtc": "2026-11-01T00:01:00+00:00", "phase": "completed", "level": "info",
+                        "code": "run-completed", "counters": {} } ]
+        }
+        """;
     private static string ForgedSymbolsManifest(string id, string symbol) => $$"""
         {
           "schemaVersion": 2,

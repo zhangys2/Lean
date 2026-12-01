@@ -336,10 +336,10 @@ public static class BacktestValidation
         if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
             errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
         if (settings.CommissionPerShare < 0m || settings.CommissionPerShare > 100m)
-            errors.Add(new ValidationError("commissionPerShare", "Commission per share must be between 0 and 100."));
+            errors.Add(new ValidationError("commissionPerShare", "Commission per order must be between 0 and 100."));
         else if (!HasStudioScale(settings.CommissionPerShare))
             errors.Add(new ValidationError("commissionPerShare",
-                $"Commission per share has more than {MaxDecimalScale} decimal places."));
+                $"Commission per order has more than {MaxDecimalScale} decimal places."));
         if (settings.SlippagePercent < 0m || settings.SlippagePercent > 10m)
             errors.Add(new ValidationError("slippagePercent", "Slippage percent must be between 0 and 10."));
         else if (!HasStudioScale(settings.SlippagePercent))

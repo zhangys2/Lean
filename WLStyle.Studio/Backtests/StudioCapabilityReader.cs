@@ -9,18 +9,22 @@ namespace QuantConnect.WLStyle.Studio.Backtests;
 /// <summary>
 /// Reads the P5-G capability declaration from assembly metadata with
 /// <see cref="System.Reflection.Metadata"/> only. No assembly is loaded and no user code runs.
-/// Every failure (missing/unreadable file, <see cref="BadImageFormatException"/>, missing attribute,
-/// version mismatch) is reported as "not declared" so the catalog fails closed to "unknown".
+/// Every failure (missing/unreadable/oversized file, <see cref="BadImageFormatException"/>, missing
+/// attribute, version mismatch, identity mismatch) is reported as "not declared" so the catalog
+/// fails closed to "unknown".
 /// </summary>
 public static class StudioCapabilityReader
 {
-    public const string AttributeFullName = "QuantConnect.Algorithm.WLStyle.WLStudioCapabilitiesAttribute";
+    public const string AttributeNamespace = "QuantConnect.Algorithm.WLStyle";
     public const string AttributeName = "WLStudioCapabilitiesAttribute";
+    public const string AttributeAssembly = "QuantConnect.Algorithm.WLStyle";
+
+    /// <summary>Conservative ceiling before reading a candidate assembly into memory.</summary>
+    public const long MaxAssemblyBytes = 64L * 1024 * 1024;
 
     /// <summary>
-    /// Reads the strategy's <c>WLStudioCapabilitiesAttribute</c> keys. Returns false (fail closed)
-    /// when the file is missing/unreadable, the type is absent, the attribute is missing, or the
-    /// declared version does not match <paramref name="expectedVersion"/>.
+    /// Reads the strategy's <c>WLStudioCapabilitiesAttribute</c> keys from a file. Returns false
+    /// (fail closed) on any missing/unreadable/oversized/invalid input or version mismatch.
     /// </summary>
     public static bool TryReadOptInKeys(string assemblyPath, string typeName, int expectedVersion,
         out IReadOnlyList<string> keys)
@@ -32,32 +36,15 @@ public static class StudioCapabilityReader
         }
         try
         {
-            using var peReader = new PEReader(new MemoryStream(File.ReadAllBytes(assemblyPath), writable: false));
-            if (!peReader.HasMetadata)
+            var info = new FileInfo(assemblyPath);
+            if (info.Length > MaxAssemblyBytes)
             {
                 return false;
             }
-            var reader = peReader.GetMetadataReader();
-            TypeDefinition type;
-            if (!TryFindType(reader, typeName, out type))
-            {
-                return false;
-            }
-            foreach (var handle in type.GetCustomAttributes())
-            {
-                var attribute = reader.GetCustomAttribute(handle);
-                if (!IsCapabilityAttribute(reader, attribute.Constructor))
-                {
-                    continue;
-                }
-                if (!TryDecodeAttribute(reader, attribute, expectedVersion, out var decoded))
-                {
-                    return false;
-                }
-                keys = decoded;
-                return true;
-            }
-            return false;
+            using var stream = new FileStream(assemblyPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                bufferSize: 4096, FileOptions.SequentialScan);
+            using var peReader = new PEReader(stream);
+            return TryReadOptInKeys(peReader, typeName, expectedVersion, out keys);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                             or BadImageFormatException or ArgumentException)
@@ -67,8 +54,31 @@ public static class StudioCapabilityReader
     }
 
     /// <summary>
-    /// True only when the engine's WLStyle assembly exposes the capability attribute type. Any
-    /// missing/unreadable/invalid file returns false (fail closed).
+    /// Reads the opt-in keys from an already-read byte buffer (the same bytes whose digest is stored
+    /// in the descriptor). Fails closed on any malformed input or version mismatch.
+    /// </summary>
+    public static bool TryReadOptInKeys(byte[] assembly, string typeName, int expectedVersion,
+        out IReadOnlyList<string> keys)
+    {
+        keys = Array.Empty<string>();
+        if (assembly == null || assembly.Length == 0 || assembly.Length > MaxAssemblyBytes)
+        {
+            return false;
+        }
+        try
+        {
+            using var peReader = new PEReader(new MemoryStream(assembly, writable: false));
+            return TryReadOptInKeys(peReader, typeName, expectedVersion, out keys);
+        }
+        catch (Exception exception) when (exception is BadImageFormatException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True only when the engine's WLStyle assembly exposes the capability attribute type (exact
+    /// namespace, name and assembly identity). Any missing/unreadable/oversized/invalid file is false.
     /// </summary>
     public static bool HasEngineContract(string engineAssemblyPath)
     {
@@ -78,26 +88,87 @@ public static class StudioCapabilityReader
         }
         try
         {
-            using var peReader = new PEReader(new MemoryStream(File.ReadAllBytes(engineAssemblyPath), writable: false));
-            if (!peReader.HasMetadata)
+            var info = new FileInfo(engineAssemblyPath);
+            if (info.Length > MaxAssemblyBytes)
             {
                 return false;
             }
-            var reader = peReader.GetMetadataReader();
-            foreach (var handle in reader.TypeDefinitions)
-            {
-                if (IsCapabilityAttributeType(reader, reader.GetTypeDefinition(handle)))
-                {
-                    return true;
-                }
-            }
-            return false;
+            using var stream = new FileStream(engineAssemblyPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                bufferSize: 4096, FileOptions.SequentialScan);
+            using var peReader = new PEReader(stream);
+            return HasEngineContract(peReader);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                             or BadImageFormatException or ArgumentException)
         {
             return false;
         }
+    }
+
+    /// <summary>Engine-contract check from an already-read byte buffer.</summary>
+    public static bool HasEngineContract(byte[] engineAssembly)
+    {
+        if (engineAssembly == null || engineAssembly.Length == 0 || engineAssembly.Length > MaxAssemblyBytes)
+        {
+            return false;
+        }
+        try
+        {
+            using var peReader = new PEReader(new MemoryStream(engineAssembly, writable: false));
+            return HasEngineContract(peReader);
+        }
+        catch (Exception exception) when (exception is BadImageFormatException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadOptInKeys(PEReader peReader, string typeName, int expectedVersion,
+        out IReadOnlyList<string> keys)
+    {
+        keys = Array.Empty<string>();
+        if (!peReader.HasMetadata)
+        {
+            return false;
+        }
+        var reader = peReader.GetMetadataReader();
+        TypeDefinition type;
+        if (!TryFindType(reader, typeName, out type))
+        {
+            return false;
+        }
+        foreach (var handle in type.GetCustomAttributes())
+        {
+            var attribute = reader.GetCustomAttribute(handle);
+            if (!IsCapabilityAttribute(reader, attribute.Constructor))
+            {
+                continue;
+            }
+            if (!TryDecodeAttribute(reader, attribute, expectedVersion, out var decoded))
+            {
+                return false;
+            }
+            keys = decoded;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool HasEngineContract(PEReader peReader)
+    {
+        if (!peReader.HasMetadata)
+        {
+            return false;
+        }
+        var reader = peReader.GetMetadataReader();
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            if (IsCapabilityTypeDefinition(reader, reader.GetTypeDefinition(handle)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool TryFindType(MetadataReader reader, string fullName, out TypeDefinition type)
@@ -121,38 +192,63 @@ public static class StudioCapabilityReader
         {
             case HandleKind.MethodDefinition:
                 var constructor = reader.GetMethodDefinition((MethodDefinitionHandle)constructorHandle);
-                return IsCapabilityAttributeType(reader,
+                return IsCapabilityTypeDefinition(reader,
                     reader.GetTypeDefinition(constructor.GetDeclaringType()));
             case HandleKind.MemberReference:
-                // The attribute type lives in another assembly: the constructor is a MemberRef.
+                // The attribute type lives in another assembly: the constructor is a MemberRef whose
+                // parent is a TypeReference resolved through an AssemblyReference.
                 var parent = reader.GetMemberReference((MemberReferenceHandle)constructorHandle).Parent;
                 return parent.Kind == HandleKind.TypeReference
-                    && string.Equals(reader.GetString(reader.GetTypeReference((TypeReferenceHandle)parent).Name),
-                        AttributeName, StringComparison.Ordinal);
+                    && IsCapabilityTypeReference(reader, (TypeReferenceHandle)parent);
             default:
                 return false;
         }
     }
 
-    private static bool IsCapabilityAttributeType(MetadataReader reader, TypeDefinition type) =>
-        string.Equals(reader.GetString(type.Name), AttributeName, StringComparison.Ordinal);
+    private static bool IsCapabilityTypeDefinition(MetadataReader reader, TypeDefinition type)
+    {
+        if (!string.Equals(reader.GetString(type.Namespace), AttributeNamespace, StringComparison.Ordinal)
+            || !string.Equals(reader.GetString(type.Name), AttributeName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        // A TypeDefinition with this name is only the engine's attribute if it is defined in the
+        // engine assembly itself (a strategy assembly defining a same-named type is rejected).
+        var assembly = reader.GetAssemblyDefinition();
+        return string.Equals(reader.GetString(assembly.Name), AttributeAssembly, StringComparison.Ordinal);
+    }
+
+    private static bool IsCapabilityTypeReference(MetadataReader reader, TypeReferenceHandle handle)
+    {
+        var reference = reader.GetTypeReference(handle);
+        if (!string.Equals(reader.GetString(reference.Namespace), AttributeNamespace, StringComparison.Ordinal)
+            || !string.Equals(reader.GetString(reference.Name), AttributeName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (reference.ResolutionScope.Kind == HandleKind.AssemblyReference)
+        {
+            var assembly = reader.GetAssemblyReference((AssemblyReferenceHandle)reference.ResolutionScope);
+            return string.Equals(reader.GetString(assembly.Name), AttributeAssembly, StringComparison.Ordinal);
+        }
+        // No resolvable assembly identity (for example a nested TypeReference): the exact
+        // namespace + name still uniquely identifies the attribute type.
+        return true;
+    }
 
     private static bool TryDecodeAttribute(MetadataReader reader, CustomAttribute attribute,
         int expectedVersion, out IReadOnlyList<string> keys)
     {
         keys = Array.Empty<string>();
         var blob = reader.GetBlobReader(attribute.Value);
-        if (blob.RemainingBytes < 2)
+        // Custom attribute blob: a 2-byte prolog (0x0001), then fixed arguments. int32 is a
+        // 4-byte little-endian value, and the params array length is a 4-byte little-endian count
+        // (SerString elements follow).
+        if (blob.RemainingBytes < 10)
         {
             return false;
         }
         if (blob.ReadUInt16() != 0x0001)
-        {
-            return false; // bad prolog
-        }
-        // Fixed arguments use their declared type encoding: int32 is a 4-byte little-endian value,
-        // and the params array length is a 4-byte little-endian count (SerString elements follow).
-        if (blob.RemainingBytes < 8)
         {
             return false;
         }

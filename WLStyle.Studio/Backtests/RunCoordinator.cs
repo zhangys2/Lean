@@ -231,10 +231,32 @@ public sealed class RunCoordinator
         }
         var views = _store.List()
             .Where(manifest => active == null || !string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
-            .Select(manifest => RunView.From(manifest, manifest.Id, context, false)).ToList();
-        if (active != null && View(active.Id) is { } current)
+            .Select(manifest =>
+            {
+                try
+                {
+                    return RunView.From(manifest, manifest.Id, context, false);
+                }
+                catch (Exception)
+                {
+                    return null; // one malformed manifest must not fail the whole listing
+                }
+            })
+            .Where(view => view != null)
+            .ToList();
+        if (active != null)
         {
-            views.Insert(0, current);
+            try
+            {
+                if (View(active.Id) is { } current)
+                {
+                    views.Insert(0, current);
+                }
+            }
+            catch (Exception)
+            {
+                // skip a malformed active manifest
+            }
         }
         return views;
     }
@@ -309,6 +331,17 @@ public sealed class RunCoordinator
             {
                 var digest = SnapshotBuild(manifest);
                 if (!string.Equals(digest, descriptor.BuildDigest, StringComparison.Ordinal))
+                {
+                    lock (state.Gate)
+                    {
+                        CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
+                    }
+                    throw new BuildChangedException(manifest.Id);
+                }
+                // Pin the engine contract to the bytes that will load at launch: fail the run if the
+                // engine DLL changed between catalog listing and process start.
+                if (manifest.EngineDigest.StartsWith("sha256:", StringComparison.Ordinal)
+                    && !string.Equals(_catalog.ReadContract().EngineDigest, manifest.EngineDigest, StringComparison.Ordinal))
                 {
                     lock (state.Gate)
                     {
@@ -874,6 +907,7 @@ public sealed class RunCoordinator
             Effective = EffectiveSettings.Unknown(),
             BuildAssembly = _options.AlgorithmAssembly,
             BuiltType = descriptor.TypeName,
+            EngineDigest = descriptor.EngineDigest,
             SourceRevision = "unavailable",
             CreatedUtc = now,
             UpdatedUtc = now,

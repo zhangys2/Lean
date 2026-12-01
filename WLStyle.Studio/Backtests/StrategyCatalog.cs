@@ -30,7 +30,8 @@ public sealed record StrategyDescriptor(
     string? RunnableReason,
     string BuildDigest,
     int ContractVersion,
-    decimal? StandaloneMarginFactor);
+    decimal? StandaloneMarginFactor,
+    string EngineDigest);
 
 /// <summary>
 /// Read-only catalog of WLStyle strategies in the configured build. Type names come from assembly
@@ -131,10 +132,26 @@ public sealed class StrategyCatalog
     /// <summary>The WLStyle engine assembly next to the configured launcher (no Debug/Release guess).</summary>
     public string EngineAssemblyPath
     {
-        get
+        get => TryResolveEngineAssembly(out var path) ? path : string.Empty;
+    }
+
+    /// <summary>
+    /// Resolves the complete engine DLL path through <see cref="RootedPathResolver"/> (symlinks
+    /// resolved, containment enforced). Returns false when the final target escapes the root.
+    /// </summary>
+    public bool TryResolveEngineAssembly(out string path)
+    {
+        path = string.Empty;
+        try
         {
-            var launcher = _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, _launcherAssembly);
-            return Path.Combine(Path.GetDirectoryName(launcher) ?? string.Empty, "QuantConnect.Algorithm.WLStyle.dll");
+            var relative = Path.Combine(
+                Path.GetDirectoryName(_launcherAssembly) ?? string.Empty, "QuantConnect.Algorithm.WLStyle.dll");
+            path = _resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, relative);
+            return true;
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException or IOException)
+        {
+            return false;
         }
     }
 
@@ -145,8 +162,10 @@ public sealed class StrategyCatalog
     public IReadOnlyList<StrategyDescriptor> List()
     {
         var discovery = Current();
-        var contractVersion = ReadContractVersion();
-        return discovery.TypeNames.Select(typeName => Describe(typeName, discovery.Digest, contractVersion)).ToArray();
+        var (contractVersion, engineDigest) = ReadContract();
+        return discovery.TypeNames
+            .Select(typeName => Describe(typeName, discovery.Digest, contractVersion, engineDigest, discovery.OptIn))
+            .ToArray();
     }
 
     public StrategyDescriptor Find(string typeName) => string.IsNullOrWhiteSpace(typeName)
@@ -167,13 +186,33 @@ public sealed class StrategyCatalog
     /// WLStyle assembly next to the configured launcher must expose the capability attribute type.
     /// A missing/unreadable/invalid engine assembly returns 0 (fail closed) — no Debug/Release guess.
     /// </summary>
-    public int ReadContractVersion()
+    public int ReadContractVersion() => ReadContract().Version;
+
+    /// <summary>
+    /// Contract version and the digest of the engine DLL bytes used for the probe. An explicit test
+    /// seam wins; otherwise the engine assembly is resolved through the root resolver and hashed.
+    /// A missing/unreadable/escaping/invalid engine assembly returns version 0 (fail closed).
+    /// </summary>
+    public (int Version, string EngineDigest) ReadContract()
     {
         if (_contractVersionOverride is { } overrideVersion)
         {
-            return overrideVersion;
+            return (overrideVersion, "unavailable");
         }
-        return StudioCapabilityReader.HasEngineContract(EngineAssemblyPath) ? P5GContractVersion : 0;
+        if (!TryResolveEngineAssembly(out var enginePath))
+        {
+            return (0, "unavailable");
+        }
+        try
+        {
+            var engineBytes = File.ReadAllBytes(enginePath);
+            var digest = "sha256:" + Digest(engineBytes);
+            return (StudioCapabilityReader.HasEngineContract(engineBytes) ? P5GContractVersion : 0, digest);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return (0, "unavailable");
+        }
     }
 
     private Snapshot Current()
@@ -194,24 +233,36 @@ public sealed class StrategyCatalog
 
     private static Snapshot Load(string path, (long, long) stamp)
     {
+        var empty = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (stamp.Item1 < 0)
         {
-            return new Snapshot(stamp, string.Empty, Array.Empty<string>());
+            return new Snapshot(stamp, string.Empty, Array.Empty<string>(), empty);
         }
         var bytes = File.ReadAllBytes(path);
-        return new Snapshot(stamp, Digest(bytes), ReadStrategyTypeNames(bytes));
+        var typeNames = ReadStrategyTypeNames(bytes);
+        // Parse each strategy's attribute from the SAME bytes whose digest is stored below.
+        var optIn = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var typeName in typeNames)
+        {
+            if (StudioCapabilityReader.TryReadOptInKeys(bytes, typeName, P5GContractVersion, out var keys))
+            {
+                optIn[typeName] = keys;
+            }
+        }
+        return new Snapshot(stamp, Digest(bytes), typeNames, optIn);
     }
 
-    private StrategyDescriptor Describe(string typeName, string digest, int contractVersion)
+    private StrategyDescriptor Describe(string typeName, string digest, int contractVersion,
+        string engineDigest, IReadOnlyDictionary<string, IReadOnlyList<string>> optInMap)
     {
         var (parameters, availability, reason) = ReadParameters(typeName, digest);
         var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
         FixedSettings.TryGetValue(typeName, out var fixedValues);
         decimal? standaloneMargin = StandaloneMargins.TryGetValue(typeName, out var marginValue) ? marginValue : null;
-        // Opt-in keys come from the strategy's own build-bound attribute, read from the configured
-        // launcher's strategy DLL. Missing attribute / version mismatch / unreadable file => unknown.
-        IReadOnlyList<string> optIn = StudioCapabilityReader.TryReadOptInKeys(
-            AssemblyPath, typeName, P5GContractVersion, out var declaredKeys) ? declaredKeys : null;
+        // Opt-in keys come from the strategy's own build-bound attribute, parsed from the same bytes
+        // as the descriptor digest. Missing attribute / version mismatch => unknown.
+        IReadOnlyList<string> optIn = optInMap != null && optInMap.TryGetValue(typeName, out var declaredKeys)
+            ? declaredKeys : null;
         var contractKnown = contractVersion >= P5GContractVersion;
         var capabilities = SettingKeys.All.Select(key =>
         {
@@ -250,7 +301,7 @@ public sealed class StrategyCatalog
             runnable ? null
                 : contractKnown ? $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}."
                 : PreP5GReason,
-            digest, contractVersion, standaloneMargin);
+            digest, contractVersion, standaloneMargin, engineDigest);
     }
 
     public static IReadOnlyList<string> ReadStrategyTypeNames(string assemblyPath) =>
@@ -528,5 +579,7 @@ public sealed class StrategyCatalog
         return string.Empty;
     }
 
-    private sealed record Snapshot((long, long) Stamp, string Digest, IReadOnlyList<string> TypeNames);
+    private sealed record Snapshot(
+        (long, long) Stamp, string Digest, IReadOnlyList<string> TypeNames,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> OptIn);
 }

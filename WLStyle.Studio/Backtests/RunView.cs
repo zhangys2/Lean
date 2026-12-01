@@ -116,6 +116,13 @@ public sealed record RunView
         {
             descriptor = null;
         }
+        // The admitting universe is established only from the validated durable passed wl-symbols
+        // value (which must agree with the manifest's requested symbols); never from the stored
+        // symbol list itself. Null-coalesce before any join.
+        var passedSymbols = !legacy && manifest.PassedParameters != null
+            && manifest.PassedParameters.TryGetValue(SettingKeys.Symbols, out var storedPassed)
+                ? storedPassed : null;
+        var admittedSymbols = AdmittedSymbols(manifest.Symbols, passedSymbols);
         return new RunView
         {
             Legacy = legacy,
@@ -124,7 +131,7 @@ public sealed record RunView
             Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
             Strategy = legacy ? Unavailable : CatalogType(manifest.Strategy, context),
             Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = BoundSymbols(manifest.Symbols, descriptor, string.Join(",", manifest.Symbols)),
+            Symbols = BoundSymbols(manifest.Symbols, descriptor, admittedSymbols),
             Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
             StartDate = legacy ? Unavailable : Date(manifest.StartDate),
             EndDate = legacy ? Unavailable : Date(manifest.EndDate),
@@ -136,12 +143,12 @@ public sealed record RunView
             Parameters = BoundParameters(manifest.Parameters, descriptor),
             PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
-                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor),
+                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor, admittedSymbols),
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
             Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
-            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor, string.Join(",", manifest.Symbols)),
+            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor, admittedSymbols),
             BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
                 ? manifest.BuildAssembly : Unavailable,
             LaunchedAssembly = !legacy && string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal)
@@ -171,6 +178,39 @@ public sealed record RunView
 
     private static string CatalogType(string value, ProjectionContext context) =>
         value != null && TypeNamePattern.IsMatch(value) && context.Strategies.ContainsKey(value) ? value : Unavailable;
+
+    /// <summary>
+    /// The run's admitted symbol override: the durable passed wl-symbols value, accepted only when
+    /// it is a valid list and agrees (ordered, case-insensitive) with the manifest's requested
+    /// symbols. Returns null when there is no trustworthy override.
+    /// </summary>
+    private static string AdmittedSymbols(IEnumerable<string> symbols, string passedSymbols)
+    {
+        var requested = SafeSymbols(symbols);
+        if (requested.Length == 0 || string.IsNullOrEmpty(passedSymbols))
+        {
+            return null;
+        }
+        var passed = SymbolList(passedSymbols);
+        if (passed == Unavailable || passed == EffectiveSettings.UnknownValue)
+        {
+            return null;
+        }
+        var passedParts = passed.Split(',');
+        if (requested.Length != passedParts.Length)
+        {
+            return null;
+        }
+        for (var index = 0; index < requested.Length; index++)
+        {
+            if (!string.Equals(requested[index].ToUpperInvariant(),
+                    passedParts[index].Trim().ToUpperInvariant(), StringComparison.Ordinal))
+            {
+                return null;
+            }
+        }
+        return string.Join(",", passedParts.Select(part => part.Trim().ToUpperInvariant()));
+    }
 
     private static HashSet<string> Universe(StrategyDescriptor descriptor, string overrideSymbols = null)
     {

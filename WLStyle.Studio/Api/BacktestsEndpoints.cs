@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http.Features;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -22,6 +23,11 @@ public static class BacktestsEndpoints
             if (context.Request.ContentLength is { } bodyLength && bodyLength > MaxBodyBytes)
             {
                 return Results.BadRequest(new { errors = new[] { new ValidationError("request", "Request body is too large.") } });
+            }
+            // Also cap chunked requests (no Content-Length) at the server level, the way login does.
+            if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { } bodySize)
+            {
+                bodySize.MaxRequestBodySize = MaxBodyBytes;
             }
             BacktestSettings settings;
             try

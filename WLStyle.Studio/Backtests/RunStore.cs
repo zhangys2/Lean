@@ -106,6 +106,8 @@ public sealed record RunManifest
     public string BuildAssembly { get; set; } = string.Empty;
     public string LaunchedAssembly { get; set; } = string.Empty;
     public string BuildDigest { get; set; } = "unavailable";
+    /// <summary>Digest of the engine (WLStyle) DLL bytes used for the capability contract probe.</summary>
+    public string EngineDigest { get; set; } = "unavailable";
     public string SourceRevision { get; set; } = "unavailable";
     public string BuiltType { get; set; } = string.Empty;
     public string ConfigPath { get; set; } = string.Empty;
