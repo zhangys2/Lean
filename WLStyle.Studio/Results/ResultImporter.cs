@@ -165,6 +165,7 @@ public sealed class ResultImporter
             return false;
         }
         var runDirectory = Path.Combine(_resultsRoot, id);
+        const long MaxManifestBytes = 64 * 1024;
         var sentinel = Path.Combine(runDirectory, ".run-owned");
         var manifestPath = Path.Combine(runDirectory, "manifest.json");
         if (!File.Exists(sentinel) || !File.Exists(manifestPath))
@@ -174,7 +175,22 @@ public sealed class ResultImporter
         }
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            using var manifestStream = ResultFileAccess.OpenRead(manifestPath, runDirectory);
+            if (manifestStream.Length > MaxManifestBytes)
+            {
+                return false;
+            }
+            JsonDocument document;
+            try
+            {
+                using var boundedManifest = new BoundedReadStream(
+                    manifestStream, MaxManifestBytes, "manifest.json is too large");
+                document = JsonDocument.Parse(boundedManifest);
+            }
+            catch (ResultLimitException)
+            {
+                return false;
+            }
             if (!document.RootElement.TryGetProperty("status", out var statusProperty)
                 || statusProperty.ValueKind != JsonValueKind.String)
             {

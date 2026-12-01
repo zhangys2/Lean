@@ -8,9 +8,17 @@ import { ApiError, getChart, listCharts } from '../api.js';
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
 
+/** Indicator families whose values are prices and may share the candle scale. */
+const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
+
 function text(value, fallback = '') {
   const next = value == null ? fallback : String(value);
   return next;
+}
+
+function reasonOf(error) {
+  if (error instanceof ApiError) return error.message;
+  return String((error && error.message) || error || 'chart could not be rendered');
 }
 
 function noteBox(title, body) {
@@ -49,17 +57,37 @@ function decimal(value) {
   return typeof value === 'number' ? value : parseFloat(String(value));
 }
 
+/** Newest-first slice of `rows` that fits the remaining point budget. */
+function takeNewest(rows, remaining) {
+  if (remaining <= 0) return { rows: [], dropped: rows.length };
+  if (rows.length <= remaining) return { rows, dropped: 0 };
+  return { rows: rows.slice(rows.length - remaining), dropped: rows.length - remaining };
+}
+
+function markerLabel(marker) {
+  const attachment = text(marker.attachment);
+  if (attachment === 'exact' || attachment === 'nearest') return attachment;
+  if (attachment) return attachment;
+  const reason = text(marker.attachmentReason);
+  return reason || 'unspecified';
+}
+
 function buildChart(container, artifact) {
   const lib = window.LightweightCharts;
-  if (!lib) return false;
+  if (!lib) return { ok: false, dropped: 0 };
   const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
   const markers = Array.isArray(artifact.markers) ? artifact.markers : [];
   const indicators = Array.isArray(artifact.indicators) ? artifact.indicators : [];
 
+  // One budget for every plotted row: candles, markers and indicator points.
+  let remaining = MaxPlotPoints;
+  const keptBars = takeNewest(bars, remaining);
+  remaining -= keptBars.rows.length;
+  const droppedBars = keptBars.dropped;
+
   const candleData = [];
   const volumeData = [];
-  for (const bar of bars) {
-    if (candleData.length >= MaxPlotPoints) break;
+  for (const bar of keptBars.rows) {
     const time = parseUtcSeconds(bar.timeUtc);
     const open = decimal(bar.open);
     const high = decimal(bar.high);
@@ -79,7 +107,7 @@ function buildChart(container, artifact) {
       });
     }
   }
-  if (candleData.length === 0) return false;
+  if (candleData.length === 0) return { ok: false, dropped: droppedBars };
 
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
@@ -104,15 +132,27 @@ function buildChart(container, artifact) {
     volumes.setData(volumeData);
   }
 
+  // Candles keep the upper band; the oscillator pane sits between candles and volume.
+  chart.priceScale('right').applyOptions({
+    scaleMargins: { top: 0.08, bottom: volumeData.length > 0 ? 0.28 : 0.1 }
+  });
+  const oscillatorScale = 'studio-oscillators';
+  chart.priceScale(oscillatorScale).applyOptions({ scaleMargins: { top: 0.72, bottom: 0.2 } });
+
   const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
   let colorIndex = 0;
+  let droppedPoints = 0;
   for (const family of indicators) {
+    const familyName = text(family.name).toUpperCase();
+    const priceScaleId = PriceFamilies.has(familyName) ? undefined : oscillatorScale;
     const seriesList = Array.isArray(family.series) ? family.series : [];
     for (const series of seriesList) {
       const values = Array.isArray(series.values) ? series.values : [];
+      const kept = takeNewest(values, remaining);
+      remaining -= kept.rows.length;
+      droppedPoints += kept.dropped;
       const points = [];
-      for (const sample of values) {
-        if (points.length >= MaxPlotPoints) break;
+      for (const sample of kept.rows) {
         const time = parseUtcSeconds(sample.timeUtc);
         const value = decimal(sample.value);
         if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
@@ -122,27 +162,30 @@ function buildChart(container, artifact) {
       const line = chart.addLineSeries({
         color: overlayColors[colorIndex % overlayColors.length],
         lineWidth: 2,
-        title: text(series.name || family.name || 'indicator')
+        title: text(series.name || family.name || 'indicator'),
+        priceScaleId
       });
       colorIndex += 1;
       line.setData(points);
     }
   }
 
+  const keptMarkers = takeNewest(markers, remaining);
+  remaining -= keptMarkers.rows.length;
+  const droppedMarkers = keptMarkers.dropped;
   const markerShapes = [];
-  for (const marker of markers) {
+  for (const marker of keptMarkers.rows) {
     const time = parseUtcSeconds(marker.timeUtc);
     if (!Number.isFinite(time)) continue;
     const quantity = decimal(marker.quantity);
     const side = text(marker.side).toLowerCase();
     const buy = side === 'buy' || quantity > 0;
-    const attach = text(marker.attachment, 'unknown');
     markerShapes.push({
       time,
       position: buy ? 'belowBar' : 'aboveBar',
       color: buy ? '#7fd1a2' : '#ef8a8a',
       shape: buy ? 'arrowUp' : 'arrowDown',
-      text: `${buy ? 'B' : 'S'} (${attach})`
+      text: `${buy ? 'B' : 'S'} (${markerLabel(marker)})`
     });
   }
   if (markerShapes.length > 0) {
@@ -156,7 +199,14 @@ function buildChart(container, artifact) {
   });
   observer.observe(container);
   container._wlResizeObserver = observer;
-  return true;
+  container._wlChart = chart;
+  return {
+    ok: true,
+    dropped: droppedBars + droppedMarkers + droppedPoints,
+    droppedBars,
+    droppedMarkers,
+    droppedPoints
+  };
 }
 
 async function loadList(id) {
@@ -176,7 +226,7 @@ export async function mountCharts(panel, { id } = {}) {
   const card = section('Charts');
   panel.append(card);
   if (!id) {
-    card.append(unavailable('Charts', 'Select a result to load chart artifacts.'));
+    card.append(unavailable('Charts', 'Select a result to load.'));
     return { destroy() { clear(panel); } };
   }
   if (!chartAvailable()) {
@@ -188,8 +238,7 @@ export async function mountCharts(panel, { id } = {}) {
   try {
     list = await loadList(id);
   } catch (error) {
-    const reason = error instanceof ApiError ? error.message : String(error && error.message || error);
-    card.append(unavailable('Charts', reason));
+    card.append(unavailable('Charts', reasonOf(error)));
     return { destroy() { clear(panel); } };
   }
 
@@ -219,6 +268,9 @@ export async function mountCharts(panel, { id } = {}) {
   }
   picker.append(select);
   card.append(picker);
+  if (list.reason) {
+    card.append(noteBox('Charts', text(list.reason)));
+  }
 
   const statusHost = document.createElement('div');
   statusHost.className = 'chart-status-host';
@@ -227,13 +279,21 @@ export async function mountCharts(panel, { id } = {}) {
   card.append(statusHost, canvas);
 
   let generation = 0;
-  async function showSelected() {
-    const mine = ++generation;
-    clear(statusHost);
+  function dropChart() {
+    if (canvas._wlChart) {
+      canvas._wlChart.remove();
+      canvas._wlChart = null;
+    }
     if (canvas._wlResizeObserver) {
       canvas._wlResizeObserver.disconnect();
       canvas._wlResizeObserver = null;
     }
+  }
+
+  async function showSelected() {
+    const mine = ++generation;
+    clear(statusHost);
+    dropChart();
     clear(canvas);
     const key = select.value;
     const meta = symbols.find((entry) => entry.key === key) || {};
@@ -245,8 +305,7 @@ export async function mountCharts(panel, { id } = {}) {
     try {
       artifact = await loadArtifact(id, key);
     } catch (error) {
-      const reason = error instanceof ApiError ? error.message : String(error && error.message || error);
-      statusHost.append(noteBox('Unavailable', reason));
+      statusHost.append(noteBox('Unavailable', reasonOf(error)));
       return;
     }
     if (mine !== generation) return;
@@ -255,25 +314,33 @@ export async function mountCharts(panel, { id } = {}) {
     statusHost.append(noteBox(
       `Status: ${status}`,
       truncationSummary(artifact.truncations)));
-    if (status === 'truncated') {
-      statusHost.append(noteBox(
-        'Truncated chart',
-        truncationSummary(artifact.truncations)));
+    let built;
+    try {
+      built = buildChart(canvas, artifact);
+    } catch (error) {
+      built = { ok: false, dropped: 0 };
+      statusHost.append(noteBox('Could not render chart', reasonOf(error)));
     }
-    if (!buildChart(canvas, artifact)) {
+    if (built.ok && built.dropped > 0) {
+      statusHost.append(noteBox(
+        'Client plot limit',
+        `dropped ${built.dropped} rows; kept the newest rows that fit ${MaxPlotPoints} points.`));
+    }
+    if (!built.ok) {
       statusHost.append(noteBox('No plottable bars', 'The artifact has no usable OHLC rows.'));
     }
   }
 
-  select.addEventListener('change', () => { showSelected().catch(() => {}); });
+  select.addEventListener('change', () => {
+    showSelected().catch((error) => {
+      statusHost.append(noteBox('Unavailable', reasonOf(error)));
+    });
+  });
   await showSelected();
   return {
     destroy() {
       generation += 1;
-      if (canvas._wlResizeObserver) {
-        canvas._wlResizeObserver.disconnect();
-        canvas._wlResizeObserver = null;
-      }
+      dropChart();
       clear(panel);
     }
   };

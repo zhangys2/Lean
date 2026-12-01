@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
@@ -51,6 +53,24 @@ public class ChartsApiTests
     }
 
     [Test]
+    public async Task CompleteFixtureUsesDecimalStringsAndAttachment()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var response = await host.Client.GetAsync(
+            $"/api/results/{ResultsTestSupport.ChartComplete}/charts/{SpyKey}");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var bar = json.RootElement.GetProperty("bars")[0];
+        Assert.AreEqual(JsonValueKind.String, bar.GetProperty("open").ValueKind);
+        Assert.AreEqual(JsonValueKind.String, bar.GetProperty("high").ValueKind);
+        Assert.AreEqual(JsonValueKind.String, bar.GetProperty("low").ValueKind);
+        Assert.AreEqual(JsonValueKind.String, bar.GetProperty("close").ValueKind);
+        Assert.AreEqual(JsonValueKind.String, bar.GetProperty("volume").ValueKind);
+        var markers = json.RootElement.GetProperty("markers");
+        Assert.AreEqual("nearest", markers[0].GetProperty("attachment").GetString());
+        Assert.AreEqual("no-price-data", markers[1].GetProperty("attachmentReason").GetString());
+    }
+
+    [Test]
     public async Task TruncatedArtifactKeepsStatusAndTruncations()
     {
         await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartTruncated);
@@ -59,9 +79,188 @@ public class ChartsApiTests
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.AreEqual("truncated", json.RootElement.GetProperty("status").GetString());
-        Assert.Greater(json.RootElement.GetProperty("truncations").GetArrayLength(), 0);
-        Assert.AreEqual("bytes",
-            json.RootElement.GetProperty("truncations")[0].GetProperty("budget").GetString());
+        var truncations = json.RootElement.GetProperty("truncations");
+        Assert.Greater(truncations.GetArrayLength(), 0);
+        var record = truncations[0];
+        Assert.AreEqual("bytes", record.GetProperty("budget").GetString());
+        var budget = json.RootElement.GetProperty("budget");
+        Assert.AreEqual(budget.GetProperty("maxBytes").GetInt64(), record.GetProperty("limit").GetInt64());
+        Assert.LessOrEqual(record.GetProperty("kept").GetInt64(), record.GetProperty("limit").GetInt64());
+    }
+
+    [Test]
+    public async Task IndicatorsFixtureServesRsiAndSmaRows()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var chartsDir = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete,
+            "storage", "wl-studio-chart");
+        File.Copy(
+            Path.Combine(ResultsTestSupport.FixturesDirectory, "charts", "indicators", SpyKey + ".json"),
+            Path.Combine(chartsDir, SpyKey + ".json"),
+            overwrite: true);
+        var response = await host.Client.GetAsync(
+            $"/api/results/{ResultsTestSupport.ChartComplete}/charts/{SpyKey}");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var indicators = json.RootElement.GetProperty("indicators");
+        var names = new List<string>();
+        foreach (var family in indicators.EnumerateArray())
+        {
+            names.Add(family.GetProperty("name").GetString());
+            Assert.Greater(family.GetProperty("series")[0].GetProperty("values").GetArrayLength(), 0);
+        }
+        CollectionAssert.AreEquivalent(new[] { "SMA", "RSI" }, names);
+    }
+
+    [Test]
+    public async Task ChartListCapsFileCount()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var chartsDir = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete,
+            "storage", "wl-studio-chart");
+        var source = Path.Combine(chartsDir, SpyKey + ".json");
+        for (var index = 0; index < 70; index++)
+        {
+            File.Copy(source, Path.Combine(chartsDir, $"CAP_{index:D2}.json"), overwrite: true);
+        }
+        var response = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(64, json.RootElement.GetProperty("symbols").GetArrayLength());
+        StringAssert.Contains("64", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Test]
+    public async Task ChartListClampsSymbolText()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var chartsDir = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete,
+            "storage", "wl-studio-chart");
+        var longSymbol = new string('S', StudioChartReader.MaxSymbolKeyLength * 3);
+        var document = File.ReadAllText(Path.Combine(chartsDir, SpyKey + ".json"));
+        File.WriteAllText(Path.Combine(chartsDir, "LONG.json"), document);
+        var longPath = Path.Combine(chartsDir, "LONG.json");
+        var node = JsonNode.Parse(document);
+        node["keyIdentity"] = "LONG";
+        node["symbol"] = longSymbol;
+        node["symbolId"] = longSymbol;
+        File.WriteAllText(longPath, node.ToJsonString());
+
+        var response = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+        using var list = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        string entrySymbol = null;
+        foreach (var entry in list.RootElement.GetProperty("symbols").EnumerateArray())
+        {
+            if (entry.GetProperty("key").GetString() == "LONG")
+            {
+                entrySymbol = entry.GetProperty("symbol").GetString();
+            }
+        }
+        Assert.IsNotNull(entrySymbol, "the long-symbol artifact must be listed");
+        Assert.LessOrEqual(entrySymbol.Length, StudioChartReader.MaxSymbolKeyLength);
+    }
+
+    [Test]
+    public async Task ChartDetailRejectsNamedPipe()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Ignore("mkfifo is only exercised on Linux.");
+        }
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var chartsDir = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete,
+            "storage", "wl-studio-chart");
+        var fifo = Path.Combine(chartsDir, "stalled.json");
+        if (!Run("mkfifo", fifo))
+        {
+            Assert.Ignore("mkfifo is not available in this environment.");
+        }
+        var listFinished = false;
+        try
+        {
+            var list = host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+            var finished = await Task.WhenAny(list, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.AreSame(list, finished, "the chart list must not block on a named pipe");
+            listFinished = true;
+            Assert.AreEqual(HttpStatusCode.OK, (await list).StatusCode);
+
+            var detail = host.Client.GetAsync(
+                $"/api/results/{ResultsTestSupport.ChartComplete}/charts/stalled");
+            var detailFinished = await Task.WhenAny(detail, Task.Delay(TimeSpan.FromSeconds(15)));
+            Assert.AreSame(detail, detailFinished, "the chart detail must not block on a named pipe");
+            Assert.AreEqual(HttpStatusCode.NotFound, (await detail).StatusCode);
+        }
+        finally
+        {
+            if (!listFinished)
+            {
+                // Unblock a reader still waiting inside open() on the base revision. Fire and forget:
+                // opening a FIFO for write blocks until a reader appears, so it must not run inline.
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        using var writer = File.Open(fifo, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    }
+                    catch (Exception)
+                    {
+                        // The reader may already be gone.
+                    }
+                });
+            }
+        }
+    }
+
+    [Test]
+    public async Task ChartPublicationRejectsSymlinkedManifest()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var run = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete);
+        File.WriteAllText(Path.Combine(run, ".run-owned"), string.Empty);
+        var escaped = Path.Combine(host.Scratch.Parent, "escaped-manifest.json");
+        File.WriteAllText(escaped, "{\"status\":\"completed\"}");
+        var manifest = Path.Combine(run, "manifest.json");
+        File.Delete(manifest);
+        File.CreateSymbolicLink(manifest, escaped);
+
+        var response = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Test]
+    public async Task ChartPublicationRejectsOversizedManifest()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var run = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete);
+        File.WriteAllText(Path.Combine(run, ".run-owned"), string.Empty);
+        // Valid JSON padded past the ceiling: the base reader parses it and publishes the run.
+        File.WriteAllText(Path.Combine(run, "manifest.json"),
+            "{\"status\":\"completed\"}".PadRight(64 * 1024 + 4096, ' '));
+
+        var response = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Test]
+    public async Task BudgetExhaustedDetailIsNamedUnavailable()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);
+        var chartsDir = Path.Combine(host.Scratch.Results, ResultsTestSupport.ChartComplete,
+            "storage", "wl-studio-chart");
+        File.WriteAllText(Path.Combine(chartsDir, "budget-exhausted.json"),
+            "{\"schemaVersion\":1,\"status\":\"budget-exhausted\",\"reason\":\"run-byte-budget\"}");
+
+        var list = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.ChartComplete}/charts");
+        using var listJson = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        foreach (var entry in listJson.RootElement.GetProperty("symbols").EnumerateArray())
+        {
+            Assert.AreNotEqual("budget-exhausted", entry.GetProperty("key").GetString());
+        }
+
+        var detail = await host.Client.GetAsync(
+            $"/api/results/{ResultsTestSupport.ChartComplete}/charts/budget-exhausted");
+        Assert.AreEqual(HttpStatusCode.NotFound, detail.StatusCode);
+        using var error = JsonDocument.Parse(await detail.Content.ReadAsStringAsync());
+        Assert.AreEqual("unavailable", error.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual(StudioChartReader.NotAvailable, error.RootElement.GetProperty("reason").GetString());
     }
 
     [Test]
@@ -151,7 +350,7 @@ public class ChartsApiTests
         var index = Path.GetFullPath(Path.Combine(
             ResultsTestSupport.TestsDirectory, "..", "WLStyle.Studio", "wwwroot", "index.html"));
         var html = File.ReadAllText(index);
-        // Every script must load from a src= file; no inline bodies (CSP-friendly).
+        // Every script must load from src= file; no inline bodies (CSP-friendly).
         var scripts = Regex.Matches(html, @"<script\b[^>]*>.*?</script>",
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
         Assert.Greater(scripts.Count, 0);
@@ -167,6 +366,24 @@ public class ChartsApiTests
         var license = Path.Combine(Path.GetDirectoryName(index)!, "vendor", "lightweight-charts", "LICENSE");
         Assert.IsTrue(File.Exists(notice), "keep lightweight-charts NOTICE");
         Assert.IsTrue(File.Exists(license), "keep lightweight-charts LICENSE");
+    }
+
+    private static bool Run(string fileName, string argument)
+    {
+        try
+        {
+            var start = new ProcessStartInfo(fileName, argument)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var process = Process.Start(start);
+            return process != null && process.WaitForExit(5000);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     private sealed class HostFixture : IAsyncDisposable

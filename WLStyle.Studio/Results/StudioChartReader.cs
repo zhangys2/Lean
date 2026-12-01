@@ -17,6 +17,9 @@ public sealed class StudioChartReader
     public const string NotAttributable = ResultImporter.NotAttributable;
     public const int MaxSymbolKeyLength = 128;
 
+    /// <summary>Upper bound on the number of chart files one list response may carry.</summary>
+    public const int MaxListEntries = 64;
+
     private static readonly HashSet<string> AllowedStatuses = new(StringComparer.Ordinal)
     {
         "complete", "truncated", "missing", "rejected", "unavailable", "budget-exhausted"
@@ -48,8 +51,18 @@ public sealed class StudioChartReader
             return new ChartListDocument("unavailable", missingReason, Array.Empty<ChartListEntry>());
         }
 
+        var candidates = ResultFileAccess.EnumerateFiles(storage, "*.json")
+            .Where(path => ResultFileAccess.IsRegularFile(path))
+            .Take(MaxListEntries + 1)
+            .ToList();
+        var capped = candidates.Count > MaxListEntries;
+        if (capped)
+        {
+            candidates.RemoveRange(MaxListEntries, candidates.Count - MaxListEntries);
+        }
+
         var entries = new List<ChartListEntry>();
-        foreach (var path in ResultFileAccess.EnumerateFiles(storage, "*.json"))
+        foreach (var path in candidates)
         {
             var fileName = Path.GetFileName(path);
             if (string.Equals(fileName, "budget-exhausted.json", StringComparison.Ordinal))
@@ -75,7 +88,13 @@ public sealed class StudioChartReader
                         ? idProperty.GetString()
                         : null;
                 var size = new FileInfo(path).Length;
-                entries.Add(new ChartListEntry(key, display, symbolId, status, size, null));
+                entries.Add(new ChartListEntry(
+                    key,
+                    Clamp(display, MaxSymbolKeyLength) ?? key,
+                    Clamp(symbolId, MaxSymbolKeyLength),
+                    status,
+                    size,
+                    null));
             }
             catch (Exception exception) when (exception is ResultImportException
                                               or JsonException
@@ -90,7 +109,10 @@ public sealed class StudioChartReader
             }
         }
 
-        return new ChartListDocument("available", null, entries);
+        var listReason = capped
+            ? $"list limited to {MaxListEntries} chart files; more artifacts exist in this run"
+            : null;
+        return new ChartListDocument("available", listReason, entries);
     }
 
     /// <summary>Returns the stored artifact JSON after schema and size validation.</summary>
@@ -101,6 +123,11 @@ public sealed class StudioChartReader
         {
             throw new UnauthorizedAccessException("Path rejected.");
         }
+        // The marker document has no bars array; report it as the named missing chart, not a bad import.
+        if (string.Equals(symbolKey, "budget-exhausted", StringComparison.Ordinal))
+        {
+            throw new ResultNotFoundException(NotAvailable);
+        }
         var storage = ChartStorageDirectory(id, out var missingReason);
         if (storage == null)
         {
@@ -108,7 +135,8 @@ public sealed class StudioChartReader
         }
 
         var physical = Path.Combine(storage, symbolKey + ".json");
-        if (!File.Exists(physical) || ResultFileAccess.IsLink(physical))
+        if (!File.Exists(physical) || ResultFileAccess.IsLink(physical)
+            || !ResultFileAccess.IsRegularFile(physical))
         {
             throw new ResultNotFoundException(NotAvailable);
         }
@@ -245,6 +273,15 @@ public sealed class StudioChartReader
             }
         }
         return true;
+    }
+
+    private static string Clamp(string value, int maxLength)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length <= maxLength)
+        {
+            return value;
+        }
+        return value.Substring(0, maxLength);
     }
 
     private static string ChartFileStem(string identity)
