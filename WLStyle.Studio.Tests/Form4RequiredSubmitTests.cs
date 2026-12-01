@@ -77,7 +77,10 @@ public class Form4RequiredSubmitTests
         var htmlPath = Path.Combine(dir, "form.html");
         File.WriteAllText(htmlPath, html);
         var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
-        Assert.IsTrue(File.Exists(chromium), $"chromium not found at {chromium}");
+        if (!File.Exists(chromium))
+        {
+            Assert.Inconclusive("chromium not found: set CHROME_BIN");
+        }
         var psi = new ProcessStartInfo
         {
             FileName = chromium,
