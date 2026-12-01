@@ -118,6 +118,33 @@ internal static class NativeRunFs
     public static Fd OpenDirectory(string absolutePath) =>
         Open(AtFdCwd, absolutePath, OReadOnly | ODirectory | OCloseOnExec, "open root");
 
+    /// <summary>
+    /// Opens an absolute path for fstat (e.g. <c>/proc/&lt;pid&gt;/fd/N</c>). Does not use
+    /// <see cref="CheckName"/>; callers must pass a trusted absolute path.
+    /// </summary>
+    public static Fd OpenAbsolute(string absolutePath) =>
+        Open(AtFdCwd, absolutePath, OReadOnly | ONonBlock | OCloseOnExec, "open absolute");
+
+    /// <summary>
+    /// Link count of the open file behind <paramref name="absolutePath"/> (typically a
+    /// <c>/proc/.../fd/N</c> entry). Null when the path cannot be opened or statted.
+    /// </summary>
+    public static uint? TryLinkCount(string absolutePath)
+    {
+        try
+        {
+            using var fd = OpenAbsolute(absolutePath);
+            return Stat(fd).Links;
+        }
+        catch (NativeFsException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
     /// <summary>Opens a direct child directory; a link in its place fails with ELOOP/ENOTDIR.</summary>
     public static Fd OpenDirectoryAt(Fd directory, string name) =>
         Open(directory.Value, CheckName(name), OReadOnly | ODirectory | ONoFollow | OCloseOnExec, "open directory");

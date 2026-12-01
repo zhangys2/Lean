@@ -55,7 +55,12 @@ internal static class RunFingerprint
         set => Volatile.Write(ref _inventoryReads, value);
     }
 
-    public static RunSnapshot Capture(Fd root, string id)
+    /// <param name="rootRecord">
+    /// Optional metadata used only for the <c>.</c> directory frame. After <c>renameat2</c> the
+    /// run directory's ctime changes; pass the confirmed <see cref="FsStat"/> so a post-move
+    /// capture can still match the confirmed fingerprint when only that ctime moved.
+    /// </param>
+    public static RunSnapshot Capture(Fd root, string id, FsStat? rootRecord = null)
     {
         FsStat named;
         try
@@ -70,11 +75,15 @@ internal static class RunFingerprint
         {
             throw new UnauthorizedAccessException("The run is not a real directory.");
         }
+        if (rootRecord is { } expectedRoot && !named.SameObject(expectedRoot))
+        {
+            throw DeleteRefusedException.Changed("the run folder was replaced during inspection");
+        }
         using var run = OpenDirectory(root, id, named);
         var state = new CaptureState(named);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Frame(hash, "studio-run-fingerprint/v2");
-        Record(hash, ".", "dir", named, null);
+        Record(hash, ".", "dir", rootRecord ?? named, null);
         Walk(run, string.Empty, 0, state, hash);
         return new RunSnapshot(Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
             named, state.Entries, state.Bytes);

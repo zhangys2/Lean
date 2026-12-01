@@ -66,3 +66,16 @@ processes, and of this user's non-dumpable processes (for example `ssh-agent`), 
 `EACCES`. Those processes are counted as uninspectable and logged; they don't block the delete. No
 scan can exclude a writer that opens the run after the scan. P5-B's terminal manifest is the
 coordination contract for runs that Studio owns.
+
+Kernel `readlink` targets ending in ` (deleted)` are checked via the fd's link count (`st_nlink`):
+an unlinked child (desktop indexers) does not block delete; a live file whose name ends with that
+suffix still does. After `renameat2`, Studio re-fingerprints the trash entry against the confirmed
+hash and restores the directory (when the old name is free) on mismatch.
+
+### Known limits (compare)
+
+`GET /api/history/compare` applies `from`/`to` when building the join index and refuses more than
+`MaxCompareIndexedPoints` (100,000) retained timestamps per side. The ScoreCard equity artifact is
+still fully deserialized by A2's importer first (default row cap 1,000,000 per curve) on the
+request thread; windowing while reading that JSON is not implemented. This is a local single-user
+tool bounded by that importer limit.

@@ -375,7 +375,7 @@ public class HistorySafetyTests
 
     // ---- N3: the /proc scan -----------------------------------------------------------------
 
-    private static Process Holder(string script, string target)
+    internal static Process Holder(string script, string target)
     {
         var start = new ProcessStartInfo("/bin/bash") { RedirectStandardOutput = true, UseShellExecute = false };
         start.ArgumentList.Add("-c");
@@ -388,7 +388,7 @@ public class HistorySafetyTests
         return process;
     }
 
-    private static void Stop(Process process)
+    internal static void Stop(Process process)
     {
         process.Kill(entireProcessTree: true);
         process.WaitForExit();

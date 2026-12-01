@@ -138,6 +138,20 @@ public sealed class RunFolderDeleter
                 ? "the run changed at the move boundary; the moved folder was put back"
                 : "the run changed at the move boundary; the moved folder is retained in the trash");
         }
+        // A writer holding an open fd can rewrite bytes after the final Capture and before/during
+        // renameat2. Re-fingerprint the trash entry (root directory times pinned to the confirmed
+        // stat, because renameat2 updates ctime) and restore on mismatch.
+        var postMove = RunFingerprint.Capture(trash, entry, snapshot.Run);
+        if (!string.Equals(postMove.Fingerprint, snapshot.Fingerprint, StringComparison.Ordinal)
+            || !postMove.Run.SameObject(snapshot.Run))
+        {
+            var restored = NativeRunFs.RenameNoReplace(trash, entry, rootFd, id) == 0;
+            _logger?.LogWarning(
+                "Run {RunId} content changed across the rename boundary; restored={Restored}", id, restored);
+            throw DeleteRefusedException.Changed(restored
+                ? "the run changed at the move boundary; the moved folder was put back"
+                : "the run changed at the move boundary; the moved folder is retained in the trash");
+        }
         _logger?.LogInformation("Run {RunId} moved to the Studio trash as {Entry}", id, entry);
         return new DeleteResult(id, true, TrashName + "/" + entry);
     }

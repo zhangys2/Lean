@@ -105,7 +105,7 @@ internal static class ProcScan
                         }
                         return new ProcScanResult(ProcScanStatus.Incomplete, "a process descriptor could not be read", inspected, uninspectable);
                     }
-                    if (Matches(target, run))
+                    if (Matches(target, run, descriptor))
                     {
                         return new ProcScanResult(ProcScanStatus.Active, "a process holds an open handle in the run", inspected, uninspectable);
                     }
@@ -125,12 +125,12 @@ internal static class ProcScan
     }
 
     /// <summary>
-    /// Live paths: the run directory itself or a separator-delimited descendant. A
-    /// <c> (deleted)</c> fd is an unlinked inode — desktop indexers (e.g. localsearch) often keep
-    /// handles on recently removed children; those must not block delete of the live run. Only a
-    /// deleted handle whose path is exactly the run directory still counts as activity.
+    /// Live paths: the run directory itself or a separator-delimited descendant. Kernel
+    /// <c> (deleted)</c> suffixes mark unlinked inodes (indexers often retain those); a live file
+    /// may also be named with that suffix. Distinguish via the fd's link count when possible
+    /// (<c>st_nlink == 0</c> ⇒ unlinked), otherwise by whether the live path still exists.
     /// </summary>
-    internal static bool Matches(string target, string run)
+    internal static bool Matches(string target, string run, string procFdPath = null)
     {
         if (!target.StartsWith('/'))
         {
@@ -138,8 +138,34 @@ internal static class ProcScan
         }
         if (target.EndsWith(DeletedSuffix, StringComparison.Ordinal))
         {
-            target = target[..^DeletedSuffix.Length];
-            return string.Equals(target, run, StringComparison.Ordinal);
+            var stripped = target[..^DeletedSuffix.Length];
+            // Holding the run directory itself always counts, linked or unlinked.
+            if (string.Equals(stripped, run, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            var links = procFdPath == null ? null : NativeRunFs.TryLinkCount(procFdPath);
+            if (links == 0)
+            {
+                // Truly unlinked descendant (e.g. localsearch on a removed child).
+                return false;
+            }
+            if (links > 0)
+            {
+                // Live open file whose name ends with the suffix.
+                return target.StartsWith(run + "/", StringComparison.Ordinal);
+            }
+            // Could not fstat (fake /proc in tests, races): prefer a path that still exists.
+            if (File.Exists(target) || Directory.Exists(target))
+            {
+                return target.StartsWith(run + "/", StringComparison.Ordinal);
+            }
+            if (File.Exists(stripped) || Directory.Exists(stripped))
+            {
+                return stripped.StartsWith(run + "/", StringComparison.Ordinal);
+            }
+            // Neither path exists → treat as unlinked descendant.
+            return false;
         }
         return string.Equals(target, run, StringComparison.Ordinal)
                || target.StartsWith(run + "/", StringComparison.Ordinal);
