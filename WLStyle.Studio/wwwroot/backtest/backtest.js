@@ -216,6 +216,7 @@ function renderManifest(manifest) {
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none',
+    'engine message': manifest.failureDetail,
     'build digest': manifest.buildDigest
   };
   for (const [key, value] of Object.entries(rows)) {

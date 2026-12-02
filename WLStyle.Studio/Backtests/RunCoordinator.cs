@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -654,7 +655,9 @@ public sealed class RunCoordinator
             }
             if (exitCode != 0)
             {
-                Commit(state, RunStatus.Failed, FailureCodes.EngineError, exitCode);
+                // Surface the engine's own message, bounded and scrubbed (never raw output).
+                Commit(state, RunStatus.Failed, FailureCodes.EngineError, exitCode,
+                    failureDetail: ReadFailureOutput(state.Id));
                 return;
             }
 
@@ -740,12 +743,12 @@ public sealed class RunCoordinator
     }
 
     private void Commit(RunState state, string status, string code, int? exitCode = null,
-        EffectiveSettings effective = null)
+        EffectiveSettings effective = null, string failureDetail = null)
     {
         LockedSeam("commit-wait");
         lock (state.Gate)
         {
-            CommitLocked(state, status, code, exitCode, effective);
+            CommitLocked(state, status, code, exitCode, effective, failureDetail);
         }
     }
 
@@ -754,7 +757,7 @@ public sealed class RunCoordinator
     /// accepted, the only possible outcomes are cancelled or failed/reap-timeout.
     /// </summary>
     private void CommitLocked(RunState state, string status, string code, int? exitCode,
-        EffectiveSettings effective)
+        EffectiveSettings effective, string failureDetail = null)
     {
         if (state.Terminal)
         {
@@ -784,6 +787,7 @@ public sealed class RunCoordinator
         manifest.Phase = finalStatus;
         manifest.FailureCode = finalCode;
         manifest.FailureReason = finalCode;
+        manifest.FailureDetail = failureDetail;
         manifest.ExitCode = exitCode;
         manifest.CompletedUtc = DateTimeOffset.UtcNow;
         if (finalStatus == RunStatus.Completed)
@@ -995,6 +999,35 @@ public sealed class RunCoordinator
     }
 
     private void LockedSeam(string name) => LockedGate?.Invoke(name);
+
+    /// <summary>Last bounded slice of the child's captured output (stderr, stdout, then log.txt).</summary>
+    private string ReadFailureOutput(string id)
+    {
+        var builder = new StringBuilder();
+        foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
+        {
+            var path = _store.Leaf(id, name);
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+            var text = ReadTail(path, 64 * 1024);
+            if (text.Length > 0)
+            {
+                builder.Append(text).Append('\n');
+            }
+        }
+        return FailureDiagnostic.Scrub(builder.ToString());
+    }
+
+    private static string ReadTail(string path, int maxBytes)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        stream.Seek(Math.Max(0, stream.Length - maxBytes), SeekOrigin.Begin);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
 
     private ProcessStartInfo BuildStartInfo(string configPath, string id)
     {

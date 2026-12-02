@@ -9,7 +9,11 @@ public sealed record ProjectionContext(IReadOnlyDictionary<string, StrategyDescr
 /// <summary>Browser-safe event: every string is an allowlisted code.</summary>
 public sealed record RunEventView(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
-    IReadOnlyDictionary<string, long> Counters);
+    IReadOnlyDictionary<string, long> Counters)
+{
+    /// <summary>Bounded engine message; set only on the synthesized terminal frame.</summary>
+    public string FailureDetail { get; init; }
+}
 
 /// <summary>
 /// The only run shape that leaves the process (JSON and SSE). It is projected field by field from
@@ -74,6 +78,8 @@ public sealed record RunView
     public string ResultUrl { get; init; } = string.Empty;
     public string FailureCode { get; init; } = FailureCodes.UnknownError;
     public string FailureReason { get; init; } = FailureCodes.UnknownError;
+    /// <summary>Bounded, scrubbed engine message; null unless the child failed with output.</summary>
+    public string FailureDetail { get; init; }
     public int? ExitCode { get; init; }
     public long LastEventSequence { get; init; }
     public long EventsDropped { get; init; }
@@ -136,7 +142,9 @@ public sealed record RunView
             // A failure recorded only as text (older manifests) is an unknown error, not "none".
             code = FailureCodes.UnknownError;
         }
-        var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null).Select(Event);
+        var failureDetail = legacy ? null : FailureDiagnostic.Scrub(manifest.FailureDetail);
+        var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null)
+            .Select(item => Event(item, failureDetail));
         if (persistenceFault)
         {
             status = RunStatus.PersistenceFault;
@@ -197,6 +205,7 @@ public sealed record RunView
             ResultUrl = resultId.Length == 0 ? string.Empty : "/?result=" + resultId,
             FailureCode = code,
             FailureReason = code,
+            FailureDetail = failureDetail,
             ExitCode = manifest.ExitCode,
             LastEventSequence = Math.Max(0, manifest.LastEventSequence),
             EventsDropped = Math.Max(0, manifest.EventsDropped),
@@ -257,7 +266,7 @@ public sealed record RunView
         return checkedList.Split(',').All(symbol => universe.Contains(symbol.ToUpperInvariant())) ? checkedList : Unavailable;
     }
 
-    public static RunEventView Event(RunEvent item) => new(
+    public static RunEventView Event(RunEvent item, string failureDetail = null) => new(
         item.Sequence,
         item.AtUtc,
         OneOf(item.Phase, RunStatus.All),
@@ -265,7 +274,11 @@ public sealed record RunView
         item.Code != null && EventCodes.Contains(item.Code) ? item.Code : UnknownEvent,
         (item.Counters ?? new Dictionary<string, long>())
             .Where(pair => pair.Key != null && Counters.Contains(pair.Key) && CounterPattern.IsMatch(pair.Key))
-            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal))
+    {
+        // The terminal frame carries the engine message; ordinary phase frames never do.
+        FailureDetail = RunStatus.IsTerminal(item.Phase) ? failureDetail : null
+    };
 
     /// <summary>Any stored failure text maps to an allowlisted code; unknown text becomes unknown-error.</summary>
     public static string SafeFailureCode(string text) =>
