@@ -12,6 +12,11 @@ export const MaxPlotPoints = 8000;
 /** Indicator families whose values are prices and may share the candle scale. */
 const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
 
+/** Only these marker tokens are rendered as text; artifact text is never rendered. */
+const MarkerAttachments = new Set(['exact', 'nearest']);
+const MarkerReasons = new Map([['no-price-data', 'no price']]);
+const MarkerTextLimit = 60;
+
 function text(value, fallback = '') {
   const next = value == null ? fallback : String(value);
   return next;
@@ -67,7 +72,10 @@ function takeNewest(rows, remaining) {
 
 function markerLabel(marker) {
   const attachment = text(marker.attachment);
-  return attachment === 'exact' || attachment === 'nearest' ? ` (${attachment})` : '';
+  if (MarkerAttachments.has(attachment)) return ` (${attachment})`;
+  const reason = text(marker.attachmentReason);
+  const label = MarkerReasons.get(reason);
+  return label ? ` (${label})` : '';
 }
 
 /** Exported for the node test, which drives it with a recording stub of the chart library. */
@@ -115,7 +123,7 @@ export function buildChart(container, artifact) {
 
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
-    height: 360,
+    height: layout.height,
     layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
     timeScale: { timeVisible: true, secondsVisible: false },
@@ -198,6 +206,11 @@ export function buildChart(container, artifact) {
       shape: buy ? 'arrowUp' : 'arrowDown',
       text: `${buy ? 'B' : 'S'}${markerLabel(marker)}`
     });
+  }
+  if (markerShapes.length > MarkerTextLimit) {
+    for (const shape of markerShapes) {
+      shape.text = '';
+    }
   }
   if (markerShapes.length > 0) {
     markerShapes.sort((a, b) => a.time - b.time);

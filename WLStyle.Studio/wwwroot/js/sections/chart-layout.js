@@ -6,16 +6,22 @@
 // Every band is returned as scaleMargins fractions (top/bottom measured from the pane edges).
 
 /** Fraction of the pane height reserved for volume plus oscillator bands. */
-export const BottomRegion = 0.30;
+export const BottomRegion = 0.40;
 
 /** Fraction of the pane height the volume histogram occupies when present. */
-export const VolumeBand = 0.10;
+export const VolumeBand = 0.08;
+
+/** Chart height in pixels grows per oscillator family, within a bounded pane. */
+export const BaseHeight = 360;
+export const HeightPerFamily = 110;
+export const MaxHeight = 720;
 
 /**
  * @param {string[]} families oscillator family names, in request order
  * @param {boolean} volume whether a volume histogram is plotted
  * @returns {{bands: {scaleId: string, family: string, top: number, bottom: number}[],
- *            candle: {top: number, bottom: number}, volume: {top: number, bottom: number}}}
+ *            candle: {top: number, bottom: number}, volume: {top: number, bottom: number},
+ *            height: number}}
  */
 export function oscillatorLayout(families, volume) {
   const names = Array.isArray(families) ? families : [];
@@ -33,6 +39,7 @@ export function oscillatorLayout(families, volume) {
   return {
     bands,
     candle: { top: 0.05, bottom },
-    volume: { top: 1 - volumeHeight, bottom: 0 }
+    volume: { top: 1 - volumeHeight, bottom: 0 },
+    height: Math.min(MaxHeight, BaseHeight + count * HeightPerFamily)
   };
 }
