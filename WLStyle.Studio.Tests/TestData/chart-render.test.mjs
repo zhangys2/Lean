@@ -42,7 +42,15 @@ function makeLibrary() {
     applyOptions() {},
     remove() {}
   };
-  return { lib: { createChart: () => chart }, chartState };
+  return {
+    lib: {
+      createChart: (container, options) => {
+        chartState.options = options;
+        return chart;
+      }
+    },
+    chartState
+  };
 }
 
 const iso = (day) => `2024-01-${String(day).padStart(2, '0')}T00:00:00Z`;
@@ -53,8 +61,11 @@ const artifact = {
     timeUtc: iso(d), open: '10', high: '12', low: '9', close: '11', volume: '1000'
   })),
   markers: [
+    { timeUtc: iso(2), side: 'sell', quantity: '-1', attachment: 'nearest' },
     { timeUtc: iso(3), side: 'buy', quantity: '1', attachment: 'exact' },
-    { timeUtc: iso(4), side: 'sell', quantity: '-1' }
+    { timeUtc: iso(4), side: 'sell', quantity: '-1' },
+    { timeUtc: iso(5), side: 'buy', quantity: '1', attachmentReason: 'no-price-data' },
+    { timeUtc: iso(6), side: 'sell', quantity: '-1', attachmentReason: 'mystery-reason' }
   ],
   indicators: [
     { name: 'SMA', series: [line('SMA')] },
@@ -64,10 +75,10 @@ const artifact = {
   ]
 };
 
-function render() {
+function render(source = artifact) {
   const { lib, chartState } = makeLibrary();
   window.LightweightCharts = lib;
-  const result = buildChart({ clientWidth: 800 }, artifact);
+  const result = buildChart({ clientWidth: 800 }, source);
   assert.ok(result.ok);
   return chartState;
 }
@@ -82,7 +93,7 @@ test('every oscillator scale keeps its margins because they are applied after it
   }
 });
 
-test('bands are disjoint and candles keep at least 40 percent of the pane', () => {
+test('bands are disjoint and candles keep at least 45 percent of the pane', () => {
   const state = render();
   const spans = [...state.scales.values()]
     .filter((s) => s.id.startsWith('studio-osc-') || s.id === 'volume')
@@ -95,7 +106,7 @@ test('bands are disjoint and candles keep at least 40 percent of the pane', () =
   }
   const right = state.scales.get('right').margins;
   assert.ok(right, 'candle scale margins must be set');
-  assert.ok(1 - right.top - right.bottom >= 0.4, 'candles keep >= 40% of the pane');
+  assert.ok(1 - right.top - right.bottom >= 0.45, 'candles keep >= 45% of the pane');
   assert.ok(right.bottom >= Math.max(...spans.map((s) => s.to)) - 1e-9,
     'candles do not overlap the bands below');
 });
@@ -106,9 +117,32 @@ test('moving-average overlays stay on the candle scale', () => {
   assert.equal(sma.id, 'right');
 });
 
-test('markers read B or S, with an attachment word only when exact or nearest', () => {
+test('chart height grows with the three oscillator families and stays bounded', () => {
   const state = render();
-  assert.deepEqual(state.markers.map((m) => m.text), ['B (exact)', 'S']);
+  assert.equal(state.options.height, 690, '360 px base plus 110 px per family');
+  assert.ok(state.options.height <= 720);
+});
+
+test('markers use only allowlisted attachment and reason labels', () => {
+  const state = render();
+  assert.deepEqual(state.markers.map((m) => m.text),
+    ['S (nearest)', 'B (exact)', 'S', 'B (no price)', 'S']);
+});
+
+test('more than 60 plotted markers keep shapes but drop all text', () => {
+  const busy = {
+    ...artifact,
+    markers: Array.from({ length: 61 }, (_, index) => ({
+      timeUtc: iso((index % 10) + 1),
+      side: index % 2 === 0 ? 'buy' : 'sell',
+      quantity: index % 2 === 0 ? '1' : '-1',
+      attachment: 'exact'
+    }))
+  };
+  const state = render(busy);
+  assert.equal(state.markers.length, 61);
+  assert.ok(state.markers.every((marker) => marker.text === ''), 'no marker text when cluttered');
+  assert.ok(state.markers.every((marker) => marker.shape), 'shapes remain');
 });
 
 test('plot budget constant is exported unchanged', () => {

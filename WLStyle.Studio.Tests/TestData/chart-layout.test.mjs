@@ -4,8 +4,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { oscillatorLayout, BottomRegion } from '../../WLStyle.Studio/wwwroot/js/sections/chart-layout.js';
+import { oscillatorLayout } from '../../WLStyle.Studio/wwwroot/js/sections/chart-layout.js';
 
+const BottomRegion = 0.40;
+const VolumeBand = 0.08;
+const BaseHeight = 360;
+const HeightPerFamily = 110;
+const MaxHeight = 720;
 const close = (actual, expected) => Math.abs(actual - expected) < 1e-9;
 
 function assertBands(bands, expectedBottoms, expectedTops) {
@@ -23,43 +28,61 @@ function assertBands(bands, expectedBottoms, expectedTops) {
 test('no families and no volume keeps the default candle band', () => {
   const layout = oscillatorLayout([], false);
   assert.deepEqual(layout.bands, []);
-  assert.ok(close(layout.candle.bottom, 0.1));
+  assert.ok(close(layout.candle.bottom, VolumeBand + 0.02));
+  assert.equal(layout.height, BaseHeight);
 });
 
 test('no families with volume reserves the volume slice', () => {
   const layout = oscillatorLayout([], true);
   assert.deepEqual(layout.bands, []);
-  assert.ok(close(layout.candle.bottom, 0.12));
-  assert.ok(close(layout.volume.top, 0.9));
+  assert.ok(close(layout.candle.bottom, VolumeBand + 0.02));
+  assert.ok(close(layout.volume.top, 1 - VolumeBand));
+  assert.equal(layout.height, BaseHeight);
 });
 
-test('one family takes the whole bottom region', () => {
+test('one family takes the whole oscillator region', () => {
   const layout = oscillatorLayout(['RSI'], false);
   assertBands(layout.bands, [0], [1 - BottomRegion]);
   assert.ok(close(layout.candle.bottom, BottomRegion));
+  assert.ok(1 - layout.candle.top - layout.candle.bottom >= 0.45, 'candles keep >= 45%');
+  assert.equal(layout.height, BaseHeight + HeightPerFamily);
 });
 
 test('two families with volume stack above the volume slice', () => {
   const layout = oscillatorLayout(['RSI', 'MACD'], true);
-  assertBands(layout.bands, [0.1, 0.2], [0.8, 0.7]);
+  const band = (BottomRegion - VolumeBand) / 2;
+  assertBands(layout.bands, [VolumeBand, VolumeBand + band], [1 - VolumeBand - band, 1 - VolumeBand - 2 * band]);
   assert.ok(close(layout.candle.bottom, BottomRegion));
-  assert.ok(close(layout.volume.top, 0.9));
+  assert.ok(close(layout.volume.top, 1 - VolumeBand));
+  assert.equal(layout.height, BaseHeight + 2 * HeightPerFamily);
 });
 
 test('RSI+MACD+ATR with volume split the remaining region evenly', () => {
   const layout = oscillatorLayout(['RSI', 'MACD', 'ATR'], true);
-  const band = (BottomRegion - 0.1) / 3;
+  const band = (BottomRegion - VolumeBand) / 3;
   assertBands(
     layout.bands,
-    [0.1, 0.1 + band, 0.1 + 2 * band],
-    [0.9 - band, 0.9 - 2 * band, 0.9 - 3 * band]);
+    [VolumeBand, VolumeBand + band, VolumeBand + 2 * band],
+    [1 - VolumeBand - band, 1 - VolumeBand - 2 * band, 1 - VolumeBand - 3 * band]);
   assert.ok(close(layout.candle.bottom, BottomRegion));
+  assert.ok(close(layout.volume.top, 1 - VolumeBand));
+  assert.equal(layout.height, BaseHeight + 3 * HeightPerFamily);
 });
 
-test('RSI+MACD+ATR without volume use the full bottom region', () => {
+test('RSI+MACD+ATR without volume use the full oscillator region', () => {
   const layout = oscillatorLayout(['RSI', 'MACD', 'ATR'], false);
   const band = BottomRegion / 3;
-  assertBands(layout.bands, [0, band, 2 * band], [0.9, 0.8, 0.7]);
+  assertBands(layout.bands, [0, band, 2 * band], [1 - band, 1 - 2 * band, 1 - 3 * band]);
+  assert.equal(layout.height, BaseHeight + 3 * HeightPerFamily);
+});
+
+test('chart height grows per family and is bounded', () => {
+  for (let count = 0; count <= 8; count++) {
+    const families = Array.from({ length: count }, (_, index) => `F${index}`);
+    const layout = oscillatorLayout(families, true);
+    assert.equal(layout.height, Math.min(MaxHeight, BaseHeight + count * HeightPerFamily), `count ${count}`);
+    assert.ok(layout.height <= MaxHeight);
+  }
 });
 
 test('bands never overlap the candles or each other', () => {
