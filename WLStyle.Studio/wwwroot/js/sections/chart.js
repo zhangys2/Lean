@@ -67,13 +67,11 @@ function takeNewest(rows, remaining) {
 
 function markerLabel(marker) {
   const attachment = text(marker.attachment);
-  if (attachment === 'exact' || attachment === 'nearest') return attachment;
-  if (attachment) return attachment;
-  const reason = text(marker.attachmentReason);
-  return reason || 'unspecified';
+  return attachment === 'exact' || attachment === 'nearest' ? ` (${attachment})` : '';
 }
 
-function buildChart(container, artifact) {
+/** Exported for the node test, which drives it with a recording stub of the chart library. */
+export function buildChart(container, artifact) {
   const lib = window.LightweightCharts;
   if (!lib) return { ok: false, dropped: 0 };
   const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
@@ -134,7 +132,8 @@ function buildChart(container, artifact) {
       priceScaleId: 'volume',
       color: '#64b5f6'
     });
-    chart.priceScale('volume').applyOptions({
+    // Margins only stick once a series with this scale id exists, so apply them through the series.
+    volumes.priceScale().applyOptions({
       scaleMargins: { top: layout.volume.top, bottom: layout.volume.bottom }
     });
     volumes.setData(volumeData);
@@ -144,19 +143,14 @@ function buildChart(container, artifact) {
   chart.priceScale('right').applyOptions({
     scaleMargins: { top: layout.candle.top, bottom: layout.candle.bottom }
   });
-  for (const band of layout.bands) {
-    chart.priceScale(band.scaleId).applyOptions({
-      scaleMargins: { top: band.top, bottom: band.bottom }
-    });
-  }
-
   const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
   let colorIndex = 0;
   let droppedPoints = 0;
+  const bandsPlaced = new Set();
   for (const family of indicators) {
     const familyName = text(family.name).toUpperCase();
     const band = layout.bands.find((entry) => entry.family === familyName);
-    const priceScaleId = PriceFamilies.has(familyName) ? undefined : band.scaleId;
+    const priceScaleId = band ? band.scaleId : undefined;
     const seriesList = Array.isArray(family.series) ? family.series : [];
     for (const series of seriesList) {
       const values = Array.isArray(series.values) ? series.values : [];
@@ -178,6 +172,11 @@ function buildChart(container, artifact) {
         priceScaleId
       });
       colorIndex += 1;
+      if (band && !bandsPlaced.has(band.scaleId)) {
+        // The scale exists only now that its first series does; margins set earlier are lost.
+        line.priceScale().applyOptions({ scaleMargins: { top: band.top, bottom: band.bottom } });
+        bandsPlaced.add(band.scaleId);
+      }
       line.setData(points);
     }
   }
@@ -197,7 +196,7 @@ function buildChart(container, artifact) {
       position: buy ? 'belowBar' : 'aboveBar',
       color: buy ? '#7fd1a2' : '#ef8a8a',
       shape: buy ? 'arrowUp' : 'arrowDown',
-      text: `${buy ? 'B' : 'S'} (${markerLabel(marker)})`
+      text: `${buy ? 'B' : 'S'}${markerLabel(marker)}`
     });
   }
   if (markerShapes.length > 0) {

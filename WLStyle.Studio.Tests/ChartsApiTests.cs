@@ -363,6 +363,7 @@ public class ChartsApiTests
         };
         start.ArgumentList.Add("--test");
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-layout.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-render.test.mjs"));
 
         Process process;
         try
