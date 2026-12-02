@@ -78,8 +78,10 @@ const artifact = {
 function render(source = artifact) {
   const { lib, chartState } = makeLibrary();
   window.LightweightCharts = lib;
-  const result = buildChart({ clientWidth: 800 }, source);
+  const container = { clientWidth: 800, style: {} };
+  const result = buildChart(container, source);
   assert.ok(result.ok);
+  chartState.container = container;
   return chartState;
 }
 
@@ -143,6 +145,13 @@ test('more than 60 plotted markers keep shapes but drop all text', () => {
   assert.equal(state.markers.length, 61);
   assert.ok(state.markers.every((marker) => marker.text === ''), 'no marker text when cluttered');
   assert.ok(state.markers.every((marker) => marker.shape), 'shapes remain');
+});
+
+test('container height follows the pure layout for zero and three families', () => {
+  let state = render({ ...artifact, indicators: [] });
+  assert.equal(state.container.style.height, '360px', 'no families keeps the base height');
+  state = render();
+  assert.equal(state.container.style.height, '690px', 'three families grow the container');
 });
 
 test('plot budget constant is exported unchanged', () => {

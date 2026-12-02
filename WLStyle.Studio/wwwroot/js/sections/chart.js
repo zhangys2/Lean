@@ -120,6 +120,9 @@ export function buildChart(container, artifact) {
     .map((family) => text(family.name).toUpperCase())
     .filter((name) => name && !PriceFamilies.has(name)))];
   const layout = oscillatorLayout(oscillatorFamilies, volumeData.length > 0);
+  // The pure layout is the single source of truth for this pane's height; the inline
+  // style wins over the generic .chart CSS height used by the other Studio charts.
+  container.style.height = `${layout.height}px`;
 
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
