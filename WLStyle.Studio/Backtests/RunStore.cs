@@ -251,8 +251,9 @@ public sealed class RunStore
         var manifest = JsonSerializer.Deserialize<RunManifest>(stream, Json)
                        ?? throw new InvalidDataException("Run manifest is empty.");
         manifest.Events ??= new List<RunEvent>();
-        // A hostile manifest cannot inject a megabyte: the diagnostic is capped on read too.
-        manifest.FailureDetail = FailureDiagnostic.Clamp(manifest.FailureDetail);
+        // A hostile manifest cannot inject free text: an oversized or non-allowlist value is
+        // rejected at the read boundary, not sliced.
+        manifest.FailureDetail = FailureDiagnostic.Validate(manifest.FailureDetail);
         return manifest;
     }
 

@@ -216,9 +216,9 @@ function renderManifest(manifest) {
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none',
-    'engine message': manifest.failureDetail,
     'build digest': manifest.buildDigest
   };
+  if (manifest.failureDetail) rows['engine message'] = manifest.failureDetail;
   for (const [key, value] of Object.entries(rows)) {
     const dt = document.createElement('dt');
     dt.textContent = key;

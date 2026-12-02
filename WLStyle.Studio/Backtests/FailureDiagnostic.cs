@@ -1,74 +1,68 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
 /// <summary>
-/// Bounded, browser-safe diagnostic taken from a failed child's captured output. Raw output never
-/// leaves the process: at most <see cref="MaxLines"/> lines and <see cref="MaxChars"/> characters,
-/// with ANSI/control characters removed, absolute paths and the home directory replaced by
-/// <c>&lt;path&gt;</c>, and token/email-like values replaced by <c>&lt;redacted&gt;</c>. Stack-trace
-/// lines are dropped, so a diagnostic is never a trace or an environment dump.
+/// Narrow, validated engine diagnostic. Only a small allowlist of known WLStyle/Lean rejection
+/// messages is ever published, and the published value is fixed Studio text plus validated typed
+/// arguments (dates) — never a slice of the captured output. Anything unrecognized yields null, so
+/// the generic <c>engine-error</c> (with the full output still in the run folder) stands.
 /// </summary>
 public static partial class FailureDiagnostic
 {
-    public const int MaxLines = 3;
-    public const int MaxChars = 400;
+    /// <summary>Published/stored value is fixed text plus two dates; far below any wire bound.</summary>
+    public const int MaxChars = 160;
 
-    [GeneratedRegex(@"\x1B\[[0-9;?]*[ -/]*[@-~]")]
-    private static partial Regex Ansi();
+    // Source: Algorithm.WLStyle/WLStrategyBase.StudioOverrides.cs:576-581 (ValidateEffectiveWindow):
+    // "'wl-end' value {end} cannot extend past the engine's allowed end date {allowed}."
+    [GeneratedRegex(@"'wl-end' value (?<value>\d{4}-\d{2}-\d{2}) cannot extend past the engine's allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.")]
+    private static partial Regex EngineEndPastAllowed();
 
-    [GeneratedRegex(@"\x1B\][^\x07]*(?:\x07|\x1B\\)")]
-    private static partial Regex Osc();
+    // The published Studio text: fixed wording plus the two validated dates.
+    [GeneratedRegex(@"^The engine rejected the end date (?<value>\d{4}-\d{2}-\d{2}): it is past the allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.$")]
+    private static partial Regex PublishedEndPastAllowed();
 
-    [GeneratedRegex(@"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")]
-    private static partial Regex Control();
-
-    [GeneratedRegex(@"(?i)\b(?:token|secret|password|passwd|api[_-]?key|authorization|bearer)\b\s*[:=]\s*\S+")]
-    private static partial Regex Secret();
-
-    [GeneratedRegex(@"[^\s@]+@[^\s@]+\.[^\s@]+")]
-    private static partial Regex Email();
-
-    [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|/)[^\s""'<>|]+")]
-    private static partial Regex Path();
-
-    [GeneratedRegex(@"^\s*(?:at\s|Traceback|File\s""|Caused by|Exception in thread)")]
-    private static partial Regex Trace();
-
-    /// <summary>Size cap applied when a stored value is read back from disk.</summary>
-    public static string Clamp(string value) =>
-        string.IsNullOrEmpty(value) ? null : value.Length > MaxChars ? value[..MaxChars] : value;
-
-    /// <summary>Turn captured output into a bounded, scrubbed diagnostic (null when nothing is left).</summary>
-    public static string Scrub(string raw)
+    /// <summary>Classify captured output; returns the fixed published text, or null when unrecognized.</summary>
+    public static string Classify(string output)
     {
-        if (string.IsNullOrEmpty(raw))
+        if (string.IsNullOrEmpty(output))
         {
             return null;
         }
-        var text = Osc().Replace(raw, string.Empty);
-        text = Ansi().Replace(text, string.Empty);
-        text = Control().Replace(text, string.Empty);
-        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal)
-            .Replace('\r', '\n')
-            .Split('\n')
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0 && !Trace().IsMatch(line))
-            .TakeLast(MaxLines)
-            .Select(ScrubLine)
-            .Where(line => line.Length > 0);
-        var result = string.Join("\n", lines);
-        if (result.Length > MaxChars)
+        foreach (var line in output.Split('\n'))
         {
-            result = result[..MaxChars];
+            var match = EngineEndPastAllowed().Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+            var value = match.Groups["value"].Value;
+            var allowed = match.Groups["allowed"].Value;
+            if (ValidDate(value) && ValidDate(allowed))
+            {
+                return $"The engine rejected the end date {value}: it is past the allowed end date {allowed}.";
+            }
         }
-        return result.Length == 0 ? null : result;
+        return null;
     }
 
-    private static string ScrubLine(string line)
+    /// <summary>
+    /// Validate a stored value at the read boundary. Anything that is not exactly the allowlist
+    /// shape (or is oversized) is rejected outright rather than sliced.
+    /// </summary>
+    public static string Validate(string stored)
     {
-        line = Secret().Replace(line, "<redacted>");
-        line = Email().Replace(line, "<redacted>");
-        return Path().Replace(line, "<path>");
+        if (string.IsNullOrEmpty(stored) || stored.Length > MaxChars)
+        {
+            return null;
+        }
+        var match = PublishedEndPastAllowed().Match(stored);
+        return match.Success && ValidDate(match.Groups["value"].Value) && ValidDate(match.Groups["allowed"].Value)
+            ? stored
+            : null;
     }
+
+    private static bool ValidDate(string value) =>
+        DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 }

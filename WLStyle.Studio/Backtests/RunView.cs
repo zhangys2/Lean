@@ -142,7 +142,7 @@ public sealed record RunView
             // A failure recorded only as text (older manifests) is an unknown error, not "none".
             code = FailureCodes.UnknownError;
         }
-        var failureDetail = legacy ? null : FailureDiagnostic.Scrub(manifest.FailureDetail);
+        var failureDetail = legacy ? null : FailureDiagnostic.Validate(manifest.FailureDetail);
         var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null)
             .Select(item => Event(item, failureDetail));
         if (persistenceFault)
@@ -205,7 +205,9 @@ public sealed record RunView
             ResultUrl = resultId.Length == 0 ? string.Empty : "/?result=" + resultId,
             FailureCode = code,
             FailureReason = code,
-            FailureDetail = failureDetail,
+            // Only a final failed/engine-error outcome publishes the diagnostic (cancel race,
+            // persistence-fault overlay and any other terminal status keep it hidden).
+            FailureDetail = status == RunStatus.Failed && code == FailureCodes.EngineError ? failureDetail : null,
             ExitCode = manifest.ExitCode,
             LastEventSequence = Math.Max(0, manifest.LastEventSequence),
             EventsDropped = Math.Max(0, manifest.EventsDropped),

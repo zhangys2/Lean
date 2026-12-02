@@ -657,7 +657,7 @@ public sealed class RunCoordinator
             {
                 // Surface the engine's own message, bounded and scrubbed (never raw output).
                 Commit(state, RunStatus.Failed, FailureCodes.EngineError, exitCode,
-                    failureDetail: ReadFailureOutput(state.Id));
+                    failureDetail: ReadFailureDiagnostic(state.Id));
                 return;
             }
 
@@ -787,7 +787,9 @@ public sealed class RunCoordinator
         manifest.Phase = finalStatus;
         manifest.FailureCode = finalCode;
         manifest.FailureReason = finalCode;
-        manifest.FailureDetail = failureDetail;
+        manifest.FailureDetail = finalStatus == RunStatus.Failed && finalCode == FailureCodes.EngineError
+            ? failureDetail
+            : null;
         manifest.ExitCode = exitCode;
         manifest.CompletedUtc = DateTimeOffset.UtcNow;
         if (finalStatus == RunStatus.Completed)
@@ -1000,33 +1002,76 @@ public sealed class RunCoordinator
 
     private void LockedSeam(string name) => LockedGate?.Invoke(name);
 
-    /// <summary>Last bounded slice of the child's captured output (stderr, stdout, then log.txt).</summary>
-    private string ReadFailureOutput(string id)
+    /// <summary>
+    /// First recognized rejection, scanning stderr before stdout before log.txt. Selection is by
+    /// source, never "the last lines", so teardown noise cannot replace a genuine rejection.
+    /// Collection is best-effort: a throwing or non-regular leaf still ends as engine-error.
+    /// </summary>
+    private string ReadFailureDiagnostic(string id)
     {
-        var builder = new StringBuilder();
-        foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
+        try
         {
-            var path = _store.Leaf(id, name);
-            if (!File.Exists(path))
+            foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
             {
-                continue;
-            }
-            var text = ReadTail(path, 64 * 1024);
-            if (text.Length > 0)
-            {
-                builder.Append(text).Append('\n');
+                var path = _store.Leaf(id, name);
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                var diagnostic = FailureDiagnostic.Classify(ReadTail(path, MaxDiagnosticBytes));
+                if (diagnostic != null)
+                {
+                    return diagnostic;
+                }
             }
         }
-        return FailureDiagnostic.Scrub(builder.ToString());
+        catch (Exception)
+        {
+            // Best-effort only: never let diagnostic collection change the failure code.
+        }
+        return null;
     }
 
+    private const int MaxDiagnosticBytes = 64 * 1024;
+
+    /// <summary>Bounded tail of a regular, non-symlink file; null for anything else.</summary>
     private static string ReadTail(string path, int maxBytes)
     {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+        {
+            return null;
+        }
+        if (File.ResolveLinkTarget(path, returnFinalTarget: false) != null)
+        {
+            return null; // no-follow: never read through a symlink
+        }
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete);
-        stream.Seek(Math.Max(0, stream.Length - maxBytes), SeekOrigin.Begin);
-        using var reader = new StreamReader(stream);
-        return reader.ReadToEnd();
+        var start = Math.Max(0, stream.Length - maxBytes);
+        stream.Seek(start, SeekOrigin.Begin);
+        var buffer = new byte[stream.Length - start];
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var count = stream.Read(buffer, read, buffer.Length - read);
+            if (count <= 0)
+            {
+                break;
+            }
+            read += count;
+        }
+        var text = Encoding.UTF8.GetString(buffer, 0, read);
+        if (start > 0)
+        {
+            // Discard the initial partial record.
+            var newline = text.IndexOf('\n');
+            if (newline >= 0)
+            {
+                text = text[(newline + 1)..];
+            }
+        }
+        return text;
     }
 
     private ProcessStartInfo BuildStartInfo(string configPath, string id)
