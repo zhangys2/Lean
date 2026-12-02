@@ -364,8 +364,19 @@ public class ChartsApiTests
         start.ArgumentList.Add("--test");
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-layout.test.mjs"));
 
-        using var process = Process.Start(start)
-            ?? throw new AssertionException("Unable to start Node for the chart layout test.");
+        Process process;
+        try
+        {
+            process = Process.Start(start)
+                ?? throw new AssertionException("Unable to start Node for the chart layout test.");
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Assert.Inconclusive("node not found");
+            return;
+        }
+
+        using var _ = process;
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
