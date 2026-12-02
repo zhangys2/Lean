@@ -232,12 +232,7 @@ public sealed class RunCoordinator
         {
             // Detail, SSE and non-active cancel all call View: a real projection/parse failure must
             // yield a fixed row (id visible), never a 500. Log once per run id, not per poll.
-            var terminal = ActiveState(id) == null;
-            if (_projectionLogged.TryAdd(id, true))
-            {
-                _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
-            }
-            return RunView.ProjectionFailed(id, terminal);
+            return ProjectFailure(id, exception);
         }
     }
 
@@ -259,13 +254,7 @@ public sealed class RunCoordinator
                 }
                 catch (Exception exception)
                 {
-                    // Stored list rows match detail: terminal failed, log once per id.
-                    if (_projectionLogged.TryAdd(manifest.Id, true))
-                    {
-                        _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
-                            manifest.Id);
-                    }
-                    return RunView.ProjectionFailed(manifest.Id, terminal: true);
+                    return ProjectFailure(manifest.Id, exception);
                 }
             })
             .ToList();
@@ -281,15 +270,19 @@ public sealed class RunCoordinator
             catch (Exception exception)
             {
                 // Active stays non-terminal so Cancel remains enabled; still log once per id.
-                if (_projectionLogged.TryAdd(active.Id, true))
-                {
-                    _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
-                        active.Id);
-                }
-                views.Insert(0, RunView.ProjectionFailed(active.Id));
+                views.Insert(0, ProjectFailure(active.Id, exception));
             }
         }
         return views;
+    }
+
+    private RunView ProjectFailure(string id, Exception exception)
+    {
+        if (_projectionLogged.TryAdd(id, true))
+        {
+            _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable", id);
+        }
+        return RunView.ProjectionFailed(id, terminal: ActiveState(id) == null);
     }
 
     private RunState ActiveState(string id)

@@ -92,7 +92,7 @@ function activate(tab, { render = true } = {}) {
 
 async function renderTab(tab) {
   const doc = state.doc;
-  if (!doc) return;
+  if (!doc && tab !== 'optimizer') return;
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
   try {
@@ -247,4 +247,4 @@ loginForm.addEventListener('submit', async (event) => {
   }
 });
 
-choose(selectedResultId());
+if (selectedResultId()) { choose(selectedResultId()); } else { populateList('').then(() => { document.getElementById('result-status').textContent = 'No result selected'; activate(activeTab()); }).catch((error) => showError(`Could not load results: ${error.message}`)); }
