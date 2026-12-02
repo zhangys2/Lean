@@ -7,13 +7,17 @@ import assert from 'node:assert/strict';
 
 globalThis.window = globalThis;
 globalThis.location = { search: '' };
-globalThis.ResizeObserver = class { observe() {} disconnect() {} };
-const { buildChart, MaxPlotPoints } = await import(
-  '../../WLStyle.Studio/wwwroot/js/sections/chart.js');
+globalThis.ResizeObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe() {}
+  disconnect() {}
+};
+const chartModule = await import('../../WLStyle.Studio/wwwroot/js/sections/chart.js');
+const { buildChart, MaxPlotPoints } = chartModule;
 
 function makeLibrary() {
   const scales = new Map();
-  const chartState = { series: [], scales, markers: [] };
+  const chartState = { series: [], scales, markers: [], appliedOptions: [] };
   const scaleOf = (id) => {
     if (!scales.has(id)) scales.set(id, { id, seriesCount: 0, margins: null });
     return scales.get(id);
@@ -39,7 +43,7 @@ function makeLibrary() {
     addLineSeries: (o) => addSeries('line', o),
     priceScale: (id) => ({ applyOptions: (o) => apply(scaleOf(id), o) }),
     timeScale: () => ({ fitContent() {} }),
-    applyOptions() {},
+    applyOptions(options) { chartState.appliedOptions.push(options); },
     remove() {}
   };
   return {
@@ -152,6 +156,55 @@ test('container height follows the pure layout for zero and three families', () 
   assert.equal(state.container.style.height, '360px', 'no families keeps the base height');
   state = render();
   assert.equal(state.container.style.height, '690px', 'three families grow the container');
+});
+
+test('switching away from a tall chart clears its inline height', () => {
+  const state = render();
+  const container = state.container;
+  assert.equal(container.style.height, '690px');
+  let removed = 0;
+  let disconnected = 0;
+  container._wlChart = { remove() { removed += 1; } };
+  container._wlResizeObserver = { disconnect() { disconnected += 1; } };
+
+  assert.equal(typeof chartModule.dropChartFrom, 'function', 'the drop path must be reusable');
+  chartModule.dropChartFrom(container);
+
+  assert.equal(container.style.height, '', 'an empty or loading symbol reverts to the CSS height');
+  assert.equal(container._wlChart, null);
+  assert.equal(container._wlResizeObserver, null);
+  assert.equal(removed, 1);
+  assert.equal(disconnected, 1);
+});
+
+test('indicators dropped by the plot budget reserve no band and no extra height', () => {
+  const base = Date.parse(iso(1));
+  const source = {
+    ...artifact,
+    bars: Array.from({ length: MaxPlotPoints }, (_, index) => ({
+      timeUtc: new Date(base + index * 60000).toISOString(),
+      open: '10', high: '12', low: '9', close: '11', volume: '1000'
+    })),
+    markers: [],
+    indicators: [{ name: 'RSI', series: [line('RSI')] }]
+  };
+  const state = render(source);
+
+  assert.equal(state.container.style.height, '360px', 'no oscillator actually rendered');
+  assert.ok(state.series.every((series) => !series.id.startsWith('studio-osc-')));
+  assert.ok(![...state.scales.keys()].some((id) => id.startsWith('studio-osc-')));
+  assert.ok(Math.abs(state.scales.get('right').margins.bottom - 0.1) < 1e-9);
+  assert.ok(Math.abs(state.scales.get('volume').margins.top - 0.92) < 1e-9);
+});
+
+test('resize observer changes width only and leaves the container height unchanged', () => {
+  const state = render();
+  const height = state.container.style.height;
+  state.container.clientWidth = 1024;
+  state.container._wlResizeObserver.callback();
+
+  assert.deepEqual(state.appliedOptions, [{ width: 1024 }]);
+  assert.equal(state.container.style.height, height);
 });
 
 test('plot budget constant is exported unchanged', () => {
