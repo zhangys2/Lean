@@ -75,13 +75,16 @@ public class StudioOverrideWiringTests
         CollectionAssert.Contains(declared, "wl-symbols");
         CollectionAssert.Contains(declared, "wl-sizer");
         CollectionAssert.Contains(declared, "wl-sizer-amount");
-        // Base keys stay fixed (the engine applies them); they are not opt-in.
-        CollectionAssert.DoesNotContain(declared, "wl-start");
+        // Base keys are applicable for every verified WLStrategyBase strategy (form v3).
+        CollectionAssert.Contains(declared, "wl-start");
+        CollectionAssert.Contains(declared, "wl-cash");
+        CollectionAssert.Contains(declared, "wl-margin-factor");
 
         var fixedDescriptor = catalog.Find(FixedStrategy);
         Assert.NotNull(fixedDescriptor);
         var fixedDeclared = fixedDescriptor!.Capabilities.Where(item => item.Applicable).Select(item => item.Key)
             .ToHashSet(StringComparer.Ordinal);
+        CollectionAssert.Contains(fixedDeclared, "wl-start");
         CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer");
         CollectionAssert.DoesNotContain(fixedDeclared, "wl-sizer-amount");
     }
@@ -159,13 +162,17 @@ public class StudioOverrideWiringTests
     public async Task PassedParametersAreProjectedTypedAndOnlyAfterTheConfigExists()
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring2-passed"));
-        var id = await Start(host, BacktestTestSupport.Settings());
+        var settings = BacktestTestSupport.Settings();
+        settings.StartingCapital = 123456m;
+        var id = await Start(host, settings);
         var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
         Assert.AreEqual(RunStatus.Completed, manifest.Status, manifest.FailureCode);
         var view = await GetJson(host, "/api/runs/" + id);
         Assert.IsTrue(view.TryGetProperty("passedParameters", out var passed), "passedParameters missing");
-        Assert.AreEqual("1", passed.GetProperty("wl-margin-factor").GetString(),
-            "the recorded wl-margin-factor must be the typed value actually written");
+        Assert.AreEqual("123456", passed.GetProperty("wl-cash").GetString(),
+            "the recorded wl-cash must be the typed override actually written");
+        Assert.IsFalse(passed.TryGetProperty("wl-margin-factor", out _),
+            "unchanged catalog margin must not appear as a user override in passedParameters");
         Assert.IsTrue(view.TryGetProperty("passedProvenance", out var provenance));
         Assert.AreNotEqual("unavailable", provenance.GetString(),
             "a completed run with a durable config must carry a confirmed provenance");
@@ -246,24 +253,14 @@ public class StudioOverrideWiringTests
         StringAssert.Contains("id=\"marginFactor\"", form);
         StringAssert.Contains("max=\"50\"", form);
 
-        // Server side: a strategy whose margin capability is declared accepts 50 and refuses 51.
+        // Server side: use the real catalog descriptor (not a hand-built applicable:true fixture).
         var roots = BacktestTestSupport.NewScratch("wiring2-margin50");
         var resolver = new RootedPathResolver(roots.Paths);
-        var descriptor = new StrategyDescriptor(
-            FixedStrategy, "ScoreCard", Array.Empty<ParameterDescriptor>(), false,
-            new[]
-            {
-                new SettingCapability("wl-start", false, "2013-10-07", null),
-                new SettingCapability("wl-end", false, "2013-10-07", null),
-                new SettingCapability("wl-cash", false, "100000", null),
-                new SettingCapability("wl-margin-factor", true, "1", null),
-                new SettingCapability("wl-commission", false, "0", null),
-                new SettingCapability("wl-slippage", false, "0", null),
-                new SettingCapability("wl-resolution", false, "Minute", null),
-                new SettingCapability("wl-symbols", false, "spy", null),
-                new SettingCapability("wl-sizer", false, "Quantity", null)
-            },
-            StrategyCatalog.MetadataAvailable, null, true, null, "digest", 1, null, "unavailable");
+        var catalog = new StrategyCatalog(roots.Paths, resolver, BacktestTestSupport.FixtureOptions());
+        var descriptor = catalog.Find(FixedStrategy);
+        Assert.NotNull(descriptor);
+        var margin = descriptor!.Capabilities.First(item => item.Key == SettingKeys.Margin);
+        Assert.IsTrue(margin.Applicable, "real catalog must open wl-margin-factor for ScoreCard");
 
         var at50 = BacktestTestSupport.Settings();
         at50.MarginFactor = 50m;
@@ -360,6 +357,11 @@ public class StudioOverrideWiringTests
         var roots = BacktestTestSupport.NewScratch("wiring2-sym-universe");
         WriteOwnedManifest(roots, "forged-symbols", ForgedSymbolsManifest("forged-symbols", "MARKERHOST"));
         WriteOwnedManifest(roots, "valid-symbols", ForgedSymbolsManifest("valid-symbols", "SPY"));
+        // ParityDemo's fixed universe is iwm,qqq,spy: a single-symbol subset must not be echoed.
+        WriteOwnedManifest(roots, "subset-symbols", ForgedParitySymbolsManifest("subset-symbols", "SPY"));
+        WriteOwnedManifest(roots, "dup-symbols", ForgedParitySymbolsManifest("dup-symbols", "SPY,SPY,SPY"));
+        WriteOwnedManifest(roots, "full-symbols", ForgedParitySymbolsManifest("full-symbols", "IWM,QQQ,SPY"));
+        WriteOwnedManifest(roots, "perm-symbols", ForgedParitySymbolsManifest("perm-symbols", "SPY,IWM,QQQ"));
         await using var host = await BacktestHostFixture.StartAsync(roots);
         using (var forged = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/forged-symbols")))
         {
@@ -370,6 +372,29 @@ public class StudioOverrideWiringTests
         {
             var passed = valid.RootElement.GetProperty("passedParameters");
             Assert.AreEqual("SPY", passed.GetProperty("wl-symbols").GetString());
+        }
+        using (var subset = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/subset-symbols")))
+        {
+            var passed = subset.RootElement.GetProperty("passedParameters");
+            Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _),
+                "a subset of the admitting wl-symbols set must be hidden");
+        }
+        using (var dupes = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/dup-symbols")))
+        {
+            var passed = dupes.RootElement.GetProperty("passedParameters");
+            Assert.IsFalse(passed.TryGetProperty("wl-symbols", out _),
+                "a duplicate multiset of equal length must be hidden");
+        }
+        using (var full = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/full-symbols")))
+        {
+            var passed = full.RootElement.GetProperty("passedParameters");
+            Assert.AreEqual("IWM,QQQ,SPY", passed.GetProperty("wl-symbols").GetString());
+        }
+        using (var perm = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/perm-symbols")))
+        {
+            var passed = perm.RootElement.GetProperty("passedParameters");
+            Assert.AreEqual("SPY,IWM,QQQ", passed.GetProperty("wl-symbols").GetString(),
+                "the echo must keep the stored order, uppercased, not sort the set");
         }
     }
 
@@ -462,18 +487,22 @@ public class StudioOverrideWiringTests
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("wiring4-chunked"));
         var csrf = await host.CsrfAsync();
-        var body = new string('a', (int)BacktestsEndpoints.MaxBodyBytes + 4096);
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/backtests")
-        {
-            Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
-            Headers = { TransferEncodingChunked = true }
-        };
+        // Stay valid JSON past the cap so rejection is the size gate, not Malformed JSON.
+        // Stream without Content-Length so the chunked MaxRequestBodySize path (and 413→400 map) runs.
+        var padding = new string('a', (int)BacktestsEndpoints.MaxBodyBytes + 4096);
+        var bytes = System.Text.Encoding.UTF8.GetBytes("{\"strategy\":\"x\",\"pad\":\"" + padding + "\"}");
+        using var stream = new MemoryStream(bytes);
+        using var content = new StreamContent(stream);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/backtests") { Content = content };
+        request.Headers.TransferEncodingChunked = true;
         request.Headers.Add("Origin", "http://localhost");
         request.Headers.Add("Cookie", StudioSecurityMiddleware.CsrfCookie + "=" + csrf);
         request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
         var response = await host.Client.SendAsync(request);
-        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode,
-            await response.Content.ReadAsStringAsync());
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, text);
+        StringAssert.Contains("too large", text);
     }
 
     private static string ForgedSymbolsArrayManifest(string id, string symbolsJson) => $$"""
@@ -528,6 +557,42 @@ public class StudioOverrideWiringTests
           "passedParameters": { "wl-symbols": "{{symbol}}" },
           "passedProvenance": "validated request; written to config/lean.json parameters after the config is durable",
           "requested": { "symbols": ["SPY"], "resolution": "Minute", "start": "2013-10-07", "end": "2013-10-11",
+                         "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
+                         "commission": "0", "slippage": "0", "parameters": {} },
+          "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",
+                         "cash": "unknown", "margin": "unknown", "sizer": "unknown", "commission": "unknown",
+                         "slippage": "unknown", "source": "result", "tradedSymbols": "unknown",
+                         "tradedSymbolsSource": "unknown" },
+          "buildAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "launchedAssembly": "build/QuantConnect.Algorithm.CSharp.dll",
+          "configPath": "config/lean.json",
+          "failureReason": "none",
+          "lastEventSequence": 1,
+          "createdUtc": "2026-11-01T00:00:00+00:00",
+          "updatedUtc": "2026-11-01T00:00:00+00:00",
+          "completedUtc": "2026-11-01T00:01:00+00:00",
+          "events": [ { "sequence": 1, "atUtc": "2026-11-01T00:01:00+00:00", "phase": "completed", "level": "info",
+                        "code": "run-completed", "counters": {} } ]
+        }
+        """;
+
+    private static string ForgedParitySymbolsManifest(string id, string symbols) => $$"""
+        {
+          "schemaVersion": 2,
+          "id": "{{id}}",
+          "status": "completed",
+          "phase": "completed",
+          "strategy": "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo",
+          "dataset": "local-lean",
+          "symbols": ["IWM","QQQ","SPY"],
+          "resolution": "Daily",
+          "startDate": "2010-01-01",
+          "endDate": "2020-12-31",
+          "sizer": "Quantity",
+          "parameters": {},
+          "passedParameters": { "wl-symbols": "{{symbols}}" },
+          "passedProvenance": "validated request; written to config/lean.json parameters after the config is durable",
+          "requested": { "symbols": ["IWM","QQQ","SPY"], "resolution": "Daily", "start": "2010-01-01", "end": "2020-12-31",
                          "cash": "100000", "margin": "1", "sizer": "Quantity", "sizerAmount": "",
                          "commission": "0", "slippage": "0", "parameters": {} },
           "effective": { "symbols": "unknown", "resolution": "unknown", "start": "unknown", "end": "unknown",

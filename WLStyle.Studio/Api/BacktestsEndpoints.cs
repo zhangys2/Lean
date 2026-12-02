@@ -24,8 +24,9 @@ public static class BacktestsEndpoints
             {
                 return Results.BadRequest(new { errors = new[] { new ValidationError("request", "Request body is too large.") } });
             }
-            // Also cap chunked requests (no Content-Length) at the server level, the way login does.
-            if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { } bodySize)
+            // Cap chunked requests (no Content-Length) at the server level, the way login does.
+            if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { } bodySize
+                && !bodySize.IsReadOnly)
             {
                 bodySize.MaxRequestBodySize = MaxBodyBytes;
             }
@@ -34,6 +35,12 @@ public static class BacktestsEndpoints
             {
                 settings = await JsonSerializer.DeserializeAsync<BacktestSettings>(
                     context.Request.Body, Json, context.RequestAborted) ?? new BacktestSettings();
+            }
+            catch (BadHttpRequestException exception)
+                when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                // Kestrel raises 413 when the feature cap is hit; surface the same 400 body as Content-Length.
+                return Results.BadRequest(new { errors = new[] { new ValidationError("request", "Request body is too large.") } });
             }
             catch (Exception exception) when (exception is JsonException or NotSupportedException
                                                or InvalidOperationException or ArgumentException)

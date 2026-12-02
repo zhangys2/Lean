@@ -193,17 +193,21 @@ public sealed class BacktestSettings
     public string Strategy { get; set; } = string.Empty;
     public string Dataset { get; set; } = BacktestValidation.LocalDataset;
     public string[] Symbols { get; set; } = Array.Empty<string>();
-    public string Resolution { get; set; } = "Minute";
+    public string Resolution { get; set; } = string.Empty;
     public string StartDate { get; set; } = string.Empty;
     public string EndDate { get; set; } = string.Empty;
-    public decimal StartingCapital { get; set; } = 100000m;
-    public decimal MarginFactor { get; set; } = 1m;
-    public string Sizer { get; set; } = "Quantity";
+    /// <summary>Null/omitted means no wl-cash override; the engine's strategy default applies.</summary>
+    public decimal? StartingCapital { get; set; }
+    /// <summary>Null/omitted means no wl-margin-factor override; the engine's strategy default applies.</summary>
+    public decimal? MarginFactor { get; set; }
+    public string Sizer { get; set; } = string.Empty;
     /// <summary>Explicit opt-in for the wl-sizer/wl-sizer-amount pair; null means no sizer key is sent.</summary>
     public decimal? SizerAmount { get; set; }
-    /// <summary>Flat fee per order in account currency (ConstantFeeModel); not a per-share rate.</summary>
-    public decimal CommissionPerShare { get; set; }
-    public decimal SlippagePercent { get; set; }
+    /// <summary>Flat fee per order in account currency (ConstantFeeModel); not a per-share rate.
+    /// Null/omitted means no wl-commission override.</summary>
+    public decimal? CommissionPerShare { get; set; }
+    /// <summary>Null/omitted means no wl-slippage override.</summary>
+    public decimal? SlippagePercent { get; set; }
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -283,16 +287,27 @@ public static class BacktestValidation
             errors.Add(new ValidationError("dataset", $"Only the '{LocalDataset}' local Lean dataset is supported."));
         }
 
+        var symbolsOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Symbols);
+        var resolutionOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Resolution);
+        var sizerOptional = IsUnpublishedNonApplicable(descriptor, SettingKeys.Sizer);
+
         var resolution = settings.Resolution ?? string.Empty;
         var resolutionValid = Resolutions.Contains(resolution, StringComparer.Ordinal);
-        if (!resolutionValid)
+        if (!resolutionValid && !(resolutionOptional && string.IsNullOrEmpty(resolution)))
         {
             errors.Add(new ValidationError("resolution", "Unsupported resolution."));
         }
 
         var symbols = settings.Symbols ?? Array.Empty<string>();
         var symbolsValid = false;
-        if (symbols.Length == 0 || symbols.Length > 20)
+        if (symbols.Length == 0)
+        {
+            if (!symbolsOptional)
+            {
+                errors.Add(new ValidationError("symbols", "Between 1 and 20 symbols are required."));
+            }
+        }
+        else if (symbols.Length > 20)
         {
             errors.Add(new ValidationError("symbols", "Between 1 and 20 symbols are required."));
         }
@@ -309,41 +324,61 @@ public static class BacktestValidation
             symbolsValid = true;
         }
 
-        var start = ParseDate(settings.StartDate);
-        var end = ParseDate(settings.EndDate);
-        if (start == null) errors.Add(new ValidationError("startDate", "Expected yyyy-MM-dd."));
-        if (end == null) errors.Add(new ValidationError("endDate", "Expected yyyy-MM-dd."));
-        if (start != null && start.Value < new DateOnly(1900, 1, 1))
-            errors.Add(new ValidationError("startDate", "StartDate must not be before 1900-01-01."));
-        if (end != null && end.Value > DateOnly.FromDateTime(DateTime.UtcNow.AddDays(-1)))
-            errors.Add(new ValidationError("endDate", "EndDate must not be in the future."));
-        if (start != null && end != null)
+        // Blank dates are omissions (engine default), not malformed dates.
+        DateOnly? start = null;
+        DateOnly? end = null;
+        if (!string.IsNullOrWhiteSpace(settings.StartDate))
         {
-            if (start > end) errors.Add(new ValidationError("dateRange", "startDate must not be after endDate."));
-            var span = end.Value.ToDateTime(TimeOnly.MinValue) - start.Value.ToDateTime(TimeOnly.MinValue);
-            if (span.Days > 20000) errors.Add(new ValidationError("dateRange", "A run cannot span more than 20000 days."));
+            start = ParseDate(settings.StartDate);
+            if (start == null) errors.Add(new ValidationError("startDate", "Expected yyyy-MM-dd."));
+            else if (start.Value < new DateOnly(1900, 1, 1))
+                errors.Add(new ValidationError("startDate", "StartDate must not be before 1900-01-01."));
+            else if (start.Value > AlgorithmToday())
+                errors.Add(new ValidationError("startDate", "StartDate must not be in the future."));
+        }
+        if (!string.IsNullOrWhiteSpace(settings.EndDate))
+        {
+            end = ParseDate(settings.EndDate);
+            if (end == null) errors.Add(new ValidationError("endDate", "Expected yyyy-MM-dd."));
+            else if (end.Value > AlgorithmYesterday())
+                errors.Add(new ValidationError("endDate", "EndDate must not be in the future."));
         }
 
-        if (settings.StartingCapital < 1m || settings.StartingCapital > 1_000_000_000m)
-            errors.Add(new ValidationError("startingCapital", "Starting capital must be between 1 and 1000000000."));
-        else if (!HasStudioScale(settings.StartingCapital))
-            errors.Add(new ValidationError("startingCapital", $"Starting capital has more than {MaxDecimalScale} decimal places."));
-        // P5-G / WLPortfolioRules require at least 1x; Studio passes wl-margin-factor into Lean.
-        if (settings.MarginFactor < 1m || settings.MarginFactor > MaxMarginFactor)
-            errors.Add(new ValidationError("marginFactor", $"Margin factor must be between 1 and {MaxMarginFactor}."));
-        else if (!HasStudioScale(settings.MarginFactor))
-            errors.Add(new ValidationError("marginFactor", $"Margin factor has more than {MaxDecimalScale} decimal places."));
-        if (!Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
+        if (settings.StartingCapital is { } cash)
+        {
+            if (cash < 1m || cash > 1_000_000_000m)
+                errors.Add(new ValidationError("startingCapital", "Starting capital must be between 1 and 1000000000."));
+            else if (!HasStudioScale(cash))
+                errors.Add(new ValidationError("startingCapital", $"Starting capital has more than {MaxDecimalScale} decimal places."));
+        }
+        // P5-G / WLPortfolioRules require at least 1x when a margin override is supplied.
+        if (settings.MarginFactor is { } margin)
+        {
+            if (margin < 1m || margin > MaxMarginFactor)
+                errors.Add(new ValidationError("marginFactor", $"Margin factor must be between 1 and {MaxMarginFactor}."));
+            else if (!HasStudioScale(margin))
+                errors.Add(new ValidationError("marginFactor", $"Margin factor has more than {MaxDecimalScale} decimal places."));
+        }
+        if (!(sizerOptional && string.IsNullOrEmpty(settings.Sizer))
+            && !Sizers.Contains(settings.Sizer ?? string.Empty, StringComparer.Ordinal))
+        {
             errors.Add(new ValidationError("sizer", "Unsupported position sizer."));
-        if (settings.CommissionPerShare < 0m || settings.CommissionPerShare > 100m)
-            errors.Add(new ValidationError("commissionPerShare", "Commission per order must be between 0 and 100."));
-        else if (!HasStudioScale(settings.CommissionPerShare))
-            errors.Add(new ValidationError("commissionPerShare",
-                $"Commission per order has more than {MaxDecimalScale} decimal places."));
-        if (settings.SlippagePercent < 0m || settings.SlippagePercent > 10m)
-            errors.Add(new ValidationError("slippagePercent", "Slippage percent must be between 0 and 10."));
-        else if (!HasStudioScale(settings.SlippagePercent))
-            errors.Add(new ValidationError("slippagePercent", $"Slippage percent has more than {MaxDecimalScale} decimal places."));
+        }
+        if (settings.CommissionPerShare is { } commission)
+        {
+            if (commission < 0m || commission > 100m)
+                errors.Add(new ValidationError("commissionPerShare", "Commission per order must be between 0 and 100."));
+            else if (!HasStudioScale(commission))
+                errors.Add(new ValidationError("commissionPerShare",
+                    $"Commission per order has more than {MaxDecimalScale} decimal places."));
+        }
+        if (settings.SlippagePercent is { } slippage)
+        {
+            if (slippage < 0m || slippage > 10m)
+                errors.Add(new ValidationError("slippagePercent", "Slippage percent must be between 0 and 10."));
+            else if (!HasStudioScale(slippage))
+                errors.Add(new ValidationError("slippagePercent", $"Slippage percent has more than {MaxDecimalScale} decimal places."));
+        }
         if (settings.SizerAmount.HasValue)
         {
             if (settings.SizerAmount.Value < 0m || settings.SizerAmount.Value > 1_000_000_000m)
@@ -352,26 +387,42 @@ public static class BacktestValidation
                 errors.Add(new ValidationError("sizerAmount", $"Sizer amount has more than {MaxDecimalScale} decimal places."));
         }
 
+        DateOnly? effectiveStart = null;
+        DateOnly? effectiveEnd = null;
         if (descriptor != null)
         {
             if (!descriptor.Runnable)
             {
                 errors.Add(new ValidationError("strategy",
-                    $"fixed settings of {descriptor.DisplayName} are not published; {RequiresOverrides}"));
+                    $"{descriptor.DisplayName} cannot run: {descriptor.RunnableReason ?? StrategyCatalog.PreP5GReason}"));
             }
             else
             {
                 CheckCapabilities(descriptor, settings, symbolsValid, errors);
-                CheckPlannedRange(descriptor, settings, start, end, errors);
+                var window = ResolveEffectiveWindow(descriptor, start, end);
+                effectiveStart = window.Start;
+                effectiveEnd = window.End;
+                CheckPlannedRange(descriptor, settings, window, errors);
             }
             CheckParameters(descriptor, settings, errors);
         }
+        else
+        {
+            effectiveStart = start;
+            effectiveEnd = end;
+            if (effectiveStart != null && effectiveEnd != null && effectiveStart > effectiveEnd)
+            {
+                errors.Add(new ValidationError("dateRange", "startDate must not be after endDate."));
+            }
+        }
 
-        if (errors.Count == 0 && start != null && end != null && symbolsValid && resolutionValid)
+        // Local-data gate when the effective window is known and the request carries a checkable
+        // universe/resolution (unpublished symbols/resolution skip the gate — known limit).
+        if (errors.Count == 0 && effectiveStart != null && effectiveEnd != null && symbolsValid && resolutionValid)
         {
             foreach (var symbol in symbols)
             {
-                var check = LocalDataCatalog.Check(resolver, symbol, resolution, start.Value, end.Value);
+                var check = LocalDataCatalog.Check(resolver, symbol, resolution, effectiveStart.Value, effectiveEnd.Value);
                 if (!check.DataFound)
                 {
                     errors.Add(new ValidationError("symbols", check.Reason ?? "Local data could not be established."));
@@ -382,55 +433,83 @@ public static class BacktestValidation
     }
 
     /// <summary>
-    /// Validates the actual planned override pair before a run is allocated: strict effective
-    /// range when either date is overridden, one-sided edits against the fixed bound, and margin
-    /// eligibility from the strategy metadata. Lean remains authoritative for runtime-only facts.
+    /// One place for the planned Studio window: request value, otherwise the published FixedValue.
+    /// A blank request is an omission, not a missing side of the window.
+    /// </summary>
+    internal static (DateOnly? Start, DateOnly? End, DateOnly? PublishedStart, DateOnly? PublishedEnd)
+        ResolveEffectiveWindow(StrategyDescriptor descriptor, DateOnly? requestedStart, DateOnly? requestedEnd)
+    {
+        var publishedStart = ParseFixedDate(descriptor?.Capabilities
+            .FirstOrDefault(item => item.Key == SettingKeys.Start)?.FixedValue);
+        var publishedEnd = ParseFixedDate(descriptor?.Capabilities
+            .FirstOrDefault(item => item.Key == SettingKeys.End)?.FixedValue);
+        return (requestedStart ?? publishedStart, requestedEnd ?? publishedEnd, publishedStart, publishedEnd);
+    }
+
+    /// <summary>
+    /// Shorten-only window before allocate: effective start/end (request else published), start &lt; end,
+    /// start ≥ published start, end ≤ published end. Margin standalone check stays here.
     /// </summary>
     private static void CheckPlannedRange(StrategyDescriptor descriptor, BacktestSettings settings,
-        DateOnly? start, DateOnly? end, List<ValidationError> errors)
+        (DateOnly? Start, DateOnly? End, DateOnly? PublishedStart, DateOnly? PublishedEnd) window,
+        List<ValidationError> errors)
     {
-        // A date is overridden only when it differs from the published value (or is applicable with
-        // no published value); an unchanged window is the strategy's own and Lean owns its range.
-        var startCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.Start);
-        var endCap = descriptor.Capabilities.FirstOrDefault(item => item.Key == SettingKeys.End);
-        var startOverridden = startCap?.FixedValue is string sf
-            ? !string.Equals(settings.StartDate, sf, StringComparison.Ordinal)
-            : startCap?.Applicable == true;
-        var endOverridden = endCap?.FixedValue is string ef
-            ? !string.Equals(settings.EndDate, ef, StringComparison.Ordinal)
-            : endCap?.Applicable == true;
-
-        // The standalone margin check runs whether or not a date differs.
-        if (descriptor.StandaloneMarginFactor is { } standalone && settings.MarginFactor != standalone)
+        if (descriptor.StandaloneMarginFactor is { } standalone
+            && settings.MarginFactor is { } requestedMargin
+            && requestedMargin != standalone)
         {
             errors.Add(new ValidationError("marginFactor",
                 $"{descriptor.DisplayName} is admitted with a standalone margin factor of {standalone}; the requested margin conflicts."));
         }
 
+        var (effectiveStart, effectiveEnd, publishedStart, publishedEnd) = window;
+        if (effectiveStart == null || effectiveEnd == null)
+        {
+            return; // No known window (e.g. unpublished dates with blanks); Lean owns the range.
+        }
+
+        // Engine ValidateEffectiveWindow only shapes the range when an override is supplied.
+        // An unchanged published job window (including same-day ScoreCard) is left to Lean.
+        var startText = settings.StartDate;
+        var endText = settings.EndDate;
+        var startOverridden = !string.IsNullOrWhiteSpace(startText)
+            && (publishedStart == null || ParseDate(startText) != publishedStart);
+        var endOverridden = !string.IsNullOrWhiteSpace(endText)
+            && (publishedEnd == null || ParseDate(endText) != publishedEnd);
         if (!startOverridden && !endOverridden)
         {
-            return; // Both dates are the strategy's own job window; Lean owns the range.
+            return;
         }
-        if (start == null || end == null)
-        {
-            return; // A malformed date already has its own field error.
-        }
-        var effectiveStart = start.Value;
-        var effectiveEnd = end.Value;
-        if (startOverridden && !endOverridden && endCap?.FixedValue != null
-            && DateOnly.TryParseExact(endCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedEnd))
-        {
-            effectiveEnd = fixedEnd;
-        }
-        if (endOverridden && !startOverridden && startCap?.FixedValue != null
-            && DateOnly.TryParseExact(startCap.FixedValue, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fixedStart))
-        {
-            effectiveStart = fixedStart;
-        }
+
         if (effectiveStart >= effectiveEnd)
         {
             errors.Add(new ValidationError("dateRange",
-                "The effective date range must be strictly increasing (startDate < endDate) when a date override is supplied."));
+                "The effective date range must be strictly increasing (startDate < endDate)."));
+        }
+        else
+        {
+            var span = effectiveEnd.Value.ToDateTime(TimeOnly.MinValue)
+                - effectiveStart.Value.ToDateTime(TimeOnly.MinValue);
+            if (span.Days > 20000)
+            {
+                errors.Add(new ValidationError("dateRange", "A run cannot span more than 20000 days."));
+            }
+        }
+        // Shorten-only against the published job window (engine ValidateEffectiveWindow).
+        if (publishedStart != null && effectiveStart < publishedStart)
+        {
+            errors.Add(new ValidationError("startDate",
+                $"StartDate cannot be before the strategy's published start {publishedStart:yyyy-MM-dd}."));
+        }
+        if (publishedEnd != null && effectiveEnd > publishedEnd)
+        {
+            errors.Add(new ValidationError("endDate",
+                $"EndDate cannot extend past the strategy's published end {publishedEnd:yyyy-MM-dd}."));
+        }
+        if (publishedEnd != null && effectiveStart > publishedEnd)
+        {
+            errors.Add(new ValidationError("startDate",
+                $"StartDate cannot be after the strategy's published end {publishedEnd:yyyy-MM-dd}."));
         }
     }
 
@@ -551,8 +630,14 @@ public static class BacktestValidation
                 case SettingKeys.Symbols:
                     if (!symbolsValid)
                     {
-                        // The malformed list already has its own field error.
-                        continue;
+                        // Empty vs a published fixed universe must still fail equality; a malformed
+                        // non-empty list already has its own field error.
+                        if ((settings.Symbols?.Length ?? 0) != 0)
+                        {
+                            continue;
+                        }
+                        equal = false;
+                        break;
                     }
                     // A fixed universe is a set; the opt-in wl-symbols override is order-sensitive
                     // and is validated when the pair is planned (PassedParameters uses ordered equality).
@@ -571,16 +656,17 @@ public static class BacktestValidation
                     equal = string.Equals(settings.Sizer, fixedValue, StringComparison.Ordinal);
                     break;
                 case SettingKeys.Cash:
-                    equal = DecimalEquals(settings.StartingCapital, fixedValue);
+                    equal = settings.StartingCapital is { } cash && DecimalEquals(cash, fixedValue);
                     break;
                 case SettingKeys.Margin:
-                    equal = DecimalEquals(settings.MarginFactor, fixedValue);
+                    equal = settings.MarginFactor is { } margin && DecimalEquals(margin, fixedValue);
                     break;
                 case SettingKeys.Commission:
-                    equal = DecimalEquals(settings.CommissionPerShare, fixedValue);
+                    equal = settings.CommissionPerShare is { } commission
+                        && DecimalEquals(commission, fixedValue);
                     break;
                 case SettingKeys.Slippage:
-                    equal = DecimalEquals(settings.SlippagePercent, fixedValue);
+                    equal = settings.SlippagePercent is { } slippage && DecimalEquals(slippage, fixedValue);
                     break;
                 default:
                     equal = false;
@@ -623,37 +709,43 @@ public static class BacktestValidation
         }
         foreach (var capability in descriptor.Capabilities.Where(item => item.Applicable))
         {
-            var text = capability.FixedValue ?? string.Empty;
+            var published = capability.FixedValue;
             switch (capability.Key)
             {
                 case SettingKeys.Start:
-                    if (!string.Equals(settings.StartDate, text, StringComparison.Ordinal))
+                    if (!string.IsNullOrWhiteSpace(settings.StartDate)
+                        && !string.Equals(settings.StartDate, published ?? string.Empty, StringComparison.Ordinal))
                         passed[SettingKeys.Start] = settings.StartDate;
                     break;
                 case SettingKeys.End:
-                    if (!string.Equals(settings.EndDate, text, StringComparison.Ordinal))
+                    if (!string.IsNullOrWhiteSpace(settings.EndDate)
+                        && !string.Equals(settings.EndDate, published ?? string.Empty, StringComparison.Ordinal))
                         passed[SettingKeys.End] = settings.EndDate;
                     break;
                 case SettingKeys.Cash:
-                    if (!DecimalEquals(settings.StartingCapital, text))
-                        passed[SettingKeys.Cash] = settings.StartingCapital.ToString(CultureInfo.InvariantCulture);
+                    if (settings.StartingCapital is { } cash
+                        && (published == null || !DecimalEquals(cash, published)))
+                        passed[SettingKeys.Cash] = cash.ToString(CultureInfo.InvariantCulture);
                     break;
                 case SettingKeys.Margin:
-                    if (!DecimalEquals(settings.MarginFactor, text))
-                        passed[SettingKeys.Margin] = settings.MarginFactor.ToString(CultureInfo.InvariantCulture);
+                    if (settings.MarginFactor is { } margin
+                        && (published == null || !DecimalEquals(margin, published)))
+                        passed[SettingKeys.Margin] = margin.ToString(CultureInfo.InvariantCulture);
                     break;
                 case SettingKeys.Commission:
-                    if (!DecimalEquals(settings.CommissionPerShare, text))
-                        passed[SettingKeys.Commission] = settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture);
+                    if (settings.CommissionPerShare is { } commission
+                        && (published == null || !DecimalEquals(commission, published)))
+                        passed[SettingKeys.Commission] = commission.ToString(CultureInfo.InvariantCulture);
                     break;
                 case SettingKeys.Slippage:
-                    if (!DecimalEquals(settings.SlippagePercent, text))
+                    if (settings.SlippagePercent is { } slippage
+                        && (published == null || !DecimalEquals(slippage, published)))
                         passed[SettingKeys.Slippage] =
-                            (settings.SlippagePercent / 100m).ToString(CultureInfo.InvariantCulture);
+                            (slippage / 100m).ToString(CultureInfo.InvariantCulture);
                     break;
                 case SettingKeys.Symbols:
                     var symbols = settings.Symbols ?? Array.Empty<string>();
-                    if (symbols.Length != 0 && !OrderedEquals(symbols, text))
+                    if (symbols.Length != 0 && !OrderedEquals(symbols, published ?? string.Empty))
                     {
                         passed[SettingKeys.Symbols] =
                             string.Join(",", symbols.Select(symbol => symbol.ToUpperInvariant()));
@@ -697,4 +789,31 @@ public static class BacktestValidation
     private static DateOnly? ParseDate(string text) =>
         DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
             ? value : null;
+
+    private static DateOnly? ParseFixedDate(string text) =>
+        string.IsNullOrWhiteSpace(text) ? null : ParseDate(text);
+
+    /// <summary>
+    /// Non-applicable key with no published FixedValue: the form leaves it blank and the server
+    /// does not require a dummy value (engine default applies).
+    /// </summary>
+    internal static bool IsUnpublishedNonApplicable(StrategyDescriptor descriptor, string key)
+    {
+        if (descriptor == null) return false;
+        var capability = descriptor.Capabilities.FirstOrDefault(item => item.Key == key);
+        return capability != null && !capability.Applicable && capability.FixedValue == null;
+    }
+
+    /// <summary>
+    /// Yesterday in the Lean equity algorithm zone (America/New_York), matching
+    /// <c>WLStrategyBase</c> StudioOverrides date parsing — not UTC yesterday.
+    /// </summary>
+    internal static DateOnly AlgorithmToday()
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(
+            OperatingSystem.IsWindows() ? "Eastern Standard Time" : "America/New_York");
+        return DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date);
+    }
+
+    internal static DateOnly AlgorithmYesterday() => AlgorithmToday().AddDays(-1);
 }

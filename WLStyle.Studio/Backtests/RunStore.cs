@@ -92,11 +92,13 @@ public sealed record RunManifest
     public string Resolution { get; set; } = string.Empty;
     public string StartDate { get; set; } = string.Empty;
     public string EndDate { get; set; } = string.Empty;
-    public decimal StartingCapital { get; set; }
-    public decimal MarginFactor { get; set; }
+    /// <summary>Null when the request omitted wl-cash (engine default); 0 only if explicitly requested.</summary>
+    public decimal? StartingCapital { get; set; }
+    /// <summary>Null when omitted; LeanParameters injects only when ≥ 1.</summary>
+    public decimal? MarginFactor { get; set; }
     public string Sizer { get; set; } = string.Empty;
-    public decimal CommissionPerShare { get; set; }
-    public decimal SlippagePercent { get; set; }
+    public decimal? CommissionPerShare { get; set; }
+    public decimal? SlippagePercent { get; set; }
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
     /// <summary>Exact wl-* parameters written to this run's config, with their provenance.</summary>
     public Dictionary<string, string> PassedParameters { get; set; } = new(StringComparer.Ordinal);

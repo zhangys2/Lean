@@ -38,10 +38,9 @@ public sealed record StrategyDescriptor(
 /// metadata (no assembly is loaded and no IL is decoded). The catalog is keyed by the build's bytes:
 /// discovery, metadata binding and the digest all come from one read of the file, and a changed build
 /// is re-read. Ranges come only from a P4 export sidecar that names this strategy and this build's
-/// digest. Capabilities come from a build-bound, versioned declaration: the six base keys require the
-/// engine build to satisfy the P5-G adapter contract (checked from metadata, not IL); the opt-in
-/// keys are only advertised when a build-bound declaration names them. Anything unverifiable is
-/// reported as unknown, and Lean stays authoritative at runtime.
+/// digest. Capabilities: the six base keys are applicable when the engine satisfies the P5-G
+/// contract and the type's metadata base-type chain reaches WLStrategyBase (fail closed, no
+/// Assembly.Load); opt-in keys still require a build-bound declaration. Unverifiable stays unknown.
 /// </summary>
 public sealed class StrategyCatalog
 {
@@ -51,6 +50,7 @@ public sealed class StrategyCatalog
     public const string UnknownType = "unknown";
     public const string FixedByStrategy = "fixed by strategy";
     public const string FixedValueUnpublished = "fixed by strategy; value not published by the catalog";
+    public const string StrategyDefaultUnpublished = "strategy default (not published)";
     public const string UnknownCapability = "unknown; not declared by a build-bound contract";
     public const string PreP5GReason = "the configured engine build predates the P5-G adapter contract";
 
@@ -83,8 +83,9 @@ public sealed class StrategyCatalog
             }
         };
 
-    // Values fixed inside the strategy sources. A strategy without an entry is listed but is not
-    // runnable: its fixed values are unknown, so no request can be shown to match them.
+    // Published defaults for strategies whose sources pin the values. A strategy without an entry
+    // stays runnable: base keys are applicable with no published FixedValue, and blank fields omit
+    // overrides so the engine's own defaults apply.
     private static readonly Dictionary<string, Dictionary<string, string>> FixedSettings =
         new(StringComparer.Ordinal)
         {
@@ -335,20 +336,27 @@ public sealed class StrategyCatalog
             {
                 return new SettingCapability(key, false, null, UnknownCapability);
             }
-            return new SettingCapability(key, false, fixedKnown ? fixedValue : null,
-                fixedKnown ? FixedByStrategy : FixedValueUnpublished);
+            // Resolution has no engine override key: it stays read-only when published.
+            if (!SettingKeys.BaseKeys.Contains(key, StringComparer.Ordinal))
+            {
+                return new SettingCapability(key, false, fixedKnown ? fixedValue : null,
+                    fixedKnown ? FixedByStrategy : FixedValueUnpublished);
+            }
+            // Base keys are editable for every type the catalog already verified as a WLStrategyBase
+            // subclass via the metadata base-type walk (no Assembly.Load). Unpublished values stay
+            // blank on the form; the engine default applies when the field is omitted.
+            return new SettingCapability(key, true, fixedKnown ? fixedValue : null,
+                fixedKnown ? FixedByStrategy : StrategyDefaultUnpublished);
         }).ToArray();
-        // Unknown opt-in capabilities are optional and never block a run; only the base keys and
-        // resolution must be fixed (or declared) for the strategy to be runnable.
-        var runnable = contractKnown
-            && capabilities.Where(capability => !SettingKeys.OptInKeys.Contains(capability.Key, StringComparer.Ordinal))
-                .All(capability => capability.Applicable || capability.FixedValue != null);
+        // Opt-in keys never block a run. Base keys are applicable once the engine contract is known
+        // and the type passed the metadata base-type walk that produced this catalog entry.
+        // Resolution stays non-applicable; a published value is enforced by validation equality, and
+        // an unpublished resolution does not block Start (the strategy owns AddEquity resolution).
+        var runnable = contractKnown;
         return new StrategyDescriptor(
             typeName, shortName, parameters, parameters.Any(parameter => parameter.Applicable),
             capabilities, availability, reason, runnable,
-            runnable ? null
-                : contractKnown ? $"Fixed settings are not published; {BacktestValidation.RequiresOverrides}."
-                : PreP5GReason,
+            runnable ? null : PreP5GReason,
             digest, contractVersion, standaloneMargin, engineDigest);
     }
 
@@ -412,6 +420,62 @@ public sealed class StrategyCatalog
             .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
         return matches.Where(name => !ambiguous.Contains(name.Split('.').Last()))
             .OrderBy(name => name, StringComparer.Ordinal).ToArray();
+    }
+
+    /// <summary>
+    /// True when <paramref name="typeName"/>'s metadata base-type chain reaches
+    /// <see cref="BaseTypeName"/> within this assembly (fail closed; no Assembly.Load).
+    /// </summary>
+    public static bool DerivesFromWlStrategyBase(byte[] assembly, string typeName)
+    {
+        if (assembly == null || assembly.Length == 0 || string.IsNullOrEmpty(typeName))
+        {
+            return false;
+        }
+        using var peReader = new PEReader(new MemoryStream(assembly, writable: false));
+        if (!peReader.HasMetadata)
+        {
+            return false;
+        }
+        var reader = peReader.GetMetadataReader();
+        var baseNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        var known = false;
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var definition = reader.GetTypeDefinition(handle);
+            var fullName = FullName(reader, definition);
+            if (fullName.Length == 0)
+            {
+                continue;
+            }
+            if (string.Equals(fullName, typeName, StringComparison.Ordinal))
+            {
+                known = true;
+            }
+            var baseName = DescribeBase(reader, definition.BaseType);
+            if (baseName.Length != 0)
+            {
+                baseNames[fullName] = baseName;
+            }
+        }
+        if (!known)
+        {
+            return false;
+        }
+        var current = typeName;
+        for (var depth = 0; depth < 12 && current.Length != 0; depth++)
+        {
+            if (string.Equals(current, BaseTypeName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (!baseNames.TryGetValue(current, out var next))
+            {
+                return false;
+            }
+            current = next;
+        }
+        return false;
     }
 
     private static bool HasPublicParameterlessConstructor(MetadataReader reader, TypeDefinition definition)

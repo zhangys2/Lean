@@ -422,22 +422,31 @@ public class Fix2SafetyTests
     }
 
     [Test]
-    public async Task H1_StrategyWithUnpublishedFixedValuesIsNotRunnable()
+    public async Task H1_StrategyWithUnpublishedFixedValuesIsRunnableWithDefaults()
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("h1-unmapped"));
         using var catalog = JsonDocument.Parse(await host.Client.GetStringAsync("/api/strategies"));
         var unmapped = catalog.RootElement.EnumerateArray().First(strategy =>
             strategy.GetProperty("capabilities").EnumerateArray()
-                .Any(capability => capability.GetProperty("fixedValue").ValueKind == JsonValueKind.Null));
+                .Any(capability => capability.GetProperty("key").GetString() == "wl-cash"
+                    && capability.GetProperty("fixedValue").ValueKind == JsonValueKind.Null));
         Assert.IsTrue(unmapped.TryGetProperty("runnable", out var runnable), "catalog does not say whether a strategy can run");
-        Assert.IsFalse(runnable.GetBoolean());
-        var settings = BacktestTestSupport.Settings(unmapped.GetProperty("typeName").GetString());
+        Assert.IsTrue(runnable.GetBoolean(), "strategies without published fixed settings must be runnable");
+        var cash = unmapped.GetProperty("capabilities").EnumerateArray()
+            .First(capability => capability.GetProperty("key").GetString() == "wl-cash");
+        Assert.IsTrue(cash.GetProperty("applicable").GetBoolean());
+        Assert.AreEqual(StrategyCatalog.StrategyDefaultUnpublished, cash.GetProperty("reason").GetString());
+        // Form-shaped blank request: no dummy symbols/resolution/sizer; engine defaults apply.
+        var settings = new BacktestSettings
+        {
+            Strategy = unmapped.GetProperty("typeName").GetString()!,
+            Dataset = "local-lean"
+        };
         var response = await host.PostAsync("/api/backtests", settings);
-        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.IsTrue(body.RootElement.GetProperty("errors").EnumerateArray().Any(error =>
-            error.GetProperty("field").GetString() == "strategy"
-            && error.GetProperty("message").GetString()!.Contains("P5-G", StringComparison.Ordinal)));
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
+        using var started = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = started.RootElement.GetProperty("id").GetString()!;
+        Assert.AreEqual(RunStatus.Completed, (await BacktestTestSupport.WaitForTerminal(host, id, 60)).Status);
     }
 
     [Test]

@@ -39,7 +39,7 @@ public class BacktestValidationTests
             StartDate = "not-a-date",
             EndDate = "2013-01-01",
             StartingCapital = -1m,
-            MarginFactor = 5m,
+            MarginFactor = 51m,
             Sizer = "UnknownSizer",
             CommissionPerShare = -2m,
             SlippagePercent = 50m

@@ -227,8 +227,8 @@ public sealed record RunView
     {
         var list = SafeSymbols(symbols);
         var universe = Universe(descriptor);
-        return universe.Count != 0 && list.Length == universe.Count
-               && list.All(symbol => universe.Contains(symbol.ToUpperInvariant()))
+        var set = list.Select(symbol => symbol.ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+        return universe.Count != 0 && set.Count == list.Length && set.SetEquals(universe)
             ? list
             : Array.Empty<string>();
     }
@@ -364,7 +364,9 @@ public sealed record RunView
                     if (symbols == Unavailable || symbols == EffectiveSettings.UnknownValue) break;
                     var universe = Universe(descriptor);
                     var parts = symbols.Split(',');
-                    if (universe.Count != 0 && parts.All(part => universe.Contains(part.ToUpperInvariant())))
+                    var set = parts.Select(part => part.ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+                    // Full admitting set, no duplicates (same rule as BoundSymbols).
+                    if (universe.Count != 0 && set.Count == parts.Length && set.SetEquals(universe))
                     {
                         result[key] = string.Join(",", parts.Select(part => part.ToUpperInvariant()));
                     }

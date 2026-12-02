@@ -259,10 +259,13 @@ public sealed class RunCoordinator
                 }
                 catch (Exception exception)
                 {
-                    // One bad projection must not fail the listing or hide the run silently.
-                    _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
-                        manifest.Id);
-                    return RunView.ProjectionFailed(manifest.Id);
+                    // Stored list rows match detail: terminal failed, log once per id.
+                    if (_projectionLogged.TryAdd(manifest.Id, true))
+                    {
+                        _log.LogWarning(exception, "Run {RunId} could not be projected; showing unavailable",
+                            manifest.Id);
+                    }
+                    return RunView.ProjectionFailed(manifest.Id, terminal: true);
                 }
             })
             .ToList();
@@ -277,8 +280,12 @@ public sealed class RunCoordinator
             }
             catch (Exception exception)
             {
-                _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
-                    active.Id);
+                // Active stays non-terminal so Cancel remains enabled; still log once per id.
+                if (_projectionLogged.TryAdd(active.Id, true))
+                {
+                    _log.LogWarning(exception, "Active run {RunId} could not be projected; showing unavailable",
+                        active.Id);
+                }
                 views.Insert(0, RunView.ProjectionFailed(active.Id));
             }
         }
@@ -482,13 +489,10 @@ public sealed class RunCoordinator
                     state.Manifest.PassedParameters);
                 lock (state.Gate)
                 {
-                    // "Passed" is published only after the config is durable, and is exactly what was written.
-                    var written = LeanParameters(state.Manifest);
-                    foreach (var pair in state.Manifest.PassedParameters)
-                    {
-                        written[pair.Key] = pair.Value;
-                    }
-                    state.Manifest.PassedParameters = written;
+                    // "Passed" is only the user overrides written as wl-* studio parameters — not the
+                    // LeanParameters defaults (strategy knobs / injected catalog margin).
+                    state.Manifest.PassedParameters = new Dictionary<string, string>(
+                        state.Manifest.PassedParameters, StringComparer.Ordinal);
                     state.Manifest.PassedProvenance = SettingKeys.PassedProvenance;
                     state.Manifest.ConfigPath = RunConfigWriter.ConfigLeaf;
                     state.Manifest.StdoutPath = "stdout.log";
@@ -908,25 +912,26 @@ public sealed class RunCoordinator
             Phase = RunStatus.Queued,
             Strategy = descriptor.TypeName,
             Dataset = settings.Dataset,
-            Symbols = settings.Symbols.ToArray(),
-            Resolution = settings.Resolution,
-            StartDate = settings.StartDate,
-            EndDate = settings.EndDate,
+            Symbols = (settings.Symbols ?? Array.Empty<string>()).ToArray(),
+            Resolution = settings.Resolution ?? string.Empty,
+            StartDate = settings.StartDate ?? string.Empty,
+            EndDate = settings.EndDate ?? string.Empty,
             StartingCapital = settings.StartingCapital,
             MarginFactor = settings.MarginFactor,
-            Sizer = settings.Sizer,
+            Sizer = settings.Sizer ?? string.Empty,
             CommissionPerShare = settings.CommissionPerShare,
             SlippagePercent = settings.SlippagePercent,
             Parameters = parameters,
             PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
             PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
-                settings.Symbols.ToArray(), settings.Resolution, settings.StartDate, settings.EndDate,
-                settings.StartingCapital.ToString(CultureInfo.InvariantCulture),
-                settings.MarginFactor.ToString(CultureInfo.InvariantCulture), settings.Sizer,
+                (settings.Symbols ?? Array.Empty<string>()).ToArray(), settings.Resolution ?? string.Empty,
+                settings.StartDate ?? string.Empty, settings.EndDate ?? string.Empty,
+                settings.StartingCapital?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                settings.MarginFactor?.ToString(CultureInfo.InvariantCulture) ?? string.Empty, settings.Sizer,
                 settings.SizerAmount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-                settings.CommissionPerShare.ToString(CultureInfo.InvariantCulture),
-                settings.SlippagePercent.ToString(CultureInfo.InvariantCulture),
+                settings.CommissionPerShare?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                settings.SlippagePercent?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 new Dictionary<string, string>(parameters, StringComparer.Ordinal)),
             Effective = EffectiveSettings.Unknown(),
             BuildAssembly = _options.AlgorithmAssembly,
@@ -1074,7 +1079,12 @@ public sealed class RunCoordinator
     {
         var parameters = new Dictionary<string, string>(
             manifest.Parameters ?? new Dictionary<string, string>(), StringComparer.Ordinal);
-        parameters[SettingKeys.Margin] = manifest.MarginFactor.ToString(CultureInfo.InvariantCulture);
+        // Inject catalog/request margin only when the request carried a factor (>= 1). A blank
+        // omission (null) leaves the engine default alone; PassedParameters still carries overrides.
+        if (manifest.MarginFactor is { } margin && margin >= 1m)
+        {
+            parameters[SettingKeys.Margin] = margin.ToString(CultureInfo.InvariantCulture);
+        }
         return parameters;
     }
 

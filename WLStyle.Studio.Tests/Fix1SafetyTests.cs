@@ -19,12 +19,13 @@ public class Fix1SafetyTests
     {
         await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("h1-reject"));
         var settings = BacktestTestSupport.Settings();
-        settings.EndDate = "2013-10-08";
+        // Resolution stays non-applicable (no engine counterpart); base dates are now editable.
+        settings.Resolution = "Daily";
         var response = await host.PostAsync("/api/backtests", settings);
         Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.IsTrue(body.RootElement.GetProperty("errors").EnumerateArray().Any(error =>
-            error.GetProperty("field").GetString() == "endDate"
+            error.GetProperty("field").GetString() == "resolution"
             && error.GetProperty("message").GetString()!.Contains("P5-G", StringComparison.Ordinal)));
     }
 
