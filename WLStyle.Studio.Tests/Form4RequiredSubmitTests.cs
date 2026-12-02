@@ -96,8 +96,16 @@ public class Form4RequiredSubmitTests
         psi.ArgumentList.Add("--dump-dom");
         psi.ArgumentList.Add(new Uri(htmlPath).AbsoluteUri);
         using var proc = Process.Start(psi)!;
-        var dom = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit(60_000);
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(60_000))
+        {
+            proc.Kill(entireProcessTree: true);
+            proc.WaitForExit();
+            Assert.Fail("chromium did not exit within 60 seconds");
+        }
+        var dom = stdoutTask.GetAwaiter().GetResult();
+        stderrTask.GetAwaiter().GetResult();
         var match = Regex.Match(dom, "<div id=\"result\">([^<]*)</div>");
         Assert.IsTrue(match.Success, "no result marker in DOM: " + dom);
         var result = JsonDocument.Parse(match.Groups[1].Value).RootElement;

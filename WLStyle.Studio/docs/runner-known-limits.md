@@ -14,7 +14,7 @@ Trusted local single-user tool. Not a sandbox for untrusted strategy code.
 
 ## Date preflight
 
-- **Out-of-sample end cap is the engine's call.** Studio rejects a start after today and an end after yesterday (America/New_York), and enforces shorten-only against a published window. An end override between the published job end and the configured out-of-sample cutoff is left to Lean, which fails the run with its own message; Studio does not mirror that cutoff.
+- **Out-of-sample end cap is the engine's call.** Studio rejects a start after today and an end after yesterday (America/New_York), and enforces shorten-only against a published window. An end override past the configured out-of-sample cutoff but not past the published end is left to Lean, which rejects the run. Studio does not mirror that cutoff, and it shows only the generic failure code `engine-error`; Lean's own message is not surfaced in the UI or API. An operator can look in the run's folder under the Studio results root: `stdout.log` and `stderr.log` hold the engine's captured output (Lean's `log.txt` is there too if the engine wrote one). If none of them has the message, there is none to find.
 
 ## Process and UI (deferred)
 
