@@ -7,13 +7,17 @@ import assert from 'node:assert/strict';
 
 globalThis.window = globalThis;
 globalThis.location = { search: '' };
-globalThis.ResizeObserver = class { observe() {} disconnect() {} };
-const { buildChart, MaxPlotPoints } = await import(
-  '../../WLStyle.Studio/wwwroot/js/sections/chart.js');
+globalThis.ResizeObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe() {}
+  disconnect() {}
+};
+const chartModule = await import('../../WLStyle.Studio/wwwroot/js/sections/chart.js');
+const { buildChart, MaxPlotPoints } = chartModule;
 
 function makeLibrary() {
   const scales = new Map();
-  const chartState = { series: [], scales, markers: [] };
+  const chartState = { series: [], scales, markers: [], appliedOptions: [] };
   const scaleOf = (id) => {
     if (!scales.has(id)) scales.set(id, { id, seriesCount: 0, margins: null });
     return scales.get(id);
@@ -39,10 +43,18 @@ function makeLibrary() {
     addLineSeries: (o) => addSeries('line', o),
     priceScale: (id) => ({ applyOptions: (o) => apply(scaleOf(id), o) }),
     timeScale: () => ({ fitContent() {} }),
-    applyOptions() {},
+    applyOptions(options) { chartState.appliedOptions.push(options); },
     remove() {}
   };
-  return { lib: { createChart: () => chart }, chartState };
+  return {
+    lib: {
+      createChart: (container, options) => {
+        chartState.options = options;
+        return chart;
+      }
+    },
+    chartState
+  };
 }
 
 const iso = (day) => `2024-01-${String(day).padStart(2, '0')}T00:00:00Z`;
@@ -53,8 +65,11 @@ const artifact = {
     timeUtc: iso(d), open: '10', high: '12', low: '9', close: '11', volume: '1000'
   })),
   markers: [
+    { timeUtc: iso(2), side: 'sell', quantity: '-1', attachment: 'nearest' },
     { timeUtc: iso(3), side: 'buy', quantity: '1', attachment: 'exact' },
-    { timeUtc: iso(4), side: 'sell', quantity: '-1' }
+    { timeUtc: iso(4), side: 'sell', quantity: '-1' },
+    { timeUtc: iso(5), side: 'buy', quantity: '1', attachmentReason: 'no-price-data' },
+    { timeUtc: iso(6), side: 'sell', quantity: '-1', attachmentReason: 'mystery-reason' }
   ],
   indicators: [
     { name: 'SMA', series: [line('SMA')] },
@@ -64,11 +79,13 @@ const artifact = {
   ]
 };
 
-function render() {
+function render(source = artifact) {
   const { lib, chartState } = makeLibrary();
   window.LightweightCharts = lib;
-  const result = buildChart({ clientWidth: 800 }, artifact);
+  const container = { clientWidth: 800, style: {} };
+  const result = buildChart(container, source);
   assert.ok(result.ok);
+  chartState.container = container;
   return chartState;
 }
 
@@ -82,7 +99,7 @@ test('every oscillator scale keeps its margins because they are applied after it
   }
 });
 
-test('bands are disjoint and candles keep at least 40 percent of the pane', () => {
+test('bands are disjoint and candles keep at least 45 percent of the pane', () => {
   const state = render();
   const spans = [...state.scales.values()]
     .filter((s) => s.id.startsWith('studio-osc-') || s.id === 'volume')
@@ -95,7 +112,7 @@ test('bands are disjoint and candles keep at least 40 percent of the pane', () =
   }
   const right = state.scales.get('right').margins;
   assert.ok(right, 'candle scale margins must be set');
-  assert.ok(1 - right.top - right.bottom >= 0.4, 'candles keep >= 40% of the pane');
+  assert.ok(1 - right.top - right.bottom >= 0.45, 'candles keep >= 45% of the pane');
   assert.ok(right.bottom >= Math.max(...spans.map((s) => s.to)) - 1e-9,
     'candles do not overlap the bands below');
 });
@@ -106,9 +123,88 @@ test('moving-average overlays stay on the candle scale', () => {
   assert.equal(sma.id, 'right');
 });
 
-test('markers read B or S, with an attachment word only when exact or nearest', () => {
+test('chart height grows with the three oscillator families and stays bounded', () => {
   const state = render();
-  assert.deepEqual(state.markers.map((m) => m.text), ['B (exact)', 'S']);
+  assert.equal(state.options.height, 690, '360 px base plus 110 px per family');
+  assert.ok(state.options.height <= 720);
+});
+
+test('markers use only allowlisted attachment and reason labels', () => {
+  const state = render();
+  assert.deepEqual(state.markers.map((m) => m.text),
+    ['S (nearest)', 'B (exact)', 'S', 'B (no price)', 'S']);
+});
+
+test('more than 60 plotted markers keep shapes but drop all text', () => {
+  const busy = {
+    ...artifact,
+    markers: Array.from({ length: 61 }, (_, index) => ({
+      timeUtc: iso((index % 10) + 1),
+      side: index % 2 === 0 ? 'buy' : 'sell',
+      quantity: index % 2 === 0 ? '1' : '-1',
+      attachment: 'exact'
+    }))
+  };
+  const state = render(busy);
+  assert.equal(state.markers.length, 61);
+  assert.ok(state.markers.every((marker) => marker.text === ''), 'no marker text when cluttered');
+  assert.ok(state.markers.every((marker) => marker.shape), 'shapes remain');
+});
+
+test('container height follows the pure layout for zero and three families', () => {
+  let state = render({ ...artifact, indicators: [] });
+  assert.equal(state.container.style.height, '360px', 'no families keeps the base height');
+  state = render();
+  assert.equal(state.container.style.height, '690px', 'three families grow the container');
+});
+
+test('switching away from a tall chart clears its inline height', () => {
+  const state = render();
+  const container = state.container;
+  assert.equal(container.style.height, '690px');
+  let removed = 0;
+  let disconnected = 0;
+  container._wlChart = { remove() { removed += 1; } };
+  container._wlResizeObserver = { disconnect() { disconnected += 1; } };
+
+  assert.equal(typeof chartModule.dropChartFrom, 'function', 'the drop path must be reusable');
+  chartModule.dropChartFrom(container);
+
+  assert.equal(container.style.height, '', 'an empty or loading symbol reverts to the CSS height');
+  assert.equal(container._wlChart, null);
+  assert.equal(container._wlResizeObserver, null);
+  assert.equal(removed, 1);
+  assert.equal(disconnected, 1);
+});
+
+test('indicators dropped by the plot budget reserve no band and no extra height', () => {
+  const base = Date.parse(iso(1));
+  const source = {
+    ...artifact,
+    bars: Array.from({ length: MaxPlotPoints }, (_, index) => ({
+      timeUtc: new Date(base + index * 60000).toISOString(),
+      open: '10', high: '12', low: '9', close: '11', volume: '1000'
+    })),
+    markers: [],
+    indicators: [{ name: 'RSI', series: [line('RSI')] }]
+  };
+  const state = render(source);
+
+  assert.equal(state.container.style.height, '360px', 'no oscillator actually rendered');
+  assert.ok(state.series.every((series) => !series.id.startsWith('studio-osc-')));
+  assert.ok(![...state.scales.keys()].some((id) => id.startsWith('studio-osc-')));
+  assert.ok(Math.abs(state.scales.get('right').margins.bottom - 0.1) < 1e-9);
+  assert.ok(Math.abs(state.scales.get('volume').margins.top - 0.92) < 1e-9);
+});
+
+test('resize observer changes width only and leaves the container height unchanged', () => {
+  const state = render();
+  const height = state.container.style.height;
+  state.container.clientWidth = 1024;
+  state.container._wlResizeObserver.callback();
+
+  assert.deepEqual(state.appliedOptions, [{ width: 1024 }]);
+  assert.equal(state.container.style.height, height);
 });
 
 test('plot budget constant is exported unchanged', () => {

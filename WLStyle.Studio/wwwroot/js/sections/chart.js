@@ -12,6 +12,11 @@ export const MaxPlotPoints = 8000;
 /** Indicator families whose values are prices and may share the candle scale. */
 const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
 
+/** Only these marker tokens are rendered as text; artifact text is never rendered. */
+const MarkerAttachments = new Set(['exact', 'nearest']);
+const MarkerReasons = new Map([['no-price-data', 'no price']]);
+const MarkerTextLimit = 60;
+
 function text(value, fallback = '') {
   const next = value == null ? fallback : String(value);
   return next;
@@ -67,7 +72,25 @@ function takeNewest(rows, remaining) {
 
 function markerLabel(marker) {
   const attachment = text(marker.attachment);
-  return attachment === 'exact' || attachment === 'nearest' ? ` (${attachment})` : '';
+  if (MarkerAttachments.has(attachment)) return ` (${attachment})`;
+  const reason = text(marker.attachmentReason);
+  const label = MarkerReasons.get(reason);
+  return label ? ` (${label})` : '';
+}
+
+/** Releases the chart and observer and clears the inline height set by buildChart. */
+export function dropChartFrom(container) {
+  if (container._wlChart) {
+    container._wlChart.remove();
+    container._wlChart = null;
+  }
+  if (container._wlResizeObserver) {
+    container._wlResizeObserver.disconnect();
+    container._wlResizeObserver = null;
+  }
+  if (container.style) {
+    container.style.height = '';
+  }
 }
 
 /** Exported for the node test, which drives it with a recording stub of the chart library. */
@@ -108,14 +131,45 @@ export function buildChart(container, artifact) {
   }
   if (candleData.length === 0) return { ok: false, dropped: droppedBars };
 
-  const oscillatorFamilies = [...new Set(indicators
-    .map((family) => text(family.name).toUpperCase())
+  // Spend the remaining point budget on indicators before choosing the layout: only
+  // families with valid points that will actually be plotted may reserve a band.
+  const plannedSeries = [];
+  let droppedPoints = 0;
+  for (const family of indicators) {
+    const familyName = text(family.name).toUpperCase();
+    const seriesList = Array.isArray(family.series) ? family.series : [];
+    for (const series of seriesList) {
+      const values = Array.isArray(series.values) ? series.values : [];
+      const kept = takeNewest(values, remaining);
+      remaining -= kept.rows.length;
+      droppedPoints += kept.dropped;
+      const points = [];
+      for (const sample of kept.rows) {
+        const time = parseUtcSeconds(sample.timeUtc);
+        const value = decimal(sample.value);
+        if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
+        points.push({ time, value });
+      }
+      if (points.length === 0) continue;
+      plannedSeries.push({
+        familyName,
+        points,
+        title: text(series.name || family.name || 'indicator')
+      });
+    }
+  }
+
+  const oscillatorFamilies = [...new Set(plannedSeries
+    .map((series) => series.familyName)
     .filter((name) => name && !PriceFamilies.has(name)))];
   const layout = oscillatorLayout(oscillatorFamilies, volumeData.length > 0);
+  // The pure layout is the single source of truth for this pane's height; the inline
+  // style wins over the generic .chart CSS height used by the other Studio charts.
+  container.style.height = `${layout.height}px`;
 
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
-    height: 360,
+    height: layout.height,
     layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
     timeScale: { timeVisible: true, secondsVisible: false },
@@ -145,40 +199,23 @@ export function buildChart(container, artifact) {
   });
   const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
   let colorIndex = 0;
-  let droppedPoints = 0;
   const bandsPlaced = new Set();
-  for (const family of indicators) {
-    const familyName = text(family.name).toUpperCase();
-    const band = layout.bands.find((entry) => entry.family === familyName);
+  for (const planned of plannedSeries) {
+    const band = layout.bands.find((entry) => entry.family === planned.familyName);
     const priceScaleId = band ? band.scaleId : undefined;
-    const seriesList = Array.isArray(family.series) ? family.series : [];
-    for (const series of seriesList) {
-      const values = Array.isArray(series.values) ? series.values : [];
-      const kept = takeNewest(values, remaining);
-      remaining -= kept.rows.length;
-      droppedPoints += kept.dropped;
-      const points = [];
-      for (const sample of kept.rows) {
-        const time = parseUtcSeconds(sample.timeUtc);
-        const value = decimal(sample.value);
-        if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
-        points.push({ time, value });
-      }
-      if (points.length === 0) continue;
-      const line = chart.addLineSeries({
-        color: overlayColors[colorIndex % overlayColors.length],
-        lineWidth: 2,
-        title: text(series.name || family.name || 'indicator'),
-        priceScaleId
-      });
-      colorIndex += 1;
-      if (band && !bandsPlaced.has(band.scaleId)) {
-        // The scale exists only now that its first series does; margins set earlier are lost.
-        line.priceScale().applyOptions({ scaleMargins: { top: band.top, bottom: band.bottom } });
-        bandsPlaced.add(band.scaleId);
-      }
-      line.setData(points);
+    const line = chart.addLineSeries({
+      color: overlayColors[colorIndex % overlayColors.length],
+      lineWidth: 2,
+      title: planned.title,
+      priceScaleId
+    });
+    colorIndex += 1;
+    if (band && !bandsPlaced.has(band.scaleId)) {
+      // The scale exists only now that its first series does; margins set earlier are lost.
+      line.priceScale().applyOptions({ scaleMargins: { top: band.top, bottom: band.bottom } });
+      bandsPlaced.add(band.scaleId);
     }
+    line.setData(planned.points);
   }
 
   const keptMarkers = takeNewest(markers, remaining);
@@ -198,6 +235,11 @@ export function buildChart(container, artifact) {
       shape: buy ? 'arrowUp' : 'arrowDown',
       text: `${buy ? 'B' : 'S'}${markerLabel(marker)}`
     });
+  }
+  if (markerShapes.length > MarkerTextLimit) {
+    for (const shape of markerShapes) {
+      shape.text = '';
+    }
   }
   if (markerShapes.length > 0) {
     markerShapes.sort((a, b) => a.time - b.time);
@@ -291,14 +333,7 @@ export async function mountCharts(panel, { id } = {}) {
 
   let generation = 0;
   function dropChart() {
-    if (canvas._wlChart) {
-      canvas._wlChart.remove();
-      canvas._wlChart = null;
-    }
-    if (canvas._wlResizeObserver) {
-      canvas._wlResizeObserver.disconnect();
-      canvas._wlResizeObserver = null;
-    }
+    dropChartFrom(canvas);
   }
 
   async function showSelected() {
