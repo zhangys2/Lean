@@ -6,7 +6,8 @@ namespace QuantConnect.WLStyle.Studio.ResultImport;
 /// <summary>
 /// Race-resistant file access. A file is opened first; the opened descriptor is then resolved
 /// through <c>/proc/self/fd</c> and only accepted when the handle's real target stays inside
-/// the configured root. Directory enumeration never follows symlinked entries.
+/// the configured root. Directory enumeration never follows symlinked entries, and only regular
+/// files are opened: a named pipe, device or socket is refused before the open can block.
 /// </summary>
 internal static class ResultFileAccess
 {
@@ -19,8 +20,44 @@ internal static class ResultFileAccess
         return info.LinkTarget != null;
     }
 
+    /// <summary>
+    /// True only for a regular file. The entry's own type is inspected, so a FIFO, device or socket
+    /// named <c>*.json</c> is rejected without opening it (opening a FIFO for reading blocks until a
+    /// writer appears). Linux uses <c>stat</c>; other platforms fall back to the file attributes.
+    /// </summary>
+    internal static bool IsRegularFile(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+            var attributes = File.GetAttributes(path);
+            return (attributes & (FileAttributes.Directory | FileAttributes.Device
+                                  | FileAttributes.ReparsePoint)) == 0;
+        }
+        if (OperatingSystem.IsLinux())
+        {
+            // glibc's struct stat is 144 bytes on x64; a byte buffer avoids a layout guess.
+            var buffer = new byte[256];
+            return stat(path, buffer) == 0 && (BitConverter.ToInt32(buffer, 24) & S_IFMT) == S_IFREG;
+        }
+        return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.Directory) == 0;
+    }
+
+    private const int S_IFMT = 0xF000;
+    private const int S_IFREG = 0x8000;
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int stat(string path, byte[] buffer);
+
     internal static FileStream OpenRead(string path, string root)
     {
+        if (File.Exists(path) && !IsRegularFile(path))
+        {
+            throw new UnauthorizedAccessException("Result files must be regular files.");
+        }
         var stream = new FileStream(path, new FileStreamOptions
         {
             Mode = FileMode.Open,

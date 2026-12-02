@@ -1,0 +1,116 @@
+// Node test for the real chart.js render path with a recording stub of lightweight-charts 4.x.
+// Run with: node --test WLStyle.Studio.Tests/TestData/chart-render.test.mjs
+// Like the real library, the stub drops scaleMargins applied to a price scale that has no series yet.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+globalThis.window = globalThis;
+globalThis.location = { search: '' };
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+const { buildChart, MaxPlotPoints } = await import(
+  '../../WLStyle.Studio/wwwroot/js/sections/chart.js');
+
+function makeLibrary() {
+  const scales = new Map();
+  const chartState = { series: [], scales, markers: [] };
+  const scaleOf = (id) => {
+    if (!scales.has(id)) scales.set(id, { id, seriesCount: 0, margins: null });
+    return scales.get(id);
+  };
+  const addSeries = (kind, options = {}) => {
+    const id = options.priceScaleId || 'right';
+    const scale = scaleOf(id);
+    scale.seriesCount += 1;
+    const entry = { kind, id, options };
+    chartState.series.push(entry);
+    return {
+      setData() {},
+      setMarkers(markers) { chartState.markers = markers; },
+      priceScale: () => ({ applyOptions: (o) => apply(scale, o) })
+    };
+  };
+  const apply = (scale, o) => {
+    if (o.scaleMargins && scale.seriesCount > 0) scale.margins = o.scaleMargins;
+  };
+  const chart = {
+    addCandlestickSeries: (o) => addSeries('candles', o),
+    addHistogramSeries: (o) => addSeries('histogram', o),
+    addLineSeries: (o) => addSeries('line', o),
+    priceScale: (id) => ({ applyOptions: (o) => apply(scaleOf(id), o) }),
+    timeScale: () => ({ fitContent() {} }),
+    applyOptions() {},
+    remove() {}
+  };
+  return { lib: { createChart: () => chart }, chartState };
+}
+
+const iso = (day) => `2024-01-${String(day).padStart(2, '0')}T00:00:00Z`;
+const days = Array.from({ length: 10 }, (_, i) => i + 1);
+const line = (name) => ({ name, values: days.map((d) => ({ timeUtc: iso(d), value: String(d) })) });
+const artifact = {
+  bars: days.map((d) => ({
+    timeUtc: iso(d), open: '10', high: '12', low: '9', close: '11', volume: '1000'
+  })),
+  markers: [
+    { timeUtc: iso(3), side: 'buy', quantity: '1', attachment: 'exact' },
+    { timeUtc: iso(4), side: 'sell', quantity: '-1' }
+  ],
+  indicators: [
+    { name: 'SMA', series: [line('SMA')] },
+    { name: 'RSI', series: [line('RSI')] },
+    { name: 'MACD', series: [line('MACD'), line('Signal'), line('Histogram')] },
+    { name: 'ATR', series: [line('ATR')] }
+  ]
+};
+
+function render() {
+  const { lib, chartState } = makeLibrary();
+  window.LightweightCharts = lib;
+  const result = buildChart({ clientWidth: 800 }, artifact);
+  assert.ok(result.ok);
+  return chartState;
+}
+
+test('every oscillator scale keeps its margins because they are applied after its series exists', () => {
+  const state = render();
+  const oscillatorIds = [...new Set(state.series
+    .filter((s) => s.id.startsWith('studio-osc-')).map((s) => s.id))];
+  assert.equal(oscillatorIds.length, 3, 'RSI, MACD and ATR each own a scale');
+  for (const id of oscillatorIds) {
+    assert.ok(state.scales.get(id).margins, `margins for ${id} were lost (applied before its series)`);
+  }
+});
+
+test('bands are disjoint and candles keep at least 40 percent of the pane', () => {
+  const state = render();
+  const spans = [...state.scales.values()]
+    .filter((s) => s.id.startsWith('studio-osc-') || s.id === 'volume')
+    .map((s) => ({ id: s.id, from: s.margins.bottom, to: 1 - s.margins.top }))
+    .sort((a, b) => a.from - b.from);
+  assert.equal(spans.length, 4, 'volume plus three oscillator bands');
+  for (let i = 1; i < spans.length; i += 1) {
+    assert.ok(spans[i].from >= spans[i - 1].to - 1e-9,
+      `${spans[i - 1].id} and ${spans[i].id} overlap`);
+  }
+  const right = state.scales.get('right').margins;
+  assert.ok(right, 'candle scale margins must be set');
+  assert.ok(1 - right.top - right.bottom >= 0.4, 'candles keep >= 40% of the pane');
+  assert.ok(right.bottom >= Math.max(...spans.map((s) => s.to)) - 1e-9,
+    'candles do not overlap the bands below');
+});
+
+test('moving-average overlays stay on the candle scale', () => {
+  const state = render();
+  const sma = state.series.find((s) => s.options.title === 'SMA');
+  assert.equal(sma.id, 'right');
+});
+
+test('markers read B or S, with an attachment word only when exact or nearest', () => {
+  const state = render();
+  assert.deepEqual(state.markers.map((m) => m.text), ['B (exact)', 'S']);
+});
+
+test('plot budget constant is exported unchanged', () => {
+  assert.equal(MaxPlotPoints, 8000);
+});

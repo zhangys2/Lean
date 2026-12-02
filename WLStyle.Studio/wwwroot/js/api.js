@@ -3,6 +3,18 @@
 
 import { pick, sectionValue, sourceReason } from './format.js';
 
+async function failureReason(response, url) {
+  const fallback = `Request failed (${response.status}) for ${url}`;
+  try {
+    const body = await response.json();
+    if (body && typeof body.reason === 'string' && body.reason) return body.reason;
+    if (body && typeof body.error === 'string' && body.error) return body.error;
+  } catch {
+    // Non-JSON error body: keep the status line.
+  }
+  return fallback;
+}
+
 const params = new URLSearchParams(window.location.search);
 const fixtureMode = params.get('fixture') === '1';
 const FIXTURE_URL = 'fixtures/sample-result-v1.json';
@@ -51,8 +63,8 @@ async function request(url, options = {}) {
     throw new ApiError('Authentication required (401); sign in to continue.', 401);
   }
   if (!response.ok) {
-    throw new ApiError(`Request failed (${response.status}) for ${url}`, response.status);
-  }
+      throw new ApiError(await failureReason(response, url), response.status);
+    }
   return response;
 }
 
@@ -145,6 +157,19 @@ export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50 } = {}) 
     offset += result.rows.length;
   }
   return rows;
+}
+
+export async function listCharts(id) {
+  if (!id) throw new ApiError('No result selected.', 400);
+  return getJson(`/api/results/${encodeURIComponent(id)}/charts`);
+}
+
+export async function getChart(id, symbolKey) {
+  if (!id) throw new ApiError('No result selected.', 400);
+  if (!symbolKey) throw new ApiError('No chart symbol selected.', 400);
+  const response = await request(
+    `/api/results/${encodeURIComponent(id)}/charts/${encodeURIComponent(symbolKey)}`);
+  return response.json();
 }
 
 export function artifactFor(doc, kind) {

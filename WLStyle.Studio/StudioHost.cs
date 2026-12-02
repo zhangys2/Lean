@@ -44,6 +44,7 @@ public static class StudioHost
             builder.Services.AddSingleton(new RemoteCredentialStore(credentialPath));
         }
         builder.Services.AddSingleton<ResultImporter>();
+        builder.Services.AddSingleton<StudioChartReader>();
         builder.Services.AddBacktests();
         builder.Services.AddSingleton<OptimizerImporter>();
         builder.Services.AddEditorServices(

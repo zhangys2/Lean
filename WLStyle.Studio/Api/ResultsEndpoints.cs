@@ -114,6 +114,86 @@ public static class ResultsEndpoints
                 return Results.Json(section.Value.Skip(start).Take(count).ToArray(), json);
             });
 
+        endpoints.MapGet("/api/results/{id}/charts",
+            (string id, StudioChartReader charts, ILoggerFactory loggerFactory) =>
+            {
+                var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
+                try
+                {
+                    var list = charts.List(id);
+                    return Results.Json(new
+                    {
+                        availability = list.Availability,
+                        reason = list.Reason,
+                        symbols = list.Symbols.Select(entry => new
+                        {
+                            key = entry.Key,
+                            symbol = entry.Symbol,
+                            symbolId = entry.SymbolId,
+                            status = entry.Status,
+                            sizeBytes = entry.SizeBytes,
+                            reason = entry.Reason
+                        }).ToArray()
+                    }, json);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return RejectedPath(id);
+                }
+                catch (ResultNotFoundException)
+                {
+                    return NotFound(id);
+                }
+                catch (ResultLimitException exception)
+                {
+                    return LimitRejected(id, exception);
+                }
+                catch (Exception exception) when (exception is ResultImportException
+                                                  or JsonException
+                                                  or FormatException
+                                                  or IOException
+                                                  or ArgumentException)
+                {
+                    return BadImport(id, exception, logger);
+                }
+            });
+
+        endpoints.MapGet("/api/results/{id}/charts/{symbol}",
+            (string id, string symbol, StudioChartReader charts, ILoggerFactory loggerFactory) =>
+            {
+                var logger = loggerFactory.CreateLogger(nameof(ResultsEndpoints));
+                if (!StudioChartReader.IsSafeSymbolKey(symbol))
+                {
+                    return RejectedPath(id);
+                }
+                try
+                {
+                    using var document = charts.Open(id, symbol);
+                    // Return the stored artifact text as JSON (schema already validated).
+                    return Results.Content(document.RootElement.GetRawText(), "application/json");
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return RejectedPath(id);
+                }
+                catch (ResultNotFoundException exception)
+                {
+                    return Unavailable(StudioChartReader.SectionName, exception.Message);
+                }
+                catch (ResultLimitException exception)
+                {
+                    return LimitRejected(id, exception);
+                }
+                catch (Exception exception) when (exception is ResultImportException
+                                                  or JsonException
+                                                  or FormatException
+                                                  or IOException
+                                                  or ArgumentException)
+                {
+                    return BadImport(id, exception, logger);
+                }
+            });
+
         return endpoints;
     }
 

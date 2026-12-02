@@ -12,6 +12,9 @@ internal static class ResultsTestSupport
     public const string Partial = "missing-scorecard";
     public const string Malformed = "truncated-result-run";
     public const string Optimizer = "optimizer-run";
+    public const string ChartComplete = "chart-complete";
+    public const string ChartTruncated = "chart-truncated";
+    public const string ChartMissing = "chart-missing";
 
     public static string TestsDirectory => Path.GetFullPath(Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..", "..", "WLStyle.Studio.Tests"));
@@ -155,6 +158,26 @@ internal static class ResultsTestSupport
             case "no-trades":
                 CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
                 File.Delete(Path.Combine(target, "storage", "wl-scorecard", "closed-trades.json"));
+                break;
+            case ChartComplete:
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                Directory.CreateDirectory(Path.Combine(target, "storage", "wl-studio-chart"));
+                File.Copy(
+                    Path.Combine(FixturesDirectory, "charts", "complete", "SPY_R735QTJ8XC9X.json"),
+                    Path.Combine(target, "storage", "wl-studio-chart", "SPY_R735QTJ8XC9X.json"),
+                    overwrite: true);
+                break;
+            case ChartTruncated:
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                Directory.CreateDirectory(Path.Combine(target, "storage", "wl-studio-chart"));
+                File.Copy(
+                    Path.Combine(FixturesDirectory, "charts", "truncated", "SPY_R735QTJ8XC9X.json"),
+                    Path.Combine(target, "storage", "wl-studio-chart", "SPY_R735QTJ8XC9X.json"),
+                    overwrite: true);
+                break;
+            case ChartMissing:
+                // Scorecard run with no wl-studio-chart folder.
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
                 break;
             default:
                 throw new ArgumentException($"Unknown fixture '{fixture}'.", nameof(fixture));
