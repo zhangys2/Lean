@@ -2,6 +2,7 @@
 // convenience that reads the committed v1 sample through fetch(), never files.
 
 import { pick, sectionValue, sourceReason } from './format.js';
+import { announceAuthRequired, assertSessionCurrent, fetchInSession, markAuthenticated } from './auth-session.js';
 
 async function failureReason(response, url) {
   const fallback = `Request failed (${response.status}) for ${url}`;
@@ -55,28 +56,35 @@ function fixture() {
 
 async function request(url, options = {}) {
   const headers = { Accept: 'application/json', ...(options.headers || {}) };
-  const response = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+  const { response, requestGeneration } = await fetchInSession(url, { ...options, headers, credentials: 'same-origin' });
   if (response.status === 401) {
-    if (!isLocalMode()) {
-      window.dispatchEvent(new CustomEvent('studio:auth-required', { detail: { url } }));
-    }
+    announceAuthRequired(url, requestGeneration);
     throw new ApiError('Authentication required (401); sign in to continue.', 401);
   }
   if (!response.ok) {
-      throw new ApiError(await failureReason(response, url), response.status);
-    }
-  return response;
+    const reason = await failureReason(response, url);
+    assertSessionCurrent(requestGeneration);
+    throw new ApiError(reason, response.status);
+  }
+  assertSessionCurrent(requestGeneration);
+  return { response, requestGeneration };
 }
 
 async function getJson(url) {
-  return (await request(url)).json();
+  const { response, requestGeneration } = await request(url);
+  const payload = await response.json();
+  assertSessionCurrent(requestGeneration);
+  return payload;
 }
 
 async function getPaged(url, { offset = 0, limit = 1000 } = {}) {
   const separator = url.includes('?') ? '&' : '?';
-  const response = await request(`${url}${separator}offset=${offset}&limit=${limit}`);
+  const { response, requestGeneration } = await request(
+    `${url}${separator}offset=${offset}&limit=${limit}`
+  );
   const header = response.headers.get('X-Total-Count') ?? response.headers.get('x-total-count');
   const payload = await response.json();
+  assertSessionCurrent(requestGeneration);
   const rows = Array.isArray(payload)
     ? payload
     : (payload && Array.isArray(payload.rows) ? payload.rows : []);
@@ -167,9 +175,12 @@ export async function listCharts(id) {
 export async function getChart(id, symbolKey) {
   if (!id) throw new ApiError('No result selected.', 400);
   if (!symbolKey) throw new ApiError('No chart symbol selected.', 400);
-  const response = await request(
-    `/api/results/${encodeURIComponent(id)}/charts/${encodeURIComponent(symbolKey)}`);
-  return response.json();
+  const { response, requestGeneration } = await request(
+    `/api/results/${encodeURIComponent(id)}/charts/${encodeURIComponent(symbolKey)}`
+  );
+  const chart = await response.json();
+  assertSessionCurrent(requestGeneration);
+  return chart;
 }
 
 export function artifactFor(doc, kind) {
@@ -203,6 +214,6 @@ export async function login(credential) {
   if (!response.ok) {
     throw new Error(body && body.error ? String(body.error) : `Login failed (${response.status}).`);
   }
-  window.dispatchEvent(new CustomEvent('studio:authenticated'));
+  markAuthenticated();
   return true;
 }

@@ -26,9 +26,11 @@ internal static class OptimizerFixture
     }
 
     /// <summary>Stages the real P4 grid table plus the real parameter export into one run folder.</summary>
-    public static void StageRealGrid(ScratchRoots roots, string id)
+    public static void StageRealGrid(ScratchRoots roots, string id) => StageRealGrid(roots.Results, id);
+
+    public static void StageRealGrid(string resultsRoot, string id)
     {
-        var target = Path.Combine(roots.Results, id);
+        var target = Path.Combine(resultsRoot, id);
         CopyDirectory(Path.Combine(RealFixtureDirectory, "grid"), target);
         File.Copy(Path.Combine(RealFixtureDirectory, "parameter-export.json"),
             Path.Combine(target, "parameter-export.json"), overwrite: false);

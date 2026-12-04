@@ -1,4 +1,5 @@
 import { getResult, isFixtureMode, listResults, login, selectedResultId } from './api.js';
+import { captureSessionGeneration, isSessionCurrent, isStaleSessionRequest } from './auth-session.js';
 import { dateTime, pick } from './format.js';
 import { clear, sourceSpan } from './ui.js';
 import { renderMetrics } from './sections/metrics.js';
@@ -11,6 +12,11 @@ import { mountCharts } from './sections/chart.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set() };
+let resultLoadGeneration = 0;
+
+function isCurrentLoad(generation, requestGeneration) {
+  return generation === resultLoadGeneration && isSessionCurrent(requestGeneration);
+}
 let optimizerController = null;
 let optimizerMountGeneration = 0;
 let chartsController = null;
@@ -92,7 +98,7 @@ function activate(tab, { render = true } = {}) {
 
 async function renderTab(tab) {
   const doc = state.doc;
-  if (!doc) return;
+  if (!doc && tab !== 'optimizer') return;
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
   try {
@@ -105,7 +111,7 @@ async function renderTab(tab) {
     else if (tab === 'chart') await mountChartsTab(panels.get(tab));
     state.rendered.add(key);
   } catch (error) {
-    showError(`Could not render ${tab}: ${error.message}`);
+    if (!isStaleSessionRequest(error)) showError(`Could not render ${tab}: ${error.message}`);
   }
 }
 
@@ -148,12 +154,14 @@ function renderHeader(doc) {
   header.append(capital);
 }
 
-async function populateList(selected) {
+async function populateList(selected, generation, requestGeneration) {
+  const results = await listResults();
+  if (!isCurrentLoad(generation, requestGeneration)) return false;
+
   const list = document.getElementById('result-list');
   const select = document.getElementById('result-select');
   clear(list);
   select.replaceChildren();
-  const results = await listResults();
   for (const item of results) {
     const li = document.createElement('li');
     const button = document.createElement('button');
@@ -161,7 +169,7 @@ async function populateList(selected) {
     button.textContent = shortLabel(item.label);
     button.title = item.label;
     button.setAttribute('aria-current', String(item.id === selected));
-    button.addEventListener('click', () => choose(item.id));
+    button.addEventListener('click', () => loadSelectedResult(item.id));
     li.append(button);
     list.append(li);
     const option = document.createElement('option');
@@ -175,30 +183,57 @@ async function populateList(selected) {
     empty.textContent = 'No results available.';
     list.append(empty);
   }
+  return true;
 }
 
-async function choose(id, { refresh = false } = {}) {
+async function loadSelectedResult(id, { refresh = false, startup = false } = {}) {
+  const generation = ++resultLoadGeneration;
+  const requestGeneration = captureSessionGeneration();
   clearError();
-  // Invalidate any optimizer/charts mount still loading for the previous result.
   optimizerMountGeneration++;
   chartsMountGeneration++;
+
+  const resultId = id || '';
+  if (!resultId && !(startup && isFixtureMode())) {
+    state.id = '';
+    state.doc = null;
+    state.rendered = new Set();
+    for (const panel of panels.values()) clear(panel);
+    clear(document.getElementById('run-header'));
+
+    const tab = activeTab();
+    document.getElementById('result-select').value = '';
+    document.getElementById('result-status').textContent = 'No result selected';
+    activate(tab);
+    try {
+      if (!await populateList('', generation, requestGeneration)) return;
+      document.getElementById('result-status').textContent = 'No result selected';
+    } catch (error) {
+      if (!isCurrentLoad(generation, requestGeneration)) return;
+      showError('Could not load results: ' + error.message);
+    }
+    return;
+  }
+
   const select = document.getElementById('result-select');
-  select.value = id || '';
+  select.value = resultId;
   document.getElementById('result-status').textContent = refresh ? 'Refreshing…' : 'Loading…';
   try {
-    const doc = await getResult(id);
+    const doc = await getResult(resultId);
+    if (!isCurrentLoad(generation, requestGeneration)) return;
     state.doc = doc;
-    state.id = id || doc.run?.id || '';
+    state.id = resultId || doc.run?.id || '';
     state.rendered = new Set();
     for (const panel of panels.values()) clear(panel);
     renderHeader(doc);
-    await populateList(state.id);
+    if (!await populateList(state.id, generation, requestGeneration)) return;
     document.getElementById('result-status').textContent = isFixtureMode()
       ? 'Fixture mode — reading fixtures/sample-result-v1.json'
-      : `Loaded ${state.id}`;
+      : 'Loaded ' + state.id;
     activate(activeTab());
   } catch (error) {
-    showError(`Could not load result: ${error.message}`);
+    if (!isCurrentLoad(generation, requestGeneration)) return;
+    showError('Could not load result: ' + error.message);
     document.getElementById('result-status').textContent = 'Load failed';
   }
 }
@@ -217,8 +252,8 @@ for (const [name, button] of tabs) {
   });
 }
 
-document.getElementById('result-select').addEventListener('change', (event) => choose(event.target.value));
-document.getElementById('refresh').addEventListener('click', () => choose(state.id, { refresh: true }));
+document.getElementById('result-select').addEventListener('change', (event) => loadSelectedResult(event.target.value));
+document.getElementById('refresh').addEventListener('click', () => loadSelectedResult(state.id, { refresh: true }));
 window.addEventListener('hashchange', () => activate(activeTab()));
 
 const loginOverlay = document.getElementById('login-overlay');
@@ -240,11 +275,14 @@ loginForm.addEventListener('submit', async (event) => {
     await login(credential);
     credentialInput.value = '';
     loginOverlay.hidden = true;
-    await choose(state.id, { refresh: true });
+    await loadSelectedResult(state.id, { refresh: true });
   } catch (error) {
     credentialInput.value = '';
     loginMessage.textContent = error.message;
   }
 });
 
-choose(selectedResultId());
+{
+  const startupResultId = selectedResultId();
+  void loadSelectedResult(startupResultId, { startup: true });
+}
