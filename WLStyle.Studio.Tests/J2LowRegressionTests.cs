@@ -120,7 +120,7 @@ public sealed class J2ChromiumDrainTests
         File.WriteAllText(script,
             "#!/bin/sh\n" +
             "printf '%s\\n' '<div id=\"result\">{\"valid\":true,\"posted\":1,\"body\":{\"strategy\":\"" + NoPublished + "\"}}</div>'\n" +
-            "sleep 4 &\n" +
+            "sleep 30 &\n" +
             "printf '%s\\n' \"$!\" > \"$FORM4_DRAIN_PID_FILE\"\n");
         File.SetUnixFileMode(script,
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -133,7 +133,16 @@ public sealed class J2ChromiumDrainTests
             Environment.SetEnvironmentVariable("FORM4_DRAIN_PID_FILE", pidFile);
             var failure = Assert.Throws<AssertionException>(
                 new Form4RequiredSubmitTests().UnpublishedStrategyBlankBaseKeysSubmitWithoutOverrides);
-            StringAssert.Contains("Chromium output streams did not close", failure.Message);
+            {
+                StringAssert.Contains("Chromium output streams did not close", failure.Message);
+                Assert.That(File.Exists(pidFile), Is.True, "fake Chromium did not write the holder PID");
+                var childPid = int.Parse(File.ReadAllText(pidFile));
+                
+                
+                
+                // Linux kills the process group; other platforms only guarantee the root process exits.
+                try { using var holder = Process.GetProcessById(childPid); Assert.That(holder.WaitForExit(1_000), Is.True, "process-group kill must stop the holder before fallback cleanup"); } catch (ArgumentException) { }
+            }
         }
         finally
         {

@@ -240,9 +240,13 @@ public sealed class RunCoordinator
     {
         var context = Context();
         RunState active;
-        lock (_admission)
         {
-            active = _current;
+            lock (_admission)
+            {
+                active = _current;
+            }
+            // Test seam after the active snapshot and before the stored run list.
+            LockedSeam("views-snapshot");
         }
         var views = _store.List()
             .Where(manifest => active == null || !string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
@@ -269,7 +273,7 @@ public sealed class RunCoordinator
             }
             catch (Exception exception)
             {
-                // Active stays non-terminal so Cancel remains enabled; still log once per id.
+                // Re-evaluate live admission state; the captured snapshot may finish during projection.
                 views.Insert(0, ProjectFailure(active.Id, exception));
             }
         }
