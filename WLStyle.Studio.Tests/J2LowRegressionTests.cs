@@ -137,9 +137,6 @@ public sealed class J2ChromiumDrainTests
                 StringAssert.Contains("Chromium output streams did not close", failure.Message);
                 Assert.That(File.Exists(pidFile), Is.True, "fake Chromium did not write the holder PID");
                 var childPid = int.Parse(File.ReadAllText(pidFile));
-                
-                
-                
                 // Linux kills the process group; other platforms only guarantee the root process exits.
                 try { using var holder = Process.GetProcessById(childPid); Assert.That(holder.WaitForExit(1_000), Is.True, "process-group kill must stop the holder before fallback cleanup"); } catch (ArgumentException) { }
             }

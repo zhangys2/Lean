@@ -70,7 +70,7 @@ public sealed class J2RemoteOptimizerAuthTests
         var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
         { if (!File.Exists(chromium)) Assert.Inconclusive("chromium not found: set CHROME_BIN"); if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run in this host; the Node DOM-stub test covers the loader."); }
 
-        var roots = J2Round2TestHost.NewRemoteOptimizerRoots(Environment.GetEnvironmentVariable("J2_STUDIO_POPULATED") != "false");
+        var roots = J2Round2TestHost.NewRemoteOptimizerRoots(true);
         var scratch = Path.GetDirectoryName(roots.Lean)!;
         var previousLoopback = StudioBinding.AllowLoopbackInRemoteMode;
         StudioBinding.AllowLoopbackInRemoteMode = true;
@@ -129,7 +129,7 @@ public sealed class J2RemoteOptimizerAuthTests
             };
             driver.ArgumentList.Add(Path.Combine(ResultsTestSupport.TestsDirectory, "J2RemoteOptimizerDriver.mjs"));
             driver.ArgumentList.Add(devtoolsPort);
-            { driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/"); driver.ArgumentList.Add(Environment.GetEnvironmentVariable("J2_STUDIO_POPULATED") != "false" ? "j2-populated-optimizer" : ""); }
+            { driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/"); driver.ArgumentList.Add("j2-populated-optimizer"); }
             driver.Environment["J2_STUDIO_CREDENTIAL"] = credential;
             using var node = Process.Start(driver) ?? throw new InvalidOperationException("Could not start Node driver.");
             var nodeStdout = node.StandardOutput.ReadToEndAsync();
@@ -148,7 +148,7 @@ public sealed class J2RemoteOptimizerAuthTests
             var stdout = await nodeStdout;
             var stderr = await nodeStderr;
             Assert.That(node.ExitCode, Is.Zero, $"Node driver failed.\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            StringAssert.Contains("remote optimizer login passed", stdout);
+            StringAssert.Contains("remote optimizer scenario passed: login", stdout);
         }
         finally
         {

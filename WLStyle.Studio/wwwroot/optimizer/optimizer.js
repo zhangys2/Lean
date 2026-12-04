@@ -4,6 +4,8 @@
 //   const controller = await mountOptimizer(document.getElementById('optimizer-root'));
 // No optimization is ever launched from this module, and the table is rendered one page at a time.
 
+import { announceAuthRequired, assertSessionCurrent, fetchInSession } from '../js/auth-session.js';
+
 const DEFAULT_API = '/api/optimizations';
 const PAGE_SIZE = 100;
 const MAX_HEAT_VALUES = 24;
@@ -19,32 +21,40 @@ function num(value, digits = 4) {
   return Number.isFinite(parsed) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(parsed) : '—';
 }
 
-async function failure(response, url) {
-  let detail = "";
+async function failure(response, url, requestGeneration) {
+  let detail = '';
   try {
     const body = await response.json();
     const reason = body.reason || body.error;
     const parts = [body.section, reason].filter(Boolean);
-    detail = parts.length ? ` (${parts.join(": ")})` : "";
+    detail = parts.length ? ` (${parts.join(": ")})` : '';
   } catch {
     // A non-JSON error still deserves a plain message.
   }
-  if (response.status === 401 && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("studio:auth-required", { detail: { url } }));
-  }
+  if (response.status === 401) announceAuthRequired(url, requestGeneration);
+  assertSessionCurrent(requestGeneration);
   return new Error(`Request failed (${response.status})${detail}`);
 }
 
 async function getJson(url) {
-  const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (!response.ok) throw await failure(response, url);
-  return response.json();
+  const { response, requestGeneration } = await fetchInSession(url, {
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' }
+  });
+  if (!response.ok) throw await failure(response, url, requestGeneration);
+  const payload = await response.json();
+  assertSessionCurrent(requestGeneration);
+  return payload;
 }
 
 async function getPage(url) {
-  const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (!response.ok) throw await failure(response, url);
+  const { response, requestGeneration } = await fetchInSession(url, {
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' }
+  });
+  if (!response.ok) throw await failure(response, url, requestGeneration);
   const rows = await response.json();
+  assertSessionCurrent(requestGeneration);
   const header = response.headers.get('X-Total-Count') ?? response.headers.get('x-total-count');
   const total = header !== null && Number.isFinite(Number(header)) ? Number(header) : rows.length;
   return { rows, total };

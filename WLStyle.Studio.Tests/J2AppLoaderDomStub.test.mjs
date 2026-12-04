@@ -8,26 +8,27 @@ import vm from 'node:vm';
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
 const appPath = path.join(testsDirectory, '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
 
-class StubElement { constructor(id = '') {
-  this.id = id;
-  this.value = '';
-  this.textContent = '';
-  this.hidden = false;
-  this.children = [];
-  this.attributes = {};
-  this.listeners = {};
-}
+class StubElement {
+  constructor(id = '') {
+    this.id = id;
+    this.value = '';
+    this.textContent = '';
+    this.hidden = false;
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+  }
 
-set innerHTML(value) {
-  this._innerHTML = value;
-  if (value === '') this.children = [];
-}
+  set innerHTML(value) {
+    this._innerHTML = value;
+    if (value === '') this.children = [];
+  }
 
-get innerHTML() { return this._innerHTML || ''; }
-setAttribute(name, value) { this.attributes[name] = value; }
-addEventListener(name, callback) { this.listeners[name] = callback; }
-append(...children) { this.children.push(...children); }
-focus() {}
+  get innerHTML() { return this._innerHTML || ''; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(name, callback) { this.listeners[name] = callback; }
+  append(...children) { this.children.push(...children); }
+  focus() {}
   replaceChildren(...children) { this.children = [...children]; }
 }
 
@@ -58,6 +59,9 @@ async function boot({ populated = false, fixture = false } = {}) {
     URL,
     Map,
     Set,
+    captureSessionGeneration: () => 0,
+    isSessionCurrent: () => true,
+    isStaleSessionRequest: (error) => error?.name === 'StaleSessionRequestError',
     getResult: async (id) => {
       calls.getResult.push(id);
       return { run: { id: 'sample-result', status: 'completed' }, configuration: {} };
