@@ -1013,7 +1013,7 @@ public sealed class RunCoordinator
         {
             foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
             {
-                var path = _store.Leaf(id, name);
+                var path = Path.Combine(_store.RunDirectory(id), name);
                 if (!File.Exists(path))
                 {
                     continue;
@@ -1036,43 +1036,7 @@ public sealed class RunCoordinator
 
     /// <summary>Bounded tail of a regular, non-symlink file; null for anything else.</summary>
     private static string ReadTail(string path, int maxBytes)
-    {
-        var attributes = File.GetAttributes(path);
-        if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
-        {
-            return null;
-        }
-        if (File.ResolveLinkTarget(path, returnFinalTarget: false) != null)
-        {
-            return null; // no-follow: never read through a symlink
-        }
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
-        var start = Math.Max(0, stream.Length - maxBytes);
-        stream.Seek(start, SeekOrigin.Begin);
-        var buffer = new byte[stream.Length - start];
-        var read = 0;
-        while (read < buffer.Length)
-        {
-            var count = stream.Read(buffer, read, buffer.Length - read);
-            if (count <= 0)
-            {
-                break;
-            }
-            read += count;
-        }
-        var text = Encoding.UTF8.GetString(buffer, 0, read);
-        if (start > 0)
-        {
-            // Discard the initial partial record.
-            var newline = text.IndexOf('\n');
-            if (newline >= 0)
-            {
-                text = text[(newline + 1)..];
-            }
-        }
-        return text;
-    }
+    { return FailureDiagnosticReader.ReadTail(path, maxBytes); }
 
     private ProcessStartInfo BuildStartInfo(string configPath, string id)
     {

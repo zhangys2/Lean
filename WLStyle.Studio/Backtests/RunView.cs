@@ -142,7 +142,9 @@ public sealed record RunView
             // A failure recorded only as text (older manifests) is an unknown error, not "none".
             code = FailureCodes.UnknownError;
         }
-        var failureDetail = legacy ? null : FailureDiagnostic.Validate(manifest.FailureDetail);
+        var failureDetail = !legacy && !persistenceFault && status == RunStatus.Failed && code == FailureCodes.EngineError
+                    ? FailureDiagnostic.Validate(manifest.FailureDetail)
+                    : null;
         var events = (manifest.Events ?? new List<RunEvent>()).Where(item => item != null)
             .Select(item => Event(item, failureDetail));
         if (persistenceFault)
@@ -207,7 +209,7 @@ public sealed record RunView
             FailureReason = code,
             // Only a final failed/engine-error outcome publishes the diagnostic (cancel race,
             // persistence-fault overlay and any other terminal status keep it hidden).
-            FailureDetail = status == RunStatus.Failed && code == FailureCodes.EngineError ? failureDetail : null,
+            FailureDetail = failureDetail,
             ExitCode = manifest.ExitCode,
             LastEventSequence = Math.Max(0, manifest.LastEventSequence),
             EventsDropped = Math.Max(0, manifest.EventsDropped),
@@ -279,7 +281,7 @@ public sealed record RunView
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal))
     {
         // The terminal frame carries the engine message; ordinary phase frames never do.
-        FailureDetail = RunStatus.IsTerminal(item.Phase) ? failureDetail : null
+        FailureDetail = item.Phase == RunStatus.Failed && item.Code == "run-engine-error" ? failureDetail : null
     };
 
     /// <summary>Any stored failure text maps to an allowlisted code; unknown text becomes unknown-error.</summary>

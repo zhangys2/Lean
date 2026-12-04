@@ -20,7 +20,7 @@ public static partial class FailureDiagnostic
     private static partial Regex EngineEndPastAllowed();
 
     // The published Studio text: fixed wording plus the two validated dates.
-    [GeneratedRegex(@"^The engine rejected the end date (?<value>\d{4}-\d{2}-\d{2}): it is past the allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.$")]
+    [GeneratedRegex(@"\AThe engine rejected the end date (?<value>\d{4}-\d{2}-\d{2}): it is past the allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.\z")]
     private static partial Regex PublishedEndPastAllowed();
 
     /// <summary>Classify captured output; returns the fixed published text, or null when unrecognized.</summary>
@@ -58,9 +58,7 @@ public static partial class FailureDiagnostic
             return null;
         }
         var match = PublishedEndPastAllowed().Match(stored);
-        return match.Success && ValidDate(match.Groups["value"].Value) && ValidDate(match.Groups["allowed"].Value)
-            ? stored
-            : null;
+        return match.Success && ValidDate(match.Groups["value"].Value) && ValidDate(match.Groups["allowed"].Value) ? stored : null;
     }
 
     private static bool ValidDate(string value) =>
