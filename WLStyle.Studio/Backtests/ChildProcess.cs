@@ -62,6 +62,10 @@ public sealed class ChildProcess : IChildProcess
     private const int Esrch = 3;
     private const int ChunkBytes = 4096;
     private const int MaxLineBytes = 4096;
+    // Appended immediately before the newline of a record clipped by the per-line bound. 0xFF is
+    // never written from source text (UTF-8 decode normalizes invalid bytes to U+FFFD), so the
+    // reader can tell a complete newline-terminated record from a capture-synthesized one.
+    private const byte IncompleteRecord = 0xFF;
     private const int PollMilliseconds = 25;
 
     [DllImport("libc", SetLastError = true)]
@@ -492,6 +496,7 @@ public sealed class ChildProcess : IChildProcess
             var buffer = new byte[ChunkBytes];
             var pending = new byte[MaxLineBytes];
             var pendingLength = 0;
+            var clipped = false;
             long written = 0;
             int count;
             while ((count = await stream.ReadAsync(buffer, _readers.Token).ConfigureAwait(false)) > 0)
@@ -502,19 +507,25 @@ public sealed class ChildProcess : IChildProcess
                     var value = buffer[index];
                     if (value == (byte)'\n')
                     {
-                        written = await EmitLineAsync(file, pending, pendingLength, written).ConfigureAwait(false);
+                        written = await EmitLineAsync(file, pending, pendingLength, written, !clipped)
+                            .ConfigureAwait(false);
                         pendingLength = 0;
+                        clipped = false;
                         continue;
                     }
                     if (pendingLength < pending.Length)
                     {
                         pending[pendingLength++] = value;
                     }
+                    else
+                    {
+                        clipped = true;
+                    }
                 }
             }
             if (pendingLength > 0)
             {
-                await EmitLineAsync(file, pending, pendingLength, written).ConfigureAwait(false);
+                await EmitLineAsync(file, pending, pendingLength, written, !clipped).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -530,32 +541,53 @@ public sealed class ChildProcess : IChildProcess
         }
     }
 
-    /// <summary>Writes whole UTF-8 characters only, never more than the per-stream byte budget.</summary>
-    private async Task<long> EmitLineAsync(FileStream file, byte[] pending, int length, long written)
+    /// <summary>
+    /// Writes whole UTF-8 characters only, never more than the per-stream byte budget. A complete
+    /// record ends with its source newline; a record clipped by the per-line bound or by the byte
+    /// budget carries <see cref="IncompleteRecord"/> before the newline. Once the budget clips a
+    /// record, nothing more is written for this capture, so a later record can never be joined
+    /// onto the fragment and the exact cap is still reached when the prefix has room.
+    /// </summary>
+    private async Task<long> EmitLineAsync(FileStream file, byte[] pending, int length, long written, bool complete)
     {
         var lines = Interlocked.Increment(ref _lines);
         if (_onOutput != null && _outputEventLines > 0 && lines % _outputEventLines == 0)
         {
             _onOutput(lines, Interlocked.Read(ref _bytes));
         }
-        var budget = _maxBytes - written - 1;
-        if (budget <= 0)
-        {
-            return written;
-        }
         var encoded = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(pending, 0, length));
-        var keep = (int)Math.Min(encoded.Length, budget);
+        var remaining = _maxBytes - written;
+        var terminator = complete ? 1 : 2;
+        if (encoded.Length <= remaining - terminator)
+        {
+            if (encoded.Length > 0)
+            {
+                await file.WriteAsync(encoded.AsMemory(), _readers.Token).ConfigureAwait(false);
+            }
+            if (!complete)
+            {
+                file.WriteByte(IncompleteRecord);
+            }
+            file.WriteByte((byte)'\n');
+            return written + encoded.Length + terminator;
+        }
+        if (remaining <= 2)
+        {
+            return _maxBytes;
+        }
+        // Budget-clipped record: keep room for the incomplete marker and newline, then stop.
+        var keep = (int)Math.Min(encoded.Length, remaining - 2);
         while (keep > 0 && keep < encoded.Length && (encoded[keep] & 0xC0) == 0x80)
         {
             keep--;
         }
-        if (keep == 0)
+        if (keep > 0)
         {
-            return written;
+            await file.WriteAsync(encoded.AsMemory(0, keep), _readers.Token).ConfigureAwait(false);
         }
-        await file.WriteAsync(encoded.AsMemory(0, keep), _readers.Token).ConfigureAwait(false);
+        file.WriteByte(IncompleteRecord);
         file.WriteByte((byte)'\n');
-        return written + keep + 1;
+        return _maxBytes;
     }
 
     private static string ResolveSetsid()
