@@ -8,6 +8,7 @@ Every mode is opt-in through a marker file next to this script:
   failure-log-dir.txt  <results>/log.txt is created as a directory
   failure-log-fifo.txt <results>/log.txt is created as a FIFO
   failure-hold.txt     wait (up to 30 s) for failure-release.txt before exiting
+  failure-stderr-symlink.txt  <results>/stderr.log is created as a symlink to log.txt
 """
 import json
 import os

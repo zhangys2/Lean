@@ -16,11 +16,11 @@ public static partial class FailureDiagnostic
 
     // Source: Algorithm.WLStyle/WLStrategyBase.StudioOverrides.cs:576-581 (ValidateEffectiveWindow):
     // "'wl-end' value {end} cannot extend past the engine's allowed end date {allowed}."
-    [GeneratedRegex(@"'wl-end' value (?<value>\d{4}-\d{2}-\d{2}) cannot extend past the engine's allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.")]
+    [GeneratedRegex(@"'wl-end' value (?<value>[0-9]{4}-[0-9]{2}-[0-9]{2}) cannot extend past the engine's allowed end date (?<allowed>[0-9]{4}-[0-9]{2}-[0-9]{2})\.")]
     private static partial Regex EngineEndPastAllowed();
 
     // The published Studio text: fixed wording plus the two validated dates.
-    [GeneratedRegex(@"\AThe engine rejected the end date (?<value>\d{4}-\d{2}-\d{2}): it is past the allowed end date (?<allowed>\d{4}-\d{2}-\d{2})\.\z")]
+    [GeneratedRegex(@"\AThe engine rejected the end date (?<value>[0-9]{4}-[0-9]{2}-[0-9]{2}): it is past the allowed end date (?<allowed>[0-9]{4}-[0-9]{2}-[0-9]{2})\.\z")]
     private static partial Regex PublishedEndPastAllowed();
 
     /// <summary>Classify captured output; returns the fixed published text, or null when unrecognized.</summary>

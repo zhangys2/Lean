@@ -1051,34 +1051,39 @@ public sealed class RunCoordinator
     /// </summary>
     private string ReadFailureDiagnostic(string id)
     {
-        try
+        if (!QuantConnect.WLStyle.Studio.History.NativeRunFs.Supported)
         {
-            foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
-            {
-                var path = Path.Combine(_store.RunDirectory(id), name);
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-                var diagnostic = FailureDiagnostic.Classify(ReadTail(path, MaxDiagnosticBytes));
-                if (diagnostic != null)
-                {
-                    return diagnostic;
-                }
-            }
+            return null;
         }
-        catch (Exception)
+        foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
         {
-            // Best-effort only: never let diagnostic collection change the failure code.
+            var path = Path.Combine(_store.RunDirectory(id), name);
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+            string diagnostic;
+            try
+            {
+                diagnostic = FailureDiagnostic.Classify(FailureDiagnosticReader.ReadTail(path, MaxDiagnosticBytes));
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                continue;
+            }
+            if (diagnostic != null)
+            {
+                return diagnostic;
+            }
         }
         return null;
     }
 
     private const int MaxDiagnosticBytes = 64 * 1024;
-
-    /// <summary>Bounded tail of a regular, non-symlink file; null for anything else.</summary>
-    private static string ReadTail(string path, int maxBytes)
-    { return FailureDiagnosticReader.ReadTail(path, maxBytes); }
 
     private ProcessStartInfo BuildStartInfo(string configPath, string id)
     {

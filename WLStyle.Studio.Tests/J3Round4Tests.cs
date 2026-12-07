@@ -158,6 +158,15 @@ public sealed class J3Round4Tests
     }
 
     [Test]
+    public void NonAsciiDigitsDoNotClassify()
+    {
+        // Arabic-Indic digits (U+0660..) are Unicode digits: \d matches them, but ValidDate and
+        // the [0-9] regex do not, so the line must not classify.
+        var output = "'wl-end' value ٢٠٢٠-٠١-٠١ cannot extend past the engine's allowed end date ٢٠١٩-١٢-٣١.";
+        Assert.IsNull(FailureDiagnostic.Classify(output));
+    }
+
+    [Test]
     public void ReadTailDropsIncompleteTrailingFragment()
     {
         var complete = TailFixture("j3-r4-trailing-kept", Utf8(EndRejection + "\n" + "after " + EndRejection));

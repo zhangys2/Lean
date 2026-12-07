@@ -51,7 +51,7 @@ internal static class FailureDiagnosticReader
             // A short read can stop mid-record; the final fragment is never classified.
             return CompleteRecords(buffer, read, start > 0 && previous != '\n');
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return null;
         }
