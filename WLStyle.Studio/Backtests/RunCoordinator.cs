@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -206,21 +207,36 @@ public sealed class RunCoordinator
             var active = ActiveState(id);
             if (active != null)
             {
-                lock (active.Gate)
+                var (faulted, held) = DurabilityDecision(active);
+                if (faulted)
                 {
-                    if (active.PersistenceFault)
-                    {
-                        return RunView.From(active.Manifest, id, Context(), true);
-                    }
-                    if (active.Terminal && !active.Durable && active.PreTerminal != null)
-                    {
-                        // Committing: the rename may be visible before it is durable, so the last
-                        // nonterminal record is reported until the commit outcome is known.
-                        return RunView.From(active.PreTerminal, id, Context(), false);
-                    }
+                    return RunView.From(held, id, Context(), true);
                 }
+                if (held != null)
+                {
+                    // Committing: the rename may be visible before it is durable, so the last
+                    // nonterminal record is reported until the commit outcome is known.
+                    return RunView.From(held, id, Context(), false);
+                }
+                // Test seam between the active-state check and the disk read.
+                LockedSeam("view-checked");
             }
             var manifest = Get(id);
+            if (active != null)
+            {
+                // Re-evaluate under the run gate after the read. A commit can begin between the
+                // state check and the disk read, making a terminal manifest visible before it is
+                // durable; hold the prior state until the durable decision is known.
+                var (faulted, held) = DurabilityDecision(active);
+                if (faulted)
+                {
+                    return RunView.From(held, id, Context(), true);
+                }
+                if (held != null)
+                {
+                    return RunView.From(held, id, Context(), false);
+                }
+            }
             return manifest == null ? null : RunView.From(manifest, id, Context(), false);
         }
         catch (UnauthorizedAccessException)
@@ -240,28 +256,38 @@ public sealed class RunCoordinator
     {
         var context = Context();
         RunState active;
+        lock (_admission)
         {
-            lock (_admission)
-            {
-                active = _current;
-            }
-            // Test seam after the active snapshot and before the stored run list.
-            LockedSeam("views-snapshot");
+            active = _current;
         }
-        var views = _store.List()
-            .Where(manifest => active == null || !string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
-            .Select(manifest =>
+        // Test seam after the active snapshot and before the stored run list.
+        LockedSeam("views-snapshot");
+        var views = new List<RunView>();
+        foreach (var manifest in _store.List())
+        {
+            if (active != null && string.Equals(manifest.Id, active.Id, StringComparison.Ordinal))
             {
-                try
+                continue;
+            }
+            try
+            {
+                // Couple each stored row to the live per-run durability decision. A run admitted
+                // after the snapshot, or one committing now, can have a terminal manifest on disk
+                // that is not yet durable; project it through the same gate as detail and SSE.
+                if (ActiveState(manifest.Id) is { } live && View(live.Id) is { } current)
                 {
-                    return RunView.From(manifest, manifest.Id, context, false);
+                    views.Add(current);
                 }
-                catch (Exception exception)
+                else
                 {
-                    return ProjectFailure(manifest.Id, exception);
+                    views.Add(RunView.From(manifest, manifest.Id, context, false));
                 }
-            })
-            .ToList();
+            }
+            catch (Exception exception)
+            {
+                views.Add(ProjectFailure(manifest.Id, exception));
+            }
+        }
         if (active != null)
         {
             try
@@ -294,6 +320,23 @@ public sealed class RunCoordinator
         lock (_admission)
         {
             return _current != null && string.Equals(_current.Id, id, StringComparison.Ordinal) ? _current : null;
+        }
+    }
+
+    /// <summary>
+    /// The row a per-run durability decision permits while a commit may be visible but unsynced.
+    /// <c>Faulted</c> selects the persistence-fault overlay; otherwise <c>Held</c> is the prior
+    /// nonterminal manifest (or null when nothing needs to be held back).
+    /// </summary>
+    private static (bool Faulted, RunManifest Held) DurabilityDecision(RunState active)
+    {
+        lock (active.Gate)
+        {
+            if (active.PersistenceFault)
+            {
+                return (true, active.Manifest);
+            }
+            return (false, active.Terminal && !active.Durable ? active.PreTerminal : null);
         }
     }
 
@@ -654,7 +697,9 @@ public sealed class RunCoordinator
             }
             if (exitCode != 0)
             {
-                Commit(state, RunStatus.Failed, FailureCodes.EngineError, exitCode);
+                // Surface the engine's own message, bounded and scrubbed (never raw output).
+                Commit(state, RunStatus.Failed, FailureCodes.EngineError, exitCode,
+                    failureDetail: ReadFailureDiagnostic(state.Id));
                 return;
             }
 
@@ -740,12 +785,12 @@ public sealed class RunCoordinator
     }
 
     private void Commit(RunState state, string status, string code, int? exitCode = null,
-        EffectiveSettings effective = null)
+        EffectiveSettings effective = null, string failureDetail = null)
     {
         LockedSeam("commit-wait");
         lock (state.Gate)
         {
-            CommitLocked(state, status, code, exitCode, effective);
+            CommitLocked(state, status, code, exitCode, effective, failureDetail);
         }
     }
 
@@ -754,7 +799,7 @@ public sealed class RunCoordinator
     /// accepted, the only possible outcomes are cancelled or failed/reap-timeout.
     /// </summary>
     private void CommitLocked(RunState state, string status, string code, int? exitCode,
-        EffectiveSettings effective)
+        EffectiveSettings effective, string failureDetail = null)
     {
         if (state.Terminal)
         {
@@ -784,6 +829,9 @@ public sealed class RunCoordinator
         manifest.Phase = finalStatus;
         manifest.FailureCode = finalCode;
         manifest.FailureReason = finalCode;
+        manifest.FailureDetail = finalStatus == RunStatus.Failed && finalCode == FailureCodes.EngineError
+            ? failureDetail
+            : null;
         manifest.ExitCode = exitCode;
         manifest.CompletedUtc = DateTimeOffset.UtcNow;
         if (finalStatus == RunStatus.Completed)
@@ -995,6 +1043,55 @@ public sealed class RunCoordinator
     }
 
     private void LockedSeam(string name) => LockedGate?.Invoke(name);
+
+    /// <summary>
+    /// First recognized rejection, scanning stderr before stdout before log.txt. Selection is by
+    /// source, never "the last lines", so teardown noise cannot replace a genuine rejection.
+    /// Collection is best-effort: a throwing or non-regular leaf still ends as engine-error.
+    /// </summary>
+    private string ReadFailureDiagnostic(string id)
+    {
+        try
+        {
+            if (!QuantConnect.WLStyle.Studio.History.NativeRunFs.Supported)
+            {
+                return null;
+            }
+            foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
+            {
+                var path = Path.Combine(_store.RunDirectory(id), name);
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                string diagnostic;
+                try
+                {
+                    diagnostic = FailureDiagnostic.Classify(FailureDiagnosticReader.ReadTail(path, MaxDiagnosticBytes));
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                if (diagnostic != null)
+                {
+                    return diagnostic;
+                }
+            }
+            return null;
+        }
+        catch (Exception)
+        {
+            // Best-effort only: never let diagnostic collection change the failure code.
+            return null;
+        }
+    }
+
+    private const int MaxDiagnosticBytes = 64 * 1024;
 
     private ProcessStartInfo BuildStartInfo(string configPath, string id)
     {

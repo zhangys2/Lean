@@ -119,6 +119,8 @@ public sealed record RunManifest
     public string ResultId { get; set; } = string.Empty;
     public string FailureCode { get; set; } = FailureCodes.None;
     public string FailureReason { get; set; } = FailureCodes.None;
+    /// <summary>Bounded, scrubbed engine message for a failed run; null when the child said nothing.</summary>
+    public string FailureDetail { get; set; }
     public int? ExitCode { get; set; }
     public long LastEventSequence { get; set; }
     public long EventsDropped { get; set; }
@@ -249,6 +251,9 @@ public sealed class RunStore
         var manifest = JsonSerializer.Deserialize<RunManifest>(stream, Json)
                        ?? throw new InvalidDataException("Run manifest is empty.");
         manifest.Events ??= new List<RunEvent>();
+        // A hostile manifest cannot inject free text: an oversized or non-allowlist value is
+        // rejected at the read boundary, not sliced.
+        manifest.FailureDetail = FailureDiagnostic.Validate(manifest.FailureDetail);
         return manifest;
     }
 

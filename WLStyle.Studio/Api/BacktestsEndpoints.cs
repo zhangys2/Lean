@@ -243,7 +243,10 @@ public static class BacktestsEndpoints
             var code = view.Status == RunStatus.Completed ? "run-completed" : "run-" + view.FailureCode;
             await WriteEventAsync(writer, new RunEventView(Math.Max(cursor.LastId, view.LastEventSequence),
                 view.CompletedUtc ?? DateTimeOffset.UtcNow, view.Status, "info", code,
-                new Dictionary<string, long>())).ConfigureAwait(false);
+                new Dictionary<string, long>())
+            {
+                FailureDetail = view.FailureDetail
+            }).ConfigureAwait(false);
             terminal = true;
         }
         return terminal;
