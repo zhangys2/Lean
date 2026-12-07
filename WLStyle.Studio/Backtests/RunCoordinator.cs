@@ -1051,36 +1051,44 @@ public sealed class RunCoordinator
     /// </summary>
     private string ReadFailureDiagnostic(string id)
     {
-        if (!QuantConnect.WLStyle.Studio.History.NativeRunFs.Supported)
+        try
         {
+            if (!QuantConnect.WLStyle.Studio.History.NativeRunFs.Supported)
+            {
+                return null;
+            }
+            foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
+            {
+                var path = Path.Combine(_store.RunDirectory(id), name);
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                string diagnostic;
+                try
+                {
+                    diagnostic = FailureDiagnostic.Classify(FailureDiagnosticReader.ReadTail(path, MaxDiagnosticBytes));
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                if (diagnostic != null)
+                {
+                    return diagnostic;
+                }
+            }
             return null;
         }
-        foreach (var name in new[] { "stderr.log", "stdout.log", "log.txt" })
+        catch (Exception)
         {
-            var path = Path.Combine(_store.RunDirectory(id), name);
-            if (!File.Exists(path))
-            {
-                continue;
-            }
-            string diagnostic;
-            try
-            {
-                diagnostic = FailureDiagnostic.Classify(FailureDiagnosticReader.ReadTail(path, MaxDiagnosticBytes));
-            }
-            catch (IOException)
-            {
-                continue;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                continue;
-            }
-            if (diagnostic != null)
-            {
-                return diagnostic;
-            }
+            // Best-effort only: never let diagnostic collection change the failure code.
+            return null;
         }
-        return null;
     }
 
     private const int MaxDiagnosticBytes = 64 * 1024;
