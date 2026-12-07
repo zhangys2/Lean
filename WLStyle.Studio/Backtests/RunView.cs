@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
@@ -11,7 +12,8 @@ public sealed record RunEventView(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
     IReadOnlyDictionary<string, long> Counters)
 {
-    /// <summary>Bounded engine message; set only on the synthesized terminal frame.</summary>
+    /// <summary>Bounded engine message; present only on a failed engine-error terminal frame.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string FailureDetail { get; init; }
 }
 
@@ -281,7 +283,7 @@ public sealed record RunView
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal))
     {
         // The terminal frame carries the engine message; ordinary phase frames never do.
-        FailureDetail = item.Phase == RunStatus.Failed && item.Code == "run-engine-error" ? failureDetail : null
+        FailureDetail = item.Phase == RunStatus.Failed && item.Code == "run-" + FailureCodes.EngineError ? failureDetail : null
     };
 
     /// <summary>Any stored failure text maps to an allowlisted code; unknown text becomes unknown-error.</summary>

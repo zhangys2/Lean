@@ -8,7 +8,7 @@ internal static class FailureDiagnosticReader
     // Written by ChildProcess immediately before the newline of a record clipped by the per-line
     // bound. It is not valid UTF-8, and the capture normalizes source text through UTF-8, so it is
     // never produced from captured output.
-    private const byte IncompleteRecord = 0xFF;
+    internal const byte IncompleteRecord = 0xFF;
 
     internal static string ReadTail(string path, int maxBytes)
     {

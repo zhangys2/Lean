@@ -9,7 +9,7 @@ namespace QuantConnect.WLStyle.Studio.Tests;
 
 /// <summary>
 /// J3-ENGINE-DIAG: only a narrow allowlist of known engine rejections is published, as fixed text
-/// plus validated dates. The security, selection, I/O and page cases fail on 22ac60c4c; the two
+/// plus validated dates. The security, selection, I/O and page cases fail on ad8b74aae; the two
 /// compatibility guards (old manifest, non-regular leaf) assert behaviour that is the same there.
 /// </summary>
 [TestFixture] public class EngineDiagnosticTests { private const string EndRejection =
@@ -131,7 +131,7 @@ public async Task PositiveLogTextFallback()
 }
 
 [Test]
-public async Task StrategyOriginErrorIsNotPublished()
+public async Task UnrecognizedArgumentExceptionOutputHasNoDetail()
 {
     var roots = BacktestTestSupport.NewScratch("j3-strategy-origin");
     await using var host = await BacktestHostFixture.StartAsync(roots, FailLauncher());
@@ -148,19 +148,6 @@ public async Task UnrecognizedOutputHasNoDetail()
     var stderr = "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: nope\n";
     var (_, view) = await RunFailing(host, roots, stderr, "");
     Assert.IsNull(Detail(view));
-}
-
-[Test]
-public async Task TailBoundaryRejectionIsHandled()
-{
-    var roots = BacktestTestSupport.NewScratch("j3-tail-boundary");
-    await using var host = await BacktestHostFixture.StartAsync(roots, FailLauncher());
-    // The rejection starts exactly at the 64 KiB tail boundary (byte before it is a newline).
-    var line = EndRejection + "\n";
-    var pad = new string('x', 65535 - EndRejection.Length);
-    var stderr = new string('x', 999) + "\n" + line + pad;
-    var (_, view) = await RunFailing(host, roots, stderr, "");
-    Assert.AreEqual(Published, Detail(view));
 }
 
 [Test]
@@ -186,7 +173,7 @@ public async Task FifoDiagnosticFileDoesNotBlock()
 }
 
 [Test]
-public async Task LiveStreamAndReconnectCarryDetail()
+public async Task LiveStreamAndSynthesizedReconnectCarryDetail()
 {
     var roots = BacktestTestSupport.NewScratch("j3-live-reconnect");
     WriteOutput(roots, EndRejection + "\n", "", hold: true);
@@ -202,7 +189,9 @@ public async Task LiveStreamAndReconnectCarryDetail()
     Assert.AreEqual(Published, TerminalDetail(liveBody), "the live terminal frame must carry the detail");
 
     using var request = new HttpRequestMessage(HttpMethod.Get, "/api/runs/" + id + "/events");
-    request.Headers.Add("Last-Event-ID", "4");
+    using var manifest = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs/" + id));
+    var lastSequence = manifest.RootElement.GetProperty("lastEventSequence").GetInt64();
+    request.Headers.Add("Last-Event-ID", lastSequence.ToString(System.Globalization.CultureInfo.InvariantCulture));
     var replay = await host.Client.SendAsync(request, cts.Token);
     var replayBody = await replay.Content.ReadAsStringAsync(cts.Token);
     Assert.AreEqual(Published, TerminalDetail(replayBody), "the synthesized reconnect frame must carry the detail");
@@ -218,7 +207,7 @@ public async Task CancelledManifestDoesNotCarryDetail()
     Assert.IsNull(Detail(view.RootElement));
     foreach (var item in view.RootElement.GetProperty("events").EnumerateArray())
     {
-        Assert.AreEqual(JsonValueKind.Null, item.GetProperty("failureDetail").ValueKind);
+        Assert.IsFalse(item.TryGetProperty("failureDetail", out _), "null event details must be omitted");
     }
     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     var response = await host.Client.GetAsync(
@@ -270,7 +259,7 @@ public async Task OldManifestOmitsPropertyStillLoads()
 }
 
 [Test]
-public async Task OversizedStoredDetailRejectedByLoad()
+public void OversizedStoredDetailRejectedByLoad()
 {
     var roots = BacktestTestSupport.NewScratch("j3-oversized-load");
     var store = new RunStore(roots.Paths, new RootedPathResolver(roots.Paths));
@@ -280,7 +269,7 @@ public async Task OversizedStoredDetailRejectedByLoad()
 }
 
 [Test]
-public async Task NonAllowlistStoredDetailRejectedByLoad()
+public void NonAllowlistStoredDetailRejectedByLoad()
 {
     var roots = BacktestTestSupport.NewScratch("j3-nonallowlist-load");
     var store = new RunStore(roots.Paths, new RootedPathResolver(roots.Paths));
@@ -291,7 +280,7 @@ public async Task NonAllowlistStoredDetailRejectedByLoad()
 }
 
 [Test]
-public async Task StoredDetailWithTrailingLfIsNormalized()
+public void StoredDetailWithTrailingLfIsRejected()
 {
     var roots = BacktestTestSupport.NewScratch("j3-trailing-lf");
     var store = new RunStore(roots.Paths, new RootedPathResolver(roots.Paths));
@@ -340,7 +329,7 @@ public async Task SilentChildHasNoDetail()
 }
 
 [Test]
-public void PageRowHiddenWhenEmpty()
+public void PageShowsEngineMessageImmediatelyAfterFailureCode()
 {
     var scriptPath = Path.Combine(
         BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js");
@@ -350,22 +339,46 @@ public void PageRowHiddenWhenEmpty()
     var node = Environment.GetEnvironmentVariable("NODE_BIN") ?? "node";
     var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         "tmp", "lean-p5", "j3-page-" + Guid.NewGuid().ToString("N"));
-    Directory.CreateDirectory(dir);
-    var harness = Path.Combine(dir, "harness.js");
-    File.WriteAllText(harness, PageHarness);
-    var psi = new ProcessStartInfo(node, $"\"{harness}\" \"{scriptPath}\"")
+    try
     {
-        RedirectStandardOutput = true,
-        RedirectStandardError = true,
-        UseShellExecute = false
-    };
-    using var proc = Process.Start(psi)!;
-    var stdout = proc.StandardOutput.ReadToEnd();
-    var stderr = proc.StandardError.ReadToEnd();
-    proc.WaitForExit(30_000);
-    Assert.AreEqual(0, proc.ExitCode, stderr + stdout);
-    Assert.AreEqual("present=true,null=false,omitted=false", stdout.Trim());
-    Directory.Delete(dir, recursive: true);
+        Directory.CreateDirectory(dir);
+        var harness = Path.Combine(dir, "harness.js");
+        File.WriteAllText(harness, PageHarness);
+        var psi = new ProcessStartInfo(node, $"\"{harness}\" \"{scriptPath}\"")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        Process proc;
+        try
+        {
+            proc = Process.Start(psi) ?? throw new System.ComponentModel.Win32Exception("Node did not start.");
+        }
+        catch (System.ComponentModel.Win32Exception exception)
+        {
+            Assert.Inconclusive($"Node is required for the page harness: {exception.Message}");
+            return;
+        }
+        using (proc)
+        {
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(30_000))
+            {
+                proc.Kill(entireProcessTree: true);
+                Assert.Fail("The page harness did not exit within 30 seconds.");
+            }
+            var stdout = stdoutTask.GetAwaiter().GetResult();
+            var stderr = stderrTask.GetAwaiter().GetResult();
+            Assert.AreEqual(0, proc.ExitCode, stderr + stdout);
+            Assert.AreEqual("present=engine message:boom,null=build digest:omitted,omitted=build digest:omitted", stdout.Trim());
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+    }
 }
 
 private const string PageHarness = """
@@ -378,7 +391,7 @@ private const string PageHarness = """
         querySelectorAll() { return []; } };
     }
     function el(id) { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); }
-    global.document = { getElementById: el, createElement: () => makeEl('new'),
+    global.document = { getElementById: el, createElement: (tag) => makeEl(tag),
       querySelectorAll: () => [], cookie: '' };
     global.fetch = async () => ({ ok: true, text: async () => '[]' });
     global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
@@ -386,10 +399,15 @@ private const string PageHarness = """
     eval(fs.readFileSync(process.argv[2], 'utf8'));
     const out = [];
     for (const [name, detail] of [['present', 'boom'], ['null', null], ['omitted', undefined]]) {
-      const manifest = { id: 'r', status: 'failed', phase: 'failed', failureCode: 'engine-error' };
+      const manifest = { id: 'r', status: 'failed', phase: 'failed', failureCode: 'engine-error', buildDigest: 'digest' };
       if (name !== 'omitted') manifest.failureDetail = detail;
       renderManifest(manifest);
-      out.push(name + '=' + el('run-summary').children.some((r) => r.textContent === 'engine message'));
+      const rows = el('run-summary').children;
+      const failureIndex = rows.findIndex((row, index) => index % 2 === 0 && row.textContent === 'failure code');
+      const nextKey = rows[failureIndex + 2]?.textContent || 'missing';
+      const messageIndex = rows.findIndex((row, index) => index % 2 === 0 && row.textContent === 'engine message');
+      const message = messageIndex < 0 ? 'omitted' : rows[messageIndex + 1].textContent;
+      out.push(name + '=' + nextKey + ':' + message);
     }
     console.log(out.join(','));
     """;

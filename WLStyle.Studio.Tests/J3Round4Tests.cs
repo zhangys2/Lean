@@ -8,7 +8,7 @@ namespace QuantConnect.WLStyle.Studio.Tests;
 
 /// <summary>
 /// J3 round 4: only complete records may be classified, and a terminal diagnostic is never
-/// published before its manifest is durable. The clipped/ordering cases fail on e17715ed0.
+/// published before its manifest is durable. The clipped/ordering cases fail on ad8b74aae.
 /// </summary>
 [TestFixture]
 public sealed class J3Round4Tests
@@ -147,7 +147,7 @@ public sealed class J3Round4Tests
     [Test]
     public void ReadTailDropsLeadingFragmentAtTailBoundary()
     {
-        var rejectionAtStart = EndRejection + new string('x', 900);
+        var rejectionAtStart = new string('x', 900) + EndRejection;
         var record = Utf8(rejectionAtStart + "\n");
         const int split = 500; // inside the padded record, not on a line boundary
         var suffix = new byte[65536 - record.Length + split];

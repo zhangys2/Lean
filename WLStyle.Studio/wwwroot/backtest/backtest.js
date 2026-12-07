@@ -215,10 +215,10 @@ function renderManifest(manifest) {
     'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
-    'failure code': manifest.failureCode || 'none',
-    'build digest': manifest.buildDigest
+    'failure code': manifest.failureCode || 'none'
   };
   if (manifest.failureDetail) rows['engine message'] = manifest.failureDetail;
+  rows['build digest'] = manifest.buildDigest;
   for (const [key, value] of Object.entries(rows)) {
     const dt = document.createElement('dt');
     dt.textContent = key;
