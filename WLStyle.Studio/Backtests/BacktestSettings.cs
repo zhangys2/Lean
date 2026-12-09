@@ -806,6 +806,10 @@ public static class BacktestValidation
             passed["wl-charts-symbols"] = string.Join(",", capture.Symbols);
             if (capture.Indicators.Length > 0)
                 passed["wl-charts-indicators"] = string.Join(",", capture.Indicators);
+            // The engine's own limits are too small for a real capture: state ours, sized from the
+            // indicators and symbols asked for, so the artifact covers the whole bar range.
+            foreach (var (key, value) in ChartCaptureBudget.Parameters(capture.Symbols.Length, capture.Indicators))
+                passed[key] = value;
         }
         return passed;
     }

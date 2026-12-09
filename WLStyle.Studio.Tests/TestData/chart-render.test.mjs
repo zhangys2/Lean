@@ -364,5 +364,6 @@ test('an artifact without an exchange zone keeps the library defaults', () => {
 });
 
 test('plot budget constant is exported unchanged', () => {
-  assert.equal(MaxPlotPoints, 8000);
+  assert.equal(MaxPlotPoints, 45000,
+    'the cap covers a Studio capture whole: 4000 bars, 1000 markers and 40000 indicator values');
 });

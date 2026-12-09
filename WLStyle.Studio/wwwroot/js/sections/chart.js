@@ -8,8 +8,13 @@ import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js'
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 import { exchangeTimeOptions } from './chart-timezone.js';
 
-/** Cap plotted points so a large truncated artifact cannot freeze the tab. */
-export const MaxPlotPoints = 8000;
+/**
+ * Cap plotted points so a foreign artifact cannot freeze the tab. A capture Studio started asks the
+ * engine for at most 4000 bars, 1000 markers and 40000 indicator values (ChartCaptureBudget on the
+ * server side), so its artifacts always plot whole; the cap only bites on one captured under other
+ * limits, and the status box then says how many rows were left out.
+ */
+export const MaxPlotPoints = 45000;
 
 /** Below this the pane stack stops being a chart; the Charts tab never shrinks past it. */
 const MinChartHeight = 320;
