@@ -600,6 +600,12 @@ namespace QuantConnect.Algorithm.WLStyle
         public decimal EpisodeQuantity { get; private set; }
 
         /// <summary>
+        /// Gets the net position size still open at the last sample, or 0 before one was observed. A
+        /// pyramid grows it, a partial exit shrinks it, and only a close that exhausts it ends the hold.
+        /// </summary>
+        public decimal OpenQuantity { get; private set; }
+
+        /// <summary>
         /// Gets the retained bars in delivery order, which is the same sequence
         /// <see cref="WLScoreCard.CalculateBarsHeld"/> counts, so bars held stays identical.
         /// </summary>
@@ -642,11 +648,22 @@ namespace QuantConnect.Algorithm.WLStyle
             _episodeStart = -1;
             EpisodeSign = positionSign;
             EpisodeQuantity = Math.Abs(positionQuantity);
+            OpenQuantity = Math.Abs(positionQuantity);
             if (last != null)
             {
                 _bars.Add(last);
                 _episodeStart = 0;
             }
+        }
+
+        /// <summary>
+        /// Records the net position size still open after a sample, so the next close can be compared
+        /// with what was actually held rather than with the size the episode started at.
+        /// </summary>
+        /// <param name="positionQuantity">The net position size currently open.</param>
+        public void ObserveOpenQuantity(decimal positionQuantity)
+        {
+            OpenQuantity = Math.Abs(positionQuantity);
         }
 
         /// <summary>

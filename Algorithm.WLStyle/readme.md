@@ -390,7 +390,10 @@ bar extremes; a consumer comparing the two should expect them to differ.
 **Retained state and cost.** `WLScoreCardExcursionWindow` keeps the bars of one
 open hold per symbol. A symbol that is flat retains nothing, and the window is
 dropped when its position closes, so the retained bars are bounded by the open
-holds rather than by the length of the run. Each delivered bar is folded once
+holds rather than by the length of the run. A hold ends only when the units open
+before a slice are gone or the net position flips: a pyramid is one hold of its
+total size, so closing one of its tranches keeps the window and the bars the
+tranche still open will need. Each delivered bar is folded once
 into running low and high, so the per-bar cost is one fold. A closing row is
 constant work when it entered at the window's episode start and closed on the
 newest bar; it otherwise scans its own window, which is what a pyramided slice

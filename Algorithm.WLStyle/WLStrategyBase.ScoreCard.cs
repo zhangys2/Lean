@@ -431,13 +431,18 @@ namespace QuantConnect.Algorithm.WLStyle
                     // already converted and the new hold starts its own episode at this bar.
                     pair.Value.BeginEpisode(Math.Sign(holding), holding);
                 }
+                else
+                {
+                    // Whatever survived this slice is what a later close has to exhaust to end the hold.
+                    pair.Value.ObserveOpenQuantity(holding);
+                }
             }
         }
 
         /// <summary>
         /// Whether the position now open is a new hold rather than the remainder of the old one. A
-        /// partial exit leaves the same hold; a reversal, or a full exit followed by a fresh entry in
-        /// the same slice, does not.
+        /// partial exit leaves the same hold, and so does a partial exit of a pyramided episode: only a
+        /// close that exhausts every unit that was open before the slice, or a reversal, ends the hold.
         /// </summary>
         private bool IsNewScoreCardHold(WLScoreCardExcursionWindow window, Symbol symbol, decimal holding)
         {
@@ -446,7 +451,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 return true;
             }
             return _wlScoreCardClosedQuantities.TryGetValue(symbol, out var closed)
-                && closed > 0m && closed >= window.EpisodeQuantity;
+                && closed > 0m && closed >= window.OpenQuantity;
         }
 
         private int GetBarsHeld(Symbol symbol, DateTime entryLocal, DateTime exitLocal, bool exitAtOpen)

@@ -613,6 +613,54 @@ namespace QuantConnect.Tests.Algorithm
             }
         }
 
+        [Test]
+        public void ScoreCardKeepsAPyramidedHoldOpenThroughAPartialClose()
+        {
+            // Two units opened and two more added are one hold of four, so closing two of them is a
+            // partial exit of that hold: the two units still open keep the bars of the whole hold.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var day = Utc(2024, 1, 8).AddHours(21);
+            var windows = algorithm.ScoreCardWindows;
+
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day, 100m, 102m, 99m, 100m, 10000m);
+            algorithm.SetHolding(4m);
+            algorithm.FeedDay(day.AddDays(1), 100m, 103m, 98m, 100m, 10000m);
+            algorithm.FeedDay(day.AddDays(2), 100m, 101m, 97m, 100m, 10000m);
+            Assert.AreEqual(3, windows[symbol].Count);
+            Assert.AreEqual(2m, windows[symbol].EpisodeQuantity, "the episode began at two units");
+            Assert.AreEqual(4m, windows[symbol].OpenQuantity, "the pyramid grew the open hold to four");
+
+            // The pyramid's own first row closes two of the four units while two stay open.
+            InjectClosedTrade(algorithm, day, day.AddDays(3), 100m, 100m, 2m, "probe-pyramid-first");
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day.AddDays(3), 100m, 101m, 96m, 100m, 10000m);
+
+            Assert.AreEqual(1, windows.Count);
+            Assert.AreEqual(4, windows[symbol].Count,
+                "a partial close of a pyramided hold keeps every bar the hold saw");
+            Assert.AreEqual(2m, windows[symbol].EpisodeQuantity, "the episode did not restart");
+            Assert.AreEqual(2m, windows[symbol].OpenQuantity,
+                "what is still open is what a later close has to exhaust");
+
+            // Closing every open unit and entering again in one slice is a new hold.
+            InjectClosedTrade(algorithm, day.AddDays(1), day.AddDays(4), 100m, 100m, 2m, "probe-pyramid-full");
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day.AddDays(4), 100m, 101m, 97m, 100m, 10000m);
+            Assert.AreEqual(1, windows[symbol].Count, "a fully closed and re-entered hold restarts at this bar");
+            Assert.AreEqual(2m, windows[symbol].EpisodeQuantity);
+
+            // A reversal closes the hold and opens the other side, which is a new hold too.
+            InjectClosedTrade(algorithm, day.AddDays(1), day.AddDays(5), 100m, 100m, 2m, "probe-reversal-close");
+            algorithm.SetHolding(-1m);
+            algorithm.FeedDay(day.AddDays(5), 100m, 101m, 98m, 100m, 10000m);
+            Assert.AreEqual(1, windows[symbol].Count);
+            Assert.AreEqual(-1, windows[symbol].EpisodeSign, "the reversal starts its own hold at this bar");
+        }
+
         private static readonly WLScoreCardFillTiming[] Timings =
         {
             WLScoreCardFillTiming.BarEnd,
@@ -677,6 +725,15 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsFalse(IsNew(1m, 1m), "a partial exit leaves the same hold open");
             Assert.IsTrue(IsNew(2m, 2m), "a full close and a fresh same-side entry are a new hold");
             Assert.IsTrue(IsNew(2m, -2m), "a reversal is a new hold");
+
+            // A pyramid is one hold of four however many tranches it has: closing two of them stays in
+            // the same hold, and only closing every unit that was open ends it.
+            window.BeginEpisode(1, 2m);
+            window.ObserveOpenQuantity(4m);
+            Assert.IsFalse(IsNew(2m, 2m), "a partial close of a pyramided hold is not a new hold");
+            Assert.IsFalse(IsNew(3m, 1m), "the tranche still open keeps the hold");
+            Assert.IsTrue(IsNew(4m, 2m), "closing every unit that was open and re-entering is a new hold");
+            Assert.IsTrue(IsNew(5m, -1m), "an over-close into the other side is a new hold");
         }
 
         [Test]
@@ -988,6 +1045,50 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void PyramidedPartialCloseKeepsTheSurvivingTranchesExcursionWindow()
+        {
+            // A pyramid opens two units and adds two more, then closes two of them while two stay open.
+            // The surviving two units are the tranche that entered with the add, so their later row must
+            // measure bars from its own entry onwards - including the interior bar between the add and
+            // the partial close, which only a window that survived the partial close still holds.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            var day = Utc(2024, 1, 8).AddHours(21);
+
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day, 100m, 102m, 99m, 100m, 10000m);
+            algorithm.SetHolding(4m);
+            algorithm.FeedDay(day.AddDays(1), 100m, 103m, 98m, 100m, 10000m);
+            // The only bar whose 90 low the surviving tranche was ever exposed to.
+            algorithm.FeedDay(day.AddDays(2), 100m, 101m, 90m, 100m, 10000m);
+
+            InjectClosedTrade(algorithm, day, day.AddDays(3), 100m, 100m, 2m, "probe-pyramid-first");
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day.AddDays(3), 100m, 101m, 96m, 100m, 10000m);
+            algorithm.FeedDay(day.AddDays(4), 100m, 105m, 97m, 100m, 10000m);
+
+            InjectClosedTrade(algorithm, day.AddDays(1), day.AddDays(5), 100m, 105m, 2m, "probe-pyramid-survivor");
+            algorithm.SetHolding(0m);
+            algorithm.FeedDay(day.AddDays(5), 105m, 106m, 104m, 105m, 10000m);
+            algorithm.Complete();
+
+            var survivor = algorithm.Report.ClosedTrades
+                .Single(row => row.EntryTimeUtc == day.AddDays(1));
+            // Two units, multiplier 1, USD account: two account-currency units per price point. The probe
+            // trade carries no order ids, so only the interior bars of the window are attributed: the 90
+            // low after the add is the worst price the surviving tranche saw, and the 105 high before its
+            // exit is the best.
+            Assert.AreEqual(-20m, survivor.Mae, "the 90 low printed while the surviving tranche was open");
+            Assert.AreEqual(10m, survivor.Mfe, "the best interior bar high of that window");
+
+            var tradesJson = System.Text.Encoding.UTF8.GetString(store.ReadBytes("wl-scorecard/closed-trades.json"));
+            StringAssert.Contains("\"Mae\":-20", tradesJson);
+        }
+
+        [Test]
         public void ScoreCardTradeRowsCarryBarsDerivedExcursions()
         {
             var algorithm = new ExcursionProbe();
@@ -1278,14 +1379,14 @@ namespace QuantConnect.Tests.Algorithm
 
         private static void InjectClosedTrade(
             WLStrategyBase algorithm, DateTime entry, DateTime exit,
-            decimal entryPrice, decimal exitPrice, decimal quantity)
+            decimal entryPrice, decimal exitPrice, decimal quantity, string id = "probe-excursion")
         {
             var closedTrades = (List<Trade>)typeof(TradeBuilder)
                 .GetField("_closedTrades", BindingFlags.Instance | BindingFlags.NonPublic)
                 .GetValue(algorithm.TradeBuilder);
             closedTrades.Add(new Trade
             {
-                Id = "probe-excursion",
+                Id = id,
                 Symbols = new List<Symbol> { Symbol.Create("SPY", SecurityType.Equity, Market.USA) },
                 Direction = TradeDirection.Long,
                 Quantity = quantity,
