@@ -7,13 +7,23 @@
 import { field, utcSeconds } from './format.js';
 
 /**
- * Field names a trade document may carry its excursions under. The report is still being extended,
- * so an unknown spelling is simply "not recorded" rather than a zero the user could read as data.
+ * Field names a trade document may carry its excursions under: the amount in account currency and
+ * the same move in percent of the entry price. The trades API serves each as a SourceValue
+ * (`{value, reason}`) while a raw export carries the bare number, and the report is still being
+ * extended, so an unknown spelling is simply "not recorded" rather than a zero the user could read
+ * as data.
  */
 const MaeFields = ['mae', 'Mae', 'maxAdverseExcursion', 'MaxAdverseExcursion'];
+const MaePercentFields = [
+  'maePercent', 'MaePercent', 'maxAdverseExcursionPercent', 'MaxAdverseExcursionPercent'
+];
 const MfeFields = [
   'mfe', 'Mfe', 'maxFavorableExcursion', 'MaxFavorableExcursion',
   'maxFavourableExcursion', 'MaxFavourableExcursion'
+];
+const MfePercentFields = [
+  'mfePercent', 'MfePercent', 'maxFavorableExcursionPercent', 'MaxFavorableExcursionPercent',
+  'maxFavourableExcursionPercent', 'MaxFavourableExcursionPercent'
 ];
 
 function finite(value) {
@@ -22,13 +32,32 @@ function finite(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** First field of `source` that holds a finite number; absent and non-numeric both read as null. */
-function firstFinite(source, names) {
-  for (const name of names) {
-    const value = finite(source[name]);
-    if (value !== null) return value;
+/** One value that may be a SourceValue from the API or the bare value of a raw export. */
+function sourceValue(raw) {
+  if (raw && typeof raw === 'object') {
+    return {
+      value: finite(field(raw, 'value', 'Value')),
+      reason: label(field(raw, 'reason', 'Reason'))
+    };
   }
-  return null;
+  return { value: finite(raw), reason: null };
+}
+
+/**
+ * The first recorded number under `names`, else the reason the document gave for having none. A
+ * reason is therefore only ever set on a side that carries no number.
+ *
+ * @returns {{value: number|null, reason: string|null}}
+ */
+function firstExcursion(source, names) {
+  let reason = null;
+  for (const name of names) {
+    if (source[name] === undefined || source[name] === null) continue;
+    const read = sourceValue(source[name]);
+    if (read.value !== null) return read;
+    if (reason === null && read.reason) reason = read.reason;
+  }
+  return { value: null, reason };
 }
 
 function label(value) {
@@ -65,6 +94,10 @@ export function normalizeTrade(row) {
   const entrySeconds = entryTimeUtc === null ? null : utcSeconds(entryTimeUtc);
   const exitSeconds = exitTimeUtc === null ? null : utcSeconds(exitTimeUtc);
   if (!symbol || entrySeconds === null || exitSeconds === null) return null;
+  const mae = firstExcursion(row, MaeFields);
+  const maePercent = firstExcursion(row, MaePercentFields);
+  const mfe = firstExcursion(row, MfeFields);
+  const mfePercent = firstExcursion(row, MfePercentFields);
   return {
     key: tradeKey(symbol, entryTimeUtc, exitTimeUtc),
     symbol,
@@ -82,8 +115,13 @@ export function normalizeTrade(row) {
     returnPercent: finite(field(row, 'returnPercent', 'ReturnPercent')),
     barsHeld: finite(field(row, 'barsHeld', 'BarsHeld')),
     direction: directionOf(row),
-    mae: firstFinite(row, MaeFields),
-    mfe: firstFinite(row, MfeFields)
+    // Excursions arrive already unwrapped, so no view has to know they can be SourceValues, and the
+    // reason survives for the case where the document has the fields but holds no number.
+    mae: mae.value,
+    maePercent: maePercent.value,
+    mfe: mfe.value,
+    mfePercent: mfePercent.value,
+    excursionReason: mae.reason || mfe.reason || maePercent.reason || mfePercent.reason || null
   };
 }
 

@@ -5,7 +5,7 @@
 // or trade string is ever parsed as markup. The model is pure, which is how the node test checks what
 // the inspector claims without a browser.
 
-import { dateTime, metric, number } from '../format.js';
+import { dateTime, excursionText, metric, number } from '../format.js';
 import { formatOscillator, formatPrice } from './chart-readout.js';
 
 /** Indicator families measured in prices, printed like the price axis; the rest are oscillators. */
@@ -181,12 +181,18 @@ export function buildInspector({ snapshot, currency = 'USD', artifact = null, ch
     row('Entry basis', metric(trade.entryBasis, currency)),
     row('Bars held', number(trade.barsHeld))
   ];
-  // Excursions appear only when the trade document carries them; a zero would read as a measurement.
-  if (trade.mae !== null) profitRows.push(row('MAE', metric(trade.mae, currency)));
-  if (trade.mfe !== null) profitRows.push(row('MFE', metric(trade.mfe, currency)));
+  // Excursions read like the Trades tab's columns — percentage of the entry price, then the amount in
+  // the account currency — and appear only when the trade document recorded one. A recorded zero is a
+  // measurement and stays a zero; the reason for a missing one is stated once, below.
+  const mae = excursionText(trade.maePercent, trade.mae, currency);
+  const mfe = excursionText(trade.mfePercent, trade.mfe, currency);
+  if (mae !== null) profitRows.push(row('MAE', mae));
+  if (mfe !== null) profitRows.push(row('MFE', mfe));
   groups.push({ title: 'Result', rows: profitRows });
-  if (trade.mae === null && trade.mfe === null) {
-    notes.push('MAE/MFE are not recorded by this run.');
+  if (mae === null && mfe === null) {
+    notes.push(trade.excursionReason
+      ? `MAE/MFE are not recorded by this run: ${trade.excursionReason}.`
+      : 'MAE/MFE are not recorded by this run.');
   }
 
   if (artifact) {

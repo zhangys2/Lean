@@ -62,11 +62,11 @@ export function metric(value, unit) {
   return number(n, label === 'ratio' ? 6 : 4);
 }
 
-// One excursion cell: the percentage of the entry price and the account-currency amount of the same
-// move. Null means the source did not record it, which is not the same as a recorded zero.
-export function excursion(percentSource, amountSource, currency) {
-  const percent = unwrap(percentSource).value;
-  const amount = unwrap(amountSource).value;
+// One excursion: the percentage of the entry price and the account-currency amount of the same move.
+// Null means the source did not record it, which is not the same as a recorded zero. The trades table
+// and the trade inspector both print through this function, from the same normalized trade, so one
+// excursion cannot read two ways.
+export function excursionText(percent, amount, currency) {
   if (percent === null && amount === null) return null;
   const parts = [];
   if (percent !== null) parts.push(metric(percent, 'percent'));

@@ -84,6 +84,8 @@ test('excursions are read only when the trade document carries them', () => {
   const plain = normalizeTrade(first);
   assert.equal(plain.mae, null, 'an absent MAE is null, not a zero the user could read as data');
   assert.equal(plain.mfe, null);
+  assert.equal(plain.maePercent, null);
+  assert.equal(plain.excursionReason, null, 'a document without the fields states no reason');
 
   assert.equal(normalizeTrade({ ...first, Mae: -1.25, Mfe: 2.5 }).mae, -1.25);
   assert.equal(normalizeTrade({ ...first, mae: '-1.25', mfe: '2.5' }).mfe, 2.5);
@@ -91,6 +93,67 @@ test('excursions are read only when the trade document carries them', () => {
     'the longer spelling is accepted too');
   assert.equal(normalizeTrade({ ...first, Mae: 0 }).mae, 0, 'a recorded zero is data, not a placeholder');
   assert.equal(normalizeTrade({ ...first, Mae: 'n/a' }).mae, null);
+});
+
+// The trades API serves each excursion as a SourceValue ({value, reason}); a raw export carries the
+// bare number. Both have to land in the same normalized shape, or the inspector disagrees with the
+// Trades table that the API shape already feeds.
+test('a SourceValue excursion is unwrapped, and keeps the amount and the percent', () => {
+  const trade = normalizeTrade({
+    ...first,
+    Mae: { value: -2.08646266, reason: null },
+    MaePercent: { value: -1.4409, reason: null },
+    Mfe: { value: 0.5, reason: null },
+    MfePercent: { value: 0.34, reason: null }
+  });
+  assert.equal(trade.mae, -2.08646266);
+  assert.equal(trade.maePercent, -1.4409, 'the percentage is carried as well as the amount');
+  assert.equal(trade.mfe, 0.5);
+  assert.equal(trade.mfePercent, 0.34);
+  assert.equal(trade.excursionReason, null, 'a recorded excursion states no reason');
+
+  const camel = normalizeTrade({
+    ...first, mae: { value: -1, reason: null }, maePercent: { Value: -2, Reason: null },
+    mfePercent: { value: 3, reason: null }
+  });
+  assert.equal(camel.mae, -1, 'the camelCase spelling is read too');
+  assert.equal(camel.maePercent, -2, 'a SourceValue is unwrapped under either casing');
+  assert.equal(camel.mfePercent, 3);
+  assert.equal(camel.mfe, null, 'an absent side stays absent');
+
+  const zero = normalizeTrade({ ...first, Mae: { value: 0, reason: null }, MaePercent: { value: 0, reason: null } });
+  assert.equal(zero.mae, 0, 'a recorded zero stays a measurement through a SourceValue');
+  assert.equal(zero.maePercent, 0);
+});
+
+test('a SourceValue with no value keeps its reason, which is not a zero', () => {
+  const trade = normalizeTrade({
+    ...first,
+    Mae: { value: null, reason: 'not recorded by source' },
+    MaePercent: { value: null, reason: 'not recorded by source' }
+  });
+  assert.equal(trade.mae, null);
+  assert.equal(trade.maePercent, null);
+  assert.equal(trade.excursionReason, 'not recorded by source');
+
+  const both = normalizeTrade({
+    ...first,
+    Mae: { value: null, reason: null },
+    Mfe: { value: null, reason: 'no bar was delivered for this symbol' }
+  });
+  assert.equal(both.mae, null);
+  assert.equal(both.excursionReason, 'no bar was delivered for this symbol',
+    'any side may carry the reason');
+
+  const refused = normalizeTrade({ ...first, MfePercent: { value: 'n/a', reason: 'unparsable' } });
+  assert.equal(refused.mfePercent, null);
+  assert.equal(refused.excursionReason, 'unparsable');
+
+  const recorded = normalizeTrade({
+    ...first, Mae: { value: -1.5, reason: null }, MaePercent: { value: null, reason: 'no entry price' }
+  });
+  assert.equal(recorded.mae, -1.5, 'a reason beside a recorded amount changes nothing');
+  assert.equal(recorded.maePercent, null);
 });
 
 test('the trade open at a moment wins, otherwise the nearest one does', () => {

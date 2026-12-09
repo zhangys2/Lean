@@ -127,6 +127,58 @@ test('excursions appear only when the trade document carries them', () => {
   assert.equal(with_.notes.some((note) => /MAE\/MFE/.test(note)), false);
 });
 
+// The API serves the four excursions as SourceValues; this is the shape that used to read as "not
+// recorded" because the inspector asked for a bare number.
+test('SourceValue excursions read as percent · amount, exactly like the trades table', () => {
+  const mae = { value: -2.08646266, reason: null };
+  const maePercent = { value: -1.440937036398522, reason: null };
+  const mfe = { value: 0.5, reason: null };
+  const mfePercent = { value: 0.34, reason: null };
+  const model = buildInspector({
+    snapshot: snapshot({ Mae: mae, MaePercent: maePercent, Mfe: mfe, MfePercent: mfePercent }),
+    currency: 'USD',
+    artifact
+  });
+  assert.equal(value(model, 'Result', 'MAE'), '-1.4409% · -$2.09');
+  assert.equal(value(model, 'Result', 'MFE'), '0.34% · $0.50');
+  assert.equal(model.notes.some((note) => /MAE\/MFE/.test(note)), false,
+    'a recorded excursion is never called unrecorded');
+
+  const camel = buildInspector({
+    snapshot: snapshot({ mae: mae, maePercent: maePercent }), currency: 'USD', artifact
+  });
+  assert.equal(value(camel, 'Result', 'MAE'), '-1.4409% · -$2.09', 'the camelCase spelling too');
+
+  const amountOnly = buildInspector({ snapshot: snapshot({ Mae: mae }), currency: 'USD', artifact });
+  assert.equal(value(amountOnly, 'Result', 'MAE'), '-$2.09', 'an amount without a percent still shows');
+  const percentOnly = buildInspector({ snapshot: snapshot({ MaePercent: maePercent }), currency: 'USD', artifact });
+  assert.equal(value(percentOnly, 'Result', 'MAE'), '-1.4409%', 'and a percent without an amount');
+});
+
+test('a recorded zero excursion reads as zero, not as missing', () => {
+  const model = buildInspector({
+    snapshot: snapshot({ Mae: { value: 0, reason: null }, MaePercent: { value: 0, reason: null } }),
+    currency: 'USD',
+    artifact
+  });
+  assert.equal(value(model, 'Result', 'MAE'), '0% · $0.00');
+  assert.equal(model.notes.some((note) => /MAE\/MFE/.test(note)), false);
+});
+
+test('a SourceValue that carries only a reason is reported, still not drawn as a zero', () => {
+  const model = buildInspector({
+    snapshot: snapshot({
+      Mae: { value: null, reason: 'not recorded by source' },
+      Mfe: { value: null, reason: 'not recorded by source' }
+    }),
+    currency: 'USD',
+    artifact
+  });
+  assert.equal(value(model, 'Result', 'MAE'), undefined);
+  assert.ok(model.notes.some((note) => /MAE\/MFE are not recorded by this run: not recorded by source\./
+    .test(note)), 'the panel repeats the source reason');
+});
+
 test('indicator values come from the bar each fill was attached to', () => {
   const model = buildInspector({ snapshot: snapshot(), currency: 'USD', artifact });
   assert.equal(value(model, 'Indicators at entry', 'SMA'), '144.98');

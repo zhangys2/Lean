@@ -1,19 +1,19 @@
 import { artifactInfo } from '../api.js';
-import { dateTime, excursion, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
+import { dateTime, excursionText, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
 import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
 
-// MAE/MFE cells carry both the percentage and the account-currency amount of the same move, or the
-// source's own reason when the run recorded neither.
-function excursionCell(row, amountKey, percentKey, currency) {
-  const amountSource = field(row, amountKey, amountKey.charAt(0).toUpperCase() + amountKey.slice(1));
-  const percentSource = field(row, percentKey, percentKey.charAt(0).toUpperCase() + percentKey.slice(1));
-  const text = excursion(percentSource, amountSource, currency);
+// MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
+// same move, or the source's own reason when the run recorded neither. The row is the normalized
+// trade the selection store holds (the API's SourceValues are already unwrapped there), and the cell
+// text comes from the same formatter the trade inspector uses, so the two views cannot disagree.
+function excursionCell(trade, percentKey, amountKey, currency) {
+  const text = excursionText(trade[percentKey], trade[amountKey], currency);
   const span = document.createElement('span');
   span.textContent = text === null ? 'not recorded' : text;
   span.title = text === null
-    ? (sourceReason(amountSource) || sourceReason(percentSource) || 'not recorded in this result')
+    ? (trade.excursionReason || 'not recorded in this result')
     : text;
   return span;
 }
@@ -31,8 +31,8 @@ function columns(currency) {
     { label: 'Basis', key: 'entryBasis', numeric: true, render: (row) => metric(field(row, 'entryBasis', 'EntryBasis'), currency) },
     { label: 'Net', key: 'netProfit', numeric: true, render: (row) => metric(field(row, 'netProfit', 'NetProfit'), currency) },
     { label: 'Return %', key: 'returnPercent', numeric: true, render: (row) => metric(field(row, 'returnPercent', 'ReturnPercent'), 'percent') },
-    { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'mae', 'maePercent', currency) },
-    { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfe', 'mfePercent', currency) },
+    { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'maePercent', 'mae', currency) },
+    { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfePercent', 'mfe', currency) },
     { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) }
   ];
 }
