@@ -54,15 +54,21 @@ async function mountOptimizerTab(panel) {
   optimizerController = controller;
 }
 
+/**
+ * Mounts the Charts tab. Returns whether the controller was kept: a mount that resolves after the
+ * reader left the tab or changed the result is destroyed and reported as discarded, so the caller
+ * must not record the tab as rendered for it.
+ */
 async function mountChartsTab(panel) {
   destroyChartsTab();
   const mine = ++chartsMountGeneration;
   const controller = await mountCharts(panel, { id: state.id });
   if (mine !== chartsMountGeneration) {
     controller.destroy();
-    return;
+    return false;
   }
   chartsController = controller;
+  return true;
 }
 
 /**
@@ -115,14 +121,15 @@ async function renderTab(tab) {
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
   try {
+    let kept = true;
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
     else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
     else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
-    else if (tab === 'chart') await mountChartsTab(panels.get(tab));
-    state.rendered.add(key);
+    else if (tab === 'chart') kept = await mountChartsTab(panels.get(tab));
+    if (kept) state.rendered.add(key);
   } catch (error) {
     if (!isStaleSessionRequest(error)) showError(`Could not render ${tab}: ${error.message}`);
   }

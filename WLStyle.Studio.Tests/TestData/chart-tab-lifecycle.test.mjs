@@ -39,7 +39,7 @@ class StubElement {
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-async function boot() {
+async function boot({ mountCharts } = {}) {
   const source = (await readFile(appPath, 'utf8'))
     .replace(/^import .*;[ \t]*\r?\n/gm, '') + '\nglobalThis.__appState = state;';
   const elements = new Map();
@@ -60,6 +60,21 @@ async function boot() {
     addEventListener() {}
   };
   const charts = { mounts: 0, destroys: 0, ids: [], panel: null };
+  const stubMountCharts = async (panel, { id }) => {
+    charts.mounts += 1;
+    charts.ids.push(id);
+    charts.panel = panel;
+    panel.className = 'chart-fill';
+    const chart = new StubElement('chart-stub');
+    panel.append(chart);
+    return {
+      destroy() {
+        charts.destroys += 1;
+        panel.className = '';
+        panel.replaceChildren();
+      }
+    };
+  };
   const context = {
     document,
     window,
@@ -88,21 +103,7 @@ async function boot() {
     renderNsf() {},
     renderReturns() {},
     mountOptimizer: async () => ({ destroy() {} }),
-    mountCharts: async (panel, { id }) => {
-      charts.mounts += 1;
-      charts.ids.push(id);
-      charts.panel = panel;
-      panel.className = 'chart-fill';
-      const chart = new StubElement('chart-stub');
-      panel.append(chart);
-      return {
-        destroy() {
-          charts.destroys += 1;
-          panel.className = '';
-          panel.replaceChildren();
-        }
-      };
-    }
+    mountCharts: mountCharts ?? stubMountCharts
   };
   vm.runInNewContext(source, context, { filename: appPath });
   await settle();
@@ -136,6 +137,46 @@ test('leaving the Charts tab destroys its controller and returning mounts a fres
   assert.equal(charts.mounts, 2, 'coming back mounts a new chart instead of reusing a stale one');
   assert.equal(charts.destroys, 1);
   assert.equal(charts.panel.children.length, 1);
+});
+
+test('leaving the Charts tab while its first mount is pending leaves the tab mountable again', async () => {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const late = { mounts: 0, destroys: 0, panel: null };
+  const { elements } = await boot({
+    mountCharts: async (panel) => {
+      late.mounts += 1;
+      late.panel = panel;
+      await pending;
+      panel.className = 'chart-fill';
+      panel.append(new StubElement('chart-stub'));
+      return {
+        destroy() {
+          late.destroys += 1;
+          panel.className = '';
+          panel.replaceChildren();
+        }
+      };
+    }
+  });
+
+  click('chart', elements);
+  await settle();
+  assert.equal(late.mounts, 1, 'the first visit is still waiting for its chart');
+
+  click('metrics', elements);
+  await settle();
+  release();
+  await settle();
+  await settle();
+
+  assert.equal(late.destroys, 1, 'a chart that resolves after the reader left is destroyed');
+  assert.equal(late.panel.children.length, 0, 'and nothing of it is left in the panel');
+
+  click('chart', elements);
+  await settle();
+  assert.equal(late.mounts, 2, 'coming back mounts again instead of trusting the discarded mount');
+  assert.equal(late.panel.children.length, 1, 'the second visit shows a chart');
 });
 
 test('the tab quiet period keeps one chart per visit, not a pile of them', async () => {
