@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
+import { createSelectionStore } from '../../WLStyle.Studio/wwwroot/js/selection.js';
+
 const appPath = path.join(testsDirectory, '..', '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
 
 class StubElement {
@@ -103,6 +105,8 @@ async function boot({ mountCharts } = {}) {
     renderNsf() {},
     renderReturns() {},
     mountOptimizer: async () => ({ destroy() {} }),
+    selection: createSelectionStore(),
+    forgetTrades() {},
     mountCharts: mountCharts ?? stubMountCharts
   };
   vm.runInNewContext(source, context, { filename: appPath });

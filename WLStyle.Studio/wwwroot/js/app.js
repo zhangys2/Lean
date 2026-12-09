@@ -9,6 +9,8 @@ import { renderNsf } from './sections/nsf.js';
 import { renderReturns } from './sections/returns.js';
 import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
+import { selection } from './selection.js';
+import { forgetTrades } from './trade-data.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
@@ -124,7 +126,11 @@ async function renderTab(tab) {
     let kept = true;
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
     else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
-    else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
+    else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id, {
+      // Choosing a trade row is a request to look at it on the chart; the rest of the page follows
+      // the shared selection.
+      onOpen: () => activate('chart')
+    });
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
@@ -214,6 +220,11 @@ async function loadSelectedResult(id, { refresh = false, startup = false } = {})
   destroyChartsTab();
 
   const resultId = id || '';
+  // A selection belongs to one result's trades, so it never survives a result change. A refresh
+  // re-reads the artifacts from disk, so the cached trade rows go with it.
+  selection.clear();
+  selection.setTrades([]);
+  if (refresh) forgetTrades();
   if (!resultId && !(startup && isFixtureMode())) {
     state.id = '';
     state.doc = null;
@@ -275,6 +286,36 @@ for (const [name, button] of tabs) {
 document.getElementById('result-select').addEventListener('change', (event) => loadSelectedResult(event.target.value));
 document.getElementById('refresh').addEventListener('click', () => loadSelectedResult(state.id, { refresh: true }));
 window.addEventListener('hashchange', () => activate(activeTab()));
+
+/**
+ * True for the controls that already own arrow keys and Escape. Tab buttons move between tabs with
+ * the arrows, selects and inputs use them inside their own widget, and none of that is a trade step.
+ */
+function ownsNavigationKeys(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  return Boolean(target.closest('input, select, textarea, [role="tab"], [contenteditable="true"]'));
+}
+
+/**
+ * Trade navigation from the keyboard, so a trade can be reviewed without reaching for the mouse:
+ * the arrows step through the ordered trades and Escape drops the selection. Both act only while a
+ * trade is selected, which keeps the page's own arrow behaviour intact everywhere else.
+ */
+window.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (ownsNavigationKeys(event.target)) return;
+  if (!selection.get()) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    selection.clear();
+    return;
+  }
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault();
+    if (event.key === 'ArrowRight') selection.next();
+    else selection.previous();
+  }
+});
 
 const loginOverlay = document.getElementById('login-overlay');
 const loginForm = document.getElementById('login-form');

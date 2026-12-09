@@ -421,6 +421,8 @@ public class ChartsApiTests
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-readout.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-tab-lifecycle.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-timezone.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-link.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "selection.test.mjs"));
 
         Process process;
         try

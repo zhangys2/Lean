@@ -130,6 +130,12 @@ th.sortable:hover { color: var(--accent); }
 td.num { font-family: var(--mono); }
 tr.neg td.num { color: var(--bad); }
 tr.pos td.num { color: var(--good); }
+/* A selectable row is a link into the chart, so it says so on hover and keeps a chosen row marked. */
+tr.row-selectable { cursor: pointer; }
+tr.row-selectable:hover td { background: var(--panel-2); }
+tr.row-selectable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+tr.row-selectable.selected td { background: rgba(245, 196, 81, 0.1); }
+tr.row-selectable.selected td:first-child { box-shadow: inset 2px 0 0 #f5c451; }
 
 dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 0; }
 dt { color: var(--muted); }
@@ -187,6 +193,22 @@ dl h3 { grid-column: 1 / -1; }
 }
 .chart-fill .chart-note strong { margin: 0; white-space: nowrap; color: var(--muted); font-weight: 550; }
 .chart-fill .chart-note-body { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Selected-trade controls: a quiet group in the chart toolbar, amber to match the chart emphasis. */
+.chart-trade-nav { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.chart-trade-step { padding: 2px 8px; line-height: 1.2; }
+.chart-trade-step:disabled { opacity: 0.4; cursor: default; border-color: var(--line); }
+.chart-trade-chip {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #f5c451;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.chart-trade-notes:empty { display: none; }
+.chart-fill .chart-trade-notes .chart-note { margin: 0 0 6px; padding: 2px 6px; border: 0; background: none; }
 
 /* Crosshair readout: one quiet row of numbers above the chart, always showing a bar. */
 .chart-readout-host { min-height: 22px; }

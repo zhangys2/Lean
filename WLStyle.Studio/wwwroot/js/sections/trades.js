@@ -1,6 +1,8 @@
-import { getTradesPage, artifactInfo } from '../api.js';
+import { artifactInfo } from '../api.js';
 import { dateTime, excursion, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
-import { clear, pagedTable, section, unavailable } from '../ui.js';
+import { clear, section, table, unavailable } from '../ui.js';
+import { selection } from '../selection.js';
+import { loadTrades } from '../trade-data.js';
 
 // MAE/MFE cells carry both the percentage and the account-currency amount of the same move, or the
 // source's own reason when the run recorded neither.
@@ -16,7 +18,35 @@ function excursionCell(row, amountKey, percentKey, currency) {
   return span;
 }
 
-export async function renderTrades(panel, doc, id) {
+/** Column layout of the closed-trade table, shared by the first render and every repaint. */
+function columns(currency) {
+  return [
+    { label: 'Symbol', key: 'symbol', render: (row) => field(row, 'symbol', 'Symbol') },
+    { label: 'Entry (UTC)', key: 'entryTimeUtc', render: (row) => dateTime(field(row, 'entryTimeUtc', 'EntryTimeUtc')) },
+    { label: 'Exit (UTC)', key: 'exitTimeUtc', render: (row) => dateTime(field(row, 'exitTimeUtc', 'ExitTimeUtc')) },
+    { label: 'Qty', key: 'quantity', numeric: true, render: (row) => number(field(row, 'quantity', 'Quantity')) },
+    { label: 'Entry price', key: 'entryPrice', numeric: true, render: (row) => number(field(row, 'entryPrice', 'EntryPrice')) },
+    { label: 'Exit price', key: 'exitPrice', numeric: true, render: (row) => number(field(row, 'exitPrice', 'ExitPrice')) },
+    { label: 'Fees', key: 'fees', numeric: true, render: (row) => metric(field(row, 'fees', 'Fees'), currency) },
+    { label: 'Basis', key: 'entryBasis', numeric: true, render: (row) => metric(field(row, 'entryBasis', 'EntryBasis'), currency) },
+    { label: 'Net', key: 'netProfit', numeric: true, render: (row) => metric(field(row, 'netProfit', 'NetProfit'), currency) },
+    { label: 'Return %', key: 'returnPercent', numeric: true, render: (row) => metric(field(row, 'returnPercent', 'ReturnPercent'), 'percent') },
+    { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'mae', 'maePercent', currency) },
+    { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfe', 'mfePercent', currency) },
+    { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) }
+  ];
+}
+
+/**
+ * The Trades tab. A row is a link into the rest of the page: choosing one selects that trade in the
+ * shared store and the caller reveals the Charts tab, which frames and highlights it.
+ *
+ * @param {HTMLElement} panel the tab panel
+ * @param {object} doc the imported result document
+ * @param {string} id result id
+ * @param {{onOpen?: (trade: object) => void}} [options] `onOpen` runs after the trade is selected
+ */
+export async function renderTrades(panel, doc, id, { onOpen } = {}) {
   clear(panel);
   const card = section('Closed trades');
   panel.append(card);
@@ -36,31 +66,62 @@ export async function renderTrades(panel, doc, id) {
 
   const currency = pick(doc.configuration || {}, 'accountCurrency', 'AccountCurrency') || 'USD';
   const endpoint = `/api/results/${id}/trades`;
-  const columns = [
-    { label: 'Symbol', key: 'symbol', render: (row) => field(row, 'symbol', 'Symbol') },
-    { label: 'Entry (UTC)', key: 'entryTimeUtc', render: (row) => dateTime(field(row, 'entryTimeUtc', 'EntryTimeUtc')) },
-    { label: 'Exit (UTC)', key: 'exitTimeUtc', render: (row) => dateTime(field(row, 'exitTimeUtc', 'ExitTimeUtc')) },
-    { label: 'Qty', key: 'quantity', numeric: true, render: (row) => number(field(row, 'quantity', 'Quantity')) },
-    { label: 'Entry price', key: 'entryPrice', numeric: true, render: (row) => number(field(row, 'entryPrice', 'EntryPrice')) },
-    { label: 'Exit price', key: 'exitPrice', numeric: true, render: (row) => number(field(row, 'exitPrice', 'ExitPrice')) },
-    { label: 'Fees', key: 'fees', numeric: true, render: (row) => metric(field(row, 'fees', 'Fees'), currency) },
-    { label: 'Basis', key: 'entryBasis', numeric: true, render: (row) => metric(field(row, 'entryBasis', 'EntryBasis'), currency) },
-    { label: 'Net', key: 'netProfit', numeric: true, render: (row) => metric(field(row, 'netProfit', 'NetProfit'), currency) },
-    { label: 'Return %', key: 'returnPercent', numeric: true, render: (row) => metric(field(row, 'returnPercent', 'ReturnPercent'), 'percent') },
-    { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'mae', 'maePercent', currency) },
-    { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfe', 'mfePercent', currency) },
-    { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) }
-  ];
 
+  let trades;
   try {
-    card.append(await pagedTable(
-      (offset, limit) => getTradesPage(id, { offset, limit }),
-      columns,
-      { pageSize: 25 }));
+    trades = await loadTrades(id);
   } catch (error) {
     const detail = error.status === 404
       ? `${endpoint} returned 404; no trade artifact is available for this result.`
       : error.message;
     card.append(unavailable('Closed trades', info.path, detail));
+    return;
   }
+  // The Charts tab, the equity link and the inspector read the same list, so it enters the store
+  // from whichever view loads it first.
+  selection.setTrades(trades);
+  if (trades.length === 0) {
+    card.append(unavailable('Closed trades', info.path, 'the artifact holds no closed trades'));
+    return;
+  }
+
+  const hint = document.createElement('p');
+  hint.className = 'chart-label';
+  hint.textContent = 'Select a trade to open it on the chart.';
+  const host = document.createElement('div');
+  host.append(table(trades, columns(currency), {
+    pageSize: 25,
+    rowSelect: {
+      keyOf: (trade) => trade.key,
+      isSelected: (trade) => {
+        const current = selection.get();
+        return Boolean(current) && current.trade.key === trade.key;
+      },
+      onSelect: (trade) => {
+        selection.selectKey(trade.key);
+        if (typeof onOpen === 'function') onOpen(selection.get()?.trade || trade);
+      }
+    }
+  }));
+  card.append(hint, host);
+
+  // A selection can also arrive from the equity chart or the trade inspector; the row it belongs to
+  // is marked without rebuilding the table, so the reader keeps their page and scroll position.
+  const rows = host.querySelectorAll('tr.row-selectable');
+  function paint(snapshot) {
+    for (const row of rows) {
+      const chosen = Boolean(snapshot) && Boolean(snapshot.trade) && row.dataset.rowKey === snapshot.trade.key;
+      row.classList.toggle('selected', chosen);
+      if (chosen) row.setAttribute('aria-current', 'true');
+      else row.removeAttribute('aria-current');
+    }
+  }
+  paint(selection.get());
+  const unsubscribe = selection.subscribe((snapshot) => {
+    if (!host.isConnected) {
+      unsubscribe();
+      return;
+    }
+    paint(snapshot);
+  });
 }

@@ -1,0 +1,221 @@
+// The one client-side selection: which closed trade the user is looking at, in the ordered list of
+// trades it belongs to. The Trades, Equity & Drawdown and Charts tabs and the trade inspector all
+// read and write this store, and that shared state is what makes their views follow each other.
+//
+// State and lookups only: no DOM, no fetch. The node test drives every rule here directly.
+
+import { field, utcSeconds } from './format.js';
+
+/**
+ * Field names a trade document may carry its excursions under. The report is still being extended,
+ * so an unknown spelling is simply "not recorded" rather than a zero the user could read as data.
+ */
+const MaeFields = ['mae', 'Mae', 'maxAdverseExcursion', 'MaxAdverseExcursion'];
+const MfeFields = [
+  'mfe', 'Mfe', 'maxFavorableExcursion', 'MaxFavorableExcursion',
+  'maxFavourableExcursion', 'MaxFavourableExcursion'
+];
+
+function finite(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** First field of `source` that holds a finite number; absent and non-numeric both read as null. */
+function firstFinite(source, names) {
+  for (const name of names) {
+    const value = finite(source[name]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function label(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return text === '' ? null : text;
+}
+
+/** Identity of one closed trade across tabs and reloads of the same result. */
+export function tradeKey(symbol, entryTimeUtc, exitTimeUtc) {
+  return `${symbol}|${entryTimeUtc}|${exitTimeUtc}`;
+}
+
+/** `Direction` arrives as a bare string from some representations and as a SourceValue from others. */
+function directionOf(row) {
+  const raw = field(row, 'direction', 'Direction');
+  if (raw && typeof raw === 'object') return label(field(raw, 'value', 'Value'));
+  return label(raw);
+}
+
+/**
+ * One closed-trade row, read once into the shape every linked view uses, so no tab has to know the
+ * result JSON's casing, numeric-string rules or optional fields.
+ *
+ * @param {object} row a row from the trades API or the closed-trades fixture
+ * @returns {object|null} null when the row cannot be placed on a timeline (no symbol or no times)
+ */
+export function normalizeTrade(row) {
+  if (!row || typeof row !== 'object') return null;
+  const symbol = label(field(row, 'symbol', 'Symbol'));
+  const entryTimeUtc = label(field(row, 'entryTimeUtc', 'EntryTimeUtc'));
+  const exitTimeUtc = label(field(row, 'exitTimeUtc', 'ExitTimeUtc'));
+  // utcSeconds(null) would read as 1970; a missing timestamp has to stay missing.
+  const entrySeconds = entryTimeUtc === null ? null : utcSeconds(entryTimeUtc);
+  const exitSeconds = exitTimeUtc === null ? null : utcSeconds(exitTimeUtc);
+  if (!symbol || entrySeconds === null || exitSeconds === null) return null;
+  return {
+    key: tradeKey(symbol, entryTimeUtc, exitTimeUtc),
+    symbol,
+    entryTimeUtc,
+    exitTimeUtc,
+    entrySeconds,
+    // A source row whose exit precedes its entry still has one span to shade and frame.
+    exitSeconds: Math.max(entrySeconds, exitSeconds),
+    quantity: finite(field(row, 'quantity', 'Quantity')),
+    entryPrice: finite(field(row, 'entryPrice', 'EntryPrice')),
+    exitPrice: finite(field(row, 'exitPrice', 'ExitPrice')),
+    fees: finite(field(row, 'fees', 'Fees')),
+    entryBasis: finite(field(row, 'entryBasis', 'EntryBasis')),
+    netProfit: finite(field(row, 'netProfit', 'NetProfit')),
+    returnPercent: finite(field(row, 'returnPercent', 'ReturnPercent')),
+    barsHeld: finite(field(row, 'barsHeld', 'BarsHeld')),
+    direction: directionOf(row),
+    mae: firstFinite(row, MaeFields),
+    mfe: firstFinite(row, MfeFields)
+  };
+}
+
+/** Normalized rows in source order, with rows that carry no timeline dropped. */
+export function normalizeTrades(rows) {
+  if (!Array.isArray(rows)) return [];
+  const trades = [];
+  for (const row of rows) {
+    const trade = normalizeTrade(row);
+    if (trade) trades.push(trade);
+  }
+  return trades;
+}
+
+/**
+ * How far `seconds` sits from the trade's own span: 0 while the trade is open, otherwise the gap to
+ * the nearer end. Ties therefore go to the trade that is open, which is what "the trade at this
+ * time" means on an equity point.
+ */
+export function spanDistance(trade, seconds) {
+  if (seconds < trade.entrySeconds) return trade.entrySeconds - seconds;
+  if (seconds > trade.exitSeconds) return seconds - trade.exitSeconds;
+  return 0;
+}
+
+/**
+ * Index of the trade open at `seconds`, or of the nearest one when no trade is open then. The first
+ * trade wins a tie, so the answer does not depend on the direction the list is walked.
+ *
+ * @returns {number} index into `trades`, or -1 when there is nothing to choose
+ */
+export function nearestTradeIndex(trades, seconds) {
+  if (!Array.isArray(trades) || trades.length === 0 || !Number.isFinite(seconds)) return -1;
+  let best = -1;
+  let bestDistance = Infinity;
+  for (let index = 0; index < trades.length; index += 1) {
+    const distance = spanDistance(trades[index], seconds);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  }
+  return best;
+}
+
+/**
+ * The selection store shared by every linked view.
+ *
+ * @returns {{
+ *   get: () => ({index: number, trade: object, count: number}|null),
+ *   list: () => object[],
+ *   setTrades: (trades: object[]) => void,
+ *   select: (index: number) => void,
+ *   selectKey: (key: string) => void,
+ *   selectNearest: (seconds: number) => void,
+ *   next: () => void,
+ *   previous: () => void,
+ *   clear: () => void,
+ *   nearestIndex: (seconds: number) => number,
+ *   subscribe: (listener: (selection: object|null) => void) => () => void
+ * }}
+ */
+export function createSelectionStore() {
+  let trades = [];
+  let index = -1;
+  const listeners = new Set();
+
+  function snapshot() {
+    if (index < 0 || index >= trades.length) return null;
+    return { index, trade: trades[index], count: trades.length };
+  }
+
+  function notify() {
+    const current = snapshot();
+    for (const listener of [...listeners]) listener(current);
+  }
+
+  function select(nextIndex) {
+    const bounded = Number.isFinite(nextIndex) && nextIndex >= 0 && nextIndex < trades.length
+      ? Math.trunc(nextIndex)
+      : -1;
+    if (bounded === index) return;
+    index = bounded;
+    notify();
+  }
+
+  return {
+    get: snapshot,
+    list() { return trades; },
+
+    /**
+     * Replaces the trade list. Two tabs loading the same rows is the normal case, so an identical
+     * list is a no-op: it must not reset the selection or re-notify every listener.
+     */
+    setTrades(list) {
+      const next = Array.isArray(list) ? list.filter((trade) => trade && trade.key) : [];
+      const unchanged = next.length === trades.length
+        && next.every((trade, at) => trade.key === trades[at].key);
+      if (unchanged) return;
+      const chosen = index >= 0 && index < trades.length ? trades[index].key : '';
+      trades = next;
+      index = chosen ? trades.findIndex((trade) => trade.key === chosen) : -1;
+      notify();
+    },
+
+    select,
+    selectKey(key) {
+      select(key ? trades.findIndex((trade) => trade.key === key) : -1);
+    },
+    selectNearest(seconds) {
+      select(nearestTradeIndex(trades, seconds));
+    },
+    /** Steps one trade on and stops at the end rather than dropping the selection. */
+    next() {
+      select(index < 0 ? 0 : Math.min(index + 1, trades.length - 1));
+    },
+    previous() {
+      select(index < 0 ? 0 : Math.max(index - 1, 0));
+    },
+    clear() {
+      select(-1);
+    },
+    nearestIndex(seconds) {
+      return nearestTradeIndex(trades, seconds);
+    },
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {};
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }
+  };
+}
+
+/** The store the Studio page shares between its tabs; one per page load. */
+export const selection = createSelectionStore();
