@@ -22,8 +22,30 @@ class StubElement {
     this.clientHeight = 260;
   }
 
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = [...nodes]; }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node && typeof node === 'object') node.parentNode = this;
+    }
+    this.children.push(...nodes);
+  }
+
+  replaceChildren(...nodes) {
+    for (const node of this.children) {
+      if (node && typeof node === 'object' && node.parentNode === this) node.parentNode = null;
+    }
+    this.children = [...nodes];
+    for (const node of nodes) {
+      if (node && typeof node === 'object') node.parentNode = this;
+    }
+  }
+
+  /** What the browser's Node.contains answers, which is how a render knows it still owns the panel. */
+  contains(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (node === this) return true;
+    return this.children.some((child) => child === node || (child && typeof child.contains === 'function'
+      && child.contains(node)));
+  }
   querySelectorAll(selector) {
     const matches = [];
     const walk = (node) => {
@@ -87,6 +109,13 @@ globalThis.LightweightCharts = lib;
 
 // A fetch router that can hold the trades read of one result until the test releases it.
 const held = new Map();
+// Curve reads the test keeps in flight, per result id.
+const heldCurves = new Map();
+const releaseCurve = (id) => {
+  const waiting = heldCurves.get(id) || [];
+  heldCurves.delete(id);
+  for (const resolve of waiting) resolve();
+};
 const release = (id) => {
   const waiting = held.get(id) || [];
   held.delete(id);
@@ -114,6 +143,10 @@ globalThis.fetch = async (url) => {
     return response([tradeRow(id)]);
   }
   if (/\/curve\?/.test(url)) {
+    const curveId = /results\/([^/]+)\/curve/.exec(url)[1];
+    if (heldCurves.has(curveId)) {
+      await new Promise((resolve) => heldCurves.set(curveId, [...(heldCurves.get(curveId) || []), resolve]));
+    }
     return response([
       { timeUtc: '2013-10-07T13:31:00Z', equity: 100000, drawdown: 0, drawdownPercent: 0 },
       { timeUtc: '2013-10-07T13:32:00Z', equity: 100001, drawdown: 0, drawdownPercent: 0 },
@@ -213,4 +246,67 @@ test('destroy takes the charts, observers, primitives and subscription back down
   selection.selectNearest(Math.floor(Date.parse('2013-10-07T13:32:00Z') / 1000));
   await settle(2);
   assert.deepEqual(spans.map((count) => count()), [0, 0], 'nothing is repainted after teardown');
+});
+
+// A result change can mount the new result's Equity view into the same panel while the old result's
+// curve request is still in flight. When that stale request answers, the app destroys the controller
+// it got back; the placeholder must take down what that abandoned render owns and nothing else, or it
+// wipes the view the reader is now looking at.
+test('a stale render answering late leaves the newer result’s panel alone', async () => {
+  selection.clear();
+  selection.setTrades([]);
+  heldCurves.set('run-a', []);
+  beginResultLoad('run-a');
+
+  const panel = new StubElement('section');
+  const stale = renderEquity(panel, doc, 'run-a');
+  await settle();
+  assert.equal(panel.children.length, 1, 'the first result has its card in the panel');
+
+  // Result B: the app destroys what it could and mounts B's view into the same panel.
+  beginResultLoad('run-b');
+  panel.replaceChildren();
+  const live = await renderEquity(panel, doc, 'run-b');
+  await settle();
+  const liveChildren = [...panel.children];
+  assert.equal(liveChildren.length, 1, 'the second result is what the reader sees');
+
+  // A's curve finally answers; the app sees its mount is stale and disposes what it got.
+  releaseCurve('run-a');
+  const staleController = await stale;
+  const before = {
+    removed: built.removed,
+    charts: built.charts.length,
+    detached: built.detached.length
+  };
+  staleController.destroy();
+  await settle();
+
+  assert.deepEqual(panel.children, liveChildren,
+    'the stale render must not clear the panel the newer result is using');
+  assert.equal(built.charts.length - before.charts, 0, 'and it built no charts of its own to remove');
+  assert.equal(built.detached.length - before.detached, 0);
+
+  // The live view still works: its own teardown empties the panel it does own.
+  live.destroy();
+  assert.equal(panel.children.length, 0, 'the live view still owns and clears its panel');
+});
+
+test('an abandoned render clears its own card and nothing else', async () => {
+  selection.clear();
+  selection.setTrades([]);
+  heldCurves.set('run-d', []);
+  beginResultLoad('run-d');
+
+  const own = new StubElement('section');
+  const abandoned = renderEquity(own, doc, 'run-d');
+  await settle();
+
+  // The result changes: the card this render made is no longer the panel's content.
+  beginResultLoad('run-e');
+  releaseCurve('run-d');
+  const controller = await abandoned;
+  controller.destroy();
+  await settle();
+  assert.equal(own.children.length, 0, 'a card the render still owns is cleared as before');
 });

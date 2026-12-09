@@ -16,8 +16,10 @@ import { isCurrentResult, resultGeneration } from '../result-generation.js';
  * it also appears when the trade was chosen on the Trades or Charts tab.
  *
  * The tab owns two charts, two resize observers, two shade primitives and one subscription to the
- * selection store, so it hands back a controller: `destroy()` takes all of that down. The caller
- * calls it when the tab is left and before a result change replaces the panel.
+ * selection store, so it hands back a controller: `destroy()` takes all of that down, and clears the
+ * panel only while the panel still holds this render's card. The caller calls it when the tab is left
+ * and before a result change replaces the panel, and it may call it on a controller that answered
+ * after a newer result mounted into the same panel: that is a no-op on the panel, not its teardown.
  *
  * @returns {Promise<{destroy: () => void}>}
  */
@@ -25,17 +27,52 @@ export async function renderEquity(panel, doc, id) {
   const generation = resultGeneration();
   clear(panel);
 
-  /** A tab that showed nothing still has to be disposable, so every early return shares this. */
-  function placeholder() {
-    return {
-      destroy() {
-        clear(panel);
-      }
-    };
-  }
-
   const card = section('Equity and drawdown');
   panel.append(card);
+
+  // What this render created, filled in as it goes. A render that answered late may find the panel
+  // already holding a newer result's view, so teardown works from here and never from the panel.
+  const containers = [];
+  const built = [];
+  const shades = [];
+  let unsubscribe = null;
+  let destroyed = false;
+
+  /**
+   * Takes down everything this render owns — its charts with their resize observers and listeners, the
+   * shade primitives attached to their series, and its subscription — and clears the panel only while
+   * the panel still holds this render's card. A newer mount may have replaced that card already, so
+   * the panel is not ours to empty: only what this render created is.
+   */
+  function teardown() {
+    if (destroyed) return;
+    destroyed = true;
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+    for (let index = 0; index < built.length; index += 1) {
+      const container = containers[index];
+      if (container && container._wlResizeObserver) {
+        container._wlResizeObserver.disconnect();
+        container._wlResizeObserver = null;
+      }
+      const drawing = built[index];
+      if (!drawing) continue;
+      if (typeof drawing.series.detachPrimitive === 'function') {
+        drawing.series.detachPrimitive(shades[index]);
+      } else if (shades[index]) {
+        shades[index].detached();
+      }
+      if (typeof drawing.chart.remove === 'function') drawing.chart.remove();
+    }
+    if (typeof panel.contains === 'function' && panel.contains(card)) clear(panel);
+  }
+
+  /** A tab that showed nothing still has to be disposable, so every early return shares this. */
+  function placeholder() {
+    return { destroy: teardown };
+  }
 
   const scoreCard = doc.scoreCard || {};
   if (!isAvailable(scoreCard)) {
@@ -105,8 +142,9 @@ export async function renderEquity(panel, doc, id) {
   const equityChart = lineChart(equity, equityPoints_, { color: '#64b5f6', title: 'Equity', onPick: pickTime });
   const drawdownChart = lineChart(drawdown, drawdownPoints_, { color: '#ef8a8a', title: 'Drawdown %', onPick: pickTime });
 
-  const shades = [createSpanShade(), createSpanShade()];
-  const built = [equityChart, drawdownChart];
+  shades.push(createSpanShade(), createSpanShade());
+  built.push(equityChart, drawdownChart);
+  containers.push(equity, drawdown);
   if (equityChart && typeof equityChart.series.attachPrimitive === 'function') {
     equityChart.series.attachPrimitive(shades[0]);
   }
@@ -130,8 +168,7 @@ export async function renderEquity(panel, doc, id) {
   }
 
   paint(selection.get());
-  let destroyed = false;
-  const unsubscribe = selection.subscribe((snapshot) => {
+  unsubscribe = selection.subscribe((snapshot) => {
     // A tab that has been replaced (a result change, or a re-render) must stop listening.
     if (destroyed || !hint.isConnected) {
       unsubscribe();
@@ -140,33 +177,10 @@ export async function renderEquity(panel, doc, id) {
     paint(snapshot);
   });
   await tradesReady;
+  // The render answered after the tab or the result had already moved on: it hands back the same
+  // teardown, which takes its own charts and subscription down without touching a panel that a newer
+  // mount may already be using.
   if (destroyed) return placeholder();
 
-  return {
-    /**
-     * Drops everything the tab created: the store subscription, the two charts with their resize
-     * observers and input listeners, and the shade primitives attached to their series.
-     */
-    destroy() {
-      if (destroyed) return;
-      destroyed = true;
-      unsubscribe();
-      for (let index = 0; index < built.length; index += 1) {
-        const drawing = built[index];
-        const container = index === 0 ? equity : drawdown;
-        if (container && container._wlResizeObserver) {
-          container._wlResizeObserver.disconnect();
-          container._wlResizeObserver = null;
-        }
-        if (!drawing) continue;
-        if (typeof drawing.series.detachPrimitive === 'function') {
-          drawing.series.detachPrimitive(shades[index]);
-        } else {
-          shades[index].detached();
-        }
-        if (typeof drawing.chart.remove === 'function') drawing.chart.remove();
-      }
-      clear(panel);
-    }
-  };
+  return { destroy: teardown };
 }
