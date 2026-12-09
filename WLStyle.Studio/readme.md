@@ -28,9 +28,10 @@ Backtest requests may opt into chart capture with `captureCharts: { enabled: tru
 The catalog must verify the selected strategy as a `WLStrategyBase` subclass. Studio accepts 1–8 unique
 uppercase engine-format symbols and any unique subset of SMA, EMA, BB, RSI, MACD, and ATR. It writes
 `wl-charts=true`, `wl-charts-symbols`, and (when selected) `wl-charts-indicators`; omitted capture
-leaves the existing Lean parameters unchanged. The Backtest form defaults chart symbols to the
-strategy universe. Chart capture is off unless explicitly checked and remains subject to the engine's
-bounded artifact budgets.
+leaves the existing Lean parameters unchanged. The Backtest form defaults chart symbols to the catalog-published strategy universe; when no
+universe is published, it seeds the chart field from the current symbol setting or SPY rather than
+retaining another strategy's symbols. Chart capture is off unless explicitly checked and remains
+subject to the engine's bounded artifact budgets.
 
 ### Limits of the declaration check
 

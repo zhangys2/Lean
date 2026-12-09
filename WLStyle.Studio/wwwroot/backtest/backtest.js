@@ -95,8 +95,10 @@ function renderSettings() {
     element.required = !capability.applicable && capability.fixedValue != null;
   }
   $('start').disabled = !strategy.runnable;
-  $('chartSymbols').value = strategy.capabilities?.find((item) => item.key === 'wl-symbols')?.fixedValue
-    || $('symbols').value;
+  const publishedUniverse = strategy.capabilities?.find((item) => item.key === 'wl-symbols')?.fixedValue;
+  const requestedUniverse = $('symbols')?.value;
+  const chartSymbols = $('chartSymbols');
+  if (chartSymbols) chartSymbols.value = (publishedUniverse || requestedUniverse || 'SPY').toUpperCase();
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
 
   const holder = $('parameters');
@@ -149,10 +151,10 @@ function payload() {
     slippagePercent: optionalNumber('slippagePercent'),
     parameters
   };
-  if ($('captureCharts').checked) {
+  if ($('captureCharts')?.checked) {
     body.captureCharts = {
       enabled: true,
-      symbols: $('chartSymbols').value.split(',').map((value) => value.trim().toUpperCase()).filter(Boolean),
+      symbols: ($('chartSymbols')?.value || '').split(',').map((value) => value.trim().toUpperCase()).filter(Boolean),
       indicators: [...document.querySelectorAll('#chartIndicators input:checked')].map((input) => input.value)
     };
   }
@@ -175,6 +177,9 @@ function clientErrors(body) {
   }
   if (body.slippagePercent != null && (body.slippagePercent < 0 || body.slippagePercent > 10)) {
     errors.push('slippagePercent: Slippage percent must be between 0 and 10');
+  }
+  if (body.captureCharts && body.captureCharts.symbols.length === 0) {
+    errors.push('captureCharts.symbols: Enter at least one chart symbol to capture.');
   }
   return errors;
 }
@@ -347,9 +352,9 @@ $('cancel').addEventListener('click', async () => {
 });
 
 $('strategy').addEventListener('change', renderSettings);
-$('captureCharts').addEventListener('change', () => {
+$('captureCharts')?.addEventListener('change', () => {
   const enabled = $('captureCharts').checked;
-  $('chartSymbols').disabled = !enabled;
+  if ($('chartSymbols')) $('chartSymbols').disabled = !enabled;
   document.querySelectorAll('#chartIndicators input').forEach((input) => { input.disabled = !enabled; });
 });
 loadStrategies();
