@@ -16,6 +16,12 @@ const MinChartHeight = 320;
 /** Room kept under the chart so it does not sit on the window edge. */
 const BottomGap = 18;
 
+/**
+ * Narrowest bar the time scale may use. The library default (0.5 px) cannot show a multi-day
+ * minute artifact in a narrow window, so fitting to content would leave the oldest bars off-screen.
+ */
+const MinBarSpacing = 0.05;
+
 /** Indicator families whose values are prices and may share the candle scale. */
 const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
 
@@ -78,13 +84,25 @@ function targetHeight(container, fill) {
 
 /**
  * Hands each pane its share of the height. The library divides the chart between panes in proportion
- * to their stretch factors, so the planned pixel heights survive a resize and a dragged separator.
+ * to their stretch factors. Returns the factors it set, so a later resize can tell its own split from
+ * one the user dragged.
  */
 function applyPaneStretch(chart, plan) {
   const panes = chart.panes();
+  const applied = [];
   plan.panes.forEach((pane, index) => {
-    if (panes[index]) panes[index].setStretchFactor(pane.stretch);
+    if (!panes[index]) return;
+    panes[index].setStretchFactor(pane.stretch);
+    applied.push(pane.stretch);
   });
+  return applied;
+}
+
+/** True while every pane still holds the split this code last set, i.e. the user has not dragged one. */
+function paneSplitUntouched(chart, applied) {
+  const panes = chart.panes();
+  if (!Array.isArray(applied) || panes.length !== applied.length) return false;
+  return panes.every((pane, index) => Math.abs(pane.getStretchFactor() - applied[index]) < 1e-6);
 }
 
 function decimal(value) {
@@ -109,6 +127,15 @@ function markerLabel(marker) {
 
 /** Releases the chart and observer and clears the inline height set by buildChart. */
 export function dropChartFrom(container) {
+  if (container._wlDispose) {
+    container._wlDispose();
+    container._wlDispose = null;
+  }
+  if (container._wlInputAbort) {
+    container._wlInputAbort.abort();
+    container._wlInputAbort = null;
+  }
+  container._wlFitToContent = null;
   if (container._wlReadout) {
     container._wlReadout.destroy();
     container._wlReadout = null;
@@ -220,7 +247,7 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
       panes: { separatorColor: '#33404e', separatorHoverColor: 'rgba(100,181,246,0.35)', enableResize: true }
     },
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
-    timeScale: { timeVisible: true, secondsVisible: false },
+    timeScale: { timeVisible: true, secondsVisible: false, minBarSpacing: MinBarSpacing },
     rightPriceScale: { borderColor: '#33404e' }
   });
   const paneIndexOf = new Map();
@@ -291,8 +318,7 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
     lib.createSeriesMarkers(candles, markerShapes);
   }
 
-  chart.timeScale().fitContent();
-  applyPaneStretch(chart, plan);
+  let appliedStretch = applyPaneStretch(chart, plan);
   // The legend follows the crosshair and falls back to the last bar when the pointer is away.
   const readout = legend
     ? createReadout(legend, buildReadout({
@@ -306,17 +332,54 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
       readout.update(param && Number.isFinite(param.time) ? param.time : null);
     });
   }
-  // autoSize keeps the width on the container; the pane heights are ours to keep in step with its
-  // height, so the stack tiles the box again after a resize.
+  // A fitted chart has to be fitted again when its box changes width: the library keeps its bar
+  // spacing across resizes, so a fitted chart would otherwise drift away from the right edge and
+  // leave empty space on the left. Any pan or zoom of the user turns that off, and a split the user
+  // dragged between panes is kept as it is.
+  let fitActive = true;
+  let fittedWidth = 0;
+  let dropped = false;
+  const applyFit = () => {
+    // fitContent measures against the size the library holds, which lags the box by one observer
+    // callback, so the fit waits for the next frame: otherwise a fitted chart fits the old width.
+    const run = () => {
+      if (dropped) return;
+      chart.timeScale().fitContent();
+      fittedWidth = container.clientWidth || 0;
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else run();
+  };
+  const inputAbort = typeof AbortController === 'function' ? new AbortController() : null;
+  const stopFitting = () => { fitActive = false; };
+  if (inputAbort && typeof container.addEventListener === 'function') {
+    const options = { passive: true, signal: inputAbort.signal };
+    container.addEventListener('wheel', stopFitting, options);
+    container.addEventListener('pointerdown', stopFitting, options);
+    container.addEventListener('touchstart', stopFitting, options);
+  }
+  applyFit();
   const observer = new ResizeObserver(() => {
-    const next = panePlan(oscillatorFamilies, volumeData.length > 0, targetHeight(container, fill));
-    applyPaneStretch(chart, next);
+    const width = container.clientWidth || 0;
+    if (fitActive && width > 0 && width !== fittedWidth) applyFit();
+    const untouched = paneSplitUntouched(chart, appliedStretch);
+    if (untouched) {
+      const next = panePlan(oscillatorFamilies, volumeData.length > 0, targetHeight(container, fill));
+      appliedStretch = applyPaneStretch(chart, next);
+    }
   });
   observer.observe(container);
   container._wlResizeObserver = observer;
   container._wlChart = chart;
   container._wlPanePlan = plan;
   container._wlReadout = readout;
+  container._wlInputAbort = inputAbort;
+  container._wlDispose = () => { dropped = true; };
+  // The Fit button refits and puts the chart back into the fitted state.
+  container._wlFitToContent = () => {
+    fitActive = true;
+    applyFit();
+  };
   return {
     ok: true,
     dropped: droppedBars + droppedMarkers + droppedPoints,
@@ -466,8 +529,7 @@ export async function mountCharts(panel, { id } = {}) {
   }
 
   fitButton.addEventListener('click', () => {
-    const chart = canvas._wlChart;
-    if (chart) chart.timeScale().fitContent();
+    if (typeof canvas._wlFitToContent === 'function') canvas._wlFitToContent();
   });
   select.addEventListener('change', () => {
     showSelected().catch((error) => {

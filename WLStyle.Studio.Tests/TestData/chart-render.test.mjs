@@ -22,7 +22,9 @@ const { DefaultChartHeight, OscillatorPaneHeight, panePlan } =
 const BoxHeight = 360;
 
 function makeLibrary() {
-  const chartState = { series: [], panes: [], markers: [], markerSeries: null, appliedOptions: [] };
+  const chartState = {
+    series: [], panes: [], markers: [], markerSeries: null, appliedOptions: [], fits: 0
+  };
   const paneAt = (index) => {
     while (chartState.panes.length <= index) {
       const pane = { index: chartState.panes.length, stretch: 0, series: [] };
@@ -51,7 +53,7 @@ function makeLibrary() {
     },
     panes: () => chartState.panes,
     priceScale: (id) => ({ applyOptions: () => {} }),
-    timeScale: () => ({ fitContent() {} }),
+    timeScale: () => ({ fitContent() { chartState.fits += 1; } }),
     applyOptions(options) { chartState.appliedOptions.push(options); },
     remove() {}
   };
@@ -96,11 +98,29 @@ const artifact = {
   ]
 };
 
-function render(source = artifact) {
+/** Container stub: the real one is a DOM element, so it carries size, style and input listeners. */
+function makeContainer({ width = 800, height = BoxHeight } = {}) {
+  const listeners = new Map();
+  return {
+    clientWidth: width,
+    clientHeight: height,
+    style: {},
+    listeners,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    },
+    fire(type) {
+      for (const handler of listeners.get(type) || []) handler({ type });
+    }
+  };
+}
+
+function render(source = artifact, options = {}, size = {}) {
   const { lib, chartState } = makeLibrary();
   window.LightweightCharts = lib;
-  const container = { clientWidth: 800, clientHeight: BoxHeight, style: {} };
-  const result = buildChart(container, source);
+  const container = makeContainer(size);
+  const result = buildChart(container, source, options);
   assert.ok(result.ok);
   chartState.container = container;
   return chartState;
@@ -250,7 +270,46 @@ test('indicators dropped by the plot budget reserve no pane and no extra height'
   assert.ok(state.series.every((series) => series.kind !== 'Line'));
 });
 
-test('a resize re-tiles the pane heights for the new container height', () => {
+test('the chart is fitted once when it is built', () => {
+  const state = render();
+  assert.equal(state.fits, 1, 'the whole history is in view after the build');
+});
+
+test('a fitted chart is fitted again when its box changes width', () => {
+  const state = render();
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 2, 'a wider box would otherwise leave empty space on the left');
+
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 2, 'an unchanged width does not refit');
+});
+
+test('a chart the user zoomed keeps its range when the box is resized', () => {
+  const state = render();
+  state.container.fire('wheel');
+  state.container.fire('pointerdown');
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 1, 'the user’s zoom wins over the fitted state');
+});
+
+test('the Fit hook refits and puts the chart back into the fitted state', () => {
+  const state = render();
+  state.container.fire('wheel');
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 1);
+
+  state.container._wlFitToContent();
+  assert.equal(state.fits, 2);
+  state.container.clientWidth = 1300;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 3, 'after Fit the chart follows the box again');
+});
+
+test('a resize re-tiles the panes while the split is still ours', () => {
   const state = render();
   state.container.clientHeight = 900;
   state.container._wlResizeObserver.callback();
@@ -262,6 +321,28 @@ test('a resize re-tiles the pane heights for the new container height', () => {
   assert.equal(weights[2], OscillatorPaneHeight, 'oscillators keep their reference height');
   assert.deepEqual(state.appliedOptions, [],
     'autoSize owns the width, so the resize handler never calls applyOptions');
+});
+
+test('a split the user dragged between panes survives a resize', () => {
+  const state = render();
+  const dragged = 400;
+  state.panes[0].setStretchFactor(dragged);
+  state.container.clientHeight = 900;
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+
+  assert.equal(state.panes[0].getStretchFactor(), dragged, 'the dragged price pane keeps its share');
+  assert.equal(state.panes[0].stretch, dragged);
+});
+
+test('dropping the chart releases its input listeners and its fit hook', () => {
+  const state = render();
+  const container = state.container;
+  const signal = container._wlInputAbort.signal;
+  assert.equal(signal.aborted, false);
+  chartModule.dropChartFrom(container);
+  assert.equal(signal.aborted, true, 'the wheel/pointer listeners are removed with the chart');
+  assert.equal(container._wlFitToContent, null);
 });
 
 test('plot budget constant is exported unchanged', () => {

@@ -11,7 +11,7 @@ import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
-const state = { id: '', doc: null, rendered: new Set() };
+const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
 let resultLoadGeneration = 0;
 
 function isCurrentLoad(generation, requestGeneration) {
@@ -55,17 +55,28 @@ async function mountOptimizerTab(panel) {
 }
 
 async function mountChartsTab(panel) {
+  destroyChartsTab();
   const mine = ++chartsMountGeneration;
-  if (chartsController) {
-    chartsController.destroy();
-    chartsController = null;
-  }
   const controller = await mountCharts(panel, { id: state.id });
   if (mine !== chartsMountGeneration) {
     controller.destroy();
     return;
   }
   chartsController = controller;
+}
+
+/**
+ * Tears the chart tab down: its chart, resize observer, window listener and the panel height it
+ * measured all belong to the mounted tab and must not outlive it. Forgetting the rendered key lets
+ * the tab mount again from scratch the next time it is opened.
+ */
+function destroyChartsTab() {
+  chartsMountGeneration += 1;
+  if (chartsController) {
+    chartsController.destroy();
+    chartsController = null;
+  }
+  state.rendered.delete(`${state.id}:chart`);
 }
 
 function activeTab() {
@@ -87,6 +98,8 @@ function shortLabel(label, maximum = 28) {
 }
 
 function activate(tab, { render = true } = {}) {
+  if (state.activeTab === 'chart' && tab !== 'chart') destroyChartsTab();
+  state.activeTab = tab;
   for (const name of tabNames) {
     const selected = name === tab;
     tabs.get(name).setAttribute('aria-selected', String(selected));
@@ -191,7 +204,7 @@ async function loadSelectedResult(id, { refresh = false, startup = false } = {})
   const requestGeneration = captureSessionGeneration();
   clearError();
   optimizerMountGeneration++;
-  chartsMountGeneration++;
+  destroyChartsTab();
 
   const resultId = id || '';
   if (!resultId && !(startup && isFixtureMode())) {
