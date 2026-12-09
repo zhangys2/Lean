@@ -4,7 +4,7 @@
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable } from '../charts.js';
 import { ApiError, getChart, listCharts } from '../api.js';
-import { oscillatorLayout } from './chart-layout.js';
+import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
 
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
@@ -58,6 +58,28 @@ function parseUtcSeconds(timeUtc) {
   return Number.isFinite(millis) ? Math.floor(millis / 1000) : NaN;
 }
 
+/** Height the container can give the pane stack right now. */
+function availableHeight(container) {
+  const height = container && container.clientHeight;
+  return Number.isFinite(height) && height > 0 ? height : DefaultChartHeight;
+}
+
+/** Height to plan for: the box the caller already sized, or the default stack height. */
+function targetHeight(container, fill) {
+  return fill ? availableHeight(container) : DefaultChartHeight;
+}
+
+/**
+ * Hands each pane its share of the height. The library divides the chart between panes in proportion
+ * to their stretch factors, so the planned pixel heights survive a resize and a dragged separator.
+ */
+function applyPaneStretch(chart, plan) {
+  const panes = chart.panes();
+  plan.panes.forEach((pane, index) => {
+    if (panes[index]) panes[index].setStretchFactor(pane.stretch);
+  });
+}
+
 function decimal(value) {
   if (value == null) return NaN;
   return typeof value === 'number' ? value : parseFloat(String(value));
@@ -94,7 +116,7 @@ export function dropChartFrom(container) {
 }
 
 /** Exported for the node test, which drives it with a recording stub of the chart library. */
-export function buildChart(container, artifact) {
+export function buildChart(container, artifact, { fill = false } = {}) {
   const lib = window.LightweightCharts;
   if (!lib) return { ok: false, dropped: 0 };
   const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
@@ -162,58 +184,60 @@ export function buildChart(container, artifact) {
   const oscillatorFamilies = [...new Set(plannedSeries
     .map((series) => series.familyName)
     .filter((name) => name && !PriceFamilies.has(name)))];
-  const layout = oscillatorLayout(oscillatorFamilies, volumeData.length > 0);
-  // The pure layout is the single source of truth for this pane's height; the inline
-  // style wins over the generic .chart CSS height used by the other Studio charts.
-  container.style.height = `${layout.height}px`;
+  const plan = panePlan(oscillatorFamilies, volumeData.length > 0, targetHeight(container, fill));
+  // The plan is the single source of truth for the stack height; the inline style wins over the
+  // generic .chart CSS height used by the other Studio charts. A caller that already sized the box
+  // (a full-window chart) keeps its own height and only gets the pane ratios.
+  if (!fill) container.style.height = `${plan.height}px`;
 
   const chart = lib.createChart(container, {
-    width: Math.max(320, container.clientWidth || 640),
-    height: layout.height,
-    layout: { background: { color: '#1c2229' }, textColor: '#9aa8b6' },
+    autoSize: true,
+    height: plan.height,
+    layout: {
+      background: { color: '#1c2229' },
+      textColor: '#9aa8b6',
+      panes: { separatorColor: '#33404e', separatorHoverColor: 'rgba(100,181,246,0.35)', enableResize: true }
+    },
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
     timeScale: { timeVisible: true, secondsVisible: false },
     rightPriceScale: { borderColor: '#33404e' }
   });
+  const paneIndexOf = new Map();
+  plan.panes.forEach((pane, index) => {
+    paneIndexOf.set(pane.role === 'oscillator' ? `osc:${pane.family}` : pane.role, index);
+  });
+
   const candles = chart.addSeries(lib.CandlestickSeries, {
     upColor: '#7fd1a2', downColor: '#ef8a8a', borderVisible: false, wickUpColor: '#7fd1a2', wickDownColor: '#ef8a8a'
-  });
+  }, paneIndexOf.get('price'));
   candles.setData(candleData);
+  candles.priceScale().applyOptions({ scaleMargins: scaleMarginsFor(plan.panes[paneIndexOf.get('price')]) });
 
   if (volumeData.length > 0) {
+    const volumePane = plan.panes[paneIndexOf.get('volume')];
     const volumes = chart.addSeries(lib.HistogramSeries, {
       priceFormat: { type: 'volume' },
-      priceScaleId: 'volume',
       color: '#64b5f6'
-    });
-    // Margins only stick once a series with this scale id exists, so apply them through the series.
-    volumes.priceScale().applyOptions({
-      scaleMargins: { top: layout.volume.top, bottom: layout.volume.bottom }
-    });
+    }, paneIndexOf.get('volume'));
+    volumes.priceScale().applyOptions({ scaleMargins: scaleMarginsFor(volumePane) });
     volumes.setData(volumeData);
   }
 
-  // Candles keep the upper band; each present oscillator family owns one band below it.
-  chart.priceScale('right').applyOptions({
-    scaleMargins: { top: layout.candle.top, bottom: layout.candle.bottom }
-  });
   const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
   let colorIndex = 0;
-  const bandsPlaced = new Set();
+  const scalesFitted = new Set();
   for (const planned of plannedSeries) {
-    const band = layout.bands.find((entry) => entry.family === planned.familyName);
-    const priceScaleId = band ? band.scaleId : undefined;
+    const paneIndex = paneIndexOf.get(`osc:${planned.familyName}`) ?? paneIndexOf.get('price');
     const line = chart.addSeries(lib.LineSeries, {
       color: overlayColors[colorIndex % overlayColors.length],
       lineWidth: 2,
-      title: planned.title,
-      priceScaleId
-    });
+      title: planned.title
+    }, paneIndex);
     colorIndex += 1;
-    if (band && !bandsPlaced.has(band.scaleId)) {
-      // The scale exists only now that its first series does; margins set earlier are lost.
-      line.priceScale().applyOptions({ scaleMargins: { top: band.top, bottom: band.bottom } });
-      bandsPlaced.add(band.scaleId);
+    if (!scalesFitted.has(paneIndex)) {
+      // A pane's scale exists only once its first series does, so margins go through the series.
+      line.priceScale().applyOptions({ scaleMargins: scaleMarginsFor(plan.panes[paneIndex]) });
+      scalesFitted.add(paneIndex);
     }
     line.setData(planned.points);
   }
@@ -248,12 +272,17 @@ export function buildChart(container, artifact) {
   }
 
   chart.timeScale().fitContent();
+  applyPaneStretch(chart, plan);
+  // autoSize keeps the width on the container; the pane heights are ours to keep in step with its
+  // height, so the stack tiles the box again after a resize.
   const observer = new ResizeObserver(() => {
-    chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+    const next = panePlan(oscillatorFamilies, volumeData.length > 0, targetHeight(container, fill));
+    applyPaneStretch(chart, next);
   });
   observer.observe(container);
   container._wlResizeObserver = observer;
   container._wlChart = chart;
+  container._wlPanePlan = plan;
   return {
     ok: true,
     dropped: droppedBars + droppedMarkers + droppedPoints,
