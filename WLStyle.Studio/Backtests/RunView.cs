@@ -191,7 +191,7 @@ public sealed record RunView
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
-            Requested = descriptor == null ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
+            Requested = SafeRequested(manifest.Requested, descriptor),
             Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
             BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
                 ? manifest.BuildAssembly : Unavailable,
