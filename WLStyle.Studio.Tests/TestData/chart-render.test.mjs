@@ -345,6 +345,24 @@ test('dropping the chart releases its input listeners and its fit hook', () => {
   assert.equal(container._wlFitToContent, null);
 });
 
+test('the time axis and crosshair label read the artifact exchange zone', () => {
+  const state = render({ ...artifact, range: { timeZone: 'America/New_York' } });
+  const instant = Math.floor(Date.parse('2013-10-07T13:31:00Z') / 1000);
+  assert.equal(state.options.localization.timeFormatter(instant), '2013-10-07 09:31',
+    'the crosshair label is the exchange clock, not 13:31 UTC');
+  assert.equal(state.options.timeScale.tickMarkFormatter(instant, 3, 'en-US'), '09:31',
+    'the axis ticks use the same clock');
+  assert.equal(state.options.timeScale.timeVisible, true, 'the axis keeps its other options');
+  assert.equal(state.options.timeScale.minBarSpacing, 0.05);
+});
+
+test('an artifact without an exchange zone keeps the library defaults', () => {
+  const state = render();
+  assert.equal(state.options.localization, undefined,
+    'no zone to convert from, so the library formats its own labels');
+  assert.equal(state.options.timeScale.tickMarkFormatter, undefined);
+});
+
 test('plot budget constant is exported unchanged', () => {
   assert.equal(MaxPlotPoints, 8000);
 });

@@ -6,6 +6,7 @@ import { chartAvailable } from '../charts.js';
 import { ApiError, getChart, listCharts } from '../api.js';
 import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
+import { exchangeTimeOptions } from './chart-timezone.js';
 
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
@@ -157,6 +158,8 @@ export function dropChartFrom(container) {
 export function buildChart(container, artifact, { fill = false, legend = null } = {}) {
   const lib = window.LightweightCharts;
   if (!lib) return { ok: false, dropped: 0 };
+  // The artifact knows the exchange zone its bars were captured in; every chart label uses it.
+  const timeZone = text(artifact.range && artifact.range.timeZone);
   const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
   const markers = Array.isArray(artifact.markers) ? artifact.markers : [];
   const indicators = Array.isArray(artifact.indicators) ? artifact.indicators : [];
@@ -238,7 +241,10 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
   // (a full-window chart) keeps its own height and only gets the pane ratios.
   if (!fill) container.style.height = `${plan.height}px`;
 
-  const chart = lib.createChart(container, {
+  // Both the time axis ticks and the crosshair label read the exchange clock of the artifact, not
+  // UTC: the library formats raw UTCTimestamps in UTC, which sits hours away from the exchange.
+  const exchangeTime = exchangeTimeOptions(timeZone);
+  const options = {
     autoSize: true,
     height: plan.height,
     layout: {
@@ -247,9 +253,16 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
       panes: { separatorColor: '#33404e', separatorHoverColor: 'rgba(100,181,246,0.35)', enableResize: true }
     },
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
-    timeScale: { timeVisible: true, secondsVisible: false, minBarSpacing: MinBarSpacing },
+    timeScale: {
+      timeVisible: true,
+      secondsVisible: false,
+      minBarSpacing: MinBarSpacing,
+      ...exchangeTime.timeScale
+    },
     rightPriceScale: { borderColor: '#33404e' }
-  });
+  };
+  if (exchangeTime.localization) options.localization = exchangeTime.localization;
+  const chart = lib.createChart(container, options);
   const paneIndexOf = new Map();
   plan.panes.forEach((pane, index) => {
     paneIndexOf.set(pane.role === 'oscillator' ? `osc:${pane.family}` : pane.role, index);
@@ -324,7 +337,7 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
     ? createReadout(legend, buildReadout({
       bars: readoutBars,
       series: plannedSeries,
-      timeZone: text(artifact.range && artifact.range.timeZone)
+      timeZone
     }))
     : null;
   if (readout) {
