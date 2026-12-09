@@ -10,21 +10,24 @@ import { renderReturns } from './sections/returns.js';
 import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
 import { selection } from './selection.js';
-import { forgetTrades } from './trade-data.js';
-import { forgetCharts } from './chart-data.js';
+import { forgetTrades, retainTrades } from './trade-data.js';
+import { forgetCharts, retainCharts } from './chart-data.js';
+import { beginResultLoad, isCurrentResult, resultGeneration } from './result-generation.js';
 import { mountInspector } from './sections/inspector.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
-let resultLoadGeneration = 0;
 
+/** A load is current while it still belongs to the result on screen and to the same session. */
 function isCurrentLoad(generation, requestGeneration) {
-  return generation === resultLoadGeneration && isSessionCurrent(requestGeneration);
+  return isCurrentResult(generation) && isSessionCurrent(requestGeneration);
 }
 let optimizerController = null;
 let optimizerMountGeneration = 0;
 let chartsController = null;
 let chartsMountGeneration = 0;
+let equityController = null;
+let equityMountGeneration = 0;
 const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
 const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
 
@@ -56,6 +59,31 @@ async function mountOptimizerTab(panel) {
     return;
   }
   optimizerController = controller;
+}
+
+async function mountEquityTab(panel) {
+  destroyEquityTab();
+  const mine = ++equityMountGeneration;
+  const controller = await renderEquity(panel, state.doc, state.id);
+  if (mine !== equityMountGeneration) {
+    controller.destroy();
+    return;
+  }
+  equityController = controller;
+}
+
+/**
+ * Tears down the Equity tab the way the Charts tab is torn down: its two charts, their resize
+ * observers, the shade primitives and its selection subscription belong to the mounted tab and must
+ * not outlive it. Forgetting the rendered key lets the tab mount again from scratch when reopened.
+ */
+function destroyEquityTab() {
+  equityMountGeneration += 1;
+  if (equityController) {
+    equityController.destroy();
+    equityController = null;
+  }
+  state.rendered.delete(`${state.id}:equity`);
 }
 
 /**
@@ -109,6 +137,7 @@ function shortLabel(label, maximum = 28) {
 
 function activate(tab, { render = true } = {}) {
   if (state.activeTab === 'chart' && tab !== 'chart') destroyChartsTab();
+  if (state.activeTab === 'equity' && tab !== 'equity') destroyEquityTab();
   state.activeTab = tab;
   for (const name of tabNames) {
     const selected = name === tab;
@@ -124,10 +153,11 @@ async function renderTab(tab) {
   if (!doc && tab !== 'optimizer') return;
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
+  const generation = resultGeneration();
   try {
     let kept = true;
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
-    else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
+    else if (tab === 'equity') await mountEquityTab(panels.get(tab));
     else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id, {
       // Choosing a trade row is a request to look at it on the chart; the rest of the page follows
       // the shared selection.
@@ -137,7 +167,10 @@ async function renderTab(tab) {
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
     else if (tab === 'chart') kept = await mountChartsTab(panels.get(tab));
-    if (kept) state.rendered.add(key);
+    // A render that finished after the reader left the tab or changed the result, or whose mount
+    // was discarded, must not mark the panel as drawn: coming back has to build it again.
+    if (!kept || resultGeneration() !== generation || state.activeTab !== tab) return;
+    state.rendered.add(key);
   } catch (error) {
     if (!isStaleSessionRequest(error)) showError(`Could not render ${tab}: ${error.message}`);
   }
@@ -215,20 +248,26 @@ async function populateList(selected, generation, requestGeneration) {
 }
 
 async function loadSelectedResult(id, { refresh = false, startup = false } = {}) {
-  const generation = ++resultLoadGeneration;
   const requestGeneration = captureSessionGeneration();
   clearError();
   optimizerMountGeneration++;
   destroyChartsTab();
+  destroyEquityTab();
 
   const resultId = id || '';
+  // Every read started from here on belongs to this result, and every read still in flight belongs
+  // to the one the page is leaving: bump the generation before anything is fetched.
+  const generation = beginResultLoad(resultId);
   // A selection belongs to one result's trades, so it never survives a result change. A refresh
-  // re-reads the artifacts from disk, so the cached trade rows go with it.
+  // re-reads the artifacts from disk, so the cached trade rows go with it. Either way the caches keep
+  // only the result on screen, so a session that visits many runs does not accumulate them.
   selection.clear();
   selection.setTrades([]);
+  retainTrades(resultId);
+  retainCharts(resultId);
   if (refresh) {
-    forgetTrades();
-    forgetCharts();
+    forgetTrades(resultId);
+    forgetCharts(resultId);
   }
   if (!resultId && !(startup && isFixtureMode())) {
     state.id = '';

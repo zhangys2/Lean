@@ -11,6 +11,7 @@ import { exchangeTimeOptions } from './chart-timezone.js';
 import { chartEntryForSymbol, frameWindow, nearestMarkerIndex } from './chart-link.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
+import { isCurrentResult, resultGeneration } from '../result-generation.js';
 
 /**
  * Cap plotted points so a foreign artifact cannot freeze the tab. A capture Studio started asks the
@@ -538,6 +539,9 @@ async function loadArtifact(id, key) {
  * @returns {{ destroy(): void }}
  */
 export async function mountCharts(panel, { id } = {}) {
+  // Every read below belongs to this result. If the reader switches result while one is in flight,
+  // the answer describes a run nobody is looking at and is dropped rather than published.
+  const atMount = resultGeneration();
   clear(panel);
   const card = section('Charts');
   panel.append(card);
@@ -554,9 +558,11 @@ export async function mountCharts(panel, { id } = {}) {
   try {
     list = await loadList(id);
   } catch (error) {
+    if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
     card.append(unavailable('Charts', reasonOf(error)));
     return { destroy() { clear(panel); } };
   }
+  if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
 
   if (!list || list.availability !== 'available') {
     card.append(unavailable('Charts', `${text(list && list.reason, 'not available')}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
@@ -663,7 +669,10 @@ export async function mountCharts(panel, { id } = {}) {
   // The trade list is what previous/next, the marker click and the equity link resolve through, so
   // the tab asks for it even when the Trades tab was never opened. A run without trade rows still
   // charts; only the linking is unavailable.
-  loadTrades(id).then((trades) => selection.setTrades(trades)).catch(() => {});
+  loadTrades(id).then((trades) => {
+    if (!isCurrentResult(atMount, id)) return;
+    selection.setTrades(trades);
+  }).catch(() => {});
 
   /** Names the selected trade in one glance; the tooltip carries its exact UTC span. */
   function describe(snapshot) {
@@ -726,7 +735,7 @@ export async function mountCharts(panel, { id } = {}) {
       statusHost.append(noteBox('Unavailable', reasonOf(error)));
       return;
     }
-    if (mine !== generation) return;
+    if (mine !== generation || !isCurrentResult(atMount, id)) return;
 
     const status = text(artifact.status, 'unknown');
     statusHost.append(noteBox(

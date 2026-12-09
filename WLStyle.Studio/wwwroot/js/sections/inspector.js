@@ -9,6 +9,7 @@ import { pick } from '../format.js';
 import { selection } from '../selection.js';
 import { loadChartArtifact, loadChartList } from '../chart-data.js';
 import { chartEntryForSymbol } from './chart-link.js';
+import { isCurrentResult, resultGeneration } from '../result-generation.js';
 import { buildInspector, inspectorSources } from './inspector-model.js';
 
 function text(tagName, value, className = '') {
@@ -84,6 +85,7 @@ export function mountInspector(host, { context } = {}) {
 
   async function show() {
     const mine = ++generation;
+    const atShow = resultGeneration();
     const snapshot = selection.get();
     const loaded = typeof context === 'function' ? context() : null;
     const id = loaded && loaded.id ? loaded.id : '';
@@ -121,6 +123,7 @@ export function mountInspector(host, { context } = {}) {
       chartReason = `The chart artifact of this symbol could not be read: ${error.message}`;
     }
     if (mine !== generation) return;
+    if (!isCurrentResult(atShow, id)) return;
     if (selection.get()?.trade.key !== snapshot.trade.key) return;
 
     render(buildInspector({ snapshot, currency, artifact, chartReason }), inspectorSources({ artifact }));

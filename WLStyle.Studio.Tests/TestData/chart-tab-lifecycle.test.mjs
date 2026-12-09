@@ -12,6 +12,11 @@ import vm from 'node:vm';
 
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
 import { createSelectionStore } from '../../WLStyle.Studio/wwwroot/js/selection.js';
+import {
+  beginResultLoad,
+  isCurrentResult,
+  resultGeneration
+} from '../../WLStyle.Studio/wwwroot/js/result-generation.js';
 
 const appPath = path.join(testsDirectory, '..', '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
 
@@ -86,6 +91,9 @@ async function boot({ mountCharts } = {}) {
     captureSessionGeneration: () => 0,
     isSessionCurrent: () => true,
     isStaleSessionRequest: (error) => error?.name === 'StaleSessionRequestError',
+    beginResultLoad,
+    isCurrentResult,
+    resultGeneration,
     getResult: async (id) => ({
       run: { id: id || 'run-a', status: 'completed' },
       configuration: {},
@@ -108,6 +116,8 @@ async function boot({ mountCharts } = {}) {
     selection: createSelectionStore(),
     forgetTrades() {},
     forgetCharts() {},
+    retainTrades() {},
+    retainCharts() {},
     mountInspector: () => ({ destroy() {} }),
     mountCharts: mountCharts ?? stubMountCharts
   };

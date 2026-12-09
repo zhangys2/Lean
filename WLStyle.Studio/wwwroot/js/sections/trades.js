@@ -3,6 +3,7 @@ import { dateTime, excursionText, field, isAvailable, metric, number, pick, sour
 import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
+import { isCurrentResult, resultGeneration } from '../result-generation.js';
 
 // MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
 // same move, or the source's own reason when the run recorded neither. The row is the normalized
@@ -47,6 +48,9 @@ function columns(currency) {
  * @param {{onOpen?: (trade: object) => void}} [options] `onOpen` runs after the trade is selected
  */
 export async function renderTrades(panel, doc, id, { onOpen } = {}) {
+  // The read below belongs to this result: an answer that lands after the reader moved on describes
+  // another run's trades and must not enter the shared store or paint into a replaced panel.
+  const atRender = resultGeneration();
   clear(panel);
   const card = section('Closed trades');
   panel.append(card);
@@ -71,12 +75,14 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
   try {
     trades = await loadTrades(id);
   } catch (error) {
+    if (!isCurrentResult(atRender, id)) return;
     const detail = error.status === 404
       ? `${endpoint} returned 404; no trade artifact is available for this result.`
       : error.message;
     card.append(unavailable('Closed trades', info.path, detail));
     return;
   }
+  if (!isCurrentResult(atRender, id)) return;
   // The Charts tab, the equity link and the inspector read the same list, so it enters the store
   // from whichever view loads it first.
   selection.setTrades(trades);

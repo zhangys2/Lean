@@ -426,6 +426,8 @@ public class ChartsApiTests
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "paging.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "inspector-model.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "result-cache.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "equity-tab.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "equity-tab-lifecycle.test.mjs"));
 
         Process process;
         try
