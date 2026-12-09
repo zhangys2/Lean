@@ -165,6 +165,7 @@ public class Form4RequiredSubmitTests
             const published = document.getElementById('chartSymbols').value;
             choose('{{NoPublished}}');
             const unpublished = document.getElementById('chartSymbols').value;
+            const unpublishedPlaceholder = document.getElementById('chartSymbols').placeholder;
             choose('{{BacktestTestSupport.ParityStrategy}}');
             const returned = document.getElementById('chartSymbols').value;
             document.getElementById('captureCharts').checked = true;
@@ -172,7 +173,8 @@ public class Form4RequiredSubmitTests
             document.getElementById('run-form').requestSubmit();
             await new Promise(r => setTimeout(r, 100));
             document.getElementById('result').textContent = JSON.stringify({
-              published, unpublished, returned, error: document.getElementById('form-error').textContent,
+              published, unpublished, unpublishedPlaceholder, returned,
+              error: document.getElementById('form-error').textContent,
               posts: window.__posts.length
             });
           })();
@@ -202,8 +204,10 @@ public class Form4RequiredSubmitTests
         using var result = JsonDocument.Parse(match.Groups[1].Value);
         var root = result.RootElement;
         Assert.AreEqual("IWM,QQQ,SPY", root.GetProperty("published").GetString());
-        Assert.AreEqual("SPY", root.GetProperty("unpublished").GetString(),
-            "an unpublished strategy must use the documented non-stale fallback");
+        Assert.AreEqual(string.Empty, root.GetProperty("unpublished").GetString(),
+            "a strategy with no published universe must not have a symbol invented for it");
+        Assert.AreEqual("Enter at least one chart symbol", root.GetProperty("unpublishedPlaceholder").GetString(),
+            "an empty chart-symbols field says what to enter");
         Assert.AreEqual("IWM,QQQ,SPY", root.GetProperty("returned").GetString(),
             "switching back must restore that strategy's own universe");
         StringAssert.Contains("Enter at least one chart symbol", root.GetProperty("error").GetString());

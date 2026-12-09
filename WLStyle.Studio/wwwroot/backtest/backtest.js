@@ -98,7 +98,13 @@ function renderSettings() {
   const publishedUniverse = strategy.capabilities?.find((item) => item.key === 'wl-symbols')?.fixedValue;
   const requestedUniverse = $('symbols')?.value;
   const chartSymbols = $('chartSymbols');
-  if (chartSymbols) chartSymbols.value = (publishedUniverse || requestedUniverse || 'SPY').toUpperCase();
+  if (chartSymbols) {
+    // Never invent a symbol: chart what the strategy published, else what the run was typed for,
+    // else nothing. An empty field keeps its placeholder and the submit check names the field.
+    const universe = (publishedUniverse || requestedUniverse || '').trim();
+    chartSymbols.value = universe.toUpperCase();
+    chartSymbols.placeholder = universe ? '' : 'Enter at least one chart symbol';
+  }
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
 
   const holder = $('parameters');
