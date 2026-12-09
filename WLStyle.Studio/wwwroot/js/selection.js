@@ -243,9 +243,13 @@ export function fillTradeIndex(trades, fill, accept = null) {
   const seconds = fill && Number.isFinite(fill.seconds) ? fill.seconds : NaN;
   if (!Number.isFinite(seconds)) return -1;
   const allowed = typeof accept === 'function' ? accept : () => true;
-  const field = fill.side === 'buy' ? 'entrySeconds' : fill.side === 'sell' ? 'exitSeconds' : '';
-  if (field) {
-    const exact = trades.findIndex((trade) => allowed(trade) && trade[field] === seconds);
+  if (fill.side === 'buy' || fill.side === 'sell') {
+    // A long opens with a buy and closes with a sell; a short is the mirror image. On a reversal one
+    // fill ends a trade and opens the next; the earlier one in source order, the trade being closed, wins.
+    const entrySide = (trade) => (/short/i.test(String(trade.direction || '')) ? 'sell' : 'buy');
+    const isEntry = (trade) => trade.entrySeconds === seconds && entrySide(trade) === fill.side;
+    const isExit = (trade) => trade.exitSeconds === seconds && entrySide(trade) !== fill.side;
+    const exact = trades.findIndex((trade) => allowed(trade) && (isEntry(trade) || isExit(trade)));
     if (exact >= 0) return exact;
   }
   // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)

@@ -398,3 +398,15 @@ test('a marker resolves to a trade of the chart it was clicked on', () => {
   store.selectKey(rows[2].key);
   assert.equal(store.get().index, 2, 'and the exact key is what the chart emphasised');
 });
+
+test('a marker resolves short trades by their own entry and exit sides', () => {
+  const at = (m) => Date.UTC(2024, 0, 2, 14, m) / 1000;
+  const shorts = normalizeTrades([
+    { symbol: 'SPY', direction: 'Short', entryTimeUtc: '2024-01-02T14:00:00Z', exitTimeUtc: '2024-01-02T14:06:00Z' },
+    { symbol: 'SPY', direction: 'Short', entryTimeUtc: '2024-01-02T14:02:00Z', exitTimeUtc: '2024-01-02T14:08:00Z' }
+  ]);
+  assert.equal(fillTradeIndex(shorts, { seconds: at(2), side: 'sell' }), 1, 'later short entry is a sell');
+  assert.equal(fillTradeIndex(shorts, { seconds: at(0), side: 'sell' }), 0);
+  assert.equal(fillTradeIndex(shorts, { seconds: at(6), side: 'buy' }), 0, 'covering buy closes the first short');
+  assert.equal(fillTradeIndex(shorts, { seconds: at(8), side: 'buy' }), 1);
+});
