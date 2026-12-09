@@ -156,6 +156,34 @@ dl h3 { grid-column: 1 / -1; }
 .chart-symbol-picker { display: inline-flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 .chart-status-host { margin-bottom: 8px; }
 
+/* Crosshair readout: one quiet row of numbers above the chart, always showing a bar. */
+.chart-readout-host { min-height: 22px; }
+.chart-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 16px;
+  padding: 2px 2px 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.chart-readout[hidden] { display: none; }
+.readout-time { color: var(--text); font-variant-numeric: tabular-nums; }
+.readout-item { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.readout-change.readout-up { color: var(--good); }
+.readout-change.readout-down { color: var(--bad); }
+.readout-indicators { display: inline-flex; flex-wrap: wrap; gap: 2px 14px; }
+.readout-indicator { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.readout-series { opacity: 0.85; }
+.readout-c0 { color: #64b5f6; }
+.readout-c1 { color: #e6c07b; }
+.readout-c2 { color: #c678dd; }
+.readout-c3 { color: #56b6c2; }
+.readout-c4 { color: #d19a66; }
+.readout-c5 { color: #98c379; }
+
 .error {
   border: 1px solid var(--bad);
   border-radius: 6px;
@@ -199,6 +227,7 @@ dl h3 { grid-column: 1 / -1; }
   .result-list { display: flex; overflow-x: auto; }
   .result-list button { width: auto; }
   .content { padding: 12px; }
+  .chart-readout { font-size: 11px; gap: 2px 12px; }
   .panel-grid { grid-template-columns: 1fr; }
   .table-scroll { max-height: 320px; }
 }

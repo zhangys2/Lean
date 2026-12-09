@@ -5,6 +5,7 @@ import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable } from '../charts.js';
 import { ApiError, getChart, listCharts } from '../api.js';
 import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
+import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
@@ -102,6 +103,10 @@ function markerLabel(marker) {
 
 /** Releases the chart and observer and clears the inline height set by buildChart. */
 export function dropChartFrom(container) {
+  if (container._wlReadout) {
+    container._wlReadout.destroy();
+    container._wlReadout = null;
+  }
   if (container._wlChart) {
     container._wlChart.remove();
     container._wlChart = null;
@@ -116,7 +121,7 @@ export function dropChartFrom(container) {
 }
 
 /** Exported for the node test, which drives it with a recording stub of the chart library. */
-export function buildChart(container, artifact, { fill = false } = {}) {
+export function buildChart(container, artifact, { fill = false, legend = null } = {}) {
   const lib = window.LightweightCharts;
   if (!lib) return { ok: false, dropped: 0 };
   const bars = Array.isArray(artifact.bars) ? artifact.bars : [];
@@ -131,6 +136,7 @@ export function buildChart(container, artifact, { fill = false } = {}) {
 
   const candleData = [];
   const volumeData = [];
+  const readoutBars = [];
   for (const bar of keptBars.rows) {
     const time = parseUtcSeconds(bar.timeUtc);
     const open = decimal(bar.open);
@@ -143,6 +149,15 @@ export function buildChart(container, artifact, { fill = false } = {}) {
       continue;
     }
     candleData.push({ time, open, high, low, close });
+    readoutBars.push({
+      time,
+      timeLocal: text(bar.timeLocal),
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : null
+    });
     if (Number.isFinite(volume)) {
       volumeData.push({
         time,
@@ -223,13 +238,12 @@ export function buildChart(container, artifact, { fill = false } = {}) {
     volumes.setData(volumeData);
   }
 
-  const overlayColors = ['#64b5f6', '#e6c07b', '#c678dd', '#56b6c2', '#d19a66', '#98c379'];
-  let colorIndex = 0;
   const scalesFitted = new Set();
+  let colorIndex = 0;
   for (const planned of plannedSeries) {
     const paneIndex = paneIndexOf.get(`osc:${planned.familyName}`) ?? paneIndexOf.get('price');
     const line = chart.addSeries(lib.LineSeries, {
-      color: overlayColors[colorIndex % overlayColors.length],
+      color: ReadoutColors[colorIndex % ReadoutColors.length],
       lineWidth: 2,
       title: planned.title
     }, paneIndex);
@@ -273,6 +287,19 @@ export function buildChart(container, artifact, { fill = false } = {}) {
 
   chart.timeScale().fitContent();
   applyPaneStretch(chart, plan);
+  // The legend follows the crosshair and falls back to the last bar when the pointer is away.
+  const readout = legend
+    ? createReadout(legend, buildReadout({
+      bars: readoutBars,
+      series: plannedSeries,
+      timeZone: text(artifact.range && artifact.range.timeZone)
+    }))
+    : null;
+  if (readout) {
+    chart.subscribeCrosshairMove((param) => {
+      readout.update(param && Number.isFinite(param.time) ? param.time : null);
+    });
+  }
   // autoSize keeps the width on the container; the pane heights are ours to keep in step with its
   // height, so the stack tiles the box again after a resize.
   const observer = new ResizeObserver(() => {
@@ -283,6 +310,7 @@ export function buildChart(container, artifact, { fill = false } = {}) {
   container._wlResizeObserver = observer;
   container._wlChart = chart;
   container._wlPanePlan = plan;
+  container._wlReadout = readout;
   return {
     ok: true,
     dropped: droppedBars + droppedMarkers + droppedPoints,
@@ -357,9 +385,11 @@ export async function mountCharts(panel, { id } = {}) {
 
   const statusHost = document.createElement('div');
   statusHost.className = 'chart-status-host';
+  const legendHost = document.createElement('div');
+  legendHost.className = 'chart-readout-host';
   const canvas = document.createElement('div');
   canvas.className = 'chart';
-  card.append(statusHost, canvas);
+  card.append(statusHost, legendHost, canvas);
 
   let generation = 0;
   function dropChart() {
@@ -369,6 +399,7 @@ export async function mountCharts(panel, { id } = {}) {
   async function showSelected() {
     const mine = ++generation;
     clear(statusHost);
+    clear(legendHost);
     dropChart();
     clear(canvas);
     const key = select.value;
@@ -392,7 +423,7 @@ export async function mountCharts(panel, { id } = {}) {
       truncationSummary(artifact.truncations)));
     let built;
     try {
-      built = buildChart(canvas, artifact);
+      built = buildChart(canvas, artifact, { legend: legendHost });
     } catch (error) {
       built = { ok: false, dropped: 0 };
       statusHost.append(noteBox('Could not render chart', reasonOf(error)));
