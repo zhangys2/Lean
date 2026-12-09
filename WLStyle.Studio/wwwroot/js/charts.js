@@ -38,8 +38,26 @@ export function lineChart(container, points, { color = '#64b5f6', title = '', on
   const series = chart.addSeries(lib.LineSeries, { color, lineWidth: 2, title });
   series.setData(points);
   chart.timeScale().fitContent();
+  // A fitted curve stays fitted when its box changes width: the library keeps its bar spacing across
+  // a resize, so a curve that is narrowed (a panel opening beside it) would drop its oldest points
+  // off the left edge instead of showing the same range. A real pan or zoom of the user ends that,
+  // the same rule the Charts tab follows; a plain click must not, or picking a trade off the curve
+  // would leave it un-fitted for good.
+  let fitActive = true;
+  let pressed = false;
+  const stopFitting = () => { fitActive = false; };
+  const inputOptions = { passive: true };
+  if (typeof container.addEventListener === 'function') {
+    container.addEventListener('wheel', stopFitting, inputOptions);
+    container.addEventListener('touchstart', stopFitting, inputOptions);
+    container.addEventListener('pointerdown', () => { pressed = true; }, inputOptions);
+    container.addEventListener('pointermove', () => { if (pressed) stopFitting(); }, inputOptions);
+    container.addEventListener('pointerup', () => { pressed = false; }, inputOptions);
+    container.addEventListener('pointercancel', () => { pressed = false; }, inputOptions);
+  }
   const observer = new ResizeObserver(() => {
     chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+    if (fitActive) chart.timeScale().fitContent();
   });
   observer.observe(container);
   container._wlResizeObserver = observer;

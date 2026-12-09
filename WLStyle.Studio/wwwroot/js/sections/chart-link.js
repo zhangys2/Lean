@@ -81,19 +81,36 @@ export function nearestTimeIndex(times, target) {
   return Math.abs(times[after] - target) <= Math.abs(target - times[before]) ? after : before;
 }
 
+/** Median gap between neighbouring bars, in seconds: the natural unit of "a few bars" of padding. */
+function medianGap(times) {
+  const gaps = [];
+  for (let index = 1; index < times.length; index += 1) {
+    const gap = times[index] - times[index - 1];
+    if (gap > 0) gaps.push(gap);
+  }
+  if (gaps.length === 0) return 60;
+  gaps.sort((a, b) => a - b);
+  return gaps[gaps.length >> 1];
+}
+
 /**
- * Logical range that frames the bars between `from` and `to`, padded on both sides so the entry and
+ * Time window that frames the bars covered by `from`..`to`, padded on both sides so the entry and
  * exit markers are not flush against the edges. Padding is a share of the trade's own bar count,
  * floored and capped, so a one-bar trade still gets room and a year-long trade does not zoom out to
  * nothing.
+ *
+ * The window is expressed in the plotted bars' own seconds and handed to
+ * `timeScale().setVisibleRange`, which is what the library expects: framing by logical index assumed
+ * one index per bar, and the extra time-scale points of overlaid series shifted the window just
+ * enough to push an entry marker off the left edge.
  *
  * @param {number[]} times ascending bar times in seconds
  * @param {number} from seconds, the trade's entry
  * @param {number} to seconds, the trade's exit
  * @param {{fraction?: number, minPad?: number, maxPad?: number}} [options]
- * @returns {{from: number, to: number}|null} range for `timeScale().setVisibleLogicalRange`
+ * @returns {{from: number, to: number}|null} window in UTC seconds, or null with no bars to frame
  */
-export function frameRange(times, from, to, { fraction = 0.15, minPad = 2, maxPad = 40 } = {}) {
+export function frameWindow(times, from, to, { fraction = 0.15, minPad = 2, maxPad = 40 } = {}) {
   if (!Array.isArray(times) || times.length === 0) return null;
   const start = Number.isFinite(from) ? from : times[0];
   const end = Number.isFinite(to) ? Math.max(to, start) : times[times.length - 1];
@@ -101,8 +118,10 @@ export function frameRange(times, from, to, { fraction = 0.15, minPad = 2, maxPa
   const last = lastAtOrBefore(times, end);
   const low = Math.min(first, last);
   const high = Math.max(first, last);
-  const pad = Math.min(maxPad, Math.max(minPad, Math.round((high - low + 1) * fraction)));
-  return { from: low - pad, to: high + pad };
+  const bars = Math.max(1, high - low + 1);
+  const pad = Math.min(maxPad, Math.max(minPad, Math.round(bars * fraction)));
+  const spacing = medianGap(times);
+  return { from: times[low] - pad * spacing, to: times[high] + pad * spacing };
 }
 
 /**

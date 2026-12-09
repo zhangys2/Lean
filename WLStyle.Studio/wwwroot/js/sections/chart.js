@@ -3,11 +3,12 @@
 
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable } from '../charts.js';
-import { ApiError, getChart, listCharts } from '../api.js';
+import { ApiError } from '../api.js';
+import { loadChartArtifact, loadChartList } from '../chart-data.js';
 import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 import { exchangeTimeOptions } from './chart-timezone.js';
-import { chartEntryForSymbol, frameRange, nearestMarkerIndex } from './chart-link.js';
+import { chartEntryForSymbol, frameWindow, nearestMarkerIndex } from './chart-link.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
 
@@ -484,20 +485,18 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   // A selection frames its own window, so it also takes the chart out of the fitted state: a fit
   // landing on the next frame would otherwise throw the trade back out of view.
   container._wlShowTrade = (trade, { frame = true } = {}) => {
-    const entryTime = showTrade(trade);
-    if (!trade || !frame) return;
-    const range = frameRange(barTimes, trade.entrySeconds, trade.exitSeconds);
-    if (!range) return;
-    fitActive = false;
-    chart.timeScale().setVisibleLogicalRange(range);
-    return range;
+    showTrade(trade);
+    if (!trade || !frame) return null;
+    return container._wlFrameTrade(trade.entrySeconds, trade.exitSeconds);
   };
+  // Framing takes the chart out of the fitted state, so a fit landing on the next frame cannot throw
+  // the trade back out of view.
   container._wlFrameTrade = (from, to) => {
-    const range = frameRange(barTimes, from, to);
-    if (!range) return null;
+    const view = frameWindow(barTimes, from, to);
+    if (!view) return null;
     fitActive = false;
-    chart.timeScale().setVisibleLogicalRange(range);
-    return range;
+    chart.timeScale().setVisibleRange(view);
+    return view;
   };
   // A click on the canvas picks the trade whose entry or exit marker lies nearest under the pointer:
   // the library hands over the clicked time, and the marker is confirmed in pixels so a click on
@@ -525,12 +524,13 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   };
 }
 
+// Both the tab and the inspector need the same captured artifact, so the read is shared.
 async function loadList(id) {
-  return listCharts(id);
+  return loadChartList(id);
 }
 
 async function loadArtifact(id, key) {
-  return getChart(id, key);
+  return loadChartArtifact(id, key);
 }
 
 /**

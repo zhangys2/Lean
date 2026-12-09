@@ -11,6 +11,8 @@ import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
 import { selection } from './selection.js';
 import { forgetTrades } from './trade-data.js';
+import { forgetCharts } from './chart-data.js';
+import { mountInspector } from './sections/inspector.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
@@ -224,7 +226,10 @@ async function loadSelectedResult(id, { refresh = false, startup = false } = {})
   // re-reads the artifacts from disk, so the cached trade rows go with it.
   selection.clear();
   selection.setTrades([]);
-  if (refresh) forgetTrades();
+  if (refresh) {
+    forgetTrades();
+    forgetCharts();
+  }
   if (!resultId && !(startup && isFixtureMode())) {
     state.id = '';
     state.doc = null;
@@ -315,6 +320,12 @@ window.addEventListener('keydown', (event) => {
     if (event.key === 'ArrowRight') selection.next();
     else selection.previous();
   }
+});
+
+// The inspector belongs to the page, not to a tab: one selected trade stays readable whichever tab
+// is open, so it is mounted once and follows the shared selection.
+mountInspector(document.getElementById('trade-inspector'), {
+  context: () => ({ id: state.id, doc: state.doc })
 });
 
 const loginOverlay = document.getElementById('login-overlay');

@@ -424,6 +424,7 @@ public class ChartsApiTests
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-link.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "selection.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "paging.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "inspector-model.test.mjs"));
 
         Process process;
         try

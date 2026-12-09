@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   chartEntryForSymbol,
-  frameRange,
+  frameWindow,
   nearestMarkerIndex,
   nearestTimeIndex,
   spanBounds,
@@ -37,23 +37,27 @@ test('the trade symbol finds its captured chart, whatever form the list spells',
 });
 
 test('framing picks the bars the trade covers, padded on both sides', () => {
-  const range = frameRange(times, minute(4), minute(10));
-  assert.equal(range.from, 4 - 2, 'one trading day of padding on the entry side');
-  assert.equal(range.to, 10 + 2);
-  assert.ok(range.from < 4 && range.to > 10, 'both ends stay visible');
+  const span = frameWindow(times, minute(4), minute(10));
+  assert.equal((span.to - span.from) / 60, 10, 'seven bars of trade plus two bars of padding each side');
+  assert.equal(span.from, minute(2), 'the entry keeps room before it');
+  assert.equal(span.to, minute(12), 'the exit keeps room after it');
 
-  const wide = frameRange(times, minute(0), minute(19));
-  assert.equal(wide.from, -3, 'a wide trade still gets its padding');
-  assert.equal(wide.to, 22);
+  const single = frameWindow(times, minute(7), minute(7));
+  assert.deepEqual(single, { from: minute(5), to: minute(9) },
+    'a one-bar trade is padded by the minimum, not swallowed');
 
-  const single = frameRange(times, minute(7), minute(7));
-  assert.deepEqual(single, { from: 5, to: 9 }, 'a one-bar trade is padded by the minimum, not swallowed');
+  const before = frameWindow(times, minute(0) - 3600, minute(2));
+  assert.equal(before.from, minute(0) - 2 * 60, 'a trade before the chart is still framed with room');
 
-  assert.equal(frameRange([], 0, 1), null);
-  assert.equal(frameRange(null, 0, 1), null);
+  const after = frameWindow(times, minute(18), minute(19) + 3600);
+  assert.equal(after.to, minute(19) + 2 * 60);
 
-  const longest = frameRange(Array.from({ length: 4000 }, (_, index) => minute(index)), minute(0), minute(3999));
-  assert.deepEqual(longest, { from: -40, to: 4039 }, 'the cap keeps a long trade from zooming out to nothing');
+  assert.equal(frameWindow([], 0, 1), null);
+  assert.equal(frameWindow(null, 0, 1), null);
+
+  const long = Array.from({ length: 4000 }, (_, index) => minute(index));
+  const longest = frameWindow(long, minute(0), minute(3999));
+  assert.equal(longest.to - longest.from, (3999 + 2 * 40) * 60, 'the cap keeps a long trade from zooming out to nothing');
 });
 
 test('a time outside the plotted bars snaps to the nearest one', () => {

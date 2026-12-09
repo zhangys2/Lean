@@ -13,7 +13,7 @@ export function createSpanShade({ fill = 'rgba(245, 196, 81, 0.16)', edge = 'rgb
   let series = null;
   let requestUpdate = null;
   let span = null;
-  let rangeSubscription = null;
+  let subscribedScale = null;
 
   function paneHeight() {
     const pane = series && typeof series.getPane === 'function' ? series.getPane() : null;
@@ -56,13 +56,18 @@ export function createSpanShade({ fill = 'rgba(245, 196, 81, 0.16)', edge = 'rgb
       chart = param && param.chart ? param.chart : null;
       series = param && param.series ? param.series : null;
       requestUpdate = param && typeof param.requestUpdate === 'function' ? param.requestUpdate : null;
-      if (chart && typeof chart.timeScale === 'function') {
-        rangeSubscription = chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+      const scale = chart && typeof chart.timeScale === 'function' ? chart.timeScale() : null;
+      if (scale && typeof scale.subscribeVisibleLogicalRangeChange === 'function') {
+        scale.subscribeVisibleLogicalRangeChange(onRangeChange);
+        subscribedScale = scale;
       }
     },
     detached() {
-      if (typeof rangeSubscription === 'function') rangeSubscription();
-      rangeSubscription = null;
+      // The library's subscribe returns nothing; the matching unsubscribe takes the handler back.
+      if (subscribedScale && typeof subscribedScale.unsubscribeVisibleLogicalRangeChange === 'function') {
+        subscribedScale.unsubscribeVisibleLogicalRangeChange(onRangeChange);
+      }
+      subscribedScale = null;
       chart = null;
       series = null;
       requestUpdate = null;

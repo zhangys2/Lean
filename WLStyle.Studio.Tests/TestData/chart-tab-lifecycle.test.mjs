@@ -107,6 +107,8 @@ async function boot({ mountCharts } = {}) {
     mountOptimizer: async () => ({ destroy() {} }),
     selection: createSelectionStore(),
     forgetTrades() {},
+    forgetCharts() {},
+    mountInspector: () => ({ destroy() {} }),
     mountCharts: mountCharts ?? stubMountCharts
   };
   vm.runInNewContext(source, context, { filename: appPath });

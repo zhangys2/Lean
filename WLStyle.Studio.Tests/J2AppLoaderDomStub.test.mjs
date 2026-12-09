@@ -96,6 +96,8 @@ async function boot({ populated = false, fixture = false } = {}) {
     },
     selection: createSelectionStore(),
     forgetTrades() {},
+    forgetCharts() {},
+    mountInspector: () => ({ destroy() {} }),
     mountCharts: async () => ({ destroy() {} })
   };
   vm.runInNewContext(source, context, { filename: appPath });
