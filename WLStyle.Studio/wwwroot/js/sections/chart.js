@@ -296,13 +296,13 @@ export async function mountCharts(panel, { id } = {}) {
   }
 
   if (!list || list.availability !== 'available') {
-    card.append(unavailable('Charts', text(list && list.reason, 'not available')));
+    card.append(unavailable('Charts', `${text(list && list.reason, 'not available')}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
     return { destroy() { clear(panel); } };
   }
 
   const symbols = Array.isArray(list.symbols) ? list.symbols : [];
   if (symbols.length === 0) {
-    card.append(unavailable('Charts', 'not available'));
+    card.append(unavailable('Charts', 'Chart data was not captured. Enable “Capture chart data” on the Backtest page before starting a run.'));
     return { destroy() { clear(panel); } };
   }
 

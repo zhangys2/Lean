@@ -95,6 +95,8 @@ function renderSettings() {
     element.required = !capability.applicable && capability.fixedValue != null;
   }
   $('start').disabled = !strategy.runnable;
+  $('chartSymbols').value = strategy.capabilities?.find((item) => item.key === 'wl-symbols')?.fixedValue
+    || $('symbols').value;
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
 
   const holder = $('parameters');
@@ -132,7 +134,7 @@ function payload() {
   });
   // Blank fields are omitted (null / empty): the engine default of that strategy applies.
   const symbols = $('symbols').value.split(',').map((value) => value.trim()).filter(Boolean);
-  return {
+  const body = {
     strategy: $('strategy').value,
     dataset: 'local-lean',
     symbols,
@@ -147,6 +149,14 @@ function payload() {
     slippagePercent: optionalNumber('slippagePercent'),
     parameters
   };
+  if ($('captureCharts').checked) {
+    body.captureCharts = {
+      enabled: true,
+      symbols: $('chartSymbols').value.split(',').map((value) => value.trim().toUpperCase()).filter(Boolean),
+      indicators: [...document.querySelectorAll('#chartIndicators input:checked')].map((input) => input.value)
+    };
+  }
+  return body;
 }
 
 function clientErrors(body) {
@@ -337,4 +347,9 @@ $('cancel').addEventListener('click', async () => {
 });
 
 $('strategy').addEventListener('change', renderSettings);
+$('captureCharts').addEventListener('change', () => {
+  const enabled = $('captureCharts').checked;
+  $('chartSymbols').disabled = !enabled;
+  document.querySelectorAll('#chartIndicators input').forEach((input) => { input.disabled = !enabled; });
+});
 loadStrategies();

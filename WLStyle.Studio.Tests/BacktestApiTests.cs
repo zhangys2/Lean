@@ -63,6 +63,10 @@ public class BacktestApiTests
         settings.StartDate = "2013-10-07";
         settings.EndDate = "2013-10-07";
         settings.Resolution = "Minute";
+        settings.CaptureCharts = new ChartCaptureSettings
+        {
+            Enabled = true, Symbols = new[] { "SPY" }, Indicators = new[] { "SMA" }
+        };
         var response = await host.PostAsync("/api/backtests", settings);
         Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
             await response.Content.ReadAsStringAsync());
@@ -90,5 +94,15 @@ public class BacktestApiTests
         var runDirectory = Path.Combine(roots.Results, id);
         Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "storage", "wl-scorecard", "closed-trades.json")));
         Assert.IsTrue(File.Exists(Path.Combine(runDirectory, "storage", "wl-scorecard", "nsf-positions.json")));
+
+        var chartListResponse = await host.Client.GetAsync($"/api/results/{id}/charts");
+        Assert.AreEqual(HttpStatusCode.OK, chartListResponse.StatusCode);
+        using var chartList = JsonDocument.Parse(await chartListResponse.Content.ReadAsStringAsync());
+        var chartKey = chartList.RootElement.GetProperty("symbols")[0].GetProperty("key").GetString();
+        var chartResponse = await host.Client.GetAsync($"/api/results/{id}/charts/{chartKey}");
+        Assert.AreEqual(HttpStatusCode.OK, chartResponse.StatusCode);
+        using var chart = JsonDocument.Parse(await chartResponse.Content.ReadAsStringAsync());
+        Assert.Greater(chart.RootElement.GetProperty("bars").GetArrayLength(), 0,
+            "a real-engine run with chart capture must return bars from the chart API");
     }
 }

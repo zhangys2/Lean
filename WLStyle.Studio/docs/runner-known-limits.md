@@ -12,6 +12,10 @@ Trusted local single-user tool. Not a sandbox for untrusted strategy code.
 - **Local data gate is “data found”, not full coverage.** One in-range daily/hour row or one minute trade zip admits the request. Studio has no market calendar; missing-day completeness is not claimed. Lean’s `show-missing-data-logs` stays off in the audited run config.
 - **Results listing.** Studio-owned folders (`.run-owned` + manifest) appear under `GET /api/results` only when the runner committed `completed`. Failed, cancelled, in-progress and interrupted runs stay on `/api/runs`. Imported folders without a Studio manifest are unchanged.
 
+## Chart capture
+
+- Chart artifacts are opt-in from the Backtest form. The API accepts chart capture only for strategies discovered by the metadata catalog as `WLStrategyBase` subclasses; Studio validates at most eight unique uppercase engine-format symbols and the engine's six supported indicator names. Capture defaults off, so runs without the optional block receive exactly the previous parameter set. Chart data is bounded by the engine's per-symbol and per-run budgets; rejected, missing, or budget-exhausted artifacts may leave no bars to display. To get chart data, enable **Capture chart data** before starting the run.
+
 ## Engine diagnostics
 
 - **Only a narrow allowlist of known rejections is surfaced.** When the child exits nonzero, Studio scans at most the last 64 KiB from each source, in precedence order: stderr, stdout, then `log.txt` if strategy code created it. The Studio ConsoleLogHandler config does not create `log.txt`. It opens sources with no-follow regular-handle checks, skips source read failures, and classifies only complete records. A clipped record is marked with byte `0xFF` before its newline. The published `failureDetail` is fixed Studio text plus two validated dates, never captured log text. The phrase is an exact allowlist, not proof of authenticated origin, and appears in list, detail, and matching retained or synthesized SSE terminal frames.

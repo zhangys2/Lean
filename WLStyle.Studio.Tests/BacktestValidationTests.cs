@@ -94,6 +94,47 @@ public class BacktestValidationTests
             "non-numeric text must fail the engine decimal parser");
     }
 
+    [TestCase("bad symbol", new[] { "bad symbol" }, new string[0])]
+    [TestCase("unknown indicator", new[] { "SPY" }, new[] { "STOCH" })]
+    [TestCase("too many symbols", new[] { "SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "TSLA", "AMZN" }, new string[0])]
+    public void ChartCaptureRejectsEngineInvalidInput(string _, string[] symbols, string[] indicators)
+    {
+        var (catalog, resolver) = Build();
+        var settings = BacktestTestSupport.Settings();
+        settings.CaptureCharts = new ChartCaptureSettings { Enabled = true, Symbols = symbols, Indicators = indicators };
+        Assert.IsTrue(Validate(catalog, resolver, settings).Any(error => error.Field.StartsWith("captureCharts", StringComparison.Ordinal)));
+    }
+
+    [Test]
+    public void ChartCaptureRequiresCatalogVerifiedStrategy()
+    {
+        var (catalog, resolver) = Build();
+        var settings = BacktestTestSupport.Settings();
+        settings.Strategy = "System.String";
+        settings.CaptureCharts = new ChartCaptureSettings { Enabled = true, Symbols = new[] { "SPY" } };
+        var errors = BacktestValidation.Validate(settings, null, resolver);
+        Assert.IsTrue(errors.Any(error => error.Field == "captureCharts"));
+    }
+
+    [Test]
+    public void ChartCaptureAddsOnlyChartKeysWhenEnabledAndLeavesOffParametersUnchanged()
+    {
+        var (catalog, _) = Build();
+        var settings = BacktestTestSupport.Settings();
+        var descriptor = catalog.Find(settings.Strategy);
+        var baseline = BacktestValidation.PassedParameters(settings, descriptor);
+        settings.CaptureCharts = new ChartCaptureSettings { Enabled = false };
+        CollectionAssert.AreEquivalent(baseline, BacktestValidation.PassedParameters(settings, descriptor));
+        settings.CaptureCharts = new ChartCaptureSettings
+        {
+            Enabled = true, Symbols = new[] { "SPY" }, Indicators = new[] { "SMA", "RSI" }
+        };
+        var passed = BacktestValidation.PassedParameters(settings, descriptor);
+        Assert.AreEqual("true", passed["wl-charts"]);
+        Assert.AreEqual("SPY", passed["wl-charts-symbols"]);
+        Assert.AreEqual("SMA,RSI", passed["wl-charts-indicators"]);
+    }
+
     [Test]
     public void UnknownJsonPropertiesAreRejected()
     {
