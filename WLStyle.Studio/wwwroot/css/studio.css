@@ -22,6 +22,11 @@ body {
   line-height: 1.45;
   background: var(--bg);
   color: var(--text);
+  /* A column, so the shell can take exactly the room left under the real header height: the guessed
+     pixel height in its min-height is what pushed a two-pixel scrollbar onto every tab. */
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
 }
 
 .topbar {
@@ -38,7 +43,9 @@ body {
 .brand { font-weight: 650; letter-spacing: 0.02em; font-size: 15px; }
 .brand-sub { color: var(--muted); font-weight: 400; }
 .view-tabs { display: flex; gap: 4px; }
-.editor-view { padding: 14px 18px 32px; min-height: calc(100vh - 49px); }
+.editor-view { padding: 14px 18px 32px; flex: 1 1 auto; min-height: 0; }
+/* The two top-level views carry a display of their own, which beats the UA rule for [hidden]. */
+.shell[hidden], .editor-view[hidden] { display: none; }
 .topbar-actions { display: flex; gap: 8px; align-items: center; }
 .field-inline { color: var(--muted); }
 
@@ -58,7 +65,8 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .shell {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
-  min-height: calc(100vh - 49px);
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .sidebar {

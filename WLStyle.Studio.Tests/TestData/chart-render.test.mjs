@@ -363,6 +363,19 @@ test('an artifact without an exchange zone keeps the library defaults', () => {
   assert.equal(state.options.timeScale.tickMarkFormatter, undefined);
 });
 
+test('the Charts tab fits the window and adds no page scrollbar of its own', () => {
+  const { panelHeight } = chartModule;
+  const height = panelHeight({ viewport: 1000, top: 64, paddingBottom: 32 });
+  assert.equal(height, 904, 'the panel ends on the bottom padding line');
+  assert.equal(height + 32 + 64, 1000, 'nothing below the panel pushes the page');
+  assert.notEqual(height, 1000 - 64 - 18,
+    'a guessed bottom gap leaves the page 14 px too tall, which is the scrollbar this replaces');
+  assert.equal(panelHeight({ viewport: 400, top: 300, paddingBottom: 32 }), 320,
+    'a short window keeps the stack above its minimum instead of collapsing');
+  assert.equal(panelHeight({ viewport: 1000, top: -100, paddingBottom: 32 }), 1068,
+    'a scrolled page measures from the panel edge, so the tab grows no further');
+});
+
 test('plot budget constant is exported unchanged', () => {
   assert.equal(MaxPlotPoints, 45000,
     'the cap covers a Studio capture whole: 4000 bars, 1000 markers and 40000 indicator values');

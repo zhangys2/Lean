@@ -19,9 +19,6 @@ export const MaxPlotPoints = 45000;
 /** Below this the pane stack stops being a chart; the Charts tab never shrinks past it. */
 const MinChartHeight = 320;
 
-/** Room kept under the chart so it does not sit on the window edge. */
-const BottomGap = 18;
-
 /**
  * Narrowest bar the time scale may use. The library default (0.5 px) cannot show a multi-day
  * minute artifact in a narrow window, so fitting to content would leave the oldest bars off-screen.
@@ -75,6 +72,20 @@ function parseUtcSeconds(timeUtc) {
   if (!timeUtc || typeof timeUtc !== 'string') return NaN;
   const millis = Date.parse(timeUtc);
   return Number.isFinite(millis) ? Math.floor(millis / 1000) : NaN;
+}
+
+/**
+ * Height the Charts tab panel takes: the window, minus the panel's own top edge and the page's own
+ * bottom padding. Flush to the viewport on purpose: a guessed bottom gap is exactly what left the
+ * tab sitting on a page scrollbar.
+ *
+ * @param {{viewport: number, top: number, paddingBottom?: number}} box `top` is the panel's distance
+ *   from the top of the visible page, i.e. `getBoundingClientRect().top`
+ * @param {number} [minimum] shortest the tab may become
+ * @returns {number} the panel height in pixels
+ */
+export function panelHeight({ viewport, top, paddingBottom = 0 }, minimum = MinChartHeight) {
+  return Math.max(minimum, Math.floor(viewport - top - paddingBottom));
 }
 
 /** Height the container can give the pane stack right now. */
@@ -489,12 +500,15 @@ export async function mountCharts(panel, { id } = {}) {
   canvas.className = 'chart chart-stack';
   card.append(legendHost, canvas);
 
-  // The tab owns the window height: measure what is left under the toolbar and keep the chart
-  // exactly that tall, so a window resize reflows the stack instead of leaving a scrollbar.
+  // The tab owns the window height: the stack takes exactly the room left under the toolbar and
+  // above the page's own bottom padding, so the Charts tab adds no page scrollbar of its own.
   function fitPanel() {
-    const top = panel.getBoundingClientRect().top;
-    const room = window.innerHeight - top - BottomGap;
-    panel.style.height = `${Math.max(MinChartHeight, Math.round(room))}px`;
+    const view = panel.closest('.content') || panel.parentElement;
+    panel.style.height = `${panelHeight({
+      viewport: document.documentElement.clientHeight || window.innerHeight,
+      top: panel.getBoundingClientRect().top,
+      paddingBottom: view ? parseFloat(window.getComputedStyle(view).paddingBottom) || 0 : 0
+    })}px`;
   }
   fitPanel();
   window.addEventListener('resize', fitPanel);
