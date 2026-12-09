@@ -3,6 +3,7 @@
 
 import { pick, sectionValue, sourceReason } from './format.js';
 import { announceAuthRequired, assertSessionCurrent, fetchInSession, markAuthenticated } from './auth-session.js';
+import { collectPages } from './paging.js';
 
 async function failureReason(response, url) {
   const fallback = `Request failed (${response.status}) for ${url}`;
@@ -156,15 +157,7 @@ export async function getTradesPage(id, paging) {
 }
 
 export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50 } = {}) {
-  const rows = [];
-  let offset = 0;
-  for (let page = 0; page < maxPages; page++) {
-    const result = await getCurvePage(id, { offset, limit: pageSize });
-    rows.push(...result.rows);
-    if (result.rows.length < pageSize || rows.length >= result.total) return rows;
-    offset += result.rows.length;
-  }
-  return rows;
+  return collectPages((offset) => getCurvePage(id, { offset, limit: pageSize }), { maxPages });
 }
 
 export async function listCharts(id) {

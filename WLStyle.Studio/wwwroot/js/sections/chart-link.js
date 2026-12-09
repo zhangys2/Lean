@@ -127,3 +127,29 @@ export function nearestMarkerIndex(times, target) {
   }
   return best;
 }
+
+/**
+ * The span a shaded band should cover on a plotted line: the curve's own points nearest to the
+ * trade's entry and exit, so both band edges sit on drawn data instead of in empty space. The result
+ * is clamped to the curve, which is what keeps a trade that starts before the first point (or ends
+ * after the last) visible instead of dropping off the chart.
+ *
+ * @param {number[]} times ascending curve times in seconds
+ * @param {number} from seconds, the trade's entry
+ * @param {number} to seconds, the trade's exit
+ * @returns {{from: number, to: number}|null} null when there is no curve to shade
+ */
+export function spanBounds(times, from, to) {
+  if (!Array.isArray(times) || times.length === 0) return null;
+  if (!Number.isFinite(from) && !Number.isFinite(to)) return null;
+  const start = Number.isFinite(from) ? from : to;
+  // The two bounds are ordered below, so a span handed over the wrong way round still shades.
+  const end = Number.isFinite(to) ? to : start;
+  const first = nearestTimeIndex(times, start);
+  const last = nearestTimeIndex(times, end);
+  if (first < 0 || last < 0) return null;
+  return {
+    from: times[Math.min(first, last)],
+    to: times[Math.max(first, last)]
+  };
+}

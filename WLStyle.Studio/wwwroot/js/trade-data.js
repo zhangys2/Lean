@@ -3,6 +3,7 @@
 // got back as its own stride instead of assuming a page size.
 
 import { getTradesPage } from './api.js';
+import { collectPages } from './paging.js';
 import { normalizeTrades } from './selection.js';
 
 /** Rows requested per call; the server clamps it, so read `rows.length` and never assume it. */
@@ -12,13 +13,9 @@ const MaxPages = 500;
 const cache = new Map();
 
 async function fetchAll(id) {
-  const rows = [];
-  for (let page = 0; page < MaxPages; page += 1) {
-    const result = await getTradesPage(id, { offset: rows.length, limit: PageSize });
-    const added = Array.isArray(result.rows) ? result.rows : [];
-    rows.push(...added);
-    if (added.length === 0 || rows.length >= result.total) break;
-  }
+  const rows = await collectPages(
+    (offset) => getTradesPage(id, { offset, limit: PageSize }),
+    { maxPages: MaxPages });
   return normalizeTrades(rows);
 }
 

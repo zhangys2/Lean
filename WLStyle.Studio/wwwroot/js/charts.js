@@ -17,9 +17,16 @@ function ordered(data) {
     .sort((a, b) => a.time - b.time);
 }
 
-export function lineChart(container, points, { color = '#64b5f6', title = '' } = {}) {
+/**
+ * Draws one line series and hands back the pieces a caller needs to link it to something else (the
+ * chart, its series, the plotted points). `onPick` receives the time of a clicked point, which is
+ * how a click on the equity curve becomes a trade.
+ *
+ * @returns {{chart: object, series: object, points: object[]}|null} null when it cannot be drawn
+ */
+export function lineChart(container, points, { color = '#64b5f6', title = '', onPick = null } = {}) {
   const lib = library();
-  if (!lib || !points.length) return false;
+  if (!lib || !points.length) return null;
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
     height: 260,
@@ -36,7 +43,12 @@ export function lineChart(container, points, { color = '#64b5f6', title = '' } =
   });
   observer.observe(container);
   container._wlResizeObserver = observer;
-  return true;
+  if (typeof onPick === 'function' && typeof chart.subscribeClick === 'function') {
+    chart.subscribeClick((param) => {
+      if (param && Number.isFinite(param.time)) onPick(param.time);
+    });
+  }
+  return { chart, series, points };
 }
 
 export function candlestickChart(container, bars) {

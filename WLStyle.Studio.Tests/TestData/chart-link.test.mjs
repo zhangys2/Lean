@@ -8,6 +8,7 @@ import {
   frameRange,
   nearestMarkerIndex,
   nearestTimeIndex,
+  spanBounds,
   symbolStem
 } from '../../WLStyle.Studio/wwwroot/js/sections/chart-link.js';
 
@@ -72,4 +73,18 @@ test('the marker nearest a click is the one the click landed on', () => {
   assert.equal(nearestMarkerIndex([], 0), -1);
   assert.equal(nearestMarkerIndex(markers, NaN), -1);
   assert.equal(nearestMarkerIndex([NaN, minute(9)], minute(9)), 1, 'an unusable marker time is skipped');
+});
+
+test('a shaded span is clamped to the points the curve actually draws', () => {
+  assert.deepEqual(spanBounds(times, minute(4), minute(9)), { from: minute(4), to: minute(9) });
+  assert.deepEqual(spanBounds(times, minute(0) - 5000, minute(3)), { from: minute(0), to: minute(3) },
+    'a trade that starts before the curve is shaded from its first point');
+  assert.deepEqual(spanBounds(times, minute(17), minute(19) + 5000), { from: minute(17), to: minute(19) },
+    'a trade that ends after the curve is shaded to its last point');
+  assert.deepEqual(spanBounds(times, minute(6) + 5, minute(6) + 5), { from: minute(6), to: minute(6) },
+    'a trade inside one bar still lands on that bar');
+  const inverted = spanBounds(times, minute(12), minute(2));
+  assert.deepEqual(inverted, { from: minute(2), to: minute(12) }, 'a reversed span is still one band');
+  assert.equal(spanBounds([], minute(1), minute(2)), null);
+  assert.equal(spanBounds(times, NaN, NaN), null);
 });

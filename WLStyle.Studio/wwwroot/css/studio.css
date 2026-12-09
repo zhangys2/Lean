@@ -159,6 +159,8 @@ dl h3 { grid-column: 1 / -1; }
 .chart { height: 360px; width: 100%; }
 .chart + .chart { margin-top: 10px; }
 .chart-label { color: var(--muted); font-size: 11px; margin: 0 0 4px; }
+/* The linked-selection caption above the equity curves: the trade the shading belongs to. */
+.chart-link-hint { color: #f5c451; margin-bottom: 8px; }
 .chart-note {
   margin: 0 0 10px;
   padding: 8px 10px;
