@@ -226,6 +226,34 @@ export function nearestTradeIndex(trades, seconds, accept = null) {
 }
 
 /**
+ * Index of the trade whose own fill is at `fill.seconds` on `fill.side`, falling back to the nearest
+ * trade when no trade starts or ends exactly there.
+ *
+ * A click on a chart marker lands on one order's arrow, and that order is either an entry or an exit:
+ * a buy marker is the entry of the trade it opened, a sell marker is the exit of the trade it closed
+ * (a reversal's sell closed one trade while opening the next). Resolving by time alone is not enough,
+ * because an earlier trade that is still open covers the later entry's time and ties at distance zero.
+ *
+ * @param {(trade: object) => boolean} [accept] narrows the candidates, e.g. to the chart's own symbol
+ * @param {{seconds: number, side?: string}} fill the marker's time and the side it was drawn for
+ * @returns {number} index into `trades`, or -1 when there is nothing to choose
+ */
+export function fillTradeIndex(trades, fill, accept = null) {
+  if (!Array.isArray(trades) || trades.length === 0) return -1;
+  const seconds = fill && Number.isFinite(fill.seconds) ? fill.seconds : NaN;
+  if (!Number.isFinite(seconds)) return -1;
+  const allowed = typeof accept === 'function' ? accept : () => true;
+  const field = fill.side === 'buy' ? 'entrySeconds' : fill.side === 'sell' ? 'exitSeconds' : '';
+  if (field) {
+    const exact = trades.findIndex((trade) => allowed(trade) && trade[field] === seconds);
+    if (exact >= 0) return exact;
+  }
+  // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)
+  // still answers with the trade open at that time, which is what a click on the curve does.
+  return nearestTradeIndex(trades, seconds, allowed);
+}
+
+/**
  * The selection store shared by every linked view.
  *
  * @returns {{
@@ -234,7 +262,8 @@ export function nearestTradeIndex(trades, seconds, accept = null) {
  *   setTrades: (trades: object[]) => void,
  *   select: (index: number) => void,
  *   selectKey: (key: string) => void,
- *   selectNearest: (seconds: number) => void,
+ *   selectNearest: (seconds: number, accept?: (trade: object) => boolean) => void,
+ *   selectFill: (fill: {seconds: number, side?: string}, accept?: (trade: object) => boolean) => void,
  *   next: () => void,
  *   previous: () => void,
  *   clear: () => void,
@@ -292,6 +321,10 @@ export function createSelectionStore() {
     },
     selectNearest(seconds, accept) {
       select(nearestTradeIndex(trades, seconds, accept));
+    },
+    /** Selects the trade a chart marker's fill belongs to; see `fillTradeIndex`. */
+    selectFill(fill, accept) {
+      select(fillTradeIndex(trades, fill, accept));
     },
     /** Steps one trade on and stops at the end rather than dropping the selection. */
     next() {

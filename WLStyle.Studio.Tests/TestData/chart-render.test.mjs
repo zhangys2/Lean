@@ -17,13 +17,19 @@ const chartModule = await import('../../WLStyle.Studio/wwwroot/js/sections/chart
 const { buildChart, MaxPlotPoints } = chartModule;
 const { DefaultChartHeight, OscillatorPaneHeight, panePlan } =
   await import('../../WLStyle.Studio/wwwroot/js/sections/chart-panes.js');
+const { createSelectionStore, normalizeTrades } =
+  await import('../../WLStyle.Studio/wwwroot/js/selection.js');
 
 /** Stub container height, i.e. what the .chart CSS box offers before the plan is applied. */
 const BoxHeight = 360;
 
 function makeLibrary() {
   const chartState = {
-    series: [], panes: [], markers: [], markerSeries: null, appliedOptions: [], fits: 0
+    series: [], panes: [], markers: [], markerSeries: null, appliedOptions: [], fits: 0,
+    // What the library would report for a pointer click, and the fixed mapping a test clicks against.
+    click: null,
+    firstBar: Math.floor(Date.parse(iso(1)) / 1000),
+    xPerDay: 100
   };
   const paneAt = (index) => {
     while (chartState.panes.length <= index) {
@@ -40,6 +46,8 @@ function makeLibrary() {
       const entry = { kind: definition.type, options, paneIndex, margins: null, scaleMarginsCalls: [] };
       entry.api = {
         setData() {},
+        // A marker glyph hangs from the bar's own low or high, so the price axis is what places it.
+        priceToCoordinate: (price) => 500 - price * 10,
         priceScale: () => ({
           applyOptions: (o) => {
             entry.scaleMarginsCalls.push(o);
@@ -53,7 +61,13 @@ function makeLibrary() {
     },
     panes: () => chartState.panes,
     priceScale: (id) => ({ applyOptions: () => {} }),
-    timeScale: () => ({ fitContent() { chartState.fits += 1; } }),
+    timeScale: () => ({
+      fitContent() { chartState.fits += 1; },
+      timeToCoordinate: (time) => (Number.isFinite(time)
+        ? (time - chartState.firstBar) / 86400 * chartState.xPerDay + chartState.xPerDay
+        : null)
+    }),
+    subscribeClick(handler) { chartState.click = handler; },
     applyOptions(options) { chartState.appliedOptions.push(options); },
     remove() {}
   };
@@ -379,4 +393,66 @@ test('the Charts tab fits the window and adds no page scrollbar of its own', () 
 test('plot budget constant is exported unchanged', () => {
   assert.equal(MaxPlotPoints, 45000,
     'the cap covers a Studio capture whole: 4000 bars, 1000 markers and 40000 indicator values');
+});
+
+// A marker click is a click on one fill: the side the marker was drawn for travels with the shape, and
+// the selection resolves it to the trade whose own entry or exit that fill is. Resolving by time alone
+// ties at distance zero whenever an earlier trade is still open when the later one is entered, and the
+// earlier trade wins by source order.
+const daySeconds = (day) => Math.floor(Date.parse(iso(day)) / 1000);
+const dayX = (day) => (daySeconds(day) - daySeconds(1)) / 86400 * 100 + 100;
+const markerOf = (side, day) => ({ timeUtc: iso(day), side, quantity: side === 'buy' ? '1' : '-1' });
+const tradeOf = (entryDay, exitDay, quantity = 1) => ({
+  Symbol: 'SPY R735QTJ8XC9X',
+  EntryTimeUtc: iso(entryDay),
+  ExitTimeUtc: iso(exitDay),
+  Quantity: quantity, EntryPrice: 10, ExitPrice: 11, Fees: 1, EntryBasis: 10, NetProfit: 1, BarsHeld: 1
+});
+
+/** Clicks the glyph the library would have drawn for a marker at `day`, on `side` of its bar. */
+function clickMarker(state, day, side) {
+  const anchorY = side === 'buy' ? 500 - 9 * 10 : 500 - 12 * 10;
+  const y = side === 'buy' ? anchorY + 10 : anchorY - 10;
+  state.click({ time: daySeconds(day), point: { x: dayX(day), y } });
+}
+
+test('a marker click hands over the fill’s own time and side', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 3), markerOf('sell', 6)] },
+    { fill: true, onPickTrade: (seconds, marker) => picks.push({ seconds, marker }) });
+
+  clickMarker(state, 3, 'buy');
+  clickMarker(state, 6, 'sell');
+  assert.deepEqual(picks.map((pick) => pick.seconds), [daySeconds(3), daySeconds(6)]);
+  assert.deepEqual(picks.map((pick) => pick.marker.side), ['buy', 'sell'],
+    'the shape carries the side it was drawn for, so the pick knows which fill it is');
+});
+
+test('the later entry marker of a pyramided pair selects its own trade', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(2, 6), tradeOf(3, 8)]));
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 2), markerOf('buy', 3), markerOf('sell', 8)] },
+    { fill: true, onPickTrade: (seconds, marker) => store.selectFill({ seconds, side: marker.side }) });
+
+  clickMarker(state, 3, 'buy');
+  assert.equal(store.get().index, 1, 'the entry arrow clicked is the second trade, not the still-open first');
+  clickMarker(state, 2, 'buy');
+  assert.equal(store.get().index, 0);
+  clickMarker(state, 8, 'sell');
+  assert.equal(store.get().index, 1, 'the exit marker is the trade that closed there');
+});
+
+test('a reversal click highlights the trade the fill closed', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(2, 4), tradeOf(4, 7, -1)]));
+  const state = render(
+    { ...artifact, markers: [markerOf('sell', 4), markerOf('buy', 7)] },
+    { fill: true, onPickTrade: (seconds, marker) => store.selectFill({ seconds, side: marker.side }) });
+
+  clickMarker(state, 4, 'sell');
+  assert.equal(store.get().index, 0, 'the sell at the reversal closed the long');
+  clickMarker(state, 7, 'buy');
+  assert.equal(store.get().index, 1, 'the buy that covered the short is its exit');
 });

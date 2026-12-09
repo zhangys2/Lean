@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSelectionStore,
+  fillTradeIndex,
   nearestTradeIndex,
   normalizeTrade,
   normalizeTrades,
@@ -313,4 +314,87 @@ test('a nearest-time lookup can be limited to the trades of one symbol', () => {
   const after = list[1].exitSeconds + 3600;
   assert.equal(nearestTradeIndex(list, after, spyers), 1, 'after both spans, the nearest one of that symbol');
   assert.equal(nearestTradeIndex(list, insideBoth, () => false), -1, 'nothing to choose when the filter refuses all');
+});
+
+// A chart marker is a fill, not a moment: the click lands on one order's arrow, and that order is the
+// entry of one trade or the exit of another. Resolving by time alone ties at distance zero whenever an
+// earlier trade is still open at the later entry, and the first trade in the list wins.
+test('a marker click selects the trade whose own fill it is, not the earlier overlapping one', () => {
+  const minute = (index) => Math.floor(Date.parse('2014-03-03T14:30:00Z') / 1000) + index * 60;
+  const at = (entry, exit) => ({
+    Symbol: 'SPY R735QTJ8XC9X',
+    EntryTimeUtc: new Date(entry * 1000).toISOString(),
+    ExitTimeUtc: new Date(exit * 1000).toISOString(),
+    Quantity: 1, EntryPrice: 100, ExitPrice: 101, Fees: 1, EntryBasis: 100, NetProfit: 1, BarsHeld: 1
+  });
+  const pyramid = normalizeTrades([at(minute(0), minute(6)), at(minute(2), minute(8))]);
+  assert.deepEqual(pyramid.map((trade) => [trade.entrySeconds, trade.exitSeconds]),
+    [[minute(0), minute(6)], [minute(2), minute(8)]]);
+
+  // The second entry is inside the first trade's span, so a nearest-open-trade rule ties at zero and
+  // answers the first trade: the fill identity is what breaks it.
+  assert.equal(nearestTradeIndex(pyramid, minute(2)), 0,
+    'the time-only rule is the tie this fixes, and it still answers the first trade');
+  assert.equal(fillTradeIndex(pyramid, { seconds: minute(2), side: 'buy' }), 1,
+    'the later entry marker is the second trade');
+  assert.equal(fillTradeIndex(pyramid, { seconds: minute(0), side: 'buy' }), 0,
+    'the first entry marker is the first trade');
+  assert.equal(fillTradeIndex(pyramid, { seconds: minute(6), side: 'sell' }), 0,
+    'the first exit marker is the trade that closed there');
+  assert.equal(fillTradeIndex(pyramid, { seconds: minute(8), side: 'sell' }), 1);
+});
+
+test('a reversal marker belongs to the trade it closed, and the entry marker to the one it opened', () => {
+  const minute = (index) => Math.floor(Date.parse('2014-03-04T14:30:00Z') / 1000) + index * 60;
+  const at = (entry, exit, quantity) => ({
+    Symbol: 'SPY R735QTJ8XC9X',
+    EntryTimeUtc: new Date(entry * 1000).toISOString(),
+    ExitTimeUtc: new Date(exit * 1000).toISOString(),
+    Quantity: quantity, EntryPrice: 100, ExitPrice: 101, Fees: 1, EntryBasis: 100, NetProfit: 1, BarsHeld: 1
+  });
+  // A sell at minute 2 closes the long and opens the short with the same fill.
+  const rows = normalizeTrades([at(minute(0), minute(2), 1), at(minute(2), minute(5), -1)]);
+  assert.equal(fillTradeIndex(rows, { seconds: minute(2), side: 'sell' }), 0,
+    'the sell at the reversal closed the long, so the long is highlighted');
+  assert.equal(fillTradeIndex(rows, { seconds: minute(5), side: 'buy' }), 1,
+    'the buy that covered the short is its exit');
+  assert.equal(fillTradeIndex(rows, { seconds: minute(0), side: 'buy' }), 0);
+});
+
+test('a marker with no matching fill, or no side, still resolves the way a click on time does', () => {
+  const store = createSelectionStore();
+  store.setTrades(trades);
+  // A partial exit is a fill of a trade without being that trade's own exit stamp.
+  store.selectFill({ seconds: trades[1].entrySeconds + 30 });
+  assert.equal(store.get().index, 1, 'time alone is the fallback, not an error');
+  store.selectFill({ seconds: trades[1].entrySeconds + 30, side: 'sell' });
+  assert.equal(store.get().index, 1, 'a side that matches no exit falls back to the nearest trade');
+  store.selectFill({ seconds: NaN, side: 'buy' });
+  assert.equal(store.get(), null, 'an unusable time clears rather than keeping a stale row');
+});
+
+test('a marker resolves to a trade of the chart it was clicked on', () => {
+  const minute = (index) => Math.floor(Date.parse('2014-03-05T14:30:00Z') / 1000) + index * 60;
+  const at = (symbol, entry, exit) => ({
+    Symbol: symbol,
+    EntryTimeUtc: new Date(entry * 1000).toISOString(),
+    ExitTimeUtc: new Date(exit * 1000).toISOString(),
+    Quantity: 1, EntryPrice: 100, ExitPrice: 101, Fees: 1, EntryBasis: 100, NetProfit: 1, BarsHeld: 1
+  });
+  const rows = normalizeTrades([
+    at('AAPL R735QTJ8XC9X', minute(2), minute(9)),
+    at('SPY R735QTJ8XC9X', minute(0), minute(6)),
+    at('SPY R735QTJ8XC9X', minute(2), minute(8))
+  ]);
+  const spy = (trade) => trade.symbol.startsWith('SPY');
+  assert.equal(fillTradeIndex(rows, { seconds: minute(2), side: 'buy' }, spy), 2,
+    'another symbol entering at the same second does not answer for this chart');
+  assert.equal(fillTradeIndex(rows, { seconds: minute(2), side: 'buy' }), 0,
+    'without the filter the first exact entry in the list answers');
+  const store = createSelectionStore();
+  store.setTrades(rows);
+  store.selectFill({ seconds: minute(2), side: 'buy' }, spy);
+  assert.equal(store.get().trade.key, rows[2].key);
+  store.selectKey(rows[2].key);
+  assert.equal(store.get().index, 2, 'and the exact key is what the chart emphasised');
 });

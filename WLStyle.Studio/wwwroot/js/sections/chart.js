@@ -351,6 +351,9 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     const buy = side === 'buy' || quantity > 0;
     markerShapes.push({
       time,
+      // The side travels with the shape: a click on it is a click on this fill, and the selection
+      // has to know whether it landed on an entry or an exit to answer the trade it belongs to.
+      side: buy ? 'buy' : 'sell',
       position: buy ? 'belowBar' : 'aboveBar',
       color: buy ? '#7fd1a2' : '#ef8a8a',
       shape: buy ? 'arrowUp' : 'arrowDown',
@@ -767,10 +770,12 @@ export async function mountCharts(panel, { id } = {}) {
       built = buildChart(canvas, artifact, {
         fill: true,
         legend: legendHost,
-        // A click resolves inside this chart's own symbol: the marker's time is what identifies the
-        // fill, and the symbol is what keeps another instrument's overlapping trade out of it.
-        onPickTrade: (seconds) => selection.selectNearest(
-          seconds,
+        // A click resolves to the fill under the pointer, inside this chart's own symbol: the marker's
+        // time and side say which trade's entry or exit it is (an earlier trade still open covers the
+        // later entry's time, so the time alone would tie), and the symbol keeps another instrument's
+        // overlapping trade out of it.
+        onPickTrade: (seconds, marker) => selection.selectFill(
+          { seconds, side: marker && marker.side },
           (trade) => chartEntryForSymbol(trade.symbol, [{ ...meta, key }]) !== null)
       });
     } catch (error) {
