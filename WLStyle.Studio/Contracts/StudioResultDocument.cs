@@ -117,9 +117,17 @@ public sealed record ClosedTrade(
     SourceValue<decimal?> Mae,
     SourceValue<decimal?> Mfe,
     SourceValue<decimal?> MaePercent,
-    SourceValue<decimal?> MfePercent,
-    OrderSource? EntrySource = null,
-    OrderSource? ExitSource = null);
+    SourceValue<decimal?> MfePercent)
+{
+    /// <summary>
+    /// Strategy source location of the first entry order, when the run recorded one. Not part of the
+    /// positional shape, so destructuring a trade row keeps the fields it had before sources existed.
+    /// </summary>
+    public OrderSource EntrySource { get; init; }
+
+    /// <summary>Strategy source location of the last closing order, when the run recorded one.</summary>
+    public OrderSource ExitSource { get; init; }
+}
 
 public sealed record OrderSource(string File, int Line);
 

@@ -1023,6 +1023,127 @@ public class ResultsImportTests
     }
 
     [Test]
+    public void ClosedTradeSerializesItsOrderSourcesAsTheApiServesThem()
+    {
+        // The sources are ordinary members, so the API's web serializer must still emit them next to the
+        // positional fields and read them back.
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var row = new Contract.ClosedTrade(
+            "SPY", DateTime.UnixEpoch, DateTime.UnixEpoch, 2m, 100m, 104m, 0.5m, 200m, 7.5m, 3, 3.75m,
+            new Contract.SourceValue<string>("Long", null),
+            new Contract.SourceValue<decimal?>(-4m, null),
+            new Contract.SourceValue<decimal?>(8m, null),
+            new Contract.SourceValue<decimal?>(-2m, null),
+            new Contract.SourceValue<decimal?>(4m, null))
+        {
+            EntrySource = new Contract.OrderSource("SmaCrossWLStyle.cs", 42),
+            ExitSource = new Contract.OrderSource("SmaCrossWLStyle.cs", 57)
+        };
+
+        var json = JsonSerializer.Serialize(row, options);
+        StringAssert.Contains("\"entrySource\":{\"file\":\"SmaCrossWLStyle.cs\",\"line\":42}", json);
+        StringAssert.Contains("\"exitSource\":{\"file\":\"SmaCrossWLStyle.cs\",\"line\":57}", json);
+
+        var roundTripped = JsonSerializer.Deserialize<Contract.ClosedTrade>(json, options);
+        Assert.AreEqual(row, roundTripped);
+        Assert.AreEqual(42, roundTripped.EntrySource.Line);
+        Assert.AreEqual(57, roundTripped.ExitSource.Line);
+    }
+
+    [Test]
+    public void CapturedChartsAreReportedAsAvailableByTheResultDocument()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartComplete);
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            // The same run's charts are served by the chart list route, so the document must not report
+            // the captured artifacts as absent.
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartComplete);
+
+            Assert.AreEqual("available", list.Availability);
+            Assert.AreEqual(1, list.Symbols.Count);
+            Assert.AreEqual("available", reference.Availability);
+            Assert.AreEqual("charts", reference.Path, "the document points at the route that serves them");
+            Assert.AreEqual("chart-list-route", reference.PathKind);
+            Assert.IsNull(reference.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void LegacyResultWithoutCapturedChartsKeepsTheChartReferenceUnavailable()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartMissing);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartMissing);
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartMissing);
+
+            Assert.AreEqual("unavailable", list.Availability, "this run captured nothing to list");
+            Assert.AreEqual("unavailable", reference.Availability);
+            Assert.AreEqual("charts", reference.Path);
+            StringAssert.Contains("no per-symbol chart artifact was captured", reference.Reason);
+            Assert.IsFalse(reference.Reason.Contains("not emitted"),
+                "the reference states what this run has, not that charts are never emitted");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ClosedTradeKeepsThePositionalShapeCallersDeconstructed()
+    {
+        // A consumer written before order sources existed destructures the sixteen positional values in
+        // order. The two sources are set afterwards, so that code keeps compiling against the same
+        // arity and the same field order.
+        var row = new Contract.ClosedTrade(
+            "SPY", DateTime.UnixEpoch, DateTime.UnixEpoch, 2m, 100m, 104m, 0.5m, 200m, 7.5m, 3, 3.75m,
+            new Contract.SourceValue<string>("Long", null),
+            new Contract.SourceValue<decimal?>(-4m, null),
+            new Contract.SourceValue<decimal?>(8m, null),
+            new Contract.SourceValue<decimal?>(-2m, null),
+            new Contract.SourceValue<decimal?>(4m, null))
+        {
+            EntrySource = new Contract.OrderSource("SmaCrossWLStyle.cs", 42),
+            ExitSource = new Contract.OrderSource("SmaCrossWLStyle.cs", 57)
+        };
+
+        var (symbol, entryTimeUtc, exitTimeUtc, quantity, entryPrice, exitPrice, fees, entryBasis,
+            netProfit, barsHeld, returnPercent, direction, mae, mfe, maePercent, mfePercent) = row;
+
+        Assert.AreEqual("SPY", symbol);
+        Assert.AreEqual(DateTime.UnixEpoch, entryTimeUtc);
+        Assert.AreEqual(DateTime.UnixEpoch, exitTimeUtc);
+        Assert.AreEqual(2m, quantity);
+        Assert.AreEqual(100m, entryPrice);
+        Assert.AreEqual(104m, exitPrice);
+        Assert.AreEqual(0.5m, fees);
+        Assert.AreEqual(200m, entryBasis);
+        Assert.AreEqual(7.5m, netProfit);
+        Assert.AreEqual(3, barsHeld);
+        Assert.AreEqual(3.75m, returnPercent);
+        Assert.AreEqual("Long", direction.Value);
+        Assert.AreEqual(-4m, mae.Value);
+        Assert.AreEqual(8m, mfe.Value);
+        Assert.AreEqual(-2m, maePercent.Value);
+        Assert.AreEqual(4m, mfePercent.Value);
+        Assert.AreEqual(42, row.EntrySource.Line, "the sources ride along without widening the deconstruction");
+        Assert.AreEqual(57, row.ExitSource.Line);
+    }
+
+    [Test]
     public void RecordedOrderSourcesAreImportedWithBothSpellings()
     {
         var run = EditedRun.With(row =>

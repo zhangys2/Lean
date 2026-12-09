@@ -749,9 +749,7 @@ public sealed class ResultImporter
         artifacts.Add(new Contract.ArtifactReference(
             "walk-forward-summary", "wl-walk-forward-summary.json", "object-store-key", "unavailable",
             "PR #9 walk-forward output is not a stable import contract", "application/json"));
-        artifacts.Add(new Contract.ArtifactReference(
-            "price-bars", "per-symbol-chart", "unavailable", "unavailable",
-            "P5-F per-symbol chart artifact is not emitted", null));
+        artifacts.Add(PriceChartReference(runDirectory));
         artifacts.Add(new Contract.ArtifactReference(
             "monthly-returns", "monthly-returns", "unavailable", "unavailable",
             "WLBacktestReport does not expose a monthly return series", null));
@@ -759,6 +757,26 @@ public sealed class ResultImporter
             "annual-returns", "annual-returns", "unavailable", "unavailable",
             "WLBacktestReport does not expose an annual return series", null));
         return artifacts;
+    }
+
+    /// <summary>
+    /// The per-symbol price chart reference. Those artifacts are read through their own contract, so this
+    /// only says whether the run captured any and points at the route that lists them; a result without a
+    /// chart folder says so rather than claiming the artifacts are never emitted.
+    /// </summary>
+    private static Contract.ArtifactReference PriceChartReference(string runDirectory)
+    {
+        // The same folder and file rules the chart reader applies before it lists anything.
+        var storage = Path.Combine(runDirectory, "storage");
+        var charts = Path.Combine(storage, StudioChartReader.FolderName);
+        var captured = Directory.Exists(storage) && !ResultFileAccess.IsLink(storage)
+            && Directory.Exists(charts) && !ResultFileAccess.IsLink(charts)
+            && ResultFileAccess.EnumerateFiles(charts, "*.json").Any(ResultFileAccess.IsRegularFile);
+        return new Contract.ArtifactReference(
+            "price-bars", "charts", "chart-list-route",
+            captured ? "available" : "unavailable",
+            captured ? null : "no per-symbol chart artifact was captured for this run",
+            "application/json");
     }
 
     private IEnumerable<(string Kind, string Path, string MediaType)> CandidateArtifacts(
@@ -804,9 +822,11 @@ public sealed class ResultImporter
         ReadRecordedDecimal(row, "Mae", index),
         ReadRecordedDecimal(row, "Mfe", index),
         ReadRecordedDecimal(row, "MaePercent", index),
-        ReadRecordedDecimal(row, "MfePercent", index),
-        ReadOrderSource(row, "EntrySource", index),
-        ReadOrderSource(row, "ExitSource", index));
+        ReadRecordedDecimal(row, "MfePercent", index))
+    {
+        EntrySource = ReadOrderSource(row, "EntrySource", index),
+        ExitSource = ReadOrderSource(row, "ExitSource", index)
+    };
 
     /// <summary>
     /// The longest file name an artifact may name. One component of a path is 255 bytes on the
