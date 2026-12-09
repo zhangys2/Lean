@@ -83,6 +83,12 @@ public class BacktestApiTests
         Assert.AreEqual(1m, manifest.MarginFactor);
         StringAssert.StartsWith("sha256:", manifest.BuildDigest);
         Assert.AreEqual(BacktestTestSupport.Strategy, manifest.BuiltType);
+        Assert.IsTrue(manifest.Requested.ChartCapture!.Enabled);
+        CollectionAssert.AreEqual(new[] { "SPY" }, manifest.Requested.ChartCapture.Symbols);
+        CollectionAssert.AreEqual(new[] { "SMA" }, manifest.Requested.ChartCapture.Indicators);
+        var runView = await host.Client.GetFromJsonAsync<JsonElement>($"/api/runs/{id}");
+        Assert.IsTrue(runView.GetProperty("requested").GetProperty("chartCapture").GetProperty("enabled").GetBoolean());
+        Assert.IsFalse(runView.GetProperty("passedParameters").EnumerateObject().Any(item => item.Name.StartsWith("wl-charts-max-", StringComparison.Ordinal)));
 
         // The completed run opens through A2's read-only importer, including its own ScoreCard storage.
         var result = await host.Client.GetAsync($"/api/results/{id}");

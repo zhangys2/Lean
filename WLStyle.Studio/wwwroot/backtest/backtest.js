@@ -233,7 +233,10 @@ function renderManifest(manifest) {
     'traded symbols (from result events/trades, not the universe)': manifest.effective?.tradedSymbols,
     'requested dates': `${manifest.requested?.start} → ${manifest.requested?.end}`,
     'effective dates': `${manifest.effective?.start} → ${manifest.effective?.end}`,
-    'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
+    'chart capture': manifest.requested?.chartCapture?.enabled
+      ? `enabled · ${manifest.requested.chartCapture.symbols.join(', ')} · ${manifest.requested.chartCapture.indicators.join(', ') || 'no indicators'}`
+      : 'disabled',
+    'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).filter(([key]) => !key.startsWith('wl-charts')) .map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none'

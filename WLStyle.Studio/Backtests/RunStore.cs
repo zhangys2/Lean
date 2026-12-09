@@ -73,10 +73,12 @@ public sealed record RunEvent(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
     IReadOnlyDictionary<string, long> Counters);
 
+public sealed record ChartCaptureRequest(bool Enabled, string[] Symbols, string[] Indicators);
+
 public sealed record RequestedSettings(
     string[] Symbols, string Resolution, string Start, string End, string Cash,
     string Margin, string Sizer, string SizerAmount, string Commission, string Slippage,
-    Dictionary<string, string> Parameters);
+    Dictionary<string, string> Parameters, ChartCaptureRequest? ChartCapture = null);
 
 /// <summary>On-disk manifest. It is never serialized to the browser directly; see <see cref="RunView"/>.</summary>
 public sealed record RunManifest

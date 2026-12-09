@@ -423,7 +423,23 @@ public sealed record RunView
             string.IsNullOrEmpty(requested.SizerAmount) ? string.Empty : Number(requested.SizerAmount),
             Number(requested.Commission),
             Number(requested.Slippage),
-            new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal));
+            new Dictionary<string, string>(SafeParameters(requested.Parameters), StringComparer.Ordinal),
+            SafeChartCapture(requested.ChartCapture));
+    }
+
+    private static ChartCaptureRequest SafeChartCapture(ChartCaptureRequest capture)
+    {
+        if (capture == null || !capture.Enabled)
+            return new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>());
+        var symbols = capture.Symbols ?? Array.Empty<string>();
+        var indicators = capture.Indicators ?? Array.Empty<string>();
+        if (symbols.Length is < 1 or > 8 || symbols.Any(symbol => symbol == null || !BacktestValidation.SymbolPattern.IsMatch(symbol))
+            || symbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != symbols.Length
+            || indicators.Length > 6 || indicators.Any(indicator => indicator == null
+                || !BacktestValidation.ChartIndicators.Contains(indicator, StringComparer.Ordinal))
+            || indicators.Distinct(StringComparer.Ordinal).Count() != indicators.Length)
+            return new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>());
+        return new ChartCaptureRequest(true, symbols.ToArray(), indicators.ToArray());
     }
 
     private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor)
