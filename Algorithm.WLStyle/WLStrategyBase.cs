@@ -14,9 +14,11 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
@@ -58,6 +60,11 @@ namespace QuantConnect.Algorithm.WLStyle
         private readonly Dictionary<Symbol, BarHistory> _histories = new();
         private readonly Dictionary<string, ParameterDefinition> _parameterDefinitions = new(StringComparer.Ordinal);
         private readonly Dictionary<string, object> _parameterValues = new(StringComparer.Ordinal);
+        // Strategy-private side table for T10: the strategy source line that placed each order, by
+        // order id. Written when an order is submitted or first acknowledged, read when a closed trade
+        // becomes a ScoreCard row. Concurrent because a live brokerage handler can deliver an order
+        // event from its own thread while the algorithm thread submits the next order.
+        private readonly ConcurrentDictionary<int, WLOrderSource> _wlOrderSources = new();
         private readonly Dictionary<Symbol, List<(OrderTicket Ticket, DateTime SubmittedLocalTime)>> _expiringOrders = new();
         private bool _backtestBegan;
         private bool _backtestCompleted;
@@ -150,7 +157,9 @@ namespace QuantConnect.Algorithm.WLStyle
             decimal quantity,
             decimal price = 0m,
             string signalName = "",
-            decimal stopPrice = 0m)
+            decimal stopPrice = 0m,
+            [CallerFilePath] string callerFilePath = "",
+            [CallerLineNumber] int callerLineNumber = 0)
         {
             ArgumentNullException.ThrowIfNull(bars);
             if (quantity <= 0)
@@ -205,6 +214,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 _ => throw new NotSupportedException($"Order type {orderType} is not supported by the WL-style adapter.")
             };
 
+            if (ticket != null)
+            {
+                RecordOrderSource(ticket.OrderId, callerFilePath, callerLineNumber);
+            }
+
             if (orderType is not (OrderType.Market or OrderType.MarketOnOpen or OrderType.MarketOnClose))
             {
                 if (!_expiringOrders.TryGetValue(bars.Symbol, out var orders))
@@ -220,7 +234,11 @@ namespace QuantConnect.Algorithm.WLStyle
         /// <summary>
         /// Submits a market order for the actual current holding quantity, if any.
         /// </summary>
-        protected OrderTicket ClosePosition(BarHistory bars, string signalName = "")
+        protected OrderTicket ClosePosition(
+            BarHistory bars,
+            string signalName = "",
+            [CallerFilePath] string callerFilePath = "",
+            [CallerLineNumber] int callerLineNumber = 0)
         {
             ArgumentNullException.ThrowIfNull(bars);
             var quantity = Portfolio[bars.Symbol].Quantity;
@@ -234,7 +252,49 @@ namespace QuantConnect.Algorithm.WLStyle
                 quantity > 0 ? TransactionType.Sell : TransactionType.Cover,
                 OrderType.Market,
                 Math.Abs(quantity),
-                signalName: signalName);
+                signalName: signalName,
+                callerFilePath: callerFilePath,
+                callerLineNumber: callerLineNumber);
+        }
+
+        /// <summary>
+        /// The strategy call site a helper was invoked from, as an artifact-safe source. Caller info is
+        /// only ever what the compiler saw for the strategy's own source file: the file name, never the
+        /// directory the strategy was compiled from, which is why this is the only value stored.
+        /// </summary>
+        /// <returns>the source, or null when the call carries no usable location (Python callers, a
+        /// helper invoked through reflection, a synthetic call in a test)</returns>
+        private static WLOrderSource OrderSourceOf(string callerFilePath, int callerLineNumber)
+        {
+            if (callerLineNumber <= 0 || string.IsNullOrEmpty(callerFilePath))
+            {
+                return null;
+            }
+
+            var fileName = System.IO.Path.GetFileName(callerFilePath);
+            // A path spelled for another platform keeps its separators in that one string, so split
+            // again: whatever the compiler recorded, only one component can ever be stored.
+            var separator = fileName.LastIndexOfAny(new[] { '/', '\\' });
+            if (separator >= 0)
+            {
+                fileName = fileName[(separator + 1)..];
+            }
+            return string.IsNullOrEmpty(fileName) ? null : new WLOrderSource(fileName, callerLineNumber);
+        }
+
+        /// <summary>Records which strategy source line placed an order. Framework orders are not recorded.</summary>
+        private void RecordOrderSource(int orderId, string callerFilePath, int callerLineNumber)
+        {
+            RecordOrderSource(orderId, OrderSourceOf(callerFilePath, callerLineNumber));
+        }
+
+        /// <summary>Records a source already resolved for an order, keeping the first one seen.</summary>
+        private void RecordOrderSource(int orderId, WLOrderSource source)
+        {
+            if (orderId > 0 && source != null)
+            {
+                _wlOrderSources.TryAdd(orderId, source);
+            }
         }
 
         /// <summary>
