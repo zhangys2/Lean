@@ -12,12 +12,19 @@ public sealed class ResultImportOptions
     public const long DefaultMaxResultJsonBytes = 64L * 1024 * 1024;
     public const long DefaultMaxArtifactBytes = 64L * 1024 * 1024;
     public const long DefaultMaxCandidateProbeBytes = 1024 * 1024;
+    public const long DefaultMaxChartListBytes = 64L * 1024 * 1024;
     public const int DefaultMaxJsonDepth = 64;
     public const int DefaultMaxRows = 1_000_000;
 
     public long MaxResultJsonBytes { get; set; } = DefaultMaxResultJsonBytes;
     public long MaxArtifactBytes { get; set; } = DefaultMaxArtifactBytes;
     public long MaxCandidateProbeBytes { get; set; } = DefaultMaxCandidateProbeBytes;
+
+    /// <summary>
+    /// Cumulative bytes one chart list request may read. Listing needs only summary fields, so this is
+    /// far below the per-artifact cap: it bounds the work a single request can trigger.
+    /// </summary>
+    public long MaxChartListBytes { get; set; } = DefaultMaxChartListBytes;
     public int MaxJsonDepth { get; set; } = DefaultMaxJsonDepth;
     public int MaxRows { get; set; } = DefaultMaxRows;
 

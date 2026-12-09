@@ -54,6 +54,24 @@ Sources: `Optimizer/OptimizationResult.cs` (Lean optimizer result); `Optimizer.L
 
 ## Price chart
 
-Price chart remains explicitly unavailable until P5-F defines and emits its per-symbol bar/indicator/marker artifact. Existing Lean equity chart values are not symbol OHLCV. Do not convert them into price bars or synthesize fills from trade rows.
+A run that opted into chart capture writes one artifact per symbol to the per-run ObjectStore folder
+`<run>/storage/wl-studio-chart/<symbol key>.json`; Studio serves and renders them on the Charts tab.
+Each artifact carries `schemaVersion`, `status` (`complete`, `truncated`, `missing`), the symbol and
+symbol id, decimal-string OHLCV `bars`, optional `indicators`, `markers` with an attachment or an
+attachment reason, and the `budget` and `truncations` records the producer applied. A truncated
+artifact is served as truncated with its truncation list; it is never padded or re-derived.
 
-Sources: `SPEC.md`, P5-F and Result contract; `Algorithm.WLStyle/WLScoreCard.cs` (ScoreCard has no per-symbol bar artifact).
+The list route (`GET /api/results/{id}/charts`) is bounded twice: at most 64 entries, and one
+cumulative read budget (`Studio:Results:MaxChartListBytes`, 64 MiB by default, i.e. the same order as one artifact cap rather than 64 of them) across the artifacts it
+inspects, because listing needs summary fields only. When the byte budget or the entry cap is reached
+the response is an explicitly partial list with a `reason` saying where it stopped (and `unavailable`
+when nothing fitted), rather than an error or a silently short list. A single oversized artifact is
+still rejected by the per-artifact cap and appears as an `unavailable` entry with its own reason.
+Reading one symbol's chart is the way to get full detail.
+
+Existing Lean equity chart values are still not symbol OHLCV. Do not convert them into price bars and
+do not synthesize fills from trade rows.
+
+Sources: `Algorithm.WLStyle/WLStrategyBase.StudioCharts.cs` (producer and its budgets);
+`WLStyle.Studio/Results/StudioChartReader.cs` (validation, list caps and the list byte budget);
+`WLStyle.Studio/Results/ResultImportOptions.cs` (`MaxArtifactBytes`, `MaxChartListBytes`).

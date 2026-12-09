@@ -231,21 +231,25 @@ namespace QuantConnect.Algorithm.WLStyle
                 barsHeld,
                 trade.Direction.ToString());
 
-            if (security == null || !_wlScoreCardWindows.TryGetValue(representativeSymbol, out var window))
+            // The multiplier and conversion rate come from the security, so without one the excursions
+            // are genuinely unavailable.
+            if (security == null)
             {
                 return row;
             }
-            // Excursions need the bars that were actually delivered for this symbol while the position
-            // was open. Without any the row keeps null excursions rather than inventing them. Where in
-            // its bar each fill happened decides whether that bar's range belongs to the position.
-            var excursion = window.CalculateExcursion(
-                entryLocal,
-                exitLocal,
-                trade.EntryPrice,
-                trade.ExitPrice,
-                trade.Direction == TradeDirection.Long,
-                FillTiming(trade, entry: true),
-                FillTiming(trade, entry: false));
+            // Where in its bar each fill happened decides whether that bar's range belongs to the
+            // position. A trade opened and closed inside one delivered slice never has a window, because
+            // the position is already flat when that slice is sampled: its two fills still bound both
+            // extrema, with no bar range, exactly as for any other same-bar round trip.
+            var isLong = trade.Direction == TradeDirection.Long;
+            var entryTiming = FillTiming(trade, entry: true);
+            var exitTiming = FillTiming(trade, entry: false);
+            var excursion = _wlScoreCardWindows.TryGetValue(representativeSymbol, out var window)
+                ? window.CalculateExcursion(
+                    entryLocal, exitLocal, trade.EntryPrice, trade.ExitPrice, isLong, entryTiming, exitTiming)
+                : WLScoreCard.CalculateExcursion(
+                    Array.Empty<WLScoreCardBar>(), entryLocal, exitLocal,
+                    trade.EntryPrice, trade.ExitPrice, isLong, entryTiming, exitTiming);
             return WLScoreCard.WithExcursion(
                 row,
                 excursion,

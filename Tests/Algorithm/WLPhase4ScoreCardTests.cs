@@ -1027,6 +1027,74 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void SameSliceRoundTripDerivesBothExcursionsFromItsFills()
+        {
+            // A trade opened and closed inside one delivered slice never has a window, because the
+            // position is already flat when the slice is sampled. Its excursions still come from its
+            // two fills, with no bar range, as the readme defines for a same-bar round trip.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+            var barEnd = Utc(2024, 1, 2).AddHours(21);
+
+            // The bar's own 200/50 range must not reach a row that never held it.
+            algorithm.FeedDay(barEnd, 100m, 200m, 50m, 104m, 10000m);
+            Assert.AreEqual(0, algorithm.ScoreCardWindows.Count, "no window is kept for a flat symbol");
+
+            InjectClosedTrade(algorithm, barEnd, barEnd, 100m, 104m, 2m);
+            algorithm.Complete();
+
+            var row = algorithm.Report.ClosedTrades.Single();
+            Assert.AreEqual(0m, row.Mae, "the entry fill is the worst price this round trip saw");
+            Assert.AreEqual(8m, row.Mfe, "the exit fill is the best price, two shares at 4 points");
+            Assert.AreEqual(0m, row.MaePercent);
+            Assert.AreEqual(4m, row.MfePercent);
+
+            var tradesJson = System.Text.Encoding.UTF8.GetString(store.ReadBytes("wl-scorecard/closed-trades.json"));
+            StringAssert.Contains("\"Mae\":0", tradesJson);
+            StringAssert.Contains("\"Mfe\":8", tradesJson);
+            Assert.IsFalse(tradesJson.Contains("\"Mae\":null"), "a same-slice round trip is not unavailable");
+        }
+
+        [Test]
+        public void SameSliceRoundTripLossIsMeasuredFromTheFills()
+        {
+            // The same path in the other direction: a round trip that loses still reports both extremes.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var barEnd = Utc(2024, 1, 3).AddHours(21);
+            algorithm.FeedDay(barEnd, 100m, 120m, 60m, 98m, 10000m);
+
+            var closedTrades = (List<Trade>)typeof(TradeBuilder)
+                .GetField("_closedTrades", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(algorithm.TradeBuilder);
+            closedTrades.Add(new Trade
+            {
+                Id = "probe-same-slice-short",
+                Symbols = new List<Symbol> { symbol },
+                Direction = TradeDirection.Short,
+                Quantity = 1m,
+                EntryTime = barEnd,
+                ExitTime = barEnd,
+                EntryPrice = 100m,
+                ExitPrice = 103m,
+                ProfitLoss = -3m,
+                TotalFees = 0m
+            });
+            algorithm.Complete();
+
+            var row = algorithm.Report.ClosedTrades.Single();
+            Assert.AreEqual(-3m, row.Mae, "a short is hurt by the higher exit fill");
+            Assert.AreEqual(0m, row.Mfe, "the entry fill is the best price it saw");
+            Assert.AreEqual(-3m, row.MaePercent);
+            Assert.AreEqual(0m, row.MfePercent);
+        }
+
+        [Test]
         public void CalculateRejectsDuplicateEquityTimestampsAndInvalidTradeIntervals()
         {
             var date = Utc(2024, 1, 1);

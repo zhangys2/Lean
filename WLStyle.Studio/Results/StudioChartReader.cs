@@ -62,6 +62,10 @@ public sealed class StudioChartReader
         }
 
         var entries = new List<ChartListEntry>();
+        // A list response carries summary fields only, so the request must not parse every artifact in
+        // the folder: the files are counted against one cumulative byte budget before each is opened.
+        long consumedBytes = 0;
+        var byteBudgetHit = false;
         foreach (var path in candidates)
         {
             var fileName = Path.GetFileName(path);
@@ -74,6 +78,13 @@ public sealed class StudioChartReader
             {
                 continue;
             }
+            var size = new FileInfo(path).Length;
+            if (consumedBytes + size > _options.MaxChartListBytes)
+            {
+                byteBudgetHit = true;
+                break;
+            }
+            consumedBytes += size;
             try
             {
                 using var document = OpenValidated(id, storage, path, key);
@@ -87,7 +98,6 @@ public sealed class StudioChartReader
                     && idProperty.ValueKind == JsonValueKind.String
                         ? idProperty.GetString()
                         : null;
-                var size = new FileInfo(path).Length;
                 entries.Add(new ChartListEntry(
                     key,
                     Clamp(display, MaxSymbolKeyLength) ?? key,
@@ -109,10 +119,15 @@ public sealed class StudioChartReader
             }
         }
 
-        var listReason = capped
-            ? $"list limited to {MaxListEntries} chart files; more artifacts exist in this run"
-            : null;
-        return new ChartListDocument("available", listReason, entries);
+        var listReason = byteBudgetHit
+            ? $"list stopped after {entries.Count} chart files and {consumedBytes} of "
+              + $"{_options.MaxChartListBytes} list bytes; request the chart of one symbol to read it"
+            : capped
+                ? $"list limited to {MaxListEntries} chart files; more artifacts exist in this run"
+                : null;
+        // An empty partial list is not a usable list: say so instead of claiming availability.
+        var availability = byteBudgetHit && entries.Count == 0 ? "unavailable" : "available";
+        return new ChartListDocument(availability, listReason, entries);
     }
 
     /// <summary>Returns the stored artifact JSON after schema and size validation.</summary>
