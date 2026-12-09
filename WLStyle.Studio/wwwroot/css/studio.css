@@ -156,6 +156,30 @@ dl h3 { grid-column: 1 / -1; }
 .chart-symbol-picker { display: inline-flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 .chart-status-host { margin-bottom: 8px; }
 
+/* Charts tab layout: the pane stack owns whatever height the window leaves for it. The tab label
+   already says Charts, so the card heading steps aside and the status line joins the toolbar. */
+.chart-fill { display: flex; flex-direction: column; min-height: 0; }
+.chart-fill-card { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.chart-fill-card > h2 { display: none; }
+.chart-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; min-width: 0; }
+.chart-toolbar .chart-symbol-picker { margin-bottom: 0; }
+.chart-fit { padding: 3px 12px; }
+.chart-stack { flex: 1 1 auto; height: auto; min-height: 0; width: 100%; }
+.chart-fill .chart-status-host { margin: 0 0 0 auto; min-width: 0; }
+.chart-fill .chart-note {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+.chart-fill .chart-note strong { margin: 0; white-space: nowrap; color: var(--muted); font-weight: 550; }
+.chart-fill .chart-note-body { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 /* Crosshair readout: one quiet row of numbers above the chart, always showing a bar. */
 .chart-readout-host { min-height: 22px; }
 .chart-readout {

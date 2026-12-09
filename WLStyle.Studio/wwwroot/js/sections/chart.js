@@ -10,6 +10,12 @@ import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 /** Cap plotted points so a large truncated artifact cannot freeze the tab. */
 export const MaxPlotPoints = 8000;
 
+/** Below this the pane stack stops being a chart; the Charts tab never shrinks past it. */
+const MinChartHeight = 320;
+
+/** Room kept under the chart so it does not sit on the window edge. */
+const BottomGap = 18;
+
 /** Indicator families whose values are prices and may share the candle scale. */
 const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
 
@@ -364,6 +370,11 @@ export async function mountCharts(panel, { id } = {}) {
     return { destroy() { clear(panel); } };
   }
 
+  panel.classList.add('chart-fill');
+  card.classList.add('chart-fill-card');
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'chart-toolbar';
   const picker = document.createElement('label');
   picker.className = 'field-inline chart-symbol-picker';
   picker.textContent = 'Symbol ';
@@ -378,18 +389,34 @@ export async function mountCharts(panel, { id } = {}) {
     select.append(option);
   }
   picker.append(select);
-  card.append(picker);
+  const fitButton = document.createElement('button');
+  fitButton.type = 'button';
+  fitButton.className = 'chart-fit';
+  fitButton.textContent = 'Fit';
+  fitButton.title = 'Fit the whole price history in the chart';
+  const statusHost = document.createElement('div');
+  statusHost.className = 'chart-status-host';
+  toolbar.append(picker, fitButton, statusHost);
+  card.append(toolbar);
   if (list.reason) {
     card.append(noteBox('Charts', text(list.reason)));
   }
 
-  const statusHost = document.createElement('div');
-  statusHost.className = 'chart-status-host';
   const legendHost = document.createElement('div');
   legendHost.className = 'chart-readout-host';
   const canvas = document.createElement('div');
-  canvas.className = 'chart';
-  card.append(statusHost, legendHost, canvas);
+  canvas.className = 'chart chart-stack';
+  card.append(legendHost, canvas);
+
+  // The tab owns the window height: measure what is left under the toolbar and keep the chart
+  // exactly that tall, so a window resize reflows the stack instead of leaving a scrollbar.
+  function fitPanel() {
+    const top = panel.getBoundingClientRect().top;
+    const room = window.innerHeight - top - BottomGap;
+    panel.style.height = `${Math.max(MinChartHeight, Math.round(room))}px`;
+  }
+  fitPanel();
+  window.addEventListener('resize', fitPanel);
 
   let generation = 0;
   function dropChart() {
@@ -423,7 +450,7 @@ export async function mountCharts(panel, { id } = {}) {
       truncationSummary(artifact.truncations)));
     let built;
     try {
-      built = buildChart(canvas, artifact, { legend: legendHost });
+      built = buildChart(canvas, artifact, { fill: true, legend: legendHost });
     } catch (error) {
       built = { ok: false, dropped: 0 };
       statusHost.append(noteBox('Could not render chart', reasonOf(error)));
@@ -438,6 +465,10 @@ export async function mountCharts(panel, { id } = {}) {
     }
   }
 
+  fitButton.addEventListener('click', () => {
+    const chart = canvas._wlChart;
+    if (chart) chart.timeScale().fitContent();
+  });
   select.addEventListener('change', () => {
     showSelected().catch((error) => {
       statusHost.append(noteBox('Unavailable', reasonOf(error)));
@@ -447,6 +478,9 @@ export async function mountCharts(panel, { id } = {}) {
   return {
     destroy() {
       generation += 1;
+      window.removeEventListener('resize', fitPanel);
+      panel.classList.remove('chart-fill');
+      panel.style.height = '';
       dropChart();
       clear(panel);
     }

@@ -41,14 +41,19 @@ const blend = (compact, full, ratio) => Math.round(compact + (full - compact) * 
  * hand the chart: the heights sum exactly to the planned height, so the panes tile the box with no
  * gap and no overlap, and their ratios survive the library's proportional layout.
  *
+ * A caller that measures its own box (a full-window chart) passes `grow: false`: the stack then fits
+ * that height instead of asking for room, and below the compact layout the panes keep the compact
+ * ratios and shrink together rather than one pane collapsing.
+ *
  * @param {string[]} families oscillator family names, in artifact order
  * @param {boolean} volume whether a volume histogram is plotted
  * @param {number} [availableHeight] chart height the caller can give the stack
+ * @param {{grow?: boolean}} [options] `grow: false` never asks for more height than offered
  * @returns {{height: number, price: number, volume: number,
  *            panes: {role: string, family: string|null, title: string, height: number,
  *                    stretch: number}[]}}
  */
-export function panePlan(families, volume, availableHeight = DefaultChartHeight) {
+export function panePlan(families, volume, availableHeight = DefaultChartHeight, { grow = true } = {}) {
   const names = Array.isArray(families)
     ? families.filter((family) => family != null).map((family) => String(family))
       .filter((family) => family.length > 0)
@@ -61,12 +66,28 @@ export function panePlan(families, volume, availableHeight = DefaultChartHeight)
   const full = PriceHeight + (hasVolume ? VolumePaneHeight : 0) + names.length * OscillatorPaneHeight;
   const compact = CompactPriceHeight + (hasVolume ? CompactVolumeHeight : 0)
     + names.length * CompactOscillatorHeight;
-  const height = requested >= full ? requested : Math.max(compact, requested);
-  const ratio = full > compact ? Math.min(1, Math.max(0, (height - compact) / (full - compact))) : 1;
+  // The blend ratio is chosen so the pane weights add up to the height the caller offered.
+  const wanted = grow ? Math.max(compact, requested) : Math.max(1, requested);
+  const ratio = full > compact
+    ? Math.min(1, Math.max(0, (Math.max(compact, wanted) - compact) / (full - compact)))
+    : 1;
+  const height = grow ? (wanted >= full ? wanted : Math.max(compact, wanted)) : wanted;
 
-  const volumeHeight = hasVolume ? blend(CompactVolumeHeight, VolumePaneHeight, ratio) : 0;
-  const oscillatorHeight = names.length > 0
-    ? blend(CompactOscillatorHeight, OscillatorPaneHeight, ratio) : 0;
+  const weights = {
+    price: blend(CompactPriceHeight, PriceHeight, ratio),
+    volume: hasVolume ? blend(CompactVolumeHeight, VolumePaneHeight, ratio) : 0,
+    oscillator: names.length > 0 ? blend(CompactOscillatorHeight, OscillatorPaneHeight, ratio) : 0
+  };
+  const totalWeight = weights.price + weights.volume + names.length * weights.oscillator;
+  let volumeHeight = weights.volume;
+  let oscillatorHeight = weights.oscillator;
+  if (wanted < compact && totalWeight > 0) {
+    // Fit mode below the compact layout: every pane shrinks by the same factor, and price absorbs
+    // the rounding so the heights still add up to the height the caller has.
+    const scale = height / totalWeight;
+    volumeHeight = Math.round(weights.volume * scale);
+    oscillatorHeight = Math.round(weights.oscillator * scale);
+  }
   const price = height - volumeHeight - names.length * oscillatorHeight;
 
   const panes = [{ role: 'price', family: null, title: PriceTitle, height: price, stretch: price }];

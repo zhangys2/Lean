@@ -103,6 +103,27 @@ test('below the compact layout the stack stops shrinking', () => {
   assert.equal(plan.height, sumHeights(plan.panes));
 });
 
+test('a measured box keeps its own height and shrinks every pane together', () => {
+  const compact = CompactPriceHeight + CompactVolumeHeight + 3 * CompactOscillatorHeight;
+  const plan = panePlan(['RSI', 'MACD', 'ATR'], true, 300, { grow: false });
+  assert.equal(plan.height, 300, 'never asks for more room than it was given');
+  assert.equal(plan.height, sumHeights(plan.panes), 'the panes still tile the box exactly');
+  assert.ok(plan.panes.every((pane) => pane.height >= 1));
+  const compactPlan = panePlan(['RSI', 'MACD', 'ATR'], true, 300, { grow: false });
+  assert.ok(plan.price < CompactPriceHeight, 'the price pane shrinks with the rest');
+  assert.ok(compactPlan.panes[2].height < CompactOscillatorHeight);
+  assert.ok(Math.abs(plan.price / plan.panes[2].height - CompactPriceHeight / CompactOscillatorHeight)
+    < 0.2, 'the compact proportions survive the shrink');
+  assert.equal(compact, 420, 'the compact reference layout is the baseline');
+});
+
+test('fit mode still gives spare height to the price pane', () => {
+  const plan = panePlan(['RSI'], true, 900, { grow: false });
+  assert.equal(plan.height, 900);
+  assert.equal(plan.height, sumHeights(plan.panes));
+  assert.equal(plan.panes[2].height, OscillatorPaneHeight);
+});
+
 test('an unusable height falls back to the default chart height', () => {
   for (const value of [undefined, null, 0, -20, Number.NaN, Number.POSITIVE_INFINITY, 'tall']) {
     const plan = panePlan(['RSI'], false, value);
