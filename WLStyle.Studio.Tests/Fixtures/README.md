@@ -31,6 +31,8 @@ Sizes are exact byte counts in this checkout. `StudioResultDocument` section nam
 
 The partial case mirrors `p4-scorecard/` except that `storage/wl-scorecard/equity-drawdown.json` is absent.
 
+Both captured `closed-trades.json` artifacts predate the T9 trade excursions, so they are kept exactly as captured and serve the back-compat case: their rows have no `Mae`, `Mfe`, `MaePercent` or `MfePercent`, and the importer must report those as not recorded rather than zero. `ResultsTestSupport`'s `excursions` variant copies the same run and adds the four fields to prove the current row shape parses.
+
 ## P4 output gaps
 
 - These runs do not produce per-symbol OHLC bars, plotted indicators, or execution markers. Generic Lean charts are not substitutes for the P5-F artifact.

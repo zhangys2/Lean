@@ -800,7 +800,27 @@ public sealed class ResultImporter
         ParseRequiredDecimal(row, "NetProfit", index),
         ParseRequiredInt(row, "BarsHeld", index),
         ParseOptionalDecimal(row, "ReturnPercent", index),
-        ReadDirection(row));
+        ReadDirection(row),
+        ReadRecordedDecimal(row, "Mae", index),
+        ReadRecordedDecimal(row, "Mfe", index),
+        ReadRecordedDecimal(row, "MaePercent", index),
+        ReadRecordedDecimal(row, "MfePercent", index));
+
+    /// <summary>
+    /// Trade excursions are newer than the P4 wire shape. An artifact written before them has no such
+    /// field at all, which is not a recorded zero: keep it null with a reason. A field that is present
+    /// but unparsable is malformed and rejects the section like every other required value.
+    /// </summary>
+    private static Contract.SourceValue<decimal?> ReadRecordedDecimal(JsonElement row, string field, int index)
+    {
+        var value = GetProperty(row, field);
+        if (value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return new Contract.SourceValue<decimal?>(null, NotRecorded);
+        }
+        return new Contract.SourceValue<decimal?>(ParseArtifactDecimal(RawText(value))
+            ?? throw new ArtifactRowException(index, field), null);
+    }
 
     /// <summary>
     /// Direction is optional in the object-store export. Preserve it verbatim when present;

@@ -170,9 +170,16 @@ namespace QuantConnect.Algorithm.WLStyle
             var symbols = trade.Symbols ?? new List<Symbol>();
             var symbolNames = symbols.Select(symbol => symbol.ID.ToString()).OrderBy(name => name, StringComparer.Ordinal);
             var representativeSymbol = symbols.FirstOrDefault();
+            Security security = null;
+            if (representativeSymbol != null)
+            {
+                Securities.TryGetValue(representativeSymbol, out security);
+            }
             var entryBasis = 0m;
             var barsHeld = 0;
-            if (representativeSymbol != null && Securities.TryGetValue(representativeSymbol, out var security))
+            DateTime? entryLocal = null;
+            DateTime? exitLocal = null;
+            if (security != null)
             {
                 var multiplier = security.SymbolProperties.ContractMultiplier;
                 if (security.Type == SecurityType.Future)
@@ -186,15 +193,17 @@ namespace QuantConnect.Algorithm.WLStyle
                     entryBasis = Math.Abs(trade.EntryPrice * trade.Quantity * multiplier
                         * security.QuoteCurrency.ConversionRate);
                 }
+                entryLocal = ToLocal(representativeSymbol, trade.EntryTime);
+                exitLocal = ToLocal(representativeSymbol, trade.ExitTime);
                 barsHeld = GetBarsHeld(
                     representativeSymbol,
-                    trade.EntryTime,
-                    trade.ExitTime,
+                    entryLocal.Value,
+                    exitLocal.Value,
                     IsExitAtOpen(trade));
             }
 
             var fees = Math.Abs(trade.TotalFees);
-            return new WLScoreCardTrade(
+            var row = new WLScoreCardTrade(
                 string.Join(";", symbolNames),
                 DateTime.SpecifyKind(trade.EntryTime, DateTimeKind.Utc),
                 DateTime.SpecifyKind(trade.ExitTime, DateTimeKind.Utc),
@@ -206,6 +215,25 @@ namespace QuantConnect.Algorithm.WLStyle
                 trade.ProfitLoss - fees,
                 barsHeld,
                 trade.Direction.ToString());
+
+            if (security == null || !_wlScoreCardBars.TryGetValue(representativeSymbol, out var bars))
+            {
+                return row;
+            }
+            // Excursions need the bars that were actually delivered for this symbol while the position
+            // was open. Without any the row keeps null excursions rather than inventing them.
+            var excursion = WLScoreCard.CalculateExcursion(
+                bars,
+                entryLocal,
+                exitLocal,
+                trade.EntryPrice,
+                trade.ExitPrice,
+                trade.Direction == TradeDirection.Long);
+            return WLScoreCard.WithExcursion(
+                row,
+                excursion,
+                security.SymbolProperties.ContractMultiplier,
+                security.QuoteCurrency.ConversionRate);
         }
 
         private static decimal TakeFutureEntryBasis(
@@ -301,26 +329,31 @@ namespace QuantConnect.Algorithm.WLStyle
                 var bar = entry.Value;
                 if (bars.Count == 0 || bar.EndTime > bars[^1].EndTimeLocal)
                 {
-                    bars.Add(new WLScoreCardBar(bar.Time, bar.EndTime, bar.IsFillForward));
+                    bars.Add(new WLScoreCardBar(
+                        bar.Time, bar.EndTime, bar.IsFillForward,
+                        bar.Open, bar.High, bar.Low, bar.Close));
                 }
             }
         }
 
-        private int GetBarsHeld(Symbol symbol, DateTime entryUtc, DateTime exitUtc, bool exitAtOpen)
+        private int GetBarsHeld(Symbol symbol, DateTime entryLocal, DateTime exitLocal, bool exitAtOpen)
         {
             if (!_wlScoreCardBars.TryGetValue(symbol, out var bars))
             {
                 return 0;
             }
 
-            var timeZone = Securities[symbol].Exchange.TimeZone;
-            var entryLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(entryUtc, DateTimeKind.Utc))
-                .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
-            var exitLocal = Instant.FromDateTimeUtc(DateTime.SpecifyKind(exitUtc, DateTimeKind.Utc))
-                .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
             return WLScoreCard.CalculateBarsHeld(
                 bars, entryLocal, exitLocal, exitAtOpen,
                 _wlScoreCardOptions.CountMarketExitAsFullBar, exitStampIsBarEnd: true);
+        }
+
+        /// <summary>Converts a UTC fill stamp into the security's exchange-local bar time.</summary>
+        private DateTime ToLocal(Symbol symbol, DateTime utcTime)
+        {
+            var timeZone = Securities[symbol].Exchange.TimeZone;
+            return Instant.FromDateTimeUtc(DateTime.SpecifyKind(utcTime, DateTimeKind.Utc))
+                .InZone(timeZone).LocalDateTime.ToDateTimeUnspecified();
         }
 
         private bool IsExitAtOpen(Trade trade)
@@ -395,8 +428,9 @@ namespace QuantConnect.Algorithm.WLStyle
             }
             var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
             SaveArtifact($"{prefix}/equity-drawdown.json", report.EquityAndDrawdownCurve);
-            // The calculator row keeps its stable wire shape; the artifact adds the side from
-            // the producer's fills-derived trade.
+            // The artifact adds two fields the calculator row derives from the producer: the side of the
+            // fills-derived trade, and the excursions from the bars delivered while it was open. A row
+            // with no delivered bars keeps null excursions, never a zero.
             var tradeRows = report.ClosedTrades.Select(trade => new
             {
                 trade.Symbol,
@@ -410,6 +444,10 @@ namespace QuantConnect.Algorithm.WLStyle
                 trade.NetProfit,
                 trade.BarsHeld,
                 trade.ReturnPercent,
+                trade.Mae,
+                trade.Mfe,
+                trade.MaePercent,
+                trade.MfePercent,
                 Direction = trade.Direction
             }).ToArray();
             SaveArtifact($"{prefix}/closed-trades.json", tradeRows);

@@ -73,6 +73,32 @@ public class ResultsApiTests
     }
 
     [Test]
+    public async Task TradesExposeExcursionsAsRecordedValuesOrNotRecorded()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated, "excursions");
+
+        var legacy = await host.Client.GetAsync($"/api/results/{ResultsTestSupport.Populated}/trades");
+        Assert.AreEqual(HttpStatusCode.OK, legacy.StatusCode, "an artifact without excursions still loads");
+        using var legacyJson = JsonDocument.Parse(await legacy.Content.ReadAsStringAsync());
+        var legacyRow = legacyJson.RootElement[0];
+        foreach (var name in new[] { "mae", "mfe", "maePercent", "mfePercent" })
+        {
+            Assert.AreEqual(JsonValueKind.Null, legacyRow.GetProperty(name).GetProperty("value").ValueKind, name);
+            Assert.AreEqual(ResultImporter.NotRecorded,
+                legacyRow.GetProperty(name).GetProperty("reason").GetString(), name);
+        }
+
+        var recorded = await host.Client.GetAsync("/api/results/excursions/trades");
+        Assert.AreEqual(HttpStatusCode.OK, recorded.StatusCode);
+        using var recordedJson = JsonDocument.Parse(await recorded.Content.ReadAsStringAsync());
+        var row = recordedJson.RootElement[0];
+        Assert.AreEqual(-1.4409m, row.GetProperty("mae").GetProperty("value").GetDecimal());
+        Assert.AreEqual(0.7240m, row.GetProperty("mfe").GetProperty("value").GetDecimal());
+        Assert.AreEqual(-0.9954m, row.GetProperty("maePercent").GetProperty("value").GetDecimal());
+        Assert.AreEqual(0.5001m, row.GetProperty("mfePercent").GetProperty("value").GetDecimal());
+    }
+
+    [Test]
     public async Task InvalidOffsetOrLimitIsRejected()
     {
         await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);

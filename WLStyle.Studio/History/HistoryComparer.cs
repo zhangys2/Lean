@@ -708,7 +708,11 @@ public sealed class HistoryComparer
         trade.Fees.ToString(CultureInfo.InvariantCulture),
         trade.NetProfit.ToString(CultureInfo.InvariantCulture),
         trade.ReturnPercent?.ToString(CultureInfo.InvariantCulture) ?? "none",
-        trade.BarsHeld.ToString(CultureInfo.InvariantCulture));
+        trade.BarsHeld.ToString(CultureInfo.InvariantCulture),
+        trade.Mae.Value?.ToString(CultureInfo.InvariantCulture) ?? "none",
+        trade.Mfe.Value?.ToString(CultureInfo.InvariantCulture) ?? "none",
+        trade.MaePercent.Value?.ToString(CultureInfo.InvariantCulture) ?? "none",
+        trade.MfePercent.Value?.ToString(CultureInfo.InvariantCulture) ?? "none");
 
     private static TradeComparison CompareTrades(
         Contract.StudioResultDocument a, Contract.StudioResultDocument b, out bool truncated)

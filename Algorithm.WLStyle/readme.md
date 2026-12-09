@@ -301,6 +301,71 @@ pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
 the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
 prints the session date (2010-01-29), not the Friday bar's end timestamp.
 
+## ScoreCard trade excursions (T9)
+
+Every row of the ScoreCard `closed-trades.json` artifact carries the maximum
+adverse excursion (MAE) and maximum favourable excursion (MFE) of that trade.
+They are `Mae` and `Mfe` in account currency and `MaePercent` and `MfePercent`
+as percentage points of the entry price. All four are null when the run
+delivered no bar for the traded symbol, or when an older artifact simply does
+not have the fields; null is never a zero.
+
+**Definition.** `Mae` is the worst and `Mfe` the best unrealized move away from
+`EntryPrice` that the position actually saw while it was open, gross of fees:
+
+- Long: `Mae = |Qty| × multiplier × conversionRate × (min − EntryPrice)`,
+  `Mfe = |Qty| × multiplier × conversionRate × (max − EntryPrice)`.
+- Short: the same with `max` for `Mae` and `min` for `Mfe`, which the side sign
+  makes non-positive and non-negative in both cases.
+- `MaePercent` and `MfePercent` are the same price moves as
+  `100 × (price − EntryPrice) / EntryPrice`, signed the same way, and stay null
+  when `EntryPrice` is not positive (`Mae` and `Mfe` are still reported).
+
+`min` and `max` run over a price set that always contains the entry and exit
+fill prices and, in addition, the low and high of every delivered trade bar the
+position was open for. Fees are excluded, so `Mae` can be smaller in magnitude
+than the reported net loss of the same trade.
+
+**Which prices count, and why there is no look-ahead.** Lean stamps a fill at
+the end of the bar it happened in (`Security.LocalTime`), so the time of a fill
+is the end time of its bar. Two consequences fix the window:
+
+| Bar | Counted? | Reason |
+| --- | --- | --- |
+| entry bar (ends at the entry stamp) | no — entry price only | the whole bar printed while the position was still flat |
+| interior bars | yes, full low and high | fully inside the holding window |
+| exit bar (ends at the exit stamp) | yes, full low and high | every price in it printed at or before the exit fill |
+| bar straddling either stamp | no | part of it belongs to flat time; not guessed at |
+| fill-forward bar | no | repeats the previous prices, adds nothing new |
+
+A bar therefore counts only when `bar.StartTimeLocal >= entryStamp` and
+`bar.EndTimeLocal <= exitStamp` in the security's exchange time zone, and the
+excursion never uses a price from outside `[entry stamp, exit stamp]`. This
+window is intentionally narrower than the `BarsHeld` count, which keeps its own
+pinned convention.
+
+**Edge cases the same rule covers.**
+
+- *Same-bar entry and exit*: no bar is fully inside the window, so both extremes
+  come from the two fill prices. A round trip that closes at its entry price
+  reports `0` for both, not a range it never held.
+- *Partial exits*: each exported row is one fills-derived slice of the position
+  with its own exit stamp, so the row that closed early measures only the bars
+  up to that earlier exit; the remaining row keeps its own, longer window.
+- *Gaps and missing bars*: with no bar in the gap the window simply contributes
+  nothing; the fill prices still bound both extremes, so no excursion is missing
+  and no interpolation is invented.
+- *Multi-symbol trades*: the bars of the first symbol in the row are used, the
+  same representative symbol as the row's entry basis and bars held.
+- *Out-of-order or duplicated bars*: the bar test is a membership test, so the
+  stored order does not change the result.
+
+Excursions are per trade and per artifact row. They add no `WL_*` summary
+statistic and change no existing metric, so pinned `OrderListHash` values and
+the summary statistics of earlier runs are unaffected. They are also not Lean's
+own `Trade.MAE`/`Trade.MFE`, which are derived from fills only and do not see
+bar extremes; a consumer comparing the two should expect them to differ.
+
 ## Per-symbol Studio chart artifacts (P5-F)
 
 Chart capture is opt-in for any `WLStrategyBase` backtest. When `wl-charts` is

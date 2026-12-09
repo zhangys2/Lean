@@ -27,6 +27,7 @@ using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
 using QuantConnect.Packets;
 using QuantConnect.Statistics;
+using QuantConnect.Tests.Engine.DataFeeds;
 
 namespace QuantConnect.Tests.Algorithm
 {
@@ -193,6 +194,139 @@ namespace QuantConnect.Tests.Algorithm
                 exitAtOpen: true, countMarketExitAsFullBar: true, exitStampIsBarEnd: true));
             Assert.AreEqual(3, WLScoreCard.CalculateBarsHeld(bars, entry, threeBarExit,
                 exitAtOpen: false, exitStampIsBarEnd: true));
+        }
+
+        [Test]
+        public void CalculateExcursionExcludesTheEntryBarAndCountsTheExitBar()
+        {
+            // Hourly bars. The entry bar's 15/7 range must never count: the position was flat for all
+            // of it. The exit bar's 13/10.5 does count: it printed before the exit fill at 12:00.
+            var bars = new[]
+            {
+                ExcursionBar(9, 10, 10m, 15m, 7m, 10m),
+                ExcursionBar(10, 11, 10m, 12m, 8m, 11m),
+                ExcursionBar(11, 12, 11m, 13m, 10.5m, 12m)
+            };
+            var entry = Hour(10);
+            var exit = Hour(12);
+
+            var longCase = WLScoreCard.CalculateExcursion(
+                bars, entry, exit, entryPrice: 10m, exitPrice: 12m, longPosition: true);
+            Assert.AreEqual(8m, longCase.AdversePrice, "adverse is the lowest count-able low");
+            Assert.AreEqual(13m, longCase.FavourablePrice, "favourable is the highest count-able high");
+
+            var shortCase = WLScoreCard.CalculateExcursion(
+                bars, entry, exit, entryPrice: 10m, exitPrice: 12m, longPosition: false);
+            Assert.AreEqual(13m, shortCase.AdversePrice, "a short is hurt by the highest high");
+            Assert.AreEqual(8m, shortCase.FavourablePrice, "a short gains from the lowest low");
+        }
+
+        [Test]
+        public void WithExcursionReportsAccountCurrencyAndEntryPricePercentages()
+        {
+            var longRow = ExcursionTrade(direction: "Long", quantity: 2m, entryPrice: 100m);
+            var longCase = WLScoreCard.WithExcursion(
+                longRow,
+                new WLScoreCardExcursion(AdversePrice: 98m, FavourablePrice: 103m),
+                contractMultiplier: 50m,
+                conversionRate: 0.9m);
+
+            // 2 contracts x 50 multiplier x 0.9 conversion = 90 account-currency units per point.
+            Assert.AreEqual(-180m, longCase.Mae);
+            Assert.AreEqual(270m, longCase.Mfe);
+            Assert.AreEqual(-2m, longCase.MaePercent);
+            Assert.AreEqual(3m, longCase.MfePercent);
+
+            var shortRow = ExcursionTrade(direction: "Short", quantity: 2m, entryPrice: 100m);
+            var shortCase = WLScoreCard.WithExcursion(
+                shortRow,
+                new WLScoreCardExcursion(AdversePrice: 103m, FavourablePrice: 98m),
+                contractMultiplier: 50m,
+                conversionRate: 0.9m);
+
+            Assert.AreEqual(-270m, shortCase.Mae, "a short loses when the price rises");
+            Assert.AreEqual(180m, shortCase.Mfe);
+            Assert.AreEqual(-3m, shortCase.MaePercent);
+            Assert.AreEqual(2m, shortCase.MfePercent);
+
+            var unpricedRow = ExcursionTrade(direction: "Long", quantity: 1m, entryPrice: 0m);
+            var unpriced = WLScoreCard.WithExcursion(
+                unpricedRow,
+                new WLScoreCardExcursion(AdversePrice: 0m, FavourablePrice: 1m),
+                1m,
+                1m);
+            Assert.IsNull(unpriced.MaePercent, "a non-positive entry price has no percentage basis");
+            Assert.IsNull(unpriced.MfePercent);
+            Assert.AreEqual(1m, unpriced.Mfe, "the currency amount stays defined");
+        }
+
+        [Test]
+        public void CalculateExcursionBoundsASameBarRoundTripWithTheFillPricesOnly()
+        {
+            var bars = new[]
+            {
+                ExcursionBar(10, 11, 10m, 20m, 5m, 10m)
+            };
+
+            var excursion = WLScoreCard.CalculateExcursion(
+                bars, Hour(11), Hour(11), entryPrice: 10m, exitPrice: 9.4m, longPosition: true);
+
+            Assert.AreEqual(9.4m, excursion.AdversePrice, "the 5 print is not attributable to the round trip");
+            Assert.AreEqual(10m, excursion.FavourablePrice, "the 20 print is not attributable either");
+        }
+
+        [Test]
+        public void CalculateExcursionWindowsAPartialExitAndSkipsGapAndFillForwardBars()
+        {
+            var bars = new[]
+            {
+                ExcursionBar(10, 11, 10m, 12m, 8m, 11m),
+                // A fill-forward bar repeats prices the position already saw; it never adds a range.
+                ExcursionBar(11, 12, 11m, 20m, 1m, 11m, fillForward: true),
+                // The 12-14 session is missing entirely: a real gap, not a bar to interpolate.
+                ExcursionBar(14, 15, 11m, 13m, 10.5m, 12m)
+            };
+
+            var partial = WLScoreCard.CalculateExcursion(
+                bars, Hour(10), Hour(11), entryPrice: 10m, exitPrice: 11m, longPosition: true);
+            Assert.AreEqual(8m, partial.AdversePrice);
+            Assert.AreEqual(12m, partial.FavourablePrice);
+
+            var full = WLScoreCard.CalculateExcursion(
+                bars, Hour(10), Hour(15), entryPrice: 10m, exitPrice: 12m, longPosition: true);
+            Assert.AreEqual(8m, full.AdversePrice);
+            Assert.AreEqual(13m, full.FavourablePrice, "only the delivered 14-15 bar adds its high");
+        }
+
+        [Test]
+        public void CalculateExcursionIgnoresBarsThatStraddleEitherFillStamp()
+        {
+            var bars = new[]
+            {
+                ExcursionBar(9, 10, 10m, 30m, 2m, 10m),
+                ExcursionBar(10, 11, 10m, 20m, 5m, 10m),
+                ExcursionBar(11, 12, 10m, 40m, 3m, 10m)
+            };
+
+            // Entry and exit both fall inside a bar, so the 09:00-10:00 and 11:00-12:00 bars are only
+            // partly held and their 30/2 and 40/3 ranges are not attributable; 10:00-11:00 is whole.
+            var excursion = WLScoreCard.CalculateExcursion(
+                bars, Hour(9) + TimeSpan.FromMinutes(30), Hour(11) + TimeSpan.FromMinutes(30),
+                entryPrice: 10m, exitPrice: 9m, longPosition: true);
+
+            Assert.AreEqual(5m, excursion.AdversePrice, "only the wholly held bar's low counts");
+            Assert.AreEqual(20m, excursion.FavourablePrice, "only the wholly held bar's high counts");
+        }
+
+        [Test]
+        public void CalculateExcursionFallsBackToTheFillPricesWithoutAnyDeliveredBar()
+        {
+            var excursion = WLScoreCard.CalculateExcursion(
+                Array.Empty<WLScoreCardBar>(), Hour(10), Hour(12),
+                entryPrice: 50m, exitPrice: 55m, longPosition: true);
+
+            Assert.AreEqual(50m, excursion.AdversePrice, "a flat or missing window cannot be adverse");
+            Assert.AreEqual(55m, excursion.FavourablePrice, "the exit price still counts");
         }
 
         [Test]
@@ -504,6 +638,41 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void ScoreCardTradeRowsCarryBarsDerivedExcursions()
+        {
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var store = new CountingObjectStore();
+            algorithm.SetObjectStore(store);
+
+            // Daily bars. The entry bar is deliberately wide: a row that counted it would report the
+            // 50/200 range instead of the 94/112 range the position was certainly exposed to.
+            var entryBarEnd = Utc(2024, 1, 2).AddHours(21);
+            var interiorBarEnd = Utc(2024, 1, 3).AddHours(21);
+            var exitBarEnd = Utc(2024, 1, 4).AddHours(21);
+            algorithm.FeedDay(entryBarEnd, 100m, 200m, 50m, 100m, 10000m);
+            algorithm.FeedDay(interiorBarEnd, 100m, 112m, 94m, 104m, 10000m);
+            algorithm.FeedDay(exitBarEnd, 104m, 108m, 96m, 103m, 10000m);
+
+            InjectClosedTrade(algorithm, entryBarEnd, exitBarEnd, 100m, 103m, 2m);
+            algorithm.Complete();
+
+            var row = algorithm.Report.ClosedTrades.Single();
+            // Two shares, multiplier 1, USD account: 2 account-currency units per price point.
+            Assert.AreEqual(-12m, row.Mae, "worst move is the interior bar low against a 100 entry");
+            Assert.AreEqual(24m, row.Mfe, "best move is the interior bar high against a 100 entry");
+            Assert.AreEqual(-6m, row.MaePercent);
+            Assert.AreEqual(12m, row.MfePercent);
+
+            var tradesJson = System.Text.Encoding.UTF8.GetString(store.ReadBytes("wl-scorecard/closed-trades.json"));
+            StringAssert.Contains("\"Mae\":-12", tradesJson);
+            StringAssert.Contains("\"Mfe\":24", tradesJson);
+            StringAssert.Contains("\"MaePercent\":-6", tradesJson);
+            StringAssert.Contains("\"MfePercent\":12", tradesJson);
+        }
+
+        [Test]
         public void CalculateRejectsDuplicateEquityTimestampsAndInvalidTradeIntervals()
         {
             var date = Utc(2024, 1, 1);
@@ -616,6 +785,76 @@ namespace QuantConnect.Tests.Algorithm
             }
         }
 
+        /// <summary>
+        /// ScoreCard probe with a real SPY security, so trade conversion can resolve the symbol's
+        /// multiplier, conversion rate and exchange time zone the way an engine run does.
+        /// </summary>
+        private sealed class ExcursionProbe : WLStrategyBase
+        {
+            public WLBacktestReport Report => WLBacktestReport;
+
+            public void Complete()
+            {
+                OnEndOfAlgorithm();
+            }
+
+            /// <summary>Delivers one daily bar that ends at the supplied UTC stamp.</summary>
+            public void FeedDay(
+                DateTime utcBarEnd, decimal open, decimal high, decimal low, decimal close, decimal cash)
+            {
+                SetCash(cash);
+                var symbol = QuantConnect.Symbol.Create("SPY", SecurityType.Equity, QuantConnect.Market.USA);
+                var period = TimeSpan.FromDays(1);
+                var endLocal = Instant.FromDateTimeUtc(utcBarEnd)
+                    .InZone(Securities[symbol].Exchange.TimeZone).LocalDateTime.ToDateTimeUnspecified();
+                var start = endLocal - period;
+                var bar = new TradeBar(start, symbol, open, high, low, close, 100m, period);
+                var slice = new Slice(start, new BaseData[] { bar }, utcBarEnd);
+                SetDateTime(utcBarEnd);
+                SetCurrentSlice(slice);
+                OnData(slice);
+                ((IBacktestSliceHooks)this).AfterClosingScan(slice);
+            }
+
+            public override void Initialize()
+            {
+                SetCash(10000m);
+                SubscriptionManager.SetDataManager(new DataManagerStub(this));
+                AddEquity("SPY", Resolution.Daily);
+                EnableWLScoreCard(new WLScoreCardOptions());
+            }
+
+            protected override void Initialize(BarHistory bars)
+            {
+            }
+
+            protected override void Execute(BarHistory bars, int idx)
+            {
+            }
+        }
+
+        private static void InjectClosedTrade(
+            WLStrategyBase algorithm, DateTime entry, DateTime exit,
+            decimal entryPrice, decimal exitPrice, decimal quantity)
+        {
+            var closedTrades = (List<Trade>)typeof(TradeBuilder)
+                .GetField("_closedTrades", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(algorithm.TradeBuilder);
+            closedTrades.Add(new Trade
+            {
+                Id = "probe-excursion",
+                Symbols = new List<Symbol> { Symbol.Create("SPY", SecurityType.Equity, Market.USA) },
+                Direction = TradeDirection.Long,
+                Quantity = quantity,
+                EntryTime = entry,
+                ExitTime = exit,
+                EntryPrice = entryPrice,
+                ExitPrice = exitPrice,
+                ProfitLoss = 6m,
+                TotalFees = 0m
+            });
+        }
+
         private sealed class CapturingStatisticsService : IStatisticsService
         {
             public Dictionary<string, string> Summary { get; } = new(StringComparer.Ordinal);
@@ -679,6 +918,25 @@ namespace QuantConnect.Tests.Algorithm
         {
             return new WLScoreCardTrade("SPY", entry, entry.AddDays(2), 1m, 10m, 10m + profit,
                 0m, 100m, profit, 2);
+        }
+
+        private static DateTime Hour(int hour)
+        {
+            return new DateTime(2024, 1, 2).AddHours(hour);
+        }
+
+        private static WLScoreCardBar ExcursionBar(
+            int startHour, int endHour, decimal open, decimal high, decimal low, decimal close,
+            bool fillForward = false)
+        {
+            return new WLScoreCardBar(
+                Hour(startHour), Hour(endHour), fillForward, open, high, low, close);
+        }
+
+        private static WLScoreCardTrade ExcursionTrade(string direction, decimal quantity, decimal entryPrice)
+        {
+            return new WLScoreCardTrade(
+                "SPY", Hour(9), Hour(10), quantity, entryPrice, entryPrice, 0m, 0m, 0m, 1, direction);
         }
 
         private static DateTime Month(int year, int month)
