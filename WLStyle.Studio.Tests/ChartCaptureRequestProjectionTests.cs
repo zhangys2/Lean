@@ -1,6 +1,7 @@
 using System.Text.Json;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
+using QuantConnect.WLStyle.Studio.Security;
 
 namespace QuantConnect.WLStyle.Studio.Tests;
 
@@ -9,23 +10,24 @@ public sealed class ChartCaptureRequestProjectionTests
 {
     private static readonly ProjectionContext Context = new(
         new Dictionary<string, StrategyDescriptor>(), string.Empty);
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-    {
-        Converters = { new ChartCaptureRequestConverter() }
-    };
 
     [Test]
-    public void DisabledCaptureProjectsAsDisabledWithEmptyLists()
+    public void DisabledCaptureLoadedFromManifestProjectsAsDisabledWithEmptyLists()
     {
-        var view = Project("""{"enabled":false,"symbols":[],"indicators":[]}""");
+        var view = LoadAndProject("""{"enabled":false,"symbols":[],"indicators":[]}""");
         AssertDisabled(view.Requested.ChartCapture);
     }
 
     [Test]
-    public void OldManifestWithoutChartCaptureProjectsAsDisabled()
+    public void OldManifestWithoutChartCaptureKeepsRequestedSettingsUnavailable()
     {
-        var view = Project(null);
+        var view = LoadAndProject(null, schemaVersion: 1,
+            requested: """{"symbols":["SPY"],"resolution":"Minute","start":"2013-10-07","end":"2013-10-08","cash":"100000","margin":"1","sizer":"Quantity","sizerAmount":"","commission":"0","slippage":"0","parameters":{}}""");
         AssertDisabled(view.Requested.ChartCapture);
+        Assert.AreEqual(RunView.Unavailable, view.Requested.Resolution);
+        Assert.AreEqual(RunView.Unavailable, view.Requested.Start);
+        Assert.AreEqual(RunView.Unavailable, view.Requested.End);
+        Assert.AreEqual(RunView.Unavailable, view.Requested.Cash);
     }
 
     [TestCase("{\"enabled\":true,\"symbols\":[\"SPY\",\"QQQ\",\"IWM\",\"DIA\",\"AAPL\",\"MSFT\",\"NVDA\",\"TSLA\",\"META\"],\"indicators\":[]}")]
@@ -34,9 +36,9 @@ public sealed class ChartCaptureRequestProjectionTests
     [TestCase("{\"enabled\":\"true\",\"symbols\":[\"SPY\"],\"indicators\":[\"SMA\"]}")]
     [TestCase("{\"enabled\":true,\"symbols\":[\"SPY\"],\"indicators\":[1]}")]
     [TestCase("{\"enabled\":true,\"symbols\":[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"],\"indicators\":[]}")]
-    public void TamperedCaptureProjectsDisabledWithoutThrowing(string capture)
+    public void TamperedCaptureLoadedFromManifestProjectsDisabledWithoutThrowing(string capture)
     {
-        var view = Project(capture);
+        var view = LoadAndProject(capture);
         AssertDisabled(view.Requested.ChartCapture);
     }
 
@@ -50,12 +52,22 @@ public sealed class ChartCaptureRequestProjectionTests
         Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal));
     }
 
-    private static RunView Project(string? capture)
+    private static RunView LoadAndProject(string? capture, int schemaVersion = RunStore.CurrentSchema, string requested = "{}")
     {
-        var requested = capture == null ? "{}" : "{\"chartCapture\":" + capture + "}";
-        var json = "{\"schemaVersion\":2,\"id\":\"run\",\"status\":\"queued\",\"phase\":\"queued\",\"requested\":"
-            + requested + "}";
-        var manifest = JsonSerializer.Deserialize<RunManifest>(json, Json)!;
+        var roots = BacktestTestSupport.NewScratch("chart-capture-manifest");
+        var resolver = new RootedPathResolver(roots.Paths);
+        var store = new RunStore(roots.Paths, resolver);
+        store.Create(new RunManifest
+        {
+            Id = "run", Status = RunStatus.Queued, Phase = RunStatus.Queued,
+            CreatedUtc = DateTimeOffset.UtcNow, UpdatedUtc = DateTimeOffset.UtcNow
+        });
+        var requestedBody = requested[..^1];
+        var chart = capture == null ? "" : (requestedBody.Length > 1 ? "," : "") + "\"chartCapture\":" + capture;
+        var raw = "{\"schemaVersion\":" + schemaVersion + ",\"id\":\"run\",\"status\":\"queued\",\"phase\":\"queued\",\"requested\":"
+            + requestedBody + chart + "}}";
+        File.WriteAllText(store.ManifestPath("run"), raw);
+        var manifest = store.Load("run");
         return RunView.From(manifest, "run", Context, persistenceFault: false);
     }
 

@@ -88,7 +88,7 @@ public class BacktestApiTests
         CollectionAssert.AreEqual(new[] { "SMA" }, manifest.Requested.ChartCapture.Indicators);
         var runView = await host.Client.GetFromJsonAsync<JsonElement>($"/api/runs/{id}");
         Assert.IsTrue(runView.GetProperty("requested").GetProperty("chartCapture").GetProperty("enabled").GetBoolean());
-        Assert.IsFalse(runView.GetProperty("passedParameters").EnumerateObject().Any(item => item.Name.StartsWith("wl-charts-max-", StringComparison.Ordinal)));
+        Assert.IsFalse(runView.GetProperty("passedParameters").EnumerateObject().Any(item => item.Name.StartsWith("wl-charts", StringComparison.Ordinal)));
 
         // The completed run opens through A2's read-only importer, including its own ScoreCard storage.
         var result = await host.Client.GetAsync($"/api/results/{id}");
