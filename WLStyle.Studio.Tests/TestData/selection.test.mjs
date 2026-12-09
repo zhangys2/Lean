@@ -235,3 +235,82 @@ test('selecting by time is what a click on an equity point needs', () => {
   assert.equal(store.get().index, 0);
   assert.equal(store.nearestIndex(NaN), -1);
 });
+
+// Two closed trades can share a symbol and both fill stamps: pyramiding, or a round trip that opens
+// and closes on one bar. Identity has to tell them apart, or both rows look selected and picking one
+// always lands on the first.
+test('trades that share a symbol and both fill times still have their own identity', () => {
+  const sameBar = { ...first };
+  const [one, two] = normalizeTrades([sameBar, { ...sameBar }]);
+  assert.notEqual(one.key, two.key, 'the second row gets its own key');
+  assert.equal(one.key, tradeKey('SPY R735QTJ8XC9X', '2013-10-07T14:57:00Z', '2013-10-07T15:05:00Z'),
+    'the first row keeps the plain key');
+  assert.equal(two.key, `${one.key}|#2`);
+
+  const [a, b, c] = normalizeTrades([sameBar, { ...sameBar }, { ...sameBar }]);
+  assert.deepEqual([a.key, b.key, c.key].filter((key, at, all) => all.indexOf(key) === at).length, 3,
+    'three rows, three distinct keys');
+
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([sameBar, { ...sameBar }]));
+  store.selectKey(two.key);
+  assert.equal(store.get().index, 1, 'picking the duplicate selects the row that was clicked, not the first');
+  store.selectKey(one.key);
+  assert.equal(store.get().index, 0);
+
+  // A refresh re-reads the same rows in the same order: identity survives it.
+  store.selectKey(two.key);
+  store.setTrades(normalizeTrades([sameBar, { ...sameBar }]));
+  assert.equal(store.get().index, 1, 'the selection survives a re-read of the same rows');
+  assert.equal(store.get().trade.key, two.key);
+});
+
+test('a producer trade id is the identity when the document carries one', () => {
+  const rows = [
+    { ...first, TradeId: 'T-1' },
+    { ...first, TradeId: 'T-2' },
+    { ...first, tradeId: 'T-3' }
+  ];
+  const trades = normalizeTrades(rows);
+  assert.deepEqual(trades.map((trade) => trade.key), ['tradeId:T-1', 'tradeId:T-2', 'tradeId:T-3'],
+    'the producer’s own id is used instead of the field tuple');
+
+  const store = createSelectionStore();
+  store.setTrades(trades);
+  store.selectKey('tradeId:T-2');
+  assert.equal(store.get().index, 1);
+});
+
+test('a row list handed to the store with repeated keys is made unique, not merged', () => {
+  const repeated = [
+    { ...trades[0] },
+    { ...trades[0] },
+    { ...trades[1] }
+  ];
+  const store = createSelectionStore();
+  store.setTrades(repeated);
+  const keys = store.list().map((trade) => trade.key);
+  assert.equal(new Set(keys).size, 3, 'every stored trade has its own key');
+  store.selectKey(keys[1]);
+  assert.equal(store.get().index, 1);
+});
+
+test('a nearest-time lookup can be limited to the trades of one symbol', () => {
+  const qqq = { ...first, Symbol: 'QQQ 1', EntryTimeUtc: '2013-10-07T14:50:00Z', ExitTimeUtc: '2013-10-07T15:20:00Z' };
+  const list = normalizeTrades([qqq, first]);
+  const spyers = (trade) => trade.symbol === 'SPY R735QTJ8XC9X';
+  const insideBoth = list[1].entrySeconds + 30;
+  assert.equal(nearestTradeIndex(list, insideBoth), 0, 'both spans are open, the first trade wins');
+  assert.equal(nearestTradeIndex(list, insideBoth, spyers), 1,
+    'the same click, limited to the chart’s own symbol');
+
+  // QQQ is open at 14:51 and SPY is not: the open span wins overall, but a SPY-only lookup still
+  // answers with the nearest SPY trade rather than nothing.
+  const onlyQqq = list[0].entrySeconds + 60;
+  assert.equal(nearestTradeIndex(list, onlyQqq), 0, 'the trade that is open wins');
+  assert.equal(nearestTradeIndex(list, onlyQqq, spyers), 1, 'and the filtered lookup stays on its symbol');
+
+  const after = list[1].exitSeconds + 3600;
+  assert.equal(nearestTradeIndex(list, after, spyers), 1, 'after both spans, the nearest one of that symbol');
+  assert.equal(nearestTradeIndex(list, insideBoth, () => false), -1, 'nothing to choose when the filter refuses all');
+});

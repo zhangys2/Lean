@@ -8,7 +8,13 @@ import { loadChartArtifact, loadChartList } from '../chart-data.js';
 import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 import { exchangeTimeOptions } from './chart-timezone.js';
-import { chartEntryForSymbol, frameWindow, nearestMarkerIndex } from './chart-link.js';
+import {
+  chartEntryForSymbol,
+  frameWindow,
+  MarkerClickPixels,
+  markerHitDistance,
+  nearestMarkerIndex
+} from './chart-link.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
 import { isCurrentResult, resultGeneration } from '../result-generation.js';
@@ -43,9 +49,6 @@ const EmphasisColor = '#f5c451';
 
 /** Dashed line style index of the chart library. */
 const LineStyleDashed = 2;
-
-/** How near the pointer must land to a marker for a click on the canvas to count as that marker. */
-const MarkerClickPixels = 24;
 
 function text(value, fallback = '') {
   const next = value == null ? fallback : String(value);
@@ -474,6 +477,7 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   observer.observe(container);
   container._wlResizeObserver = observer;
   container._wlChart = chart;
+  container._wlCandles = candles;
   container._wlPanePlan = plan;
   container._wlReadout = readout;
   container._wlInputAbort = inputAbort;
@@ -500,20 +504,37 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     return view;
   };
   // A click on the canvas picks the trade whose entry or exit marker lies nearest under the pointer:
-  // the library hands over the clicked time, and the marker is confirmed in pixels so a click on
-  // empty price action does not select something far away.
+  // the library hands over the clicked time, and the marker is confirmed against the glyph's own
+  // rendered position in both directions, so a click on empty price action — above, below or beside
+  // the marker — selects nothing. The bar a marker hangs from gives its y: a buy marker is anchored
+  // on the bar's low, a sell marker on its high, in the price pane, which is the top pane, so a
+  // pane-local coordinate is also the canvas coordinate.
+  const barEdges = new Map(candleData.map((bar) => [bar.time, bar]));
   if (typeof chart.subscribeClick === 'function') {
     chart.subscribeClick((param) => {
       if (!param || !Number.isFinite(param.time) || typeof onPickTrade !== 'function') return;
       const at = nearestMarkerIndex(markerTimes, param.time);
       if (at < 0) return;
       const scale = chart.timeScale();
+      const marker = markerShapes[at];
+      const bar = barEdges.get(marker.time);
       const markerX = typeof scale.timeToCoordinate === 'function'
-        ? scale.timeToCoordinate(markerTimes[at])
+        ? scale.timeToCoordinate(marker.time)
         : null;
-      const clickX = param.point && Number.isFinite(param.point.x) ? param.point.x : null;
-      if (markerX !== null && clickX !== null && Math.abs(clickX - markerX) > MarkerClickPixels) return;
-      onPickTrade(markerTimes[at]);
+      const anchorPrice = marker.position === 'belowBar' ? bar && bar.low : bar && bar.high;
+      const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
+        ? candles.priceToCoordinate(anchorPrice)
+        : null;
+      const click = param.point && Number.isFinite(param.point.x) && Number.isFinite(param.point.y)
+        ? { x: param.point.x, y: param.point.y }
+        : null;
+      const distance = markerHitDistance(click, {
+        x: markerX,
+        anchorY,
+        belowBar: marker.position === 'belowBar'
+      });
+      if (!(distance <= MarkerClickPixels)) return;
+      onPickTrade(marker.time, markerShapes[at]);
     });
   }
   return {
@@ -746,7 +767,11 @@ export async function mountCharts(panel, { id } = {}) {
       built = buildChart(canvas, artifact, {
         fill: true,
         legend: legendHost,
-        onPickTrade: (seconds) => selection.selectNearest(seconds)
+        // A click resolves inside this chart's own symbol: the marker's time is what identifies the
+        // fill, and the symbol is what keeps another instrument's overlapping trade out of it.
+        onPickTrade: (seconds) => selection.selectNearest(
+          seconds,
+          (trade) => chartEntryForSymbol(trade.symbol, [{ ...meta, key }]) !== null)
       });
     } catch (error) {
       built = { ok: false, dropped: 0 };

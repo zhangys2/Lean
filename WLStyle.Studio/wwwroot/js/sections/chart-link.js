@@ -35,6 +35,40 @@ export function chartEntryForSymbol(symbol, entries) {
   )) || null;
 }
 
+/** How near the pointer must land to a marker glyph for a click on the canvas to be that marker. */
+export const MarkerClickPixels = 24;
+
+/**
+ * Height a marker glyph occupies outward from its bar, text included. The library anchors a marker on
+ * the bar's low (a buy, drawn below the bar) or its high (a sell, drawn above it) and draws the glyph
+ * outward from there, so this is the band a click has to fall inside.
+ */
+export const MarkerGlyphPixels = 28;
+
+/**
+ * Pixel distance from a click to one marker's glyph: the horizontal gap to the marker's time, plus
+ * whatever part of the vertical gap falls outside the band the glyph occupies. A click on empty price
+ * action above or below the marker is therefore far away, while a click on the glyph is zero.
+ *
+ * @param {{x: number, y: number}|null} click pointer position on the canvas
+ * @param {{x: number, anchorY: number, belowBar: boolean}} marker rendered marker: its x, the y of the
+ *   bar edge it hangs from, and which side of the bar it hangs on
+ * @param {number} [glyph] height the glyph occupies outward from its bar
+ * @returns {number} distance in pixels, `Infinity` when a coordinate is unusable
+ */
+export function markerHitDistance(click, marker, glyph = MarkerGlyphPixels) {
+  if (!click || !marker) return Infinity;
+  const { x, y } = click;
+  const { x: markerX, anchorY, belowBar } = marker;
+  const usable = [x, y, markerX, anchorY].every((value) => Number.isFinite(value));
+  if (!usable) return Infinity;
+  const dx = Math.abs(x - markerX);
+  const near = belowBar === false ? anchorY - glyph : anchorY;
+  const far = belowBar === false ? anchorY : anchorY + glyph;
+  const dy = y < near ? near - y : (y > far ? y - far : 0);
+  return Math.hypot(dx, dy);
+}
+
 /** First index of `times` (ascending) whose time is at or after `target`, else the last index. */
 function firstAtOrAfter(times, target) {
   let low = 0;

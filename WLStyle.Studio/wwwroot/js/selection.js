@@ -66,9 +66,48 @@ function label(value) {
   return text === '' ? null : text;
 }
 
-/** Identity of one closed trade across tabs and reloads of the same result. */
-export function tradeKey(symbol, entryTimeUtc, exitTimeUtc) {
-  return `${symbol}|${entryTimeUtc}|${exitTimeUtc}`;
+/**
+ * Identity of one closed trade across tabs and reloads of the same result. A row that a producer has
+ * stamped with its own id is keyed by that id; otherwise the key is the symbol and the two fill
+ * stamps, with `occurrence` telling apart the nth trade that shares them (pyramiding, or a round trip
+ * that opens and closes on one bar). The ordinal is the row's place among its duplicates in source
+ * order, so a re-read of the same rows yields the same keys rather than keys that shift with them.
+ */
+export function tradeKey(symbol, entryTimeUtc, exitTimeUtc, occurrence = 1) {
+  const base = `${symbol}|${entryTimeUtc}|${exitTimeUtc}`;
+  return occurrence > 1 ? `${base}|#${occurrence}` : base;
+}
+
+/** Producer-side identity, when the trade document carries one. */
+function producerIdOf(row) {
+  for (const name of ['tradeId', 'TradeId']) {
+    const value = label(row[name]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+/** The key a row would have if it were the only trade with its fields. */
+function baseKeyOf(row) {
+  const id = producerIdOf(row);
+  if (id !== null) return `tradeId:${id}`;
+  return tradeKey(
+    label(field(row, 'symbol', 'Symbol')),
+    label(field(row, 'entryTimeUtc', 'EntryTimeUtc')),
+    label(field(row, 'exitTimeUtc', 'ExitTimeUtc')));
+}
+
+/**
+ * Hands out one key per base key, numbering the repeats. Everything that turns rows or trades into a
+ * list the store holds goes through this, so two trades can never share an identity.
+ */
+function uniqueKeys() {
+  const seen = new Map();
+  return (base) => {
+    const nth = (seen.get(base) || 0) + 1;
+    seen.set(base, nth);
+    return nth === 1 ? base : `${base}|#${nth}`;
+  };
 }
 
 /** `Direction` arrives as a bare string from some representations and as a SourceValue from others. */
@@ -83,9 +122,11 @@ function directionOf(row) {
  * result JSON's casing, numeric-string rules or optional fields.
  *
  * @param {object} row a row from the trades API or the closed-trades fixture
+ * @param {{key?: string, occurrence?: number}} [identity] the key this row was given in its list;
+ *   `normalizeTrades` supplies it so duplicates are told apart, a lone row needs neither
  * @returns {object|null} null when the row cannot be placed on a timeline (no symbol or no times)
  */
-export function normalizeTrade(row) {
+export function normalizeTrade(row, { key: givenKey = null, occurrence = 1 } = {}) {
   if (!row || typeof row !== 'object') return null;
   const symbol = label(field(row, 'symbol', 'Symbol'));
   const entryTimeUtc = label(field(row, 'entryTimeUtc', 'EntryTimeUtc'));
@@ -98,8 +139,9 @@ export function normalizeTrade(row) {
   const maePercent = firstExcursion(row, MaePercentFields);
   const mfe = firstExcursion(row, MfeFields);
   const mfePercent = firstExcursion(row, MfePercentFields);
+  const base = baseKeyOf(row);
   return {
-    key: tradeKey(symbol, entryTimeUtc, exitTimeUtc),
+    key: givenKey || (occurrence > 1 ? `${base}|#${occurrence}` : base),
     symbol,
     entryTimeUtc,
     exitTimeUtc,
@@ -129,11 +171,21 @@ export function normalizeTrade(row) {
 export function normalizeTrades(rows) {
   if (!Array.isArray(rows)) return [];
   const trades = [];
+  const nextKey = uniqueKeys();
   for (const row of rows) {
-    const trade = normalizeTrade(row);
+    if (!row || typeof row !== 'object') continue;
+    const trade = normalizeTrade(row, { key: nextKey(baseKeyOf(row)) });
     if (trade) trades.push(trade);
   }
   return trades;
+}
+
+/** Trades whose keys repeat get the repeats numbered, so the store can tell their rows apart. */
+function withUniqueTradeKeys(list) {
+  const keys = list.map((trade) => trade.key);
+  if (new Set(keys).size === keys.length) return list;
+  const nextKey = uniqueKeys();
+  return list.map((trade) => ({ ...trade, key: nextKey(trade.key) }));
 }
 
 /**
@@ -151,13 +203,19 @@ export function spanDistance(trade, seconds) {
  * Index of the trade open at `seconds`, or of the nearest one when no trade is open then. The first
  * trade wins a tie, so the answer does not depend on the direction the list is walked.
  *
+ * `accept` narrows the candidates, which is how a click on one symbol's chart stays on that symbol:
+ * the answer is the nearest trade among those the filter allows, never one from another chart.
+ *
+ * @param {(trade: object) => boolean} [accept]
  * @returns {number} index into `trades`, or -1 when there is nothing to choose
  */
-export function nearestTradeIndex(trades, seconds) {
+export function nearestTradeIndex(trades, seconds, accept = null) {
   if (!Array.isArray(trades) || trades.length === 0 || !Number.isFinite(seconds)) return -1;
+  const allowed = typeof accept === 'function' ? accept : () => true;
   let best = -1;
   let bestDistance = Infinity;
   for (let index = 0; index < trades.length; index += 1) {
+    if (!allowed(trades[index])) continue;
     const distance = spanDistance(trades[index], seconds);
     if (distance < bestDistance) {
       bestDistance = distance;
@@ -217,7 +275,8 @@ export function createSelectionStore() {
      * list is a no-op: it must not reset the selection or re-notify every listener.
      */
     setTrades(list) {
-      const next = Array.isArray(list) ? list.filter((trade) => trade && trade.key) : [];
+      const next = withUniqueTradeKeys(
+        Array.isArray(list) ? list.filter((trade) => trade && trade.key) : []);
       const unchanged = next.length === trades.length
         && next.every((trade, at) => trade.key === trades[at].key);
       if (unchanged) return;
@@ -231,8 +290,8 @@ export function createSelectionStore() {
     selectKey(key) {
       select(key ? trades.findIndex((trade) => trade.key === key) : -1);
     },
-    selectNearest(seconds) {
-      select(nearestTradeIndex(trades, seconds));
+    selectNearest(seconds, accept) {
+      select(nearestTradeIndex(trades, seconds, accept));
     },
     /** Steps one trade on and stops at the end rather than dropping the selection. */
     next() {
@@ -244,8 +303,8 @@ export function createSelectionStore() {
     clear() {
       select(-1);
     },
-    nearestIndex(seconds) {
-      return nearestTradeIndex(trades, seconds);
+    nearestIndex(seconds, accept) {
+      return nearestTradeIndex(trades, seconds, accept);
     },
     subscribe(listener) {
       if (typeof listener !== 'function') return () => {};
