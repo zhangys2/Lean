@@ -441,7 +441,9 @@ line number, and only for an order this strategy placed through one of those
 helpers. A row whose first entry or last closing order has no record (a
 liquidation, a framework order, an order from another file path) reports no
 source rather than a guess. The directory a build ran in can therefore never
-appear in an artifact.
+appear in an artifact. The recorded label is the base name the compiler supplied
+for the call site, which a `#line` directive can change: it is a label for a
+human reader, not a trust boundary, and nothing downstream opens or resolves it.
 
 **Cost.** One small record per order this strategy places, kept for the run.
 It is not pruned, and it is dwarfed by the closed-trade list the same report
