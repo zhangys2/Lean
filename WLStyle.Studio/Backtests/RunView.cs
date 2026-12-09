@@ -434,7 +434,9 @@ public sealed record RunView
             return new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>());
         var symbols = capture.Symbols ?? Array.Empty<string>();
         var indicators = capture.Indicators ?? Array.Empty<string>();
-        if (symbols.Length is < 1 or > 8 || symbols.Any(symbol => symbol == null || !BacktestValidation.SymbolPattern.IsMatch(symbol))
+        // Same ticker rule that admitted the request, so a manifest cannot show the reader a symbol
+        // the engine would have refused or hide one it accepted (a digit-leading ticker such as 2U).
+        if (symbols.Length is < 1 or > 8 || symbols.Any(symbol => !BacktestValidation.IsEngineSymbol(symbol))
             || symbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != symbols.Length
             || indicators.Length > 6 || indicators.Any(indicator => indicator == null
                 || !BacktestValidation.ChartIndicators.Contains(indicator, StringComparer.Ordinal))

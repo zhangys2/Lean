@@ -118,7 +118,8 @@ public sealed class ChartCaptureRequestConverter : JsonConverter<ChartCaptureReq
         return true;
     }
 
-    private static ChartCaptureRequest Invalid() => new(true, new[] { "!invalid!" }, Array.Empty<string>());
+    /// <summary>An unreadable capture is a disabled one: the reader sees no capture, not a fake one.</summary>
+    private static ChartCaptureRequest Invalid() => new(false, Array.Empty<string>(), Array.Empty<string>());
 }
 
 public sealed record RequestedSettings(

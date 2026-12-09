@@ -246,7 +246,6 @@ public static class BacktestValidation
 
     /// <summary>Exact ticker grammar accepted by the engine's wl-symbols parser (uppercase, ≤16).</summary>
     internal static readonly Regex EngineSymbolPattern = new("^[A-Z0-9][A-Z0-9.\\-]{0,15}$", RegexOptions.Compiled);
-    private static readonly Regex ChartSymbolPattern = new("^[A-Z0-9][A-Z0-9.\\-]{0,15}$", RegexOptions.Compiled);
 
     internal static bool IsEngineSymbol(string symbol) =>
         symbol != null && EngineSymbolPattern.IsMatch(symbol)
@@ -290,8 +289,7 @@ public static class BacktestValidation
                 if (descriptor == null)
                     errors.Add(new ValidationError("captureCharts", "Chart capture requires a catalog-verified WLStrategyBase strategy."));
                 var chartSymbols = chartCapture.Symbols ?? Array.Empty<string>();
-                if (chartSymbols.Length is < 1 or > 8
-                    || chartSymbols.Any(symbol => symbol == null || !ChartSymbolPattern.IsMatch(symbol)))
+                if (chartSymbols.Length is < 1 or > 8 || chartSymbols.Any(symbol => !IsEngineSymbol(symbol)))
                     errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 uppercase US equity tickers accepted by the engine."));
                 else if (chartSymbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != chartSymbols.Length)
                     errors.Add(new ValidationError("captureCharts.symbols", "Duplicate chart symbols are not allowed."));

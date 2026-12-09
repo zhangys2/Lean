@@ -30,6 +30,50 @@ public sealed class ChartCaptureRequestProjectionTests
         Assert.AreEqual(RunView.Unavailable, view.Requested.Cash);
     }
 
+    [TestCase("2U")]
+    [TestCase("SPY")]
+    [TestCase("BRK.B")]
+    [TestCase("SPY-EXTRA")]
+    [TestCase("ABCDEFGHIJKLMNOP")]
+    public void ChartSymbolsAdmittedByTheEngineStayEnabled(string symbol)
+    {
+        var view = LoadAndProject($$"""{"enabled":true,"symbols":["{{symbol}}"],"indicators":["SMA"]}""");
+        Assert.NotNull(view.Requested.ChartCapture);
+        Assert.IsTrue(view.Requested.ChartCapture!.Enabled, symbol);
+        CollectionAssert.AreEqual(new[] { symbol }, view.Requested.ChartCapture.Symbols);
+        CollectionAssert.AreEqual(new[] { "SMA" }, view.Requested.ChartCapture.Indicators);
+    }
+
+    [TestCase("spy")]
+    [TestCase("Spy")]
+    [TestCase("SPY_EXTRA")]
+    [TestCase("ABCDEFGHIJKLMNOPQ")]
+    [TestCase("$SPY")]
+    public void ChartSymbolsRejectedAtAdmissionAlsoProjectDisabled(string symbol)
+    {
+        var view = LoadAndProject($$"""{"enabled":true,"symbols":["{{symbol}}"],"indicators":["SMA"]}""");
+        AssertDisabled(view.Requested.ChartCapture);
+    }
+
+    [Test]
+    public void UnreadableCaptureDeserializesToADisabledEmptyRequest()
+    {
+        var options = new JsonSerializerOptions { Converters = { new ChartCaptureRequestConverter() } };
+        foreach (var raw in new[]
+                 {
+                     """{"enabled":"true","symbols":["SPY"],"indicators":[]}""",
+                     """{"enabled":true,"symbols":[1],"indicators":[]}""",
+                     """{"enabled":true}"""
+                 })
+        {
+            var capture = JsonSerializer.Deserialize<ChartCaptureRequest>(raw, options);
+            Assert.NotNull(capture, raw);
+            Assert.IsFalse(capture!.Enabled, raw);
+            Assert.AreEqual(0, capture.Symbols.Length, raw);
+            Assert.AreEqual(0, capture.Indicators.Length, raw);
+        }
+    }
+
     [TestCase("{\"enabled\":true,\"symbols\":[\"SPY\",\"QQQ\",\"IWM\",\"DIA\",\"AAPL\",\"MSFT\",\"NVDA\",\"TSLA\",\"META\"],\"indicators\":[]}")]
     [TestCase("{\"enabled\":true,\"symbols\":[\"SPY\"],\"indicators\":[\"UNKNOWN\"]}")]
     [TestCase("{\"enabled\":true,\"symbols\":[\"SPY\"],\"indicators\":[\"SMA\",\"SMA\"]}")]
