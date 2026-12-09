@@ -1,6 +1,7 @@
-// Node test for the real chart.js render path with a recording stub of lightweight-charts 4.x.
+// Node test for the real chart.js render path with a recording stub of lightweight-charts 5.x.
 // Run with: node --test WLStyle.Studio.Tests/TestData/chart-render.test.mjs
-// Like the real library, the stub drops scaleMargins applied to a price scale that has no series yet.
+// Like the real library, the stub drops scaleMargins applied to a price scale that has no series yet,
+// and it only draws markers through the separate series-markers plugin the 5.x build exposes.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +18,7 @@ const { buildChart, MaxPlotPoints } = chartModule;
 
 function makeLibrary() {
   const scales = new Map();
-  const chartState = { series: [], scales, markers: [], appliedOptions: [] };
+  const chartState = { series: [], scales, markers: [], markerSeries: null, appliedOptions: [] };
   const scaleOf = (id) => {
     if (!scales.has(id)) scales.set(id, { id, seriesCount: 0, margins: null });
     return scales.get(id);
@@ -26,21 +27,18 @@ function makeLibrary() {
     const id = options.priceScaleId || 'right';
     const scale = scaleOf(id);
     scale.seriesCount += 1;
-    const entry = { kind, id, options };
-    chartState.series.push(entry);
-    return {
+    const api = {
       setData() {},
-      setMarkers(markers) { chartState.markers = markers; },
       priceScale: () => ({ applyOptions: (o) => apply(scale, o) })
     };
+    chartState.series.push({ kind, id, options, api });
+    return api;
   };
   const apply = (scale, o) => {
     if (o.scaleMargins && scale.seriesCount > 0) scale.margins = o.scaleMargins;
   };
   const chart = {
-    addCandlestickSeries: (o) => addSeries('candles', o),
-    addHistogramSeries: (o) => addSeries('histogram', o),
-    addLineSeries: (o) => addSeries('line', o),
+    addSeries: (definition, o) => addSeries(definition.type, o),
     priceScale: (id) => ({ applyOptions: (o) => apply(scaleOf(id), o) }),
     timeScale: () => ({ fitContent() {} }),
     applyOptions(options) { chartState.appliedOptions.push(options); },
@@ -51,6 +49,14 @@ function makeLibrary() {
       createChart: (container, options) => {
         chartState.options = options;
         return chart;
+      },
+      CandlestickSeries: { type: 'Candlestick' },
+      HistogramSeries: { type: 'Histogram' },
+      LineSeries: { type: 'Line' },
+      createSeriesMarkers: (series, markers) => {
+        chartState.markerSeries = series;
+        chartState.markers = markers;
+        return { setMarkers(next) { chartState.markers = next; } };
       }
     },
     chartState
@@ -133,6 +139,14 @@ test('markers use only allowlisted attachment and reason labels', () => {
   const state = render();
   assert.deepEqual(state.markers.map((m) => m.text),
     ['S (nearest)', 'B (exact)', 'S', 'B (no price)', 'S']);
+});
+
+test('markers are bound to the candlestick series through the markers plugin', () => {
+  const state = render();
+  const candles = state.series.find((s) => s.kind === 'Candlestick');
+  assert.ok(candles, 'a candlestick series exists');
+  assert.equal(state.markerSeries, candles.api,
+    'markers are attached to the series the chart drew candles on');
 });
 
 test('more than 60 plotted markers keep shapes but drop all text', () => {

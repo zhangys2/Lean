@@ -175,13 +175,13 @@ export function buildChart(container, artifact) {
     timeScale: { timeVisible: true, secondsVisible: false },
     rightPriceScale: { borderColor: '#33404e' }
   });
-  const candles = chart.addCandlestickSeries({
+  const candles = chart.addSeries(lib.CandlestickSeries, {
     upColor: '#7fd1a2', downColor: '#ef8a8a', borderVisible: false, wickUpColor: '#7fd1a2', wickDownColor: '#ef8a8a'
   });
   candles.setData(candleData);
 
   if (volumeData.length > 0) {
-    const volumes = chart.addHistogramSeries({
+    const volumes = chart.addSeries(lib.HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'volume',
       color: '#64b5f6'
@@ -203,7 +203,7 @@ export function buildChart(container, artifact) {
   for (const planned of plannedSeries) {
     const band = layout.bands.find((entry) => entry.family === planned.familyName);
     const priceScaleId = band ? band.scaleId : undefined;
-    const line = chart.addLineSeries({
+    const line = chart.addSeries(lib.LineSeries, {
       color: overlayColors[colorIndex % overlayColors.length],
       lineWidth: 2,
       title: planned.title,
@@ -243,7 +243,8 @@ export function buildChart(container, artifact) {
   }
   if (markerShapes.length > 0) {
     markerShapes.sort((a, b) => a.time - b.time);
-    candles.setMarkers(markerShapes);
+    // v5 moved trade markers off the series API into an opt-in plugin primitive.
+    lib.createSeriesMarkers(candles, markerShapes);
   }
 
   chart.timeScale().fitContent();
