@@ -585,6 +585,7 @@ namespace QuantConnect.Algorithm.WLStyle
         private int _episodeStart = -1;
         private decimal? _foldedLow;
         private decimal? _foldedHigh;
+        private DateTime? _foldedStartsAfter;
 
         /// <summary>Gets the number of retained bars, which is the length of the current hold.</summary>
         public int Count => _bars.Count;
@@ -637,6 +638,7 @@ namespace QuantConnect.Algorithm.WLStyle
             _bars.Clear();
             _foldedLow = null;
             _foldedHigh = null;
+            _foldedStartsAfter = null;
             _episodeStart = -1;
             EpisodeSign = positionSign;
             EpisodeQuantity = Math.Abs(positionQuantity);
@@ -679,10 +681,14 @@ namespace QuantConnect.Algorithm.WLStyle
             }
 
             // The folded extremes cover the bars after the entry bar and before the newest one, which is
-            // the exit bar of a row that closes now. If the newest bar is already past the exit, the fast
-            // path cannot apply and the bounded scan gives the exact answer over this window.
+            // the exit bar of a row that closes now. They are only this row's bars when the row entered no
+            // later than the first folded bar: a pyramided slice enters after the episode started, and
+            // prices printed before its entry must not reach it. In either of those cases the bounded scan
+            // over this window gives the exact answer.
             var newest = _bars[^1];
-            if (exitBound.HasValue && newest.EndTimeLocal > exitBound.Value)
+            if (!entryTimeLocal.HasValue || !exitTimeLocal.HasValue
+                || (exitBound.HasValue && newest.EndTimeLocal > exitBound.Value)
+                || (entryBound.HasValue && _foldedStartsAfter is { } foldedStart && entryBound.Value > foldedStart))
             {
                 return WLScoreCard.CalculateExcursion(
                     _bars, entryTimeLocal, exitTimeLocal, entryPrice, exitPrice, longPosition,
@@ -740,6 +746,10 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private void Fold(WLScoreCardBar bar)
         {
+            // The earliest start of the folded range decides whether a later entering row may reuse it.
+            _foldedStartsAfter = _foldedStartsAfter.HasValue
+                ? (bar.StartTimeLocal < _foldedStartsAfter.Value ? bar.StartTimeLocal : _foldedStartsAfter.Value)
+                : bar.StartTimeLocal;
             if (bar.High.HasValue)
             {
                 _foldedHigh = _foldedHigh.HasValue ? Math.Max(_foldedHigh.Value, bar.High.Value) : bar.High.Value;

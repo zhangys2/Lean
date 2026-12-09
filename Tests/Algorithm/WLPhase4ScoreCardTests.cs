@@ -433,31 +433,184 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
-        public void ExcursionWindowKeepsOnlyTheOpenHoldAndStaysLinear()
+        public void ExcursionWindowIgnoresPricesBeforeALaterPerRowEntry()
         {
-            // Many short holds: retained bars must stay at the length of one hold, never the run length.
-            var window = new WLScoreCardExcursionWindow();
-            var barsPerHold = 4;
-            for (var hold = 0; hold < 5000; hold++)
+            // Pyramiding: the added slice becomes its own row with a later entry stamp, so prices from
+            // before that entry (here the 50/200 bar) must not reach its excursions.
+            var bars = new List<WLScoreCardBar>
             {
-                for (var index = 0; index < barsPerHold; index++)
+                PriceBar(0, 100m, 110m, 90m, 100m),
+                PriceBar(1, 100m, 105m, 95m, 100m),
+                PriceBar(2, 100m, 200m, 50m, 100m),
+                PriceBar(3, 100m, 104m, 96m, 100m),
+                PriceBar(4, 100m, 103m, 97m, 100m)
+            };
+
+            foreach (var entryTiming in new[] { WLScoreCardFillTiming.BarEnd, WLScoreCardFillTiming.BarOpen })
+            {
+                foreach (var longPosition in new[] { true, false })
                 {
-                    window.Add(HourBar(hold * barsPerHold + index));
-                    if (index == 0)
+                    for (var addedInAt = 1; addedInAt <= 3; addedInAt++)
                     {
-                        window.BeginEpisode(1);
+                        var window = WindowOver(bars, bars.Count - 1);
+                        var expected = WLScoreCard.CalculateExcursion(
+                            bars, bars[addedInAt].EndTimeLocal, bars[4].EndTimeLocal,
+                            100m, 100m, longPosition, entryTiming, WLScoreCardFillTiming.BarEnd);
+                        var actual = window.CalculateExcursion(
+                            bars[addedInAt].EndTimeLocal, bars[4].EndTimeLocal,
+                            100m, 100m, longPosition, entryTiming, WLScoreCardFillTiming.BarEnd);
+
+                        Assert.AreEqual(expected, actual,
+                            $"{entryTiming} long={longPosition} added in at bar {addedInAt}");
                     }
                 }
-                Assert.LessOrEqual(window.Count, barsPerHold, $"hold {hold} retained {window.Count} bars");
             }
-            Assert.AreEqual(barsPerHold, window.Count, "the last hold is all that is retained");
+        }
 
-            // Four times the work must not cost sixteen times the time, which is what rescanning a
-            // run-long bar list per closed row would do.
-            var single = MeasureHoldProcessing(20000);
-            var quadruple = MeasureHoldProcessing(80000);
-            Assert.Less(quadruple, single * 10 + TimeSpan.FromMilliseconds(200),
-                $"4x the bars and rows took {quadruple.TotalMilliseconds:0} ms against {single.TotalMilliseconds:0} ms");
+        [Test]
+        public void ExcursionWindowMatchesTheReferenceForArbitraryRowBounds()
+        {
+            // Rows can enter and exit anywhere inside one episode (pyramided slices, partial closes), so
+            // the window must agree with the reference scan for every pair of bounds.
+            var random = new Random(424242);
+            for (var iteration = 0; iteration < 30; iteration++)
+            {
+                var bars = RandomBars(random, 3 + random.Next(9));
+                for (var entry = 0; entry < bars.Count - 1; entry++)
+                {
+                    for (var exit = entry + 1; exit < bars.Count; exit++)
+                    {
+                        foreach (var entryTiming in Timings)
+                        {
+                            foreach (var exitTiming in Timings)
+                            {
+                                foreach (var longPosition in new[] { true, false })
+                                {
+                                    var window = WindowOver(bars, bars.Count - 1);
+                                    var expected = WLScoreCard.CalculateExcursion(
+                                        bars, bars[entry].EndTimeLocal, bars[exit].EndTimeLocal,
+                                        100m, 101m, longPosition, entryTiming, exitTiming);
+                                    var actual = window.CalculateExcursion(
+                                        bars[entry].EndTimeLocal, bars[exit].EndTimeLocal,
+                                        100m, 101m, longPosition, entryTiming, exitTiming);
+
+                                    Assert.AreEqual(expected, actual,
+                                        $"iteration {iteration} entry {entry} exit {exit} " +
+                                        $"{entryTiming}/{exitTiming} long={longPosition}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static WLScoreCardExcursionWindow WindowOver(List<WLScoreCardBar> bars, int through)
+        {
+            var window = new WLScoreCardExcursionWindow();
+            for (var index = 0; index <= through; index++)
+            {
+                window.Add(bars[index]);
+                if (index == 0)
+                {
+                    window.BeginEpisode(1);
+                }
+            }
+            return window;
+        }
+
+        private static WLScoreCardBar PriceBar(
+            int index, decimal open, decimal high, decimal low, decimal close)
+        {
+            var start = new DateTime(2024, 1, 1).AddHours(index);
+            return new WLScoreCardBar(start, start.AddHours(1), false, open, high, low, close);
+        }
+
+        [Test]
+        public void ScoreCardLifecycleRetainsOnlyTheCurrentHold()
+        {
+            // Drives the real sampling path (bars, conversion, flat release, reversal) and states what is
+            // retained after every transition. No timing: retained bars are the operation count that
+            // bounds a closing row's work.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var day = Utc(2024, 1, 2).AddHours(21);
+            var windows = algorithm.ScoreCardWindows;
+
+            // Open a long position and hold it: one window, one bar per slice, nothing from before it.
+            algorithm.SetHolding(2m);
+            algorithm.FeedDay(day, 100m, 110m, 90m, 100m, 10000m);
+            Assert.AreEqual(1, windows.Count);
+            Assert.AreEqual(1, windows[symbol].Count, "only the entry bar so far");
+            Assert.AreEqual(2m, windows[symbol].EpisodeQuantity);
+            Assert.AreEqual(1, windows[symbol].EpisodeSign);
+
+            algorithm.FeedDay(day.AddDays(1), 100m, 105m, 95m, 100m, 10000m);
+            Assert.AreEqual(2, windows[symbol].Count, "the hold grows by one bar per slice");
+
+            // A partial exit leaves the same hold and its bars.
+            algorithm.SetHolding(1m);
+            algorithm.FeedDay(day.AddDays(2), 100m, 104m, 96m, 100m, 10000m);
+            Assert.AreEqual(3, windows[symbol].Count, "a partial exit keeps the hold's bars");
+            Assert.AreEqual(2m, windows[symbol].EpisodeQuantity, "the episode did not restart");
+            Assert.IsNull(algorithm.Report, "nothing is published before the run ends");
+
+            // Flattening releases the window: nothing is carried into the next hold.
+            algorithm.SetHolding(0m);
+            algorithm.FeedDay(day.AddDays(3), 100m, 103m, 97m, 100m, 10000m);
+            Assert.AreEqual(0, windows.Count, "a flat symbol retains nothing");
+
+            // Reopening short starts a fresh window at the new entry bar.
+            algorithm.SetHolding(-2m);
+            algorithm.FeedDay(day.AddDays(4), 100m, 102m, 98m, 100m, 10000m);
+            Assert.AreEqual(1, windows.Count);
+            Assert.AreEqual(1, windows[symbol].Count);
+            Assert.AreEqual(-1, windows[symbol].EpisodeSign);
+
+            // A reversal closes the short and opens a long: the new hold starts at this bar.
+            algorithm.SetHolding(3m);
+            algorithm.FeedDay(day.AddDays(5), 100m, 101m, 99m, 100m, 10000m);
+            Assert.AreEqual(1, windows[symbol].Count, "the reversal restarts at the newest bar");
+            Assert.AreEqual(1, windows[symbol].EpisodeSign);
+            Assert.AreEqual(3m, windows[symbol].EpisodeQuantity);
+
+            // A window whose symbol is no longer in the security list is dropped on the next pass,
+            // which is what a security removed between samples leaves behind.
+            var removed = Symbol.Create("QQQ", SecurityType.Equity, Market.USA);
+            windows[removed] = new WLScoreCardExcursionWindow();
+            algorithm.CloseScoreCardWindowsForTest();
+            Assert.IsFalse(windows.ContainsKey(removed), "a removed symbol retains nothing");
+            Assert.AreEqual(1, windows.Count, "the open hold keeps its own window");
+        }
+
+        [Test]
+        public void ScoreCardRetainedBarsTrackTheHoldNotTheRun()
+        {
+            // Fifty independent short holds through the production path: the window never outlives its
+            // hold, so retained bars stay at one hold instead of growing with the run.
+            var algorithm = new ExcursionProbe();
+            algorithm.Initialize();
+            algorithm.SetFinishedWarmingUp();
+            var day = Utc(2024, 1, 2).AddHours(21);
+            var windows = algorithm.ScoreCardWindows;
+            const int barsPerHold = 3;
+
+            for (var hold = 0; hold < 50; hold++)
+            {
+                var start = day.AddDays(hold * (barsPerHold + 1));
+                algorithm.SetHolding(1m);
+                for (var index = 0; index < barsPerHold; index++)
+                {
+                    algorithm.FeedDay(start.AddDays(index), 100m, 101m, 99m, 100m, 10000m);
+                    Assert.AreEqual(index + 1, windows.Values.Single().Count,
+                        $"hold {hold} retained {windows.Values.Single().Count} bars after {index + 1} slices");
+                }
+                algorithm.SetHolding(0m);
+                algorithm.FeedDay(start.AddDays(barsPerHold), 100m, 101m, 99m, 100m, 10000m);
+                Assert.AreEqual(0, windows.Count, $"hold {hold} released its window");
+            }
         }
 
         private static readonly WLScoreCardFillTiming[] Timings =
@@ -466,37 +619,6 @@ namespace QuantConnect.Tests.Algorithm
             WLScoreCardFillTiming.BarOpen,
             WLScoreCardFillTiming.BarInterior
         };
-
-        private static TimeSpan MeasureHoldProcessing(int holds)
-        {
-            var best = TimeSpan.MaxValue;
-            for (var attempt = 0; attempt < 3; attempt++)
-            {
-                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-                var window = new WLScoreCardExcursionWindow();
-                for (var hold = 0; hold < holds; hold++)
-                {
-                    for (var index = 0; index < 4; index++)
-                    {
-                        window.Add(HourBar(hold * 4 + index));
-                        if (index == 0)
-                        {
-                            window.BeginEpisode(1);
-                        }
-                    }
-                    var bars = window.Bars;
-                    window.CalculateExcursion(
-                        bars[0].EndTimeLocal, bars[^1].EndTimeLocal,
-                        bars[0].Close!.Value, bars[^1].Close!.Value, true);
-                }
-                stopwatch.Stop();
-                if (stopwatch.Elapsed < best)
-                {
-                    best = stopwatch.Elapsed;
-                }
-            }
-            return best;
-        }
 
         private static List<WLScoreCardBar> RandomBars(Random random, int count)
         {
@@ -516,12 +638,6 @@ namespace QuantConnect.Tests.Algorithm
                 price = close;
             }
             return bars;
-        }
-
-        private static WLScoreCardBar HourBar(int index)
-        {
-            var start = new DateTime(2024, 1, 1).AddHours(index);
-            return new WLScoreCardBar(start, start.AddHours(1), false, 100m, 101m, 99m, 100m);
         }
 
         private static WLScoreCardBar DayBar(int day, decimal open, decimal high, decimal low, decimal close)
@@ -1034,6 +1150,20 @@ namespace QuantConnect.Tests.Algorithm
             public void Complete()
             {
                 OnEndOfAlgorithm();
+            }
+
+            /// <summary>Test view of the retained excursion windows.</summary>
+            public Dictionary<Symbol, WLScoreCardExcursionWindow> ScoreCardWindows =>
+                (Dictionary<Symbol, WLScoreCardExcursionWindow>)typeof(WLStrategyBase)
+                    .GetField("_wlScoreCardWindows", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(this);
+
+            /// <summary>Test hook for the flat and reversal release pass.</summary>
+            public void CloseScoreCardWindowsForTest()
+            {
+                _ = typeof(WLStrategyBase)
+                    .GetMethod("CloseScoreCardWindows", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(this, null);
             }
 
             /// <summary>Simulates the net position a closed trade represents, without placing orders.</summary>

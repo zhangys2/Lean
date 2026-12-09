@@ -389,14 +389,19 @@ bar extremes; a consumer comparing the two should expect them to differ.
 
 **Retained state and cost.** `WLScoreCardExcursionWindow` keeps the bars of one
 open hold per symbol. A symbol that is flat retains nothing, and the window is
-dropped when its position closes, so retained state is bounded by the open
-positions and never grows with the length of the run. Each delivered bar is
-folded once into running low and high, and a closing row reads that constant
-state instead of rescanning history, so a long run stays linear in delivered
-bars. The window's bars are also the sequence `BarsHeld` counts, so bars held
-keeps its pinned meaning. A row whose exit bar is not the newest bar of its
-window (only possible when a row is converted long after its exit) falls back to
-a bounded scan of that window.
+dropped when its position closes, so the retained bars are bounded by the open
+holds rather than by the length of the run. Each delivered bar is folded once
+into running low and high, so the per-bar cost is one fold. A closing row is
+constant work when it entered at the window's episode start and closed on the
+newest bar; it otherwise scans its own window, which is what a pyramided slice
+(its own later entry) or a row converted after its window moved on needs. The
+window's bars are also the sequence `BarsHeld` counts, so bars held keeps its
+pinned meaning.
+
+This is a bound on the excursion path, not a claim that a whole backtest is
+linear: `TradeBuilder.ClosedTrades` returns a copy of the entire closed-trade
+list, and the sampler still reads it once per sampled slice, so per-slice cost
+keeps that pre-existing term proportional to the number of closed trades.
 
 ## Per-symbol Studio chart artifacts (P5-F)
 
