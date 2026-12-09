@@ -46,7 +46,9 @@ namespace QuantConnect.Algorithm.WLStyle
     public abstract partial class WLStrategyBase
     {
         private readonly List<WLScoreCardEquityPoint> _wlScoreCardEquityPoints = new();
-        private readonly Dictionary<Symbol, List<WLScoreCardBar>> _wlScoreCardBars = new();
+        private readonly Dictionary<Symbol, WLScoreCardExcursionWindow> _wlScoreCardWindows = new();
+        private readonly Dictionary<Symbol, decimal> _wlScoreCardClosedQuantities = new();
+        private int _wlScoreCardConvertedTradeCount;
         private readonly Dictionary<Symbol, WLFutureMarginSnapshot> _wlFutureEntryMargins = new();
         private readonly Dictionary<string, WLScoreCardTrade> _wlClosedTradeRows = new(StringComparer.Ordinal);
         private readonly HashSet<string> _wlPublishedSummaryMetrics = new(StringComparer.Ordinal);
@@ -106,6 +108,7 @@ namespace QuantConnect.Algorithm.WLStyle
             _wlScoreCardEquityPoints.Add(
                 new WLScoreCardEquityPoint(timeUtc, Portfolio.TotalPortfolioValue, exposure));
             ConvertNewClosedTrades();
+            CloseScoreCardWindows();
         }
 
         /// <summary>
@@ -145,10 +148,22 @@ namespace QuantConnect.Algorithm.WLStyle
                 pair => pair.Key,
                 pair => new WLFutureMarginSnapshot(pair.Value.Quantity, pair.Value.Margin));
             CaptureFutureEntryMargins();
-            foreach (var trade in TradeBuilder.ClosedTrades)
+            _wlScoreCardClosedQuantities.Clear();
+            // Rows are appended as trades close, so only the new suffix needs converting; the earlier
+            // rows are already cached. This keeps a per-sample cost from growing with the run.
+            var closedTrades = TradeBuilder.ClosedTrades;
+            var first = Math.Min(_wlScoreCardConvertedTradeCount, closedTrades.Count);
+            for (var index = first; index < closedTrades.Count; index++)
             {
-                GetOrConvertTrade(trade, allocation);
+                var trade = closedTrades[index];
+                var converted = GetOrConvertTrade(trade, allocation);
+                foreach (var symbol in trade.Symbols ?? new List<Symbol>())
+                {
+                    _wlScoreCardClosedQuantities.TryGetValue(symbol, out var closed);
+                    _wlScoreCardClosedQuantities[symbol] = closed + converted.Quantity;
+                }
             }
+            _wlScoreCardConvertedTradeCount = closedTrades.Count;
             RemoveClosedFutureEntryMargins();
         }
 
@@ -216,24 +231,53 @@ namespace QuantConnect.Algorithm.WLStyle
                 barsHeld,
                 trade.Direction.ToString());
 
-            if (security == null || !_wlScoreCardBars.TryGetValue(representativeSymbol, out var bars))
+            if (security == null || !_wlScoreCardWindows.TryGetValue(representativeSymbol, out var window))
             {
                 return row;
             }
             // Excursions need the bars that were actually delivered for this symbol while the position
-            // was open. Without any the row keeps null excursions rather than inventing them.
-            var excursion = WLScoreCard.CalculateExcursion(
-                bars,
+            // was open. Without any the row keeps null excursions rather than inventing them. Where in
+            // its bar each fill happened decides whether that bar's range belongs to the position.
+            var excursion = window.CalculateExcursion(
                 entryLocal,
                 exitLocal,
                 trade.EntryPrice,
                 trade.ExitPrice,
-                trade.Direction == TradeDirection.Long);
+                trade.Direction == TradeDirection.Long,
+                FillTiming(trade, entry: true),
+                FillTiming(trade, entry: false));
             return WLScoreCard.WithExcursion(
                 row,
                 excursion,
                 security.SymbolProperties.ContractMultiplier,
                 security.QuoteCurrency.ConversionRate);
+        }
+
+        /// <summary>
+        /// Classifies where inside its bar one side of a trade filled. Lean stamps every fill at the
+        /// bar's end, so the order type is the only evidence of the price's position in the bar.
+        /// </summary>
+        private WLScoreCardFillTiming FillTiming(Trade trade, bool entry)
+        {
+            var direction = trade.Direction == TradeDirection.Long
+                ? (entry ? OrderDirection.Buy : OrderDirection.Sell)
+                : (entry ? OrderDirection.Sell : OrderDirection.Buy);
+            var orders = trade.OrderIds
+                .Select(Transactions.GetOrderById)
+                .Where(order => order != null && order.Direction == direction)
+                .OrderBy(order => order.Time)
+                .ToArray();
+            var order = entry ? orders.FirstOrDefault() : orders.LastOrDefault();
+            return order?.Type switch
+            {
+                // A market order fills at the security's price, which is the bar's close, and a
+                // market-on-close order fills at that close too: the whole bar was held.
+                OrderType.Market or OrderType.MarketOnClose => WLScoreCardFillTiming.BarEnd,
+                // A market-on-open order fills at the bar's open although it is stamped at the bar's end.
+                OrderType.MarketOnOpen => WLScoreCardFillTiming.BarOpen,
+                // Stops and limits fill at a price inside the bar at an unknown time: attribute nothing.
+                _ => WLScoreCardFillTiming.BarInterior
+            };
         }
 
         private static decimal TakeFutureEntryBasis(
@@ -320,31 +364,96 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             foreach (var entry in slice.Bars)
             {
-                if (!_wlScoreCardBars.TryGetValue(entry.Key, out var bars))
+                var bar = entry.Value;
+                if (bar.IsFillForward)
                 {
-                    bars = new List<WLScoreCardBar>();
-                    _wlScoreCardBars.Add(entry.Key, bars);
+                    continue;
                 }
 
-                var bar = entry.Value;
-                if (bars.Count == 0 || bar.EndTime > bars[^1].EndTimeLocal)
+                // Trade conversion needs the security for its multiplier and conversion rate, so a
+                // symbol the algorithm never added can never report an excursion.
+                if (!Securities.TryGetValue(entry.Key, out _))
                 {
-                    bars.Add(new WLScoreCardBar(
-                        bar.Time, bar.EndTime, bar.IsFillForward,
-                        bar.Open, bar.High, bar.Low, bar.Close));
+                    continue;
+                }
+
+                var holding = Portfolio[entry.Key].Quantity;
+                if (!_wlScoreCardWindows.TryGetValue(entry.Key, out var window))
+                {
+                    // Nothing is retained while a symbol is flat: a position that opens later starts its
+                    // own episode, so bars from the flat time can never widen an excursion.
+                    if (holding == 0m && !TradeBuilder.HasOpenPosition(entry.Key))
+                    {
+                        continue;
+                    }
+                    window = new WLScoreCardExcursionWindow();
+                    _wlScoreCardWindows.Add(entry.Key, window);
+                }
+
+                window.Add(new WLScoreCardBar(
+                    bar.Time, bar.EndTime, false,
+                    bar.Open, bar.High, bar.Low, bar.Close));
+                if (!window.HasEpisode && holding != 0m)
+                {
+                    // The position became visible at this bar, whose end is the entry fill stamp, so
+                    // this bar is the entry bar of the episode.
+                    window.BeginEpisode(Math.Sign(holding), holding);
                 }
             }
         }
 
+        /// <summary>
+        /// Releases the bars of positions that are flat, and restarts a window when the net position
+        /// flipped side in the same slice, so retained state tracks open holds only.
+        /// </summary>
+        private void CloseScoreCardWindows()
+        {
+            foreach (var pair in _wlScoreCardWindows.ToArray())
+            {
+                if (!Securities.TryGetValue(pair.Key, out _))
+                {
+                    _wlScoreCardWindows.Remove(pair.Key);
+                    continue;
+                }
+
+                var holding = Portfolio[pair.Key].Quantity;
+                if (holding == 0m && !TradeBuilder.HasOpenPosition(pair.Key))
+                {
+                    _wlScoreCardWindows.Remove(pair.Key);
+                }
+                else if (pair.Value.HasEpisode && IsNewScoreCardHold(pair.Value, pair.Key, holding))
+                {
+                    // The whole old hold closed in this slice and a new one is open, so the rows are
+                    // already converted and the new hold starts its own episode at this bar.
+                    pair.Value.BeginEpisode(Math.Sign(holding), holding);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether the position now open is a new hold rather than the remainder of the old one. A
+        /// partial exit leaves the same hold; a reversal, or a full exit followed by a fresh entry in
+        /// the same slice, does not.
+        /// </summary>
+        private bool IsNewScoreCardHold(WLScoreCardExcursionWindow window, Symbol symbol, decimal holding)
+        {
+            if (Math.Sign(holding) != window.EpisodeSign)
+            {
+                return true;
+            }
+            return _wlScoreCardClosedQuantities.TryGetValue(symbol, out var closed)
+                && closed > 0m && closed >= window.EpisodeQuantity;
+        }
+
         private int GetBarsHeld(Symbol symbol, DateTime entryLocal, DateTime exitLocal, bool exitAtOpen)
         {
-            if (!_wlScoreCardBars.TryGetValue(symbol, out var bars))
+            if (!_wlScoreCardWindows.TryGetValue(symbol, out var window))
             {
                 return 0;
             }
 
             return WLScoreCard.CalculateBarsHeld(
-                bars, entryLocal, exitLocal, exitAtOpen,
+                window.Bars, entryLocal, exitLocal, exitAtOpen,
                 _wlScoreCardOptions.CountMarketExitAsFullBar, exitStampIsBarEnd: true);
         }
 

@@ -330,6 +330,240 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalculateExcursionBoundsADailyMarketOnOpenEntryAndExitByTheirOwnInstants()
+        {
+            // Daily equity bars, as EquityFillModel prices them: a market-on-open fill is stamped at the
+            // bar's end but priced at its open, so neither bar's full range belongs to the position.
+            var bars = new[]
+            {
+                DayBar(1, 100m, 150m, 90m, 120m),   // market-on-open entry at 100
+                DayBar(2, 121m, 130m, 80m, 125m),   // interior
+                DayBar(3, 126m, 200m, 60m, 127m)    // market-on-open exit at 126
+            };
+
+            var openTimed = WLScoreCard.CalculateExcursion(
+                bars, bars[0].EndTimeLocal, bars[2].EndTimeLocal,
+                entryPrice: 100m, exitPrice: 126m, longPosition: true,
+                entryTiming: WLScoreCardFillTiming.BarOpen, exitTiming: WLScoreCardFillTiming.BarOpen);
+
+            // The entry bar was held from its open, so its 150/90 range counts; the exit bar starts at the
+            // exit and its 200/60 range must not leak in.
+            Assert.AreEqual(80m, openTimed.AdversePrice);
+            Assert.AreEqual(150m, openTimed.FavourablePrice);
+
+            // Treating both bars as end priced is what the stamped times alone suggest: it drops the
+            // entry bar and takes the whole exit bar, which is the wrong answer in both directions.
+            var endTimed = WLScoreCard.CalculateExcursion(
+                bars, bars[0].EndTimeLocal, bars[2].EndTimeLocal,
+                entryPrice: 100m, exitPrice: 126m, longPosition: true);
+            Assert.AreEqual(60m, endTimed.AdversePrice);
+            Assert.AreEqual(200m, endTimed.FavourablePrice);
+        }
+
+        [Test]
+        public void CalculateExcursionCountsTheExitBarForClosePricedAndDropsItForInteriorFills()
+        {
+            var bars = new[]
+            {
+                DayBar(1, 100m, 110m, 95m, 100m),   // entry bar, never held
+                DayBar(2, 101m, 130m, 70m, 125m)    // exit bar
+            };
+
+            // A market-on-close exit is priced at this bar's close and stamped at its end: it was held.
+            var close = WLScoreCard.CalculateExcursion(
+                bars, bars[0].EndTimeLocal, bars[1].EndTimeLocal,
+                entryPrice: 100m, exitPrice: 125m, longPosition: true,
+                entryTiming: WLScoreCardFillTiming.BarEnd, exitTiming: WLScoreCardFillTiming.BarEnd);
+            Assert.AreEqual(70m, close.AdversePrice);
+            Assert.AreEqual(130m, close.FavourablePrice);
+
+            // A stop or limit exit filled inside the bar at an unknown time, so its range is not attributed.
+            var interior = WLScoreCard.CalculateExcursion(
+                bars, bars[0].EndTimeLocal, bars[1].EndTimeLocal,
+                entryPrice: 100m, exitPrice: 115m, longPosition: true,
+                entryTiming: WLScoreCardFillTiming.BarEnd, exitTiming: WLScoreCardFillTiming.BarInterior);
+            Assert.AreEqual(100m, interior.AdversePrice, "nothing below the entry is claimed");
+            Assert.AreEqual(115m, interior.FavourablePrice, "only the exit price is claimed");
+
+            // An interior entry attributes nothing of the entry bar either, which is the default too.
+            var interiorEntry = WLScoreCard.CalculateExcursion(
+                bars, bars[0].EndTimeLocal, bars[1].EndTimeLocal,
+                entryPrice: 105m, exitPrice: 115m, longPosition: true,
+                entryTiming: WLScoreCardFillTiming.BarInterior, exitTiming: WLScoreCardFillTiming.BarInterior);
+            Assert.AreEqual(105m, interiorEntry.AdversePrice);
+            Assert.AreEqual(115m, interiorEntry.FavourablePrice);
+        }
+
+        [Test]
+        public void ExcursionWindowMatchesTheReferenceScanForEveryExitAndTiming()
+        {
+            var random = new Random(20241209);
+            for (var iteration = 0; iteration < 40; iteration++)
+            {
+                var bars = RandomBars(random, 2 + random.Next(8));
+                for (var exit = 1; exit < bars.Count; exit++)
+                {
+                    foreach (var entryTiming in Timings)
+                    {
+                        foreach (var exitTiming in Timings)
+                        {
+                            var window = new WLScoreCardExcursionWindow();
+                            for (var index = 0; index <= exit; index++)
+                            {
+                                window.Add(bars[index]);
+                                if (index == 0)
+                                {
+                                    window.BeginEpisode(1);
+                                }
+                            }
+
+                            var expected = WLScoreCard.CalculateExcursion(
+                                bars.Take(exit + 1).ToArray(), bars[0].EndTimeLocal, bars[exit].EndTimeLocal,
+                                bars[0].Close!.Value, bars[exit].Close!.Value, true, entryTiming, exitTiming);
+                            var actual = window.CalculateExcursion(
+                                bars[0].EndTimeLocal, bars[exit].EndTimeLocal,
+                                bars[0].Close!.Value, bars[exit].Close!.Value, true, entryTiming, exitTiming);
+
+                            Assert.AreEqual(expected, actual,
+                                $"iteration {iteration} exit {exit} {entryTiming}/{exitTiming}");
+                        }
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void ExcursionWindowKeepsOnlyTheOpenHoldAndStaysLinear()
+        {
+            // Many short holds: retained bars must stay at the length of one hold, never the run length.
+            var window = new WLScoreCardExcursionWindow();
+            var barsPerHold = 4;
+            for (var hold = 0; hold < 5000; hold++)
+            {
+                for (var index = 0; index < barsPerHold; index++)
+                {
+                    window.Add(HourBar(hold * barsPerHold + index));
+                    if (index == 0)
+                    {
+                        window.BeginEpisode(1);
+                    }
+                }
+                Assert.LessOrEqual(window.Count, barsPerHold, $"hold {hold} retained {window.Count} bars");
+            }
+            Assert.AreEqual(barsPerHold, window.Count, "the last hold is all that is retained");
+
+            // Four times the work must not cost sixteen times the time, which is what rescanning a
+            // run-long bar list per closed row would do.
+            var single = MeasureHoldProcessing(20000);
+            var quadruple = MeasureHoldProcessing(80000);
+            Assert.Less(quadruple, single * 10 + TimeSpan.FromMilliseconds(200),
+                $"4x the bars and rows took {quadruple.TotalMilliseconds:0} ms against {single.TotalMilliseconds:0} ms");
+        }
+
+        private static readonly WLScoreCardFillTiming[] Timings =
+        {
+            WLScoreCardFillTiming.BarEnd,
+            WLScoreCardFillTiming.BarOpen,
+            WLScoreCardFillTiming.BarInterior
+        };
+
+        private static TimeSpan MeasureHoldProcessing(int holds)
+        {
+            var best = TimeSpan.MaxValue;
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+                var window = new WLScoreCardExcursionWindow();
+                for (var hold = 0; hold < holds; hold++)
+                {
+                    for (var index = 0; index < 4; index++)
+                    {
+                        window.Add(HourBar(hold * 4 + index));
+                        if (index == 0)
+                        {
+                            window.BeginEpisode(1);
+                        }
+                    }
+                    var bars = window.Bars;
+                    window.CalculateExcursion(
+                        bars[0].EndTimeLocal, bars[^1].EndTimeLocal,
+                        bars[0].Close!.Value, bars[^1].Close!.Value, true);
+                }
+                stopwatch.Stop();
+                if (stopwatch.Elapsed < best)
+                {
+                    best = stopwatch.Elapsed;
+                }
+            }
+            return best;
+        }
+
+        private static List<WLScoreCardBar> RandomBars(Random random, int count)
+        {
+            var bars = new List<WLScoreCardBar>(count);
+            var price = 100m;
+            var start = new DateTime(2024, 1, 1);
+            for (var index = 0; index < count; index++)
+            {
+                // Alternate contiguous and gapped bars, and sprinkle fill-forward bars that must not count.
+                var begin = start.AddMinutes(index * 90L);
+                var close = price + (decimal)(random.NextDouble() - 0.5) * 4m;
+                var high = Math.Max(price, close) + (decimal)random.NextDouble() * 2m;
+                var low = Math.Min(price, close) - (decimal)random.NextDouble() * 2m;
+                var fillForward = index > 0 && random.Next(5) == 0;
+                bars.Add(new WLScoreCardBar(
+                    begin, begin.AddMinutes(60), fillForward, price, high, low, close));
+                price = close;
+            }
+            return bars;
+        }
+
+        private static WLScoreCardBar HourBar(int index)
+        {
+            var start = new DateTime(2024, 1, 1).AddHours(index);
+            return new WLScoreCardBar(start, start.AddHours(1), false, 100m, 101m, 99m, 100m);
+        }
+
+        private static WLScoreCardBar DayBar(int day, decimal open, decimal high, decimal low, decimal close)
+        {
+            var start = new DateTime(2024, 1, day);
+            return new WLScoreCardBar(start, start.AddDays(1), false, open, high, low, close);
+        }
+
+        [Test]
+        public void ScoreCardRestartsTheExcursionWindowOnlyForANewHold()
+        {
+            var algorithm = new ScoreCardSamplingProbe();
+            var symbol = Symbol.Create("SPY", SecurityType.Equity, Market.USA);
+            var window = new WLScoreCardExcursionWindow();
+            window.Add(ExcursionBar(9, 10, 100m, 110m, 90m, 100m));
+            window.BeginEpisode(1, 2m);
+
+            var closedField = typeof(WLStrategyBase).GetField(
+                "_wlScoreCardClosedQuantities", BindingFlags.Instance | BindingFlags.NonPublic);
+            var isNewHold = typeof(WLStrategyBase).GetMethod(
+                "IsNewScoreCardHold", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(closedField);
+            Assert.IsNotNull(isNewHold);
+            var closedQuantities = (Dictionary<Symbol, decimal>)closedField.GetValue(algorithm);
+
+            bool IsNew(decimal closed, decimal holding)
+            {
+                closedQuantities.Clear();
+                if (closed > 0m)
+                {
+                    closedQuantities[symbol] = closed;
+                }
+                return (bool)isNewHold.Invoke(algorithm, new object[] { window, symbol, holding });
+            }
+
+            Assert.IsFalse(IsNew(0m, 2m), "the same hold simply continues");
+            Assert.IsFalse(IsNew(1m, 1m), "a partial exit leaves the same hold open");
+            Assert.IsTrue(IsNew(2m, 2m), "a full close and a fresh same-side entry are a new hold");
+            Assert.IsTrue(IsNew(2m, -2m), "a reversal is a new hold");
+        }
+
+        [Test]
         public void CalculateUsesNullDrawdownForAnEmptyWindow()
         {
             var report = WLScoreCard.Calculate(new WLScoreCardInput(
@@ -651,15 +885,19 @@ namespace QuantConnect.Tests.Algorithm
             var entryBarEnd = Utc(2024, 1, 2).AddHours(21);
             var interiorBarEnd = Utc(2024, 1, 3).AddHours(21);
             var exitBarEnd = Utc(2024, 1, 4).AddHours(21);
+            algorithm.SetHolding(2m);
             algorithm.FeedDay(entryBarEnd, 100m, 200m, 50m, 100m, 10000m);
             algorithm.FeedDay(interiorBarEnd, 100m, 112m, 94m, 104m, 10000m);
             algorithm.FeedDay(exitBarEnd, 104m, 108m, 96m, 103m, 10000m);
+            algorithm.SetHolding(0m);
 
             InjectClosedTrade(algorithm, entryBarEnd, exitBarEnd, 100m, 103m, 2m);
             algorithm.Complete();
 
             var row = algorithm.Report.ClosedTrades.Single();
-            // Two shares, multiplier 1, USD account: 2 account-currency units per price point.
+            // Two shares, multiplier 1, USD account: 2 account-currency units per price point. The
+            // probe trade carries no order ids, so no bar range is attributed and only the interior
+            // bar the position was certainly exposed to counts.
             Assert.AreEqual(-12m, row.Mae, "worst move is the interior bar low against a 100 entry");
             Assert.AreEqual(24m, row.Mfe, "best move is the interior bar high against a 100 entry");
             Assert.AreEqual(-6m, row.MaePercent);
@@ -796,6 +1034,13 @@ namespace QuantConnect.Tests.Algorithm
             public void Complete()
             {
                 OnEndOfAlgorithm();
+            }
+
+            /// <summary>Simulates the net position a closed trade represents, without placing orders.</summary>
+            public void SetHolding(decimal quantity)
+            {
+                var symbol = QuantConnect.Symbol.Create("SPY", SecurityType.Equity, QuantConnect.Market.USA);
+                Securities[symbol].Holdings.SetHoldings(100m, quantity);
             }
 
             /// <summary>Delivers one daily bar that ends at the supplied UTC stamp.</summary>

@@ -99,6 +99,26 @@ namespace QuantConnect.Algorithm.WLStyle
     /// <summary>The worst and best prices a position saw between its entry and exit fill stamps.</summary>
     public sealed record WLScoreCardExcursion(decimal AdversePrice, decimal FavourablePrice);
 
+    /// <summary>
+    /// Where inside its bar a fill happened, as far as the fill model reveals it. Lean stamps every
+    /// fill at <c>Security.LocalTime</c>, the bar's end, but the fill price comes from a different
+    /// point of the bar per order type, so the stamp alone cannot say which prices the position saw.
+    /// </summary>
+    public enum WLScoreCardFillTiming
+    {
+        /// <summary>Priced at the bar's end (market, market-on-close): the whole bar was held.</summary>
+        BarEnd,
+
+        /// <summary>Priced at the bar's open (market-on-open): the entry bar was held, the exit bar was not.</summary>
+        BarOpen,
+
+        /// <summary>
+        /// Priced somewhere inside the bar (stop, limit): the within-bar time is unknown, so no part of
+        /// that bar is attributed to the position rather than guess.
+        /// </summary>
+        BarInterior
+    }
+
     /// <summary>One equity-curve point and its peak-relative drawdown.</summary>
     public sealed record WLScoreCardCurvePoint(
         DateTime TimeUtc,
@@ -315,10 +335,14 @@ namespace QuantConnect.Algorithm.WLStyle
         /// inside the holding window plus the two fill prices.
         /// </summary>
         /// <remarks>
-        /// Lean stamps a fill at the end of the bar it happened in, so the entry bar closed before the
-        /// position existed and every price printed in it belongs to the flat period. A bar is therefore
-        /// counted only when its whole interval sits between the two stamps: the entry bar is excluded,
-        /// the exit bar and every interior bar count in full, and a partially overlapped bar is excluded
+        /// Lean stamps every fill at the end of the bar it happened in, but the fill price comes from a
+        /// point of that bar that depends on the order type: a market or market-on-close order fills at
+        /// the bar's end, a market-on-open order fills at the bar's open, and a stop or limit fills
+        /// somewhere inside it. The window therefore starts and ends at the instant the fill model
+        /// implies, not at the stamp: <see cref="WLScoreCardFillTiming.BarEnd"/> keeps the bar,
+        /// <see cref="WLScoreCardFillTiming.BarOpen"/> counts the entry bar but drops the exit bar, and
+        /// <see cref="WLScoreCardFillTiming.BarInterior"/> drops that bar on both sides. A bar counts
+        /// only when its whole interval sits inside the window, so a partially overlapped bar is excluded
         /// rather than guessed at. Fill-forward bars repeat prices and never count, and a bar recorded
         /// without prices contributes nothing. The entry and exit fill prices always count, so a same-bar
         /// round trip and a gap with no delivered bars still bound both extremes.
@@ -329,7 +353,9 @@ namespace QuantConnect.Algorithm.WLStyle
             DateTime? exitTimeLocal,
             decimal entryPrice,
             decimal exitPrice,
-            bool longPosition)
+            bool longPosition,
+            WLScoreCardFillTiming entryTiming = WLScoreCardFillTiming.BarEnd,
+            WLScoreCardFillTiming exitTiming = WLScoreCardFillTiming.BarEnd)
         {
             ArgumentNullException.ThrowIfNull(bars);
             if (entryTimeLocal.HasValue && exitTimeLocal.HasValue && exitTimeLocal.Value < entryTimeLocal.Value)
@@ -345,30 +371,59 @@ namespace QuantConnect.Algorithm.WLStyle
                 favourable = longPosition ? Math.Max(favourable, price) : Math.Min(favourable, price);
             }
 
+            void IncludeBar(WLScoreCardBar bar, DateTime entryBound, DateTime exitBound)
+            {
+                if (bar == null || bar.FillForward)
+                {
+                    return;
+                }
+                if (bar.StartTimeLocal < entryBound || bar.EndTimeLocal > exitBound)
+                {
+                    return;
+                }
+                if (bar.High.HasValue)
+                {
+                    Include(bar.High.Value);
+                }
+                if (bar.Low.HasValue)
+                {
+                    Include(bar.Low.Value);
+                }
+            }
+
             Include(exitPrice);
             if (entryTimeLocal.HasValue && exitTimeLocal.HasValue)
             {
+                var entryBound = entryTiming == WLScoreCardFillTiming.BarOpen
+                    ? BarStartEndingAt(bars, entryTimeLocal.Value) ?? entryTimeLocal.Value
+                    : entryTimeLocal.Value;
+                var exitBound = exitTiming == WLScoreCardFillTiming.BarEnd
+                    ? exitTimeLocal.Value
+                    : BarStartEndingAt(bars, exitTimeLocal.Value) ?? exitTimeLocal.Value;
                 foreach (var bar in bars)
                 {
-                    if (bar == null || bar.FillForward)
-                    {
-                        continue;
-                    }
-                    if (bar.StartTimeLocal < entryTimeLocal.Value || bar.EndTimeLocal > exitTimeLocal.Value)
-                    {
-                        continue;
-                    }
-                    if (bar.High.HasValue)
-                    {
-                        Include(bar.High.Value);
-                    }
-                    if (bar.Low.HasValue)
-                    {
-                        Include(bar.Low.Value);
-                    }
+                    IncludeBar(bar, entryBound, exitBound);
                 }
             }
             return new WLScoreCardExcursion(adverse, favourable);
+        }
+
+        /// <summary>Gets the start of the delivered, non-fill-forward bar that ends at the stamp.</summary>
+        internal static DateTime? BarStartEndingAt(IReadOnlyList<WLScoreCardBar> bars, DateTime stamp)
+        {
+            if (bars == null)
+            {
+                return null;
+            }
+            for (var index = bars.Count - 1; index >= 0; index--)
+            {
+                var bar = bars[index];
+                if (bar != null && !bar.FillForward && bar.EndTimeLocal == stamp)
+                {
+                    return bar.StartTimeLocal;
+                }
+            }
+            return null;
         }
 
         /// <summary>Adds the account-currency and percentage excursions for one closed trade row.</summary>
@@ -515,6 +570,184 @@ namespace QuantConnect.Algorithm.WLStyle
             return double.IsFinite(value) && value <= (double)decimal.MaxValue && value >= (double)decimal.MinValue
                 ? (decimal)value
                 : null;
+        }
+    }
+
+    /// <summary>
+    /// The bars delivered while one position is open, with running extremes. A caller keeps one window
+    /// per symbol while that symbol holds a position and drops it when the position goes flat, so the
+    /// retained state is bounded by the open holds and never grows with the length of the run. Each
+    /// added bar is folded once and each closing row reads constant state, so a long run stays linear.
+    /// </summary>
+    public sealed class WLScoreCardExcursionWindow
+    {
+        private readonly List<WLScoreCardBar> _bars = new();
+        private int _episodeStart = -1;
+        private decimal? _foldedLow;
+        private decimal? _foldedHigh;
+
+        /// <summary>Gets the number of retained bars, which is the length of the current hold.</summary>
+        public int Count => _bars.Count;
+
+        /// <summary>Gets a value indicating whether a position has been observed in this window.</summary>
+        public bool HasEpisode => _episodeStart >= 0;
+
+        /// <summary>Gets the net position sign the episode began with, or 0 before an episode starts.</summary>
+        public int EpisodeSign { get; private set; }
+
+        /// <summary>Gets the net position size the episode began with, or 0 before an episode starts.</summary>
+        public decimal EpisodeQuantity { get; private set; }
+
+        /// <summary>
+        /// Gets the retained bars in delivery order, which is the same sequence
+        /// <see cref="WLScoreCard.CalculateBarsHeld"/> counts, so bars held stays identical.
+        /// </summary>
+        public IReadOnlyList<WLScoreCardBar> Bars => _bars;
+
+        /// <summary>Adds one delivered bar; fill-forward, stale and duplicate bars are ignored.</summary>
+        public void Add(WLScoreCardBar bar)
+        {
+            if (bar == null || bar.FillForward)
+            {
+                return;
+            }
+            if (_bars.Count > 0 && bar.EndTimeLocal <= _bars[^1].EndTimeLocal)
+            {
+                return;
+            }
+            // Every bar between the entry bar and the newest one is interior, so fold the bar that the
+            // newest one supersedes. The entry bar itself is never folded; its range counts only when
+            // the entry fill was priced at its open.
+            if (HasEpisode && _bars.Count - 1 > _episodeStart)
+            {
+                Fold(_bars[^1]);
+            }
+            _bars.Add(bar);
+        }
+
+        /// <summary>
+        /// Starts a new episode at the newest bar, which is the bar that reported the open position.
+        /// Earlier bars belong to a position that is gone and are dropped.
+        /// </summary>
+        /// <param name="positionSign">The net position sign the episode begins with.</param>
+        /// <param name="positionQuantity">The net position size the episode begins with.</param>
+        public void BeginEpisode(int positionSign = 0, decimal positionQuantity = 0m)
+        {
+            var last = _bars.Count == 0 ? null : _bars[^1];
+            _bars.Clear();
+            _foldedLow = null;
+            _foldedHigh = null;
+            _episodeStart = -1;
+            EpisodeSign = positionSign;
+            EpisodeQuantity = Math.Abs(positionQuantity);
+            if (last != null)
+            {
+                _bars.Add(last);
+                _episodeStart = 0;
+            }
+        }
+
+        /// <summary>
+        /// Reads the worst and best price of the position that is closing now, with the same rule as
+        /// <see cref="WLScoreCard.CalculateExcursion"/> over the bars of this window.
+        /// </summary>
+        public WLScoreCardExcursion CalculateExcursion(
+            DateTime? entryTimeLocal,
+            DateTime? exitTimeLocal,
+            decimal entryPrice,
+            decimal exitPrice,
+            bool longPosition,
+            WLScoreCardFillTiming entryTiming = WLScoreCardFillTiming.BarEnd,
+            WLScoreCardFillTiming exitTiming = WLScoreCardFillTiming.BarEnd)
+        {
+            if (_bars.Count == 0)
+            {
+                return WLScoreCard.CalculateExcursion(
+                    _bars, entryTimeLocal, exitTimeLocal, entryPrice, exitPrice, longPosition,
+                    entryTiming, exitTiming);
+            }
+
+            var entryBound = entryTimeLocal;
+            if (entryTiming == WLScoreCardFillTiming.BarOpen && entryTimeLocal.HasValue)
+            {
+                entryBound = WLScoreCard.BarStartEndingAt(_bars, entryTimeLocal.Value) ?? entryTimeLocal;
+            }
+            var exitBound = exitTimeLocal;
+            if (exitTiming != WLScoreCardFillTiming.BarEnd && exitTimeLocal.HasValue)
+            {
+                exitBound = WLScoreCard.BarStartEndingAt(_bars, exitTimeLocal.Value) ?? exitTimeLocal;
+            }
+
+            // The folded extremes cover the bars after the entry bar and before the newest one, which is
+            // the exit bar of a row that closes now. If the newest bar is already past the exit, the fast
+            // path cannot apply and the bounded scan gives the exact answer over this window.
+            var newest = _bars[^1];
+            if (exitBound.HasValue && newest.EndTimeLocal > exitBound.Value)
+            {
+                return WLScoreCard.CalculateExcursion(
+                    _bars, entryTimeLocal, exitTimeLocal, entryPrice, exitPrice, longPosition,
+                    entryTiming, exitTiming);
+            }
+
+            var adverse = entryPrice;
+            var favourable = entryPrice;
+            void Include(decimal price)
+            {
+                adverse = longPosition ? Math.Min(adverse, price) : Math.Max(adverse, price);
+                favourable = longPosition ? Math.Max(favourable, price) : Math.Min(favourable, price);
+            }
+
+            void IncludeBar(WLScoreCardBar bar)
+            {
+                if (bar == null || bar.FillForward)
+                {
+                    return;
+                }
+                if (entryBound.HasValue && bar.StartTimeLocal < entryBound.Value)
+                {
+                    return;
+                }
+                if (exitBound.HasValue && bar.EndTimeLocal > exitBound.Value)
+                {
+                    return;
+                }
+                if (bar.High.HasValue)
+                {
+                    Include(bar.High.Value);
+                }
+                if (bar.Low.HasValue)
+                {
+                    Include(bar.Low.Value);
+                }
+            }
+
+            Include(exitPrice);
+            if (_foldedLow.HasValue)
+            {
+                Include(_foldedLow.Value);
+            }
+            if (_foldedHigh.HasValue)
+            {
+                Include(_foldedHigh.Value);
+            }
+            if (HasEpisode)
+            {
+                IncludeBar(_bars[_episodeStart]);
+            }
+            IncludeBar(newest);
+            return new WLScoreCardExcursion(adverse, favourable);
+        }
+
+        private void Fold(WLScoreCardBar bar)
+        {
+            if (bar.High.HasValue)
+            {
+                _foldedHigh = _foldedHigh.HasValue ? Math.Max(_foldedHigh.Value, bar.High.Value) : bar.High.Value;
+            }
+            if (bar.Low.HasValue)
+            {
+                _foldedLow = _foldedLow.HasValue ? Math.Min(_foldedLow.Value, bar.Low.Value) : bar.Low.Value;
+            }
         }
     }
 }

@@ -326,23 +326,38 @@ fill prices and, in addition, the low and high of every delivered trade bar the
 position was open for. Fees are excluded, so `Mae` can be smaller in magnitude
 than the reported net loss of the same trade.
 
-**Which prices count, and why there is no look-ahead.** Lean stamps a fill at
-the end of the bar it happened in (`Security.LocalTime`), so the time of a fill
-is the end time of its bar. Two consequences fix the window:
+**Which prices count, and why there is no look-ahead.** Lean stamps every fill at
+`Security.LocalTime`, which is the end of the bar the fill happened in, but the
+fill *price* comes from a point of that bar that depends on the order type:
+
+| Fill | Priced at | Where the position was open |
+| --- | --- | --- |
+| market (`EquityFillModel.MarketFill`) | the security price, i.e. the bar's close | the whole bar |
+| market on close (`MarketOnCloseFill`) | `tradeBar.Close` | the whole bar |
+| market on open (`MarketOnOpenFill`) | `tradeBar.Open`, still stamped at the bar's end | an entry from the bar's open; an exit ends at its open |
+| stop, limit, trailing | a price inside the bar, at an unknown time | not attributed — the bar is dropped rather than guessed |
+
+The window therefore starts and ends at the instant the fill model implies, not
+at the stamp, and a bar counts only when its whole interval sits inside it:
 
 | Bar | Counted? | Reason |
 | --- | --- | --- |
-| entry bar (ends at the entry stamp) | no — entry price only | the whole bar printed while the position was still flat |
+| entry bar, end-priced or interior fill | no — entry price only | the whole bar printed while the position was still flat |
+| entry bar, market-on-open fill | yes, full low and high | the position was open from the bar's open |
 | interior bars | yes, full low and high | fully inside the holding window |
-| exit bar (ends at the exit stamp) | yes, full low and high | every price in it printed at or before the exit fill |
-| bar straddling either stamp | no | part of it belongs to flat time; not guessed at |
+| exit bar, end-priced fill | yes, full low and high | every price in it printed at or before the exit fill |
+| exit bar, market-on-open or interior fill | no — exit price only | the bar printed after the position was closed, or at an unknown time |
+| bar straddling either boundary | no | part of it belongs to flat time; not guessed at |
 | fill-forward bar | no | repeats the previous prices, adds nothing new |
 
-A bar therefore counts only when `bar.StartTimeLocal >= entryStamp` and
-`bar.EndTimeLocal <= exitStamp` in the security's exchange time zone, and the
-excursion never uses a price from outside `[entry stamp, exit stamp]`. This
-window is intentionally narrower than the `BarsHeld` count, which keeps its own
-pinned convention.
+In code the test is `bar.StartTimeLocal >= entryBoundary` and
+`bar.EndTimeLocal <= exitBoundary` in the security's exchange time zone, where a
+market-on-open boundary is the start of the bar that ends at the stamp, and an
+interior exit boundary is that bar's start as well so the bar is excluded. The
+excursion never uses a price from outside the holding window, so a daily
+market-on-open exit no longer contributes the rest of its day. This window is
+intentionally narrower than the `BarsHeld` count, which keeps its own pinned
+convention.
 
 **Edge cases the same rule covers.**
 
@@ -355,16 +370,33 @@ pinned convention.
 - *Gaps and missing bars*: with no bar in the gap the window simply contributes
   nothing; the fill prices still bound both extremes, so no excursion is missing
   and no interpolation is invented.
+- *Reversals*: a fill that flips the net position closes one row and opens the
+  next in the same bar. The closing row is measured against the old hold, and the
+  new hold starts its own window at that bar, as every open position does.
 - *Multi-symbol trades*: the bars of the first symbol in the row are used, the
   same representative symbol as the row's entry basis and bars held.
-- *Out-of-order or duplicated bars*: the bar test is a membership test, so the
-  stored order does not change the result.
+- *Out-of-order or duplicated bars*: a bar is only kept when it is newer than the
+  retained one, so a repeated or stale bar cannot widen an excursion.
+- *Unknown or absent order records*: a fill whose order cannot be classified
+  attributes no bar range (`BarInterior`), which can only understate an excursion
+  and never invents one.
 
 Excursions are per trade and per artifact row. They add no `WL_*` summary
 statistic and change no existing metric, so pinned `OrderListHash` values and
 the summary statistics of earlier runs are unaffected. They are also not Lean's
 own `Trade.MAE`/`Trade.MFE`, which are derived from fills only and do not see
 bar extremes; a consumer comparing the two should expect them to differ.
+
+**Retained state and cost.** `WLScoreCardExcursionWindow` keeps the bars of one
+open hold per symbol. A symbol that is flat retains nothing, and the window is
+dropped when its position closes, so retained state is bounded by the open
+positions and never grows with the length of the run. Each delivered bar is
+folded once into running low and high, and a closing row reads that constant
+state instead of rescanning history, so a long run stays linear in delivered
+bars. The window's bars are also the sequence `BarsHeld` counts, so bars held
+keeps its pinned meaning. A row whose exit bar is not the newest bar of its
+window (only possible when a row is converted long after its exit) falls back to
+a bounded scan of that window.
 
 ## Per-symbol Studio chart artifacts (P5-F)
 
