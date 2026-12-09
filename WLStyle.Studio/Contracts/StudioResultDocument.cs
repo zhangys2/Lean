@@ -117,7 +117,11 @@ public sealed record ClosedTrade(
     SourceValue<decimal?> Mae,
     SourceValue<decimal?> Mfe,
     SourceValue<decimal?> MaePercent,
-    SourceValue<decimal?> MfePercent);
+    SourceValue<decimal?> MfePercent,
+    OrderSource? EntrySource = null,
+    OrderSource? ExitSource = null);
+
+public sealed record OrderSource(string File, int Line);
 
 public sealed record NsfPosition(
     string Symbol,

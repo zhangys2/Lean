@@ -804,7 +804,109 @@ public sealed class ResultImporter
         ReadRecordedDecimal(row, "Mae", index),
         ReadRecordedDecimal(row, "Mfe", index),
         ReadRecordedDecimal(row, "MaePercent", index),
-        ReadRecordedDecimal(row, "MfePercent", index));
+        ReadRecordedDecimal(row, "MfePercent", index),
+        ReadOrderSource(row, "EntrySource", index),
+        ReadOrderSource(row, "ExitSource", index));
+
+    /// <summary>
+    /// The longest file name an artifact may name. One component of a path is 255 bytes on the
+    /// filesystems this runs on, and a longer value is not a name a compiler could have emitted.
+    /// </summary>
+    private const int MaxSourceFileNameLength = 255;
+
+    /// <summary>
+    /// Characters that read as a path separator to a person but are not one to the filesystem: a
+    /// published artifact must not be able to show a directory as if it were a plain file name.
+    /// </summary>
+    private static readonly char[] SourceSeparatorLookalikes =
+    {
+        '\u2215', // division slash
+        '\u2044', // fraction slash
+        '\u29f8', // big solidus
+        '\u2571', // box drawings light diagonal upper right to lower left
+        '\u2216', // set minus (backslash-like)
+        '\uff0f', // fullwidth solidus
+        '\uff3c'  // fullwidth reverse solidus
+    };
+
+    /// <summary>
+    /// Reads an optional <c>{File, Line}</c> order source. The producer publishes the plain file name
+    /// of the strategy source that placed the order and the line within it, so anything that is not
+    /// that - a path, a dot-dot, a control character, a separator lookalike, a negative or oversized
+    /// line, a non-string name - rejects the closed-trade section rather than being displayed.
+    /// </summary>
+    private static Contract.OrderSource ReadOrderSource(JsonElement row, string field, int index)
+    {
+        if (!TryReadField(row, field, out var value, out var ambiguous))
+        {
+            if (ambiguous) throw new ArtifactRowException(index, field);
+            return null;
+        }
+        if (value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Object) throw new ArtifactRowException(index, field);
+
+        if (!TryReadField(value, "File", out var file, out ambiguous) || ambiguous
+            || file.ValueKind != JsonValueKind.String)
+        {
+            throw new ArtifactRowException(index, field);
+        }
+        if (!TryReadField(value, "Line", out var line, out ambiguous) || ambiguous
+            || line.ValueKind != JsonValueKind.Number || !line.TryGetInt32(out var lineNumber)
+            || lineNumber <= 0)
+        {
+            throw new ArtifactRowException(index, field);
+        }
+
+        var name = file.GetString();
+        if (!IsPlainFileName(name))
+        {
+            throw new ArtifactRowException(index, field);
+        }
+        return new Contract.OrderSource(name, lineNumber);
+    }
+
+    /// <summary>A file name only: one path component, printable, bounded, and not a dot-dot.</summary>
+    private static bool IsPlainFileName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > MaxSourceFileNameLength) return false;
+        if (name is "." or "..") return false;
+        if (name[0] == ' ' || name[name.Length - 1] == ' ') return false;
+        foreach (var character in name)
+        {
+            if (character is '/' or '\\') return false;
+            if (char.IsControl(character)) return false;
+            if (char.GetUnicodeCategory(character) is UnicodeCategory.Format or UnicodeCategory.Surrogate
+                or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned)
+            {
+                return false;
+            }
+            if (Array.IndexOf(SourceSeparatorLookalikes, character) >= 0) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Finds one property by a case-insensitive match that must be unique, so both the producer's
+    /// PascalCase and the API's camelCase spelling read the same field. Two live spellings of the same
+    /// field is not a guess this parser makes: it rejects the row.
+    /// </summary>
+    private static bool TryReadField(JsonElement parent, string name, out JsonElement value, out bool ambiguous)
+    {
+        ambiguous = false;
+        value = default;
+        if (parent.ValueKind != JsonValueKind.Object) return false;
+        var matches = parent.EnumerateObject()
+            .Where(property => string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (matches.Length == 1)
+        {
+            value = matches[0].Value;
+            return true;
+        }
+        // Two live spellings of one field is a row the producer could not have meant either way.
+        ambiguous = matches.Length > 1;
+        return false;
+    }
 
     /// <summary>
     /// Trade excursions are newer than the P4 wire shape. An artifact written before them has no such

@@ -1021,4 +1021,188 @@ public class ResultsImportTests
             Directory.Delete(scratch.Parent, recursive: true);
         }
     }
+
+    [Test]
+    public void RecordedOrderSourcesAreImportedWithBothSpellings()
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = "SmaCrossWLStyle.cs", ["Line"] = 42 };
+            row["ExitSource"] = new JsonObject { ["file"] = "DualMomentumRotationWLStyle.cs", ["line"] = 7 };
+        });
+        try
+        {
+            var trade = run.Import().ScoreCard.ClosedTrades.Value[0];
+            Assert.AreEqual("SmaCrossWLStyle.cs", trade.EntrySource.File);
+            Assert.AreEqual(42, trade.EntrySource.Line);
+            Assert.AreEqual("DualMomentumRotationWLStyle.cs", trade.ExitSource.File,
+                "the camelCase spelling the API serializes is read too");
+            Assert.AreEqual(7, trade.ExitSource.Line);
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void AbsentAndNullOrderSourcesAreBothMissingRatherThanMalformed()
+    {
+        var absent = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var trade = new ResultImporter(absent.Paths, new RootedPathResolver(absent.Paths))
+                .Import(ResultsTestSupport.Populated).ScoreCard.ClosedTrades.Value[0];
+            Assert.IsNull(trade.EntrySource, "an artifact written before this ticket has no source");
+            Assert.IsNull(trade.ExitSource);
+        }
+        finally
+        {
+            Directory.Delete(absent.Parent, recursive: true);
+        }
+
+        var nulled = EditedRun.With(row =>
+        {
+            row["EntrySource"] = null;
+            row["ExitSource"] = null;
+        });
+        try
+        {
+            var trade = nulled.Import().ScoreCard.ClosedTrades.Value[0];
+            Assert.IsNull(trade.EntrySource, "a null source is an unknown source, not a rejection");
+            Assert.IsNull(trade.ExitSource);
+        }
+        finally
+        {
+            nulled.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Every hostile value a producer could publish: a path, a traversal, a separator lookalike, an
+    /// oversized or non-positive line, a control character, and the wrong JSON type. Each one must
+    /// reject the closed-trade section instead of being displayed, and the reported reason must name
+    /// the field rather than echo the value.
+    /// </summary>
+    [TestCase("/etc/passwd", 1, TestName = "OrderSourceRejects(AbsolutePath)")]
+    [TestCase("..\\SmaCrossWLStyle.cs", 1, TestName = "OrderSourceRejects(BackslashPath)")]
+    [TestCase(".", 1, TestName = "OrderSourceRejects(Dot)")]
+    [TestCase("..", 1, TestName = "OrderSourceRejects(DotDot)")]
+    [TestCase(" SmaCrossWLStyle.cs", 1, TestName = "OrderSourceRejects(LeadingSpace)")]
+    [TestCase("SmaCrossWLStyle.cs ", 1, TestName = "OrderSourceRejects(TrailingSpace)")]
+    [TestCase("Sma\u0001Cross.cs", 1, TestName = "OrderSourceRejects(ControlCharacter)")]
+    [TestCase("Sma\u202eCross.cs", 1, TestName = "OrderSourceRejects(BidiOverride)")]
+    [TestCase("Sma\u2215Cross.cs", 1, TestName = "OrderSourceRejects(DivisionSlash)")]
+    [TestCase("Sma\uff0fCross.cs", 1, TestName = "OrderSourceRejects(FullwidthSolidus)")]
+    [TestCase("SmaCrossWLStyle.cs", 0, TestName = "OrderSourceRejects(ZeroLine)")]
+    [TestCase("SmaCrossWLStyle.cs", -1, TestName = "OrderSourceRejects(NegativeLine)")]
+    [TestCase("SmaCrossWLStyle.cs", 2147483648, TestName = "OrderSourceRejects(LineBeyondInt32)")]
+    public void OrderSourceRejectsValuesThatAreNotAPlainFileNameAndLine(string file, long line)
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = file, ["Line"] = line };
+        });
+        try
+        {
+            var document = run.Import();
+            Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability, $"file '{file}' line {line}");
+            StringAssert.Contains("EntrySource", document.ScoreCard.ClosedTrades.Reason);
+            StringAssert.Contains("malformed artifact: closed-trades.json", document.ScoreCard.ClosedTrades.Reason);
+            Assert.IsNull(document.ScoreCard.ClosedTrades.Value);
+            if (file.Length > 5)
+            {
+                StringAssert.DoesNotContain(file, document.ScoreCard.ClosedTrades.Reason,
+                    "the rejection reason must not echo the rejected value");
+            }
+            Assert.AreEqual("available", document.ScoreCard.EquityAndDrawdownCurve.Availability,
+                "only the closed-trade section is rejected");
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void OrderSourceRejectsAWrongShapeAndAnAmbiguousSpelling()
+    {
+        var shapes = new (string Name, JsonNode Value)[]
+        {
+            ("name is a number", new JsonObject { ["File"] = 12, ["Line"] = 1 }),
+            ("line is a string", new JsonObject { ["File"] = "SmaCrossWLStyle.cs", ["Line"] = "12" }),
+            ("file is null", new JsonObject { ["File"] = null, ["Line"] = 1 }),
+            ("line is missing", new JsonObject { ["File"] = "SmaCrossWLStyle.cs" }),
+            ("source is a string", JsonValue.Create("SmaCrossWLStyle.cs:12")),
+            ("source is an array", new JsonArray("SmaCrossWLStyle.cs", 12)),
+            ("both spellings disagree", new JsonObject
+            {
+                ["File"] = "SmaCrossWLStyle.cs",
+                ["file"] = "DualMomentumRotationWLStyle.cs",
+                ["Line"] = 12
+            })
+        };
+
+        foreach (var (name, value) in shapes)
+        {
+            var run = EditedRun.With(row => row["ExitSource"] = value);
+            try
+            {
+                var document = run.Import();
+                Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability, name);
+                StringAssert.Contains("ExitSource", document.ScoreCard.ClosedTrades.Reason, name);
+            }
+            finally
+            {
+                run.Dispose();
+            }
+        }
+    }
+
+    [Test]
+    public void OrderSourceRejectsAnOverlongFileName()
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = new string('a', 256) + ".cs", ["Line"] = 1 };
+        });
+        try
+        {
+            Assert.AreEqual("unavailable", run.Import().ScoreCard.ClosedTrades.Availability);
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// One scratch run whose closed-trade artifact has been rewritten, so each case states only the
+    /// fields it is about. The other artifacts stay exactly as the producer captured them.
+    /// </summary>
+    private sealed class EditedRun : IDisposable
+    {
+        private readonly ScratchRoots _scratch;
+
+        private EditedRun(ScratchRoots scratch) => _scratch = scratch;
+
+        public static EditedRun With(Action<JsonObject> edit)
+        {
+            var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+            var path = ArtifactPath(scratch);
+            var rows = JsonNode.Parse(File.ReadAllText(path)).AsArray();
+            edit(rows[0].AsObject());
+            File.WriteAllText(path, rows.ToJsonString());
+            return new EditedRun(scratch);
+        }
+
+        public Contract.StudioResultDocument Import() =>
+            new ResultImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+
+        private static string ArtifactPath(ScratchRoots scratch) => Path.Combine(
+            scratch.Results, ResultsTestSupport.Populated, "storage", "wl-scorecard", "closed-trades.json");
+
+        public void Dispose() => Directory.Delete(_scratch.Parent, recursive: true);
+    }
 }

@@ -1,5 +1,7 @@
 import { artifactInfo } from '../api.js';
-import { dateTime, excursionText, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
+import {
+  dateTime, excursionText, field, isAvailable, metric, number, pick, sourceReason, sourceText, text
+} from '../format.js';
 import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
@@ -34,7 +36,10 @@ function columns(currency) {
     { label: 'Return %', key: 'returnPercent', numeric: true, render: (row) => metric(field(row, 'returnPercent', 'ReturnPercent'), 'percent') },
     { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'maePercent', 'mae', currency) },
     { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfePercent', 'mfe', currency) },
-    { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) }
+    { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) },
+    // Which strategy source line placed the order, as text: the cell names a place, it is not a link.
+    { label: 'Entry source', key: 'entrySource', render: (row) => text(sourceText(row.entrySource)) },
+    { label: 'Exit source', key: 'exitSource', render: (row) => text(sourceText(row.exitSource)) }
   ];
 }
 

@@ -5,7 +5,7 @@
 // or trade string is ever parsed as markup. The model is pure, which is how the node test checks what
 // the inspector claims without a browser.
 
-import { dateTime, excursionText, metric, number } from '../format.js';
+import { dateTime, excursionText, metric, number, sourceText } from '../format.js';
 import { formatOscillator, formatPrice } from './chart-readout.js';
 
 /** Indicator families measured in prices, printed like the price axis; the rest are oscillators. */
@@ -156,19 +156,25 @@ export function buildInspector({ snapshot, currency = 'USD', artifact = null, ch
   const entryBar = artifact ? barAt(artifact, trade.entrySeconds) : null;
   const exitBar = artifact ? barAt(artifact, trade.exitSeconds) : null;
 
+  // The strategy source line that placed each order, when the run recorded one. It is a place noted
+  // beside the fill, not a link: the panel never navigates into the strategy.
+  const entrySource = sourceText(trade.entrySource);
+  const exitSource = sourceText(trade.exitSource);
   groups.push({
     title: 'Entry',
     rows: [
       row('Time (UTC)', dateTime(trade.entryTimeUtc), entryBar ? `bar ${entryBar.timeLocal}` : ''),
       row('Price', metric(trade.entryPrice, currency)),
-      row('Quantity', number(trade.quantity))
+      row('Quantity', number(trade.quantity)),
+      ...(entrySource ? [row('Source', entrySource, 'strategy line that placed the entry order')] : [])
     ]
   });
   groups.push({
     title: 'Exit',
     rows: [
       row('Time (UTC)', dateTime(trade.exitTimeUtc), exitBar ? `bar ${exitBar.timeLocal}` : ''),
-      row('Price', metric(trade.exitPrice, currency))
+      row('Price', metric(trade.exitPrice, currency)),
+      ...(exitSource ? [row('Source', exitSource, 'strategy line that placed the closing order')] : [])
     ]
   });
 
