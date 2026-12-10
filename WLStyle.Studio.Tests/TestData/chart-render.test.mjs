@@ -87,7 +87,10 @@ function makeLibrary() {
         // The real primitive attaches itself to the series in the handle's constructor and its
         // hitTest returns the externalId. The fake reports whichever id the test has targeted.
         series.attachPrimitive({
-          hitTest: () => (chartState.nextHit ? { externalId: chartState.nextHit } : null)
+          hitTest: (x, y) => {
+            chartState.hitArgs = { x, y };
+            return chartState.nextHit ? { externalId: chartState.nextHit } : null;
+          }
         });
         return { setMarkers(next) { chartState.markers = next; } };
       }
@@ -674,4 +677,72 @@ test('a click on a non-price pane never selects a price-pane marker', () => {
 
   state.click({ time: daySeconds(3), point: { x: dayX(3), y: 20 }, paneIndex: 0 });
   assert.deepEqual(picks, [daySeconds(3)], 'the price pane still resolves through the primitive');
+});
+
+test('the primitive hit test receives the click point', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 3)] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+
+  state.nextHit = state.markers[0].id;
+  state.click({ time: daySeconds(3), point: { x: 123.5, y: 45.25 }, paneIndex: 0 });
+  assert.deepEqual(state.hitArgs, { x: 123.5, y: 45.25 },
+    'the hit test is asked about param.point, not a guessed glyph centre');
+
+  state.hitArgs = null;
+  state.click({ time: daySeconds(3), point: { x: 123.5, y: 45.25 }, paneIndex: 1 });
+  assert.equal(state.hitArgs, null, 'another pane never reaches the price-pane primitive');
+});
+
+test('a partial glyph in a trade’s second leaves the selection alone', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(2, 5), tradeOf(3, 4)]));
+  store.selectKey(store.list()[0].key);
+  const fill = iso(3);
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: fill, side: 'buy', quantity: '-1', status: 'PartiallyFilled' },
+      { timeUtc: fill, side: 'buy', quantity: '1', status: 'Filled' }
+    ] },
+    { fill: true, onPickTrade: (seconds, marker, occurrence, partial) =>
+      store.selectFill({ seconds, side: marker.side, occurrence, partial }) });
+
+  clickShape(state, state.markers[0]);
+  assert.equal(store.get().index, 0,
+    'the partial shares trade 2’s entry second but is not that endpoint; the row stays');
+  clickShape(state, state.markers[1]);
+  assert.equal(store.get().index, 1, 'the completion selects the trade it ended');
+});
+
+test('emphasis marks the completion, not a partial print at the same second', () => {
+  const trades = normalizeTrades([{
+    ...tradeOf(3, 3),
+    EntryTimeUtc: '2024-01-03T12:00:00Z',
+    ExitTimeUtc: '2024-01-03T16:00:00Z'
+  }]);
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: '2024-01-03T12:00:00Z', side: 'buy', quantity: '-1', status: 'PartiallyFilled' },
+      { timeUtc: '2024-01-03T12:00:00Z', side: 'buy', quantity: '1', status: 'Filled' }
+    ] },
+    { fill: true });
+
+  state.container._wlShowTrade(trades[0], { frame: false });
+  assert.deepEqual(state.markers.map((marker) => marker.text), ['B', 'Entry'],
+    'the filled row carries the Entry label');
+});
+
+test('an order with only partial fills leaves the emphasis alone', () => {
+  const trades = normalizeTrades([{ ...tradeOf(3, 3),
+    EntryTimeUtc: '2024-01-03T12:00:00Z', ExitTimeUtc: '2024-01-03T16:00:00Z' }]);
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: '2024-01-03T12:00:00Z', side: 'buy', quantity: '-1', status: 'PartiallyFilled' }
+    ] },
+    { fill: true });
+
+  state.container._wlShowTrade(trades[0], { frame: false });
+  assert.deepEqual(state.markers.map((marker) => marker.text), ['B'],
+    'no completion, so nothing is relabelled as the endpoint');
 });

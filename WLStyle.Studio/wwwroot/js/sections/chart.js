@@ -419,6 +419,8 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     for (let index = 0; index < markerShapes.length; index += 1) {
       const shape = markerShapes[index];
       if (!Number.isFinite(shape.fillSeconds)) continue;
+      // Emphasis belongs on the completion, not a partial print of the same order/second.
+      if (/partially/i.test(shape.status || '')) continue;
       // A side is required: a buy is never the exit of a long, so an artifact with no sell marker
       // leaves the exit unlabelled instead of relabelling a buy.
       if (side && shape.side !== side) continue;

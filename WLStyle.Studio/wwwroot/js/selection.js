@@ -244,6 +244,9 @@ export function fillTradeIndex(trades, fill, accept = null) {
   const seconds = fill && Number.isFinite(fill.seconds) ? fill.seconds : NaN;
   if (!Number.isFinite(seconds)) return -1;
   const allowed = typeof accept === 'function' ? accept : () => true;
+  // A partial print is not a closed-trade endpoint, even when its second and side collide with one:
+  // clicking it must leave the selection alone.
+  if (fill.partial) return -1;
   if (fill.side === 'buy' || fill.side === 'sell') {
     // A long opens with a buy and closes with a sell; a short is the mirror image. On a reversal one
     // fill ends a trade and opens the next; the earlier one in source order, the trade being closed, wins.
@@ -261,8 +264,6 @@ export function fillTradeIndex(trades, fill, accept = null) {
       return ordinal < exact.length ? exact[ordinal] : -1;
     }
   }
-  // A partial fill that matches no closed-trade endpoint names no trade to open; leave the row.
-  if (fill.partial) return -1;
   // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)
   // still answers with the trade open at that time, which is what a click on the curve does.
   return nearestTradeIndex(trades, seconds, allowed);
