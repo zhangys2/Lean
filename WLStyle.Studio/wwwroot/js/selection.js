@@ -248,7 +248,8 @@ export function nearestTradeIndex(trades, seconds, accept = null) {
  * because an earlier trade that is still open covers the later entry's time and ties at distance zero.
  *
  * @param {(trade: object) => boolean} [accept] narrows the candidates, e.g. to the chart's own symbol
- * @param {{seconds: number, side?: string}} fill the marker's time and the side it was drawn for
+ * @param {{seconds: number, side?: string, occurrence?: number}} fill the marker's time, the side it
+ *   was drawn for, and its ordinal among same-second, same-side fills (two orders can fill together)
  * @returns {number} index into `trades`, or -1 when there is nothing to choose
  */
 export function fillTradeIndex(trades, fill, accept = null) {
@@ -262,8 +263,14 @@ export function fillTradeIndex(trades, fill, accept = null) {
     const entrySide = (trade) => (/short/i.test(String(trade.direction || '')) ? 'sell' : 'buy');
     const isEntry = (trade) => trade.entrySeconds === seconds && entrySide(trade) === fill.side;
     const isExit = (trade) => trade.exitSeconds === seconds && entrySide(trade) !== fill.side;
-    const exact = trades.findIndex((trade) => allowed(trade) && (isEntry(trade) || isExit(trade)));
-    if (exact >= 0) return exact;
+    const exact = [];
+    for (let index = 0; index < trades.length; index += 1) {
+      if (allowed(trades[index]) && (isEntry(trades[index]) || isExit(trades[index]))) exact.push(index);
+    }
+    if (exact.length > 0) {
+      const ordinal = Number.isInteger(fill.occurrence) && fill.occurrence > 0 ? fill.occurrence : 0;
+      return exact[Math.min(ordinal, exact.length - 1)];
+    }
   }
   // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)
   // still answers with the trade open at that time, which is what a click on the curve does.
