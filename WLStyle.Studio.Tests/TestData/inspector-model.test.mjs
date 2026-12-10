@@ -213,3 +213,19 @@ test('the bar a fill belongs to is the nearest plotted bar', () => {
   assert.equal(barAt(artifact, at('2013-10-07T23:00:00Z')).timeLocal, '2013-10-07T09:33:00-04:00');
   assert.equal(barAt({ bars: [] }, at(entryIso)), null);
 });
+
+test('a fill hangs from the last plotted bar at or before it', () => {
+  const day = (n) => ({
+    timeUtc: `2024-01-0${n}T00:00:00Z`,
+    timeLocal: `2024-01-0${n}T00:00:00`
+  });
+  const daily = { bars: [day(2), day(3), day(4)] };
+
+  assert.equal(barAt(daily, at('2024-01-03T15:30:00Z')).timeLocal, '2024-01-03T00:00:00',
+    'past the gap midpoint is still the 3 January bucket');
+  assert.equal(barAt(daily, at('2024-01-04T00:00:00Z')).timeLocal, '2024-01-04T00:00:00',
+    'a bar boundary is that bar');
+  assert.equal(barAt(daily, at('2024-01-01T12:00:00Z')).timeLocal, '2024-01-02T00:00:00',
+    'a fill earlier than every bar takes the first bar');
+  assert.equal(barAt({ bars: [] }, at('2024-01-03T00:00:00Z')), null);
+});

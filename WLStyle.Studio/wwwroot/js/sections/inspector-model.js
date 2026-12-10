@@ -7,6 +7,7 @@
 
 import { dateTime, excursionText, metric, number } from '../format.js';
 import { formatOscillator, formatPrice } from './chart-readout.js';
+import { barTimeForFill } from './chart-link.js';
 
 /** Indicator families measured in prices, printed like the price axis; the rest are oscillators. */
 const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
@@ -29,24 +30,23 @@ function label(value) {
 }
 
 /**
- * The bar an artifact plots for an instant: the nearest plotted bar, which is the bar a fill was
- * attached to. Returns null when the artifact has no bars.
+ * The bar an artifact plots for an instant: the last plotted bar at or before it, which is the bar a
+ * fill was attached to (the producer floors a downsampled fill onto its bucket, and the chart hangs
+ * the glyph there too). A fill earlier than every bar takes the first one. Returns null when the
+ * artifact has no bars.
  */
 export function barAt(artifact, seconds) {
   const bars = Array.isArray(artifact && artifact.bars) ? artifact.bars : [];
   if (!Number.isFinite(seconds) || bars.length === 0) return null;
-  let best = null;
-  let bestDistance = Infinity;
+  const plotted = [];
   for (const bar of bars) {
     const time = secondsOf(bar.timeUtc);
-    if (time === null) continue;
-    const distance = Math.abs(time - seconds);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = { time, timeLocal: label(bar.timeLocal) };
-    }
+    if (time !== null) plotted.push({ time, timeLocal: label(bar.timeLocal) });
   }
-  return best;
+  if (plotted.length === 0) return null;
+  plotted.sort((a, b) => a.time - b.time);
+  const time = barTimeForFill(plotted.map((bar) => bar.time), seconds);
+  return plotted.find((bar) => bar.time === time);
 }
 
 /**

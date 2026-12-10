@@ -9,6 +9,7 @@ import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js'
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 import { exchangeTimeOptions } from './chart-timezone.js';
 import {
+  barTimeForFill,
   chartEntryForSymbol,
   frameWindow,
   MarkerClickPixels,
@@ -88,32 +89,6 @@ function parseUtcSeconds(timeUtc) {
   if (!timeUtc || typeof timeUtc !== 'string') return NaN;
   const millis = Date.parse(timeUtc);
   return Number.isFinite(millis) ? Math.floor(millis / 1000) : NaN;
-}
-
-/**
- * The plotted bar a fill hangs from: the last bar whose bucket starts at or before the fill. A
- * downsampled capture stamps the bucket on the bar and the fill at its own second, so the two do not
- * share a timestamp; a fill before the first bar hangs from that first bar.
- *
- * @param {number[]} barTimes ascending plotted bar seconds
- * @param {number} seconds the fill's own second
- * @returns {number} a plotted bar time
- */
-function barTimeForFill(barTimes, seconds) {
-  if (!Array.isArray(barTimes) || barTimes.length === 0) return seconds;
-  let low = 0;
-  let high = barTimes.length - 1;
-  let found = 0;
-  while (low <= high) {
-    const middle = (low + high) >> 1;
-    if (barTimes[middle] <= seconds) {
-      found = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return barTimes[found];
 }
 
 /**
@@ -395,9 +370,26 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
       shape.text = '';
     }
   }
+  markerShapes.sort((a, b) => a.time - b.time || a.fillSeconds - b.fillSeconds);
+  // Same-bar, same-side fills all hang from one coordinate, so their glyphs overlap. Give each a
+  // slot across the bar for hit-testing, in fill order, so every fill can be clicked by aiming at its
+  // side of the cluster instead of letting array order decide.
+  const GlyphSlotPixels = 8;
+  const glyphGroups = new Map();
+  for (const shape of markerShapes) {
+    const key = `${shape.time}|${shape.side}`;
+    glyphGroups.set(key, (glyphGroups.get(key) || 0) + 1);
+  }
+  const glyphSlots = new Map();
+  for (const shape of markerShapes) {
+    const key = `${shape.time}|${shape.side}`;
+    const slot = glyphSlots.get(key) || 0;
+    glyphSlots.set(key, slot + 1);
+    const count = glyphGroups.get(key);
+    shape.glyphOffsetX = count > 1 ? (slot - (count - 1) / 2) * GlyphSlotPixels : 0;
+  }
   let markerHandle = null;
   if (markerShapes.length > 0) {
-    markerShapes.sort((a, b) => a.time - b.time);
     // v5 moved trade markers off the series API into an opt-in plugin primitive. The handle is kept
     // so the selected trade can be emphasised without rebuilding the whole chart.
     markerHandle = lib.createSeriesMarkers(candles, markerShapes);
@@ -429,6 +421,9 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     for (let index = 0; index < markerShapes.length; index += 1) {
       const shape = markerShapes[index];
       if (!Number.isFinite(shape.fillSeconds)) continue;
+      // A side is required: a buy is never the exit of a long, so an artifact with no sell marker
+      // leaves the exit unlabelled instead of relabelling a buy.
+      if (side && shape.side !== side) continue;
       const distance = Math.abs(shape.fillSeconds - seconds);
       const tieWins = distance === bestDistance && side && shape.side === side
         && best >= 0 && markerShapes[best].side !== side;
@@ -456,11 +451,13 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     const entryTime = entryAt >= 0 ? markerShapes[entryAt].time : null;
     const exitTime = exitAt >= 0 ? markerShapes[exitAt].time : null;
     if (markerHandle) {
-      markerHandle.setMarkers(markerShapes.map((shape) => {
-        if (entryTime !== null && shape.time === entryTime && shape.side === entrySide) {
+      // Only the one shape each endpoint chose: a bar can hold several fills of the same side, and
+      // matching by time and side alone would relabel all of them.
+      markerHandle.setMarkers(markerShapes.map((shape, index) => {
+        if (index === entryAt) {
           return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Entry' };
         }
-        if (exitTime !== null && shape.time === exitTime && shape.side === exitSide) {
+        if (index === exitAt) {
           return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Exit' };
         }
         return shape;
@@ -580,9 +577,10 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
       for (const marker of markerShapes) {
         const bar = barEdges.get(marker.time);
         if (!bar) continue;
-        const markerX = typeof scale.timeToCoordinate === 'function'
+        const barX = typeof scale.timeToCoordinate === 'function'
           ? scale.timeToCoordinate(marker.time)
           : null;
+        const markerX = Number.isFinite(barX) ? barX + (marker.glyphOffsetX || 0) : null;
         const anchorPrice = marker.position === 'belowBar' ? bar.low : bar.high;
         const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
           ? candles.priceToCoordinate(anchorPrice)
@@ -592,7 +590,10 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
           anchorY,
           belowBar: marker.position === 'belowBar'
         });
-        if (distance <= bestDistance) {
+        // An exact tie goes to the earlier fill, never to whichever shape the array happened to
+        // list first, so repeated clicks on the same cluster are stable.
+        if (distance < bestDistance
+            || (distance === bestDistance && best && marker.fillSeconds < best.fillSeconds)) {
           bestDistance = distance;
           best = marker;
         }

@@ -494,3 +494,62 @@ test('a same-bar round trip labels the buy Entry and the sell Exit', () => {
   assert.deepEqual(state.markers.map((marker) => marker.text), ['Entry', 'Exit'],
     'the shared timestamp does not restyle both fills as the entry');
 });
+
+test('two same-side fills on one bar are each clickable', () => {
+  const picks = [];
+  const early = '2024-01-03T10:00:00Z';
+  const middle = '2024-01-03T12:00:00Z';
+  const late = '2024-01-03T15:30:00Z';
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: late, side: 'buy', quantity: '1' },
+      { timeUtc: early, side: 'buy', quantity: '1' },
+      { timeUtc: middle, side: 'buy', quantity: '1' }
+    ] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+
+  // All three hang from the 3 January bar; each owns a slot across it, in fill order.
+  const x = dayX(3);
+  const y = 420;
+  state.click({ time: daySeconds(3), point: { x: x - 8, y } });
+  state.click({ time: daySeconds(3), point: { x, y } });
+  state.click({ time: daySeconds(3), point: { x: x + 8, y } });
+  assert.deepEqual(picks, [Math.floor(Date.parse(early) / 1000),
+    Math.floor(Date.parse(middle) / 1000), Math.floor(Date.parse(late) / 1000)],
+    'array order does not decide a click on a cluster');
+});
+
+test('a cluster of two fills breaks a centre tie by fill time, not array order', () => {
+  const picks = [];
+  const early = '2024-01-03T10:00:00Z';
+  const late = '2024-01-03T15:30:00Z';
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: late, side: 'buy', quantity: '1' },
+      { timeUtc: early, side: 'buy', quantity: '1' }
+    ] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 420 } });
+  assert.deepEqual(picks, [Math.floor(Date.parse(early) / 1000)],
+    'the midpoint tie goes to the earlier fill');
+});
+
+test('emphasis restyles only the chosen fill, not every same-side fill on its bar', () => {
+  const trades = normalizeTrades([{
+    ...tradeOf(3, 3),
+    EntryTimeUtc: '2024-01-03T12:00:00Z',
+    ExitTimeUtc: '2024-01-03T16:00:00Z'
+  }]);
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: '2024-01-03T10:00:00Z', side: 'buy', quantity: '1' },
+      { timeUtc: '2024-01-03T12:00:00Z', side: 'buy', quantity: '1' },
+      { timeUtc: '2024-01-03T15:30:00Z', side: 'buy', quantity: '1' }
+    ] },
+    { fill: true });
+
+  state.container._wlShowTrade(trades[0], { frame: false });
+  assert.deepEqual(state.markers.map((marker) => marker.text), ['B', 'Entry', 'B'],
+    'the other buys on the bar keep their own labels');
+});
