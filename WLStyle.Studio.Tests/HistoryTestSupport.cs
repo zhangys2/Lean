@@ -40,7 +40,8 @@ internal sealed record HistoryCurveSpec(
 internal sealed record HistoryTradeSpec(
     string Symbol, string Entry, string Exit, decimal Quantity,
     decimal NetProfit, decimal Fees, int BarsHeld = 1, decimal? ReturnPercent = null,
-    decimal EntryPrice = 1m, decimal ExitPrice = 1m, decimal EntryBasis = 1m);
+    decimal EntryPrice = 1m, decimal ExitPrice = 1m, decimal EntryBasis = 1m,
+    decimal? Mae = null, decimal? Mfe = null, decimal? MaePercent = null, decimal? MfePercent = null);
 
 internal static class HistoryTestSupport
 {
@@ -101,14 +102,24 @@ internal static class HistoryTestSupport
                 ["DrawdownPercent"] = point.DrawdownPercent
             }).ToArray();
             File.WriteAllText(Path.Combine(storage, "equity-drawdown.json"), Serialize(points));
-            var trades = spec.Trades?.Select(trade => new Dictionary<string, object>(StringComparer.Ordinal)
+            var trades = spec.Trades?.Select(trade =>
             {
-                ["Symbol"] = trade.Symbol, ["EntryTimeUtc"] = trade.Entry,
-                ["ExitTimeUtc"] = trade.Exit, ["Quantity"] = trade.Quantity,
-                ["EntryPrice"] = trade.EntryPrice, ["ExitPrice"] = trade.ExitPrice,
-                ["Fees"] = trade.Fees, ["EntryBasis"] = trade.EntryBasis,
-                ["NetProfit"] = trade.NetProfit, ["BarsHeld"] = trade.BarsHeld,
-                ["ReturnPercent"] = trade.ReturnPercent, ["Direction"] = "Long"
+                var row = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["Symbol"] = trade.Symbol, ["EntryTimeUtc"] = trade.Entry,
+                    ["ExitTimeUtc"] = trade.Exit, ["Quantity"] = trade.Quantity,
+                    ["EntryPrice"] = trade.EntryPrice, ["ExitPrice"] = trade.ExitPrice,
+                    ["Fees"] = trade.Fees, ["EntryBasis"] = trade.EntryBasis,
+                    ["NetProfit"] = trade.NetProfit, ["BarsHeld"] = trade.BarsHeld,
+                    ["ReturnPercent"] = trade.ReturnPercent, ["Direction"] = "Long"
+                };
+                // Absent stays omitted. A written 0 is a recorded excursion, which the importer
+                // must not collapse into "not recorded".
+                if (trade.Mae.HasValue) row["Mae"] = trade.Mae.Value;
+                if (trade.Mfe.HasValue) row["Mfe"] = trade.Mfe.Value;
+                if (trade.MaePercent.HasValue) row["MaePercent"] = trade.MaePercent.Value;
+                if (trade.MfePercent.HasValue) row["MfePercent"] = trade.MfePercent.Value;
+                return row;
             }).ToArray() ?? Array.Empty<object>();
             File.WriteAllText(Path.Combine(storage, "closed-trades.json"), Serialize(trades));
             File.WriteAllText(Path.Combine(storage, "nsf-positions.json"), "[]");
