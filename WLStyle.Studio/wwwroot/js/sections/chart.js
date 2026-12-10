@@ -371,12 +371,27 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     }
   }
   markerShapes.sort((a, b) => a.time - b.time || a.fillSeconds - b.fillSeconds);
-  let markerHandle = null;
-  if (markerShapes.length > 0) {
-    // v5 moved trade markers off the series API into an opt-in plugin primitive. The handle is kept
-    // so the selected trade can be emphasised without rebuilding the whole chart.
-    markerHandle = lib.createSeriesMarkers(candles, markerShapes);
-  }
+  // v5 moved trade markers off the series API into an opt-in plugin primitive. The handle is kept
+  // so the selected trade can be emphasised without rebuilding the whole chart. The primitive is
+  // captured through attachPrimitive so a click can ask the library's own hit test; the mouse path
+  // provides hoveredObjectId, but the tap path skips that hit test and leaves the id stale.
+  let markerPrimitive = null;
+  const markerHandle = (() => {
+    if (markerShapes.length === 0) return null;
+    const attach = candles.attachPrimitive;
+    if (typeof attach === 'function') {
+      candles.attachPrimitive = (primitive) => {
+        if (primitive && typeof primitive.hitTest === 'function') markerPrimitive = primitive;
+        return attach.call(candles, primitive);
+      };
+    }
+    try {
+      return lib.createSeriesMarkers(candles, markerShapes);
+    } finally {
+      if (typeof attach === 'function') candles.attachPrimitive = attach;
+    }
+  })();
+  container._wlMarkerPrimitive = markerPrimitive;
 
   // The selected trade is drawn as one continuous annotation: emphasised end markers plus a dashed
   // connector between the two fills, so entry and exit read as a single position. The connector is
@@ -549,16 +564,24 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     const ordinal = markerOrdinals.get(ordinalKey) || 0;
     // A partial fill is not a closed-trade endpoint: it must not consume an endpoint ordinal.
     if (!partial) markerOrdinals.set(ordinalKey, ordinal + 1);
-    markerById.set(marker.id, { marker, ordinal });
+    markerById.set(marker.id, { marker, ordinal, partial });
   }
   if (typeof chart.subscribeClick === 'function') {
     chart.subscribeClick((param) => {
       if (!param || typeof onPickTrade !== 'function') return;
-      const hit = markerById.get(param.hoveredObjectId);
-      if (!hit) return;
+      const point = param.point;
+      let id = param.hoveredObjectId;
+      if (markerPrimitive && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        // The library's own hit test, for a mouse and a touch alike. A null result is a real miss
+        // and must not fall back to a stale hover from another marker.
+        const hit = markerPrimitive.hitTest(point.x, point.y);
+        id = hit && hit.externalId ? hit.externalId : null;
+      }
+      const record = markerById.get(id);
+      if (!record) return;
       // The fill's own second and its endpoint ordinal, not the plotted bucket: the store resolves
       // the trade endpoint the producer recorded.
-      onPickTrade(hit.marker.fillSeconds, hit.marker, hit.ordinal);
+      onPickTrade(record.marker.fillSeconds, record.marker, record.ordinal, record.partial);
     });
   }
   return {
@@ -795,8 +818,8 @@ export async function mountCharts(panel, { id } = {}) {
         // time and side say which trade's entry or exit it is (an earlier trade still open covers the
         // later entry's time, so the time alone would tie), and the symbol keeps another instrument's
         // overlapping trade out of it.
-        onPickTrade: (seconds, marker, occurrence) => selection.selectFill(
-          { seconds, side: marker && marker.side, occurrence },
+        onPickTrade: (seconds, marker, occurrence, partial) => selection.selectFill(
+          { seconds, side: marker && marker.side, occurrence, partial },
           (trade) => chartEntryForSymbol(trade.symbol, [{ ...meta, key }]) !== null)
       });
     } catch (error) {

@@ -261,6 +261,8 @@ export function fillTradeIndex(trades, fill, accept = null) {
       return ordinal < exact.length ? exact[ordinal] : -1;
     }
   }
+  // A partial fill that matches no closed-trade endpoint names no trade to open; leave the row.
+  if (fill.partial) return -1;
   // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)
   // still answers with the trade open at that time, which is what a click on the curve does.
   return nearestTradeIndex(trades, seconds, allowed);

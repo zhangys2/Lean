@@ -48,6 +48,7 @@ function makeLibrary() {
         setData() {},
         // A marker glyph hangs from the bar's own low or high, so the price axis is what places it.
         priceToCoordinate: (price) => 500 - price * 10,
+        attachPrimitive(primitive) { chartState.primitive = primitive; },
         priceScale: () => ({
           applyOptions: (o) => {
             entry.scaleMarginsCalls.push(o);
@@ -83,6 +84,11 @@ function makeLibrary() {
       createSeriesMarkers: (series, markers) => {
         chartState.markerSeries = series;
         chartState.markers = markers;
+        // The real primitive attaches itself to the series in the handle's constructor and its
+        // hitTest returns the externalId. The fake reports whichever id the test has targeted.
+        series.attachPrimitive({
+          hitTest: () => (chartState.nextHit ? { externalId: chartState.nextHit } : null)
+        });
         return { setMarkers(next) { chartState.markers = next; } };
       }
     },
@@ -413,9 +419,13 @@ const tradeOf = (entryDay, exitDay, quantity = 1) => ({
 const shapesAt = (state, seconds, side) =>
   state.markers.filter((marker) => marker.fillSeconds === seconds && marker.side === side);
 
-/** A click that the fake library hit-tests to this shape, as `hoveredObjectId` carries its id. */
+/**
+ * A click the library positionally hit-tests to this shape. `hoveredObjectId` stays stale on
+ * purpose: the click path must trust the primitive's hitTest at the point, as touch does.
+ */
 function clickShape(state, shape, point = { x: 0, y: 0 }) {
-  state.click({ time: shape.time, point, hoveredObjectId: shape.id });
+  state.nextHit = shape.id;
+  state.click({ time: shape.time, point, hoveredObjectId: 'marker-stale' });
 }
 
 function clickMarker(state, day, side, occurrence = 0) {
@@ -444,9 +454,9 @@ test('a click the library reports on no marker selects nothing', () => {
   const state = render(
     { ...artifact, markers: [markerOf('buy', 3)] },
     { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
-  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: '' });
-  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: 'marker-404' });
-  assert.deepEqual(picks, []);
+  state.nextHit = null;
+  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: 'marker-0' });
+  assert.deepEqual(picks, [], 'a null primitive hit must not fall back to a stale hover');
 });
 
 test('the later entry marker of a pyramided pair selects its own trade', () => {
@@ -527,6 +537,18 @@ test('a click on the first buy’s label selects that fill, not the next one', (
   // The label sits below the arrow; the library's own hit test attributes it to the first id.
   clickShape(state, state.markers[0], { x: dayX(3), y: 500 - 9 * 10 + 23.2 });
   assert.deepEqual(picks, [Math.floor(Date.parse('2024-01-03T10:00:00Z') / 1000)]);
+});
+
+test('a touch tap resolves by the primitive hit test, with no hoveredObjectId', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 3), markerOf('buy', 3)] },
+    { fill: true, onPickTrade: (seconds, marker) => picks.push(marker.id) });
+
+  state.nextHit = state.markers[1].id;
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 0 }, hoveredObjectId: null });
+  assert.deepEqual(picks, [state.markers[1].id],
+    'the tap hit-tests the painted marker instead of reading an empty hover');
 });
 
 test('three same-side fills on one bar each select their own fill', () => {
@@ -620,4 +642,18 @@ test('emphasis restyles only the chosen fill, not every same-side fill on its ba
   state.container._wlShowTrade(trades[0], { frame: false });
   assert.deepEqual(state.markers.map((marker) => marker.text), ['B', 'Entry', 'B'],
     'the other buys on the bar keep their own labels');
+});
+
+test('a partial fill matching no closed trade leaves the selection alone', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(2, 3), tradeOf(4, 5)]));
+  store.selectKey(store.list()[1].key);
+  const state = render(
+    { ...artifact, markers: [{ timeUtc: iso(3), side: 'buy', quantity: '-1', status: 'PartiallyFilled' }] },
+    { fill: true, onPickTrade: (seconds, marker, occurrence, partial) =>
+      store.selectFill({ seconds, side: marker.side, occurrence, partial }) });
+
+  clickShape(state, state.markers[0]);
+  assert.equal(store.get().index, 1,
+    'a partial with no endpoint does not fall through to the nearest trade');
 });
