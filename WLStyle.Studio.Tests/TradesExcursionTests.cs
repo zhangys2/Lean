@@ -71,11 +71,36 @@ public class TradesExcursionTests
 
         StringAssert.Contains("label: 'MAE'", section);
         StringAssert.Contains("label: 'MFE'", section);
-        StringAssert.Contains("'mae'", section);
-        StringAssert.Contains("'maePercent'", section);
-        StringAssert.Contains("'mfe'", section);
-        StringAssert.Contains("'mfePercent'", section);
+        StringAssert.Contains("'maePercent', 'mae'", section);
+        StringAssert.Contains("'mfePercent', 'mfe'", section);
         // An unrecorded excursion is rendered as such, never as a zero.
         StringAssert.Contains("'not recorded'", section);
+    }
+
+    /// <summary>
+    /// The Trades table and the trade inspector show one excursion from one normalized trade, through
+    /// one formatter. Two paths is how the table and the panel came to disagree in the first place.
+    /// </summary>
+    [Test]
+    public void TableAndInspectorShareOneExcursionFormatter()
+    {
+        var jsRoot = Path.Combine(ResultsTestSupport.TestsDirectory, "..", "WLStyle.Studio", "wwwroot", "js");
+        var trades = File.ReadAllText(Path.Combine(jsRoot, "sections", "trades.js"));
+        var inspector = File.ReadAllText(Path.Combine(jsRoot, "sections", "inspector-model.js"));
+        var selection = File.ReadAllText(Path.Combine(jsRoot, "selection.js"));
+
+        foreach (var view in new[] { trades, inspector })
+        {
+            StringAssert.Contains("excursionText(", view);
+            // The normalized trade is the only source of an excursion, in either view.
+            StringAssert.DoesNotContain("MaxAdverseExcursion", view);
+        }
+
+        StringAssert.Contains("excursionText(trade.maePercent, trade.mae, currency)", inspector);
+        StringAssert.Contains("excursionText(trade[percentKey], trade[amountKey], currency)", trades);
+        // The normalization that turns the API's SourceValues into that trade lives in one place.
+        StringAssert.Contains("MaePercent", selection);
+        StringAssert.Contains("MfePercent", selection);
+        StringAssert.Contains("excursionReason", selection);
     }
 }

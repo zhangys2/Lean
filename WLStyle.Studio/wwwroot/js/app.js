@@ -9,18 +9,26 @@ import { renderNsf } from './sections/nsf.js';
 import { renderReturns } from './sections/returns.js';
 import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
+import { selection } from './selection.js';
+import { forgetTrades, retainTrades } from './trade-data.js';
+import { forgetCurve, retainCurve } from './api.js';
+import { forgetCharts, retainCharts } from './chart-data.js';
+import { beginResultLoad, isCurrentResult, resultGeneration } from './result-generation.js';
+import { mountInspector } from './sections/inspector.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
 const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
-let resultLoadGeneration = 0;
 
+/** A load is current while it still belongs to the result on screen and to the same session. */
 function isCurrentLoad(generation, requestGeneration) {
-  return generation === resultLoadGeneration && isSessionCurrent(requestGeneration);
+  return isCurrentResult(generation) && isSessionCurrent(requestGeneration);
 }
 let optimizerController = null;
 let optimizerMountGeneration = 0;
 let chartsController = null;
 let chartsMountGeneration = 0;
+let equityController = null;
+let equityMountGeneration = 0;
 const panels = new Map(tabNames.map((name) => [name, document.getElementById(`panel-${name}`)]));
 const tabs = new Map(tabNames.map((name) => [name, document.getElementById(`tab-${name}`)]));
 
@@ -52,6 +60,31 @@ async function mountOptimizerTab(panel) {
     return;
   }
   optimizerController = controller;
+}
+
+async function mountEquityTab(panel) {
+  destroyEquityTab();
+  const mine = ++equityMountGeneration;
+  const controller = await renderEquity(panel, state.doc, state.id);
+  if (mine !== equityMountGeneration) {
+    controller.destroy();
+    return;
+  }
+  equityController = controller;
+}
+
+/**
+ * Tears down the Equity tab the way the Charts tab is torn down: its two charts, their resize
+ * observers, the shade primitives and its selection subscription belong to the mounted tab and must
+ * not outlive it. Forgetting the rendered key lets the tab mount again from scratch when reopened.
+ */
+function destroyEquityTab() {
+  equityMountGeneration += 1;
+  if (equityController) {
+    equityController.destroy();
+    equityController = null;
+  }
+  state.rendered.delete(`${state.id}:equity`);
 }
 
 /**
@@ -105,6 +138,7 @@ function shortLabel(label, maximum = 28) {
 
 function activate(tab, { render = true } = {}) {
   if (state.activeTab === 'chart' && tab !== 'chart') destroyChartsTab();
+  if (state.activeTab === 'equity' && tab !== 'equity') destroyEquityTab();
   state.activeTab = tab;
   for (const name of tabNames) {
     const selected = name === tab;
@@ -120,16 +154,24 @@ async function renderTab(tab) {
   if (!doc && tab !== 'optimizer') return;
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
+  const generation = resultGeneration();
   try {
     let kept = true;
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
-    else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
-    else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
+    else if (tab === 'equity') await mountEquityTab(panels.get(tab));
+    else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id, {
+      // Choosing a trade row is a request to look at it on the chart; the rest of the page follows
+      // the shared selection.
+      onOpen: () => activate('chart')
+    });
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
     else if (tab === 'chart') kept = await mountChartsTab(panels.get(tab));
-    if (kept) state.rendered.add(key);
+    // A render that finished after the reader left the tab or changed the result, or whose mount
+    // was discarded, must not mark the panel as drawn: coming back has to build it again.
+    if (!kept || resultGeneration() !== generation || state.activeTab !== tab) return;
+    state.rendered.add(key);
   } catch (error) {
     if (!isStaleSessionRequest(error)) showError(`Could not render ${tab}: ${error.message}`);
   }
@@ -207,13 +249,29 @@ async function populateList(selected, generation, requestGeneration) {
 }
 
 async function loadSelectedResult(id, { refresh = false, startup = false } = {}) {
-  const generation = ++resultLoadGeneration;
   const requestGeneration = captureSessionGeneration();
   clearError();
   optimizerMountGeneration++;
   destroyChartsTab();
+  destroyEquityTab();
 
   const resultId = id || '';
+  // Every read started from here on belongs to this result, and every read still in flight belongs
+  // to the one the page is leaving: bump the generation before anything is fetched.
+  const generation = beginResultLoad(resultId);
+  // A selection belongs to one result's trades, so it never survives a result change. A refresh
+  // re-reads the artifacts from disk, so the cached trade rows go with it. Either way the caches keep
+  // only the result on screen, so a session that visits many runs does not accumulate them.
+  selection.clear();
+  selection.setTrades([]);
+  retainTrades(resultId);
+  retainCharts(resultId);
+  retainCurve(resultId);
+  if (refresh) {
+    forgetTrades(resultId);
+    forgetCharts(resultId);
+    forgetCurve(resultId);
+  }
   if (!resultId && !(startup && isFixtureMode())) {
     state.id = '';
     state.doc = null;
@@ -275,6 +333,42 @@ for (const [name, button] of tabs) {
 document.getElementById('result-select').addEventListener('change', (event) => loadSelectedResult(event.target.value));
 document.getElementById('refresh').addEventListener('click', () => loadSelectedResult(state.id, { refresh: true }));
 window.addEventListener('hashchange', () => activate(activeTab()));
+
+/**
+ * True for the controls that already own arrow keys and Escape. Tab buttons move between tabs with
+ * the arrows, selects and inputs use them inside their own widget, and none of that is a trade step.
+ */
+function ownsNavigationKeys(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  return Boolean(target.closest('input, select, textarea, [role="tab"], [contenteditable="true"]'));
+}
+
+/**
+ * Trade navigation from the keyboard, so a trade can be reviewed without reaching for the mouse:
+ * the arrows step through the ordered trades and Escape drops the selection. Both act only while a
+ * trade is selected, which keeps the page's own arrow behaviour intact everywhere else.
+ */
+window.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (ownsNavigationKeys(event.target)) return;
+  if (!selection.get()) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    selection.clear();
+    return;
+  }
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault();
+    if (event.key === 'ArrowRight') selection.next();
+    else selection.previous();
+  }
+});
+
+// The inspector belongs to the page, not to a tab: one selected trade stays readable whichever tab
+// is open, so it is mounted once and follows the shared selection.
+mountInspector(document.getElementById('trade-inspector'), {
+  context: () => ({ id: state.id, doc: state.doc })
+});
 
 const loginOverlay = document.getElementById('login-overlay');
 const loginForm = document.getElementById('login-form');

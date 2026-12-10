@@ -417,10 +417,18 @@ public class ChartsApiTests
         };
         start.ArgumentList.Add("--test");
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-panes.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "charts-curve.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-render.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-readout.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-tab-lifecycle.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-timezone.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-link.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "selection.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "paging.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "inspector-model.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "result-cache.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "equity-tab.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "equity-tab-lifecycle.test.mjs"));
 
         Process process;
         try

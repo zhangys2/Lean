@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
+import { createSelectionStore } from '../WLStyle.Studio/wwwroot/js/selection.js';
+
 const appPath = path.join(testsDirectory, '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
 
 class StubElement {
@@ -92,6 +94,10 @@ async function boot({ populated = false, fixture = false } = {}) {
         : 'No optimizer output beneath the configured results root.';
       return { destroy() {} };
     },
+    selection: createSelectionStore(),
+    forgetTrades() {},
+    forgetCharts() {},
+    mountInspector: () => ({ destroy() {} }),
     mountCharts: async () => ({ destroy() {} })
   };
   vm.runInNewContext(source, context, { filename: appPath });

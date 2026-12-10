@@ -11,6 +11,13 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
+import { createSelectionStore } from '../../WLStyle.Studio/wwwroot/js/selection.js';
+import {
+  beginResultLoad,
+  isCurrentResult,
+  resultGeneration
+} from '../../WLStyle.Studio/wwwroot/js/result-generation.js';
+
 const appPath = path.join(testsDirectory, '..', '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
 
 class StubElement {
@@ -84,6 +91,9 @@ async function boot({ mountCharts } = {}) {
     captureSessionGeneration: () => 0,
     isSessionCurrent: () => true,
     isStaleSessionRequest: (error) => error?.name === 'StaleSessionRequestError',
+    beginResultLoad,
+    isCurrentResult,
+    resultGeneration,
     getResult: async (id) => ({
       run: { id: id || 'run-a', status: 'completed' },
       configuration: {},
@@ -103,6 +113,14 @@ async function boot({ mountCharts } = {}) {
     renderNsf() {},
     renderReturns() {},
     mountOptimizer: async () => ({ destroy() {} }),
+    selection: createSelectionStore(),
+    forgetTrades() {},
+    forgetCharts() {},
+    retainTrades() {},
+    retainCharts() {},
+    forgetCurve() {},
+    retainCurve() {},
+    mountInspector: () => ({ destroy() {} }),
     mountCharts: mountCharts ?? stubMountCharts
   };
   vm.runInNewContext(source, context, { filename: appPath });

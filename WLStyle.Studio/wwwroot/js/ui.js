@@ -60,7 +60,13 @@ export function section(title) {
   return card;
 }
 
-export function table(rows, columns, { pageSize = 25, sortable = true } = {}) {
+/**
+ * A client-side table. Pass `rowSelect = { onSelect(row), isSelected(row), keyOf(row) }` to make its
+ * rows clickable and to mark the chosen one; `keyOf` stamps a stable key on the row so a later
+ * repaint can find it again without rebuilding the table. Rows stay keyboard reachable, so the table
+ * is usable without a pointer.
+ */
+export function table(rows, columns, { pageSize = 25, sortable = true, rowSelect = null } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'table-scroll';
   const el = document.createElement('table');
@@ -133,6 +139,18 @@ export function table(rows, columns, { pageSize = 25, sortable = true } = {}) {
     const slice = sorted.slice(page * pageSize, (page + 1) * pageSize);
     for (const row of slice) {
       const tr = document.createElement('tr');
+      if (rowSelect) {
+        const chosen = Boolean(rowSelect.isSelected && rowSelect.isSelected(row));
+        tr.className = chosen ? 'row-selectable selected' : 'row-selectable';
+        if (chosen) tr.setAttribute('aria-current', 'true');
+        if (rowSelect.keyOf) tr.dataset.rowKey = String(rowSelect.keyOf(row));
+        tr.tabIndex = 0;
+        const pick = () => { if (rowSelect.onSelect) rowSelect.onSelect(row); };
+        tr.addEventListener('click', pick);
+        tr.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); pick(); }
+        });
+      }
       for (const column of columns) {
         const value = column.render ? column.render(row) : (row[column.key] ?? '—');
         tr.append(cell('td', value, column.numeric ? 'num' : ''));
@@ -145,6 +163,20 @@ export function table(rows, columns, { pageSize = 25, sortable = true } = {}) {
   }
 
   render();
+  // A linked view can point the table at a row the reader cannot see, e.g. a selection made from the
+  // chart while page 1 is showing. The row is found in the table's own order and its page is shown.
+  if (rowSelect && rowSelect.keyOf) {
+    wrap.showRow = (key) => {
+      const index = ordered().findIndex((row) => String(rowSelect.keyOf(row)) === String(key));
+      if (index < 0) return false;
+      const target = Math.floor(index / pageSize);
+      if (target !== page) {
+        page = target;
+        render();
+      }
+      return true;
+    };
+  }
   const root = document.createDocumentFragment();
   root.append(wrap, controls);
   return root;

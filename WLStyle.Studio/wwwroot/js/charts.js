@@ -17,9 +17,16 @@ function ordered(data) {
     .sort((a, b) => a.time - b.time);
 }
 
-export function lineChart(container, points, { color = '#64b5f6', title = '' } = {}) {
+/**
+ * Draws one line series and hands back the pieces a caller needs to link it to something else (the
+ * chart, its series, the plotted points). `onPick` receives the time of a clicked point, which is
+ * how a click on the equity curve becomes a trade.
+ *
+ * @returns {{chart: object, series: object, points: object[]}|null} null when it cannot be drawn
+ */
+export function lineChart(container, points, { color = '#64b5f6', title = '', onPick = null } = {}) {
   const lib = library();
-  if (!lib || !points.length) return false;
+  if (!lib || !points.length) return null;
   const chart = lib.createChart(container, {
     width: Math.max(320, container.clientWidth || 640),
     height: 260,
@@ -31,12 +38,48 @@ export function lineChart(container, points, { color = '#64b5f6', title = '' } =
   const series = chart.addSeries(lib.LineSeries, { color, lineWidth: 2, title });
   series.setData(points);
   chart.timeScale().fitContent();
+  // A fitted curve stays fitted when its box changes width: the library keeps its bar spacing across
+  // a resize, so a curve that is narrowed (a panel opening beside it) would drop its oldest points
+  // off the left edge instead of showing the same range. A real pan or zoom of the user ends that,
+  // the same rule the Charts tab follows; a plain click must not, or picking a trade off the curve
+  // would leave it un-fitted for good.
+  let fitActive = true;
+  let pressed = false;
+  let press = null;
+  // A click a pixel off its target is still a click: the curve only stops fitting once the pointer has
+  // travelled far enough to be a pan. The pick below runs on click, not on this gesture.
+  const PanPixels = 4;
+  const stopFitting = () => { fitActive = false; };
+  const inputOptions = { passive: true };
+  if (typeof container.addEventListener === 'function') {
+    container.addEventListener('wheel', stopFitting, inputOptions);
+    container.addEventListener('touchstart', stopFitting, inputOptions);
+    container.addEventListener('pointerdown', (event) => {
+      pressed = true;
+      press = event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+        ? { x: event.clientX, y: event.clientY }
+        : null;
+    }, inputOptions);
+    container.addEventListener('pointermove', (event) => {
+      if (!pressed || !press) return;
+      if (!event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) >= PanPixels) stopFitting();
+    }, inputOptions);
+    container.addEventListener('pointerup', () => { pressed = false; press = null; }, inputOptions);
+    container.addEventListener('pointercancel', () => { pressed = false; press = null; }, inputOptions);
+  }
   const observer = new ResizeObserver(() => {
     chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
+    if (fitActive) chart.timeScale().fitContent();
   });
   observer.observe(container);
   container._wlResizeObserver = observer;
-  return true;
+  if (typeof onPick === 'function' && typeof chart.subscribeClick === 'function') {
+    chart.subscribeClick((param) => {
+      if (param && Number.isFinite(param.time)) onPick(param.time);
+    });
+  }
+  return { chart, series, points };
 }
 
 export function candlestickChart(container, bars) {

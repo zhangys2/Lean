@@ -3,10 +3,19 @@
 
 import { clear, section, unavailable } from '../ui.js';
 import { chartAvailable } from '../charts.js';
-import { ApiError, getChart, listCharts } from '../api.js';
+import { ApiError } from '../api.js';
+import { loadChartArtifact, loadChartList } from '../chart-data.js';
 import { DefaultChartHeight, panePlan, scaleMarginsFor } from './chart-panes.js';
 import { ReadoutColors, buildReadout, createReadout } from './chart-readout.js';
 import { exchangeTimeOptions } from './chart-timezone.js';
+import {
+  barTimeForFill,
+  chartEntryForSymbol,
+  frameWindow
+} from './chart-link.js';
+import { selection } from '../selection.js';
+import { loadTrades } from '../trade-data.js';
+import { isCurrentResult, resultGeneration } from '../result-generation.js';
 
 /**
  * Cap plotted points so a foreign artifact cannot freeze the tab. A capture Studio started asks the
@@ -32,6 +41,12 @@ const PriceFamilies = new Set(['SMA', 'EMA', 'BB']);
 const MarkerAttachments = new Set(['exact', 'nearest']);
 const MarkerReasons = new Map([['no-price-data', 'no price']]);
 const MarkerTextLimit = 60;
+
+/** Colour of the selected trade's markers and connector; distinct from every series colour. */
+const EmphasisColor = '#f5c451';
+
+/** Dashed line style index of the chart library. */
+const LineStyleDashed = 2;
 
 function text(value, fallback = '') {
   const next = value == null ? fallback : String(value);
@@ -153,6 +168,8 @@ export function dropChartFrom(container) {
     container._wlInputAbort = null;
   }
   container._wlFitToContent = null;
+  container._wlShowTrade = null;
+  container._wlFrameTrade = null;
   if (container._wlReadout) {
     container._wlReadout.destroy();
     container._wlReadout = null;
@@ -171,7 +188,7 @@ export function dropChartFrom(container) {
 }
 
 /** Exported for the node test, which drives it with a recording stub of the chart library. */
-export function buildChart(container, artifact, { fill = false, legend = null } = {}) {
+export function buildChart(container, artifact, { fill = false, legend = null, onPickTrade = null } = {}) {
   const lib = window.LightweightCharts;
   if (!lib) return { ok: false, dropped: 0 };
   // The artifact knows the exchange zone its bars were captured in; every chart label uses it.
@@ -219,6 +236,8 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
     }
   }
   if (candleData.length === 0) return { ok: false, dropped: droppedBars };
+  // The plotted bar times, ascending: the reference for framing a trade and for marker clicks.
+  const barTimes = candleData.map((bar) => bar.time);
 
   // Spend the remaining point budget on indicators before choosing the layout: only
   // families with valid points that will actually be plotted may reserve a band.
@@ -323,13 +342,23 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
   const droppedMarkers = keptMarkers.dropped;
   const markerShapes = [];
   for (const marker of keptMarkers.rows) {
-    const time = parseUtcSeconds(marker.timeUtc);
-    if (!Number.isFinite(time)) continue;
+    const fillSeconds = parseUtcSeconds(marker.timeUtc);
+    if (!Number.isFinite(fillSeconds)) continue;
+    // The glyph is drawn on a plotted bar, which is the bucket for a downsampled capture and the
+    // fill's own bar when the capture is at native resolution. The fill's own second travels with the
+    // shape, because that — not the bucket — is what names the trade endpoint a click landed on.
+    const time = barTimeForFill(barTimes, fillSeconds);
     const quantity = decimal(marker.quantity);
     const side = text(marker.side).toLowerCase();
     const buy = side === 'buy' || quantity > 0;
     markerShapes.push({
+      id: `marker-${markerShapes.length}`,
+      status: text(marker.status),
       time,
+      fillSeconds,
+      // The side travels with the shape: a click on it is a click on this fill, and the selection
+      // has to know whether it landed on an entry or an exit to answer the trade it belongs to.
+      side: buy ? 'buy' : 'sell',
       position: buy ? 'belowBar' : 'aboveBar',
       color: buy ? '#7fd1a2' : '#ef8a8a',
       shape: buy ? 'arrowUp' : 'arrowDown',
@@ -341,10 +370,110 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
       shape.text = '';
     }
   }
-  if (markerShapes.length > 0) {
-    markerShapes.sort((a, b) => a.time - b.time);
-    // v5 moved trade markers off the series API into an opt-in plugin primitive.
-    lib.createSeriesMarkers(candles, markerShapes);
+  markerShapes.sort((a, b) => a.time - b.time || a.fillSeconds - b.fillSeconds);
+  // v5 moved trade markers off the series API into an opt-in plugin primitive. The handle is kept
+  // so the selected trade can be emphasised without rebuilding the whole chart. The primitive is
+  // captured through attachPrimitive so a click can ask the library's own hit test; the mouse path
+  // provides hoveredObjectId, but the tap path skips that hit test and leaves the id stale.
+  let markerPrimitive = null;
+  const markerHandle = (() => {
+    if (markerShapes.length === 0) return null;
+    const attach = candles.attachPrimitive;
+    if (typeof attach === 'function') {
+      candles.attachPrimitive = (primitive) => {
+        if (primitive && typeof primitive.hitTest === 'function') markerPrimitive = primitive;
+        return attach.call(candles, primitive);
+      };
+    }
+    try {
+      return lib.createSeriesMarkers(candles, markerShapes);
+    } finally {
+      if (typeof attach === 'function') candles.attachPrimitive = attach;
+    }
+  })();
+  container._wlMarkerPrimitive = markerPrimitive;
+
+  // The selected trade is drawn as one continuous annotation: emphasised end markers plus a dashed
+  // connector between the two fills, so entry and exit read as a single position. The connector is
+  // created on first use, so a chart with no selected trade carries no empty series.
+  let connector = null;
+  function connectorSeries() {
+    if (!connector) {
+      connector = chart.addSeries(lib.LineSeries, {
+        color: EmphasisColor,
+        lineWidth: 2,
+        lineStyle: LineStyleDashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+        pointMarkersVisible: false
+      }, paneIndexOf.get('price'));
+    }
+    return connector;
+  }
+  /** Nearest fill of the requested side, so a same-second buy and sell are told apart. */
+  function nearestFillIndex(seconds, side) {
+    if (!Number.isFinite(seconds)) return -1;
+    let best = -1;
+    let bestDistance = Infinity;
+    for (let index = 0; index < markerShapes.length; index += 1) {
+      const shape = markerShapes[index];
+      if (!Number.isFinite(shape.fillSeconds)) continue;
+      // Emphasis belongs on the completion, not a partial print of the same order/second.
+      if (/partially/i.test(shape.status || '')) continue;
+      // A side is required: a buy is never the exit of a long, so an artifact with no sell marker
+      // leaves the exit unlabelled instead of relabelling a buy.
+      if (side && shape.side !== side) continue;
+      const distance = Math.abs(shape.fillSeconds - seconds);
+      const tieWins = distance === bestDistance && side && shape.side === side
+        && best >= 0 && markerShapes[best].side !== side;
+      if (distance < bestDistance || tieWins) {
+        bestDistance = distance;
+        best = index;
+      }
+    }
+    return best;
+  }
+
+  /** Shows the selected trade on this chart, or clears the emphasis. */
+  function showTrade(trade) {
+    if (!trade) {
+      if (markerHandle) markerHandle.setMarkers(markerShapes);
+      if (connector) connector.setData([]);
+      return null;
+    }
+    // The side is part of the match: a same-bar round trip puts a buy and a sell on one time, and
+    // the buy is the entry, the sell the exit. Time alone would restyle both as Entry.
+    const entrySide = /short/i.test(String(trade.direction || '')) ? 'sell' : 'buy';
+    const exitSide = entrySide === 'buy' ? 'sell' : 'buy';
+    const entryAt = nearestFillIndex(trade.entrySeconds, entrySide);
+    const exitAt = nearestFillIndex(trade.exitSeconds, exitSide);
+    const entryTime = entryAt >= 0 ? markerShapes[entryAt].time : null;
+    const exitTime = exitAt >= 0 ? markerShapes[exitAt].time : null;
+    if (markerHandle) {
+      // Only the one shape each endpoint chose: a bar can hold several fills of the same side, and
+      // matching by time and side alone would relabel all of them.
+      markerHandle.setMarkers(markerShapes.map((shape, index) => {
+        if (index === entryAt) {
+          return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Entry' };
+        }
+        if (index === exitAt) {
+          return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Exit' };
+        }
+        return shape;
+      }));
+    }
+    // A trade whose two fills share one bar has no span to draw a line across.
+    if (entryTime !== null && exitTime !== null && entryTime !== exitTime
+        && Number.isFinite(trade.entryPrice) && Number.isFinite(trade.exitPrice)) {
+      connectorSeries().setData([
+        { time: entryTime, value: trade.entryPrice },
+        { time: exitTime, value: trade.exitPrice }
+      ]);
+    } else if (connector) {
+      connector.setData([]);
+    }
+    return entryTime;
   }
 
   let appliedStretch = applyPaneStretch(chart, plan);
@@ -372,7 +501,7 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
     // fitContent measures against the size the library holds, which lags the box by one observer
     // callback, so the fit waits for the next frame: otherwise a fitted chart fits the old width.
     const run = () => {
-      if (dropped) return;
+      if (dropped || !fitActive) return;
       chart.timeScale().fitContent();
       fittedWidth = container.clientWidth || 0;
     };
@@ -400,6 +529,7 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
   observer.observe(container);
   container._wlResizeObserver = observer;
   container._wlChart = chart;
+  container._wlCandles = candles;
   container._wlPanePlan = plan;
   container._wlReadout = readout;
   container._wlInputAbort = inputAbort;
@@ -409,6 +539,57 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
     fitActive = true;
     applyFit();
   };
+  // A selection frames its own window, so it also takes the chart out of the fitted state: a fit
+  // landing on the next frame would otherwise throw the trade back out of view.
+  container._wlShowTrade = (trade, { frame = true } = {}) => {
+    showTrade(trade);
+    if (!trade || !frame) return null;
+    return container._wlFrameTrade(trade.entrySeconds, trade.exitSeconds);
+  };
+  // Framing takes the chart out of the fitted state, so a fit landing on the next frame cannot throw
+  // the trade back out of view.
+  container._wlFrameTrade = (from, to) => {
+    const view = frameWindow(barTimes, from, to);
+    if (!view) return null;
+    fitActive = false;
+    chart.timeScale().setVisibleRange(view);
+    return view;
+  };
+  // A click resolves through the library's own marker hit test: each shape carries a unique `id`,
+  // the markers primitive returns it as `externalId`, and the click param's `hoveredObjectId` is
+  // that id for both the arrow and its text label, before and after a setMarkers re-style.
+  const markerById = new Map();
+  const markerOrdinals = new Map();
+  for (const marker of markerShapes) {
+    const ordinalKey = `${marker.fillSeconds}|${marker.side}`;
+    const partial = /partially/i.test(marker.status || '');
+    const ordinal = markerOrdinals.get(ordinalKey) || 0;
+    // A partial fill is not a closed-trade endpoint: it must not consume an endpoint ordinal.
+    if (!partial) markerOrdinals.set(ordinalKey, ordinal + 1);
+    markerById.set(marker.id, { marker, ordinal, partial });
+  }
+  if (typeof chart.subscribeClick === 'function') {
+    chart.subscribeClick((param) => {
+      if (!param || typeof onPickTrade !== 'function') return;
+      // `point` is pane-local: a click on the volume pane with a marker's y would otherwise hit a
+      // price-pane glyph. The library only hit-tests primitives on the pane under the pointer; match
+      // that by ignoring every pane but price. Axis clicks carry no pane index and select nothing.
+      if (param.paneIndex !== paneIndexOf.get('price')) return;
+      const point = param.point;
+      let id = param.hoveredObjectId;
+      if (markerPrimitive && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        // The library's own hit test, for a mouse and a touch alike. A null result is a real miss
+        // and must not fall back to a stale hover from another marker.
+        const hit = markerPrimitive.hitTest(point.x, point.y);
+        id = hit && hit.externalId ? hit.externalId : null;
+      }
+      const record = markerById.get(id);
+      if (!record) return;
+      // The fill's own second and its endpoint ordinal, not the plotted bucket: the store resolves
+      // the trade endpoint the producer recorded.
+      onPickTrade(record.marker.fillSeconds, record.marker, record.ordinal, record.partial);
+    });
+  }
   return {
     ok: true,
     dropped: droppedBars + droppedMarkers + droppedPoints,
@@ -418,12 +599,13 @@ export function buildChart(container, artifact, { fill = false, legend = null } 
   };
 }
 
+// Both the tab and the inspector need the same captured artifact, so the read is shared.
 async function loadList(id) {
-  return listCharts(id);
+  return loadChartList(id);
 }
 
 async function loadArtifact(id, key) {
-  return getChart(id, key);
+  return loadChartArtifact(id, key);
 }
 
 /**
@@ -431,6 +613,9 @@ async function loadArtifact(id, key) {
  * @returns {{ destroy(): void }}
  */
 export async function mountCharts(panel, { id } = {}) {
+  // Every read below belongs to this result. If the reader switches result while one is in flight,
+  // the answer describes a run nobody is looking at and is dropped rather than published.
+  const atMount = resultGeneration();
   clear(panel);
   const card = section('Charts');
   panel.append(card);
@@ -447,9 +632,11 @@ export async function mountCharts(panel, { id } = {}) {
   try {
     list = await loadList(id);
   } catch (error) {
+    if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
     card.append(unavailable('Charts', reasonOf(error)));
     return { destroy() { clear(panel); } };
   }
+  if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
 
   if (!list || list.availability !== 'available') {
     card.append(unavailable('Charts', `${text(list && list.reason, 'not available')}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
@@ -486,10 +673,45 @@ export async function mountCharts(panel, { id } = {}) {
   fitButton.className = 'chart-fit';
   fitButton.textContent = 'Fit';
   fitButton.title = 'Fit the whole price history in the chart';
+
+  // Trade navigation belongs next to the symbol it acts on: the same store drives the Trades tab,
+  // the equity link, the inspector and the keyboard, so a step here moves all of them together.
+  const tradeNav = document.createElement('div');
+  tradeNav.className = 'chart-trade-nav';
+  const previousButton = document.createElement('button');
+  previousButton.type = 'button';
+  previousButton.className = 'chart-trade-step';
+  previousButton.textContent = '◀';
+  previousButton.title = 'Previous trade (Left arrow)';
+  previousButton.setAttribute('aria-label', 'Previous trade');
+  const nextButton = document.createElement('button');
+  nextButton.type = 'button';
+  nextButton.className = 'chart-trade-step';
+  nextButton.textContent = '▶';
+  nextButton.title = 'Next trade (Right arrow)';
+  nextButton.setAttribute('aria-label', 'Next trade');
+  const clearButton = document.createElement('button');
+  clearButton.type = 'button';
+  clearButton.className = 'chart-trade-step';
+  clearButton.textContent = '✕';
+  clearButton.title = 'Clear the trade selection (Escape)';
+  clearButton.setAttribute('aria-label', 'Clear trade selection');
+  const tradeChip = document.createElement('span');
+  tradeChip.className = 'chart-trade-chip';
+  tradeChip.setAttribute('role', 'status');
+  tradeNav.append(previousButton, nextButton, tradeChip, clearButton);
+  previousButton.addEventListener('click', () => selection.previous());
+  nextButton.addEventListener('click', () => selection.next());
+  clearButton.addEventListener('click', () => selection.clear());
+
   const statusHost = document.createElement('div');
   statusHost.className = 'chart-status-host';
-  toolbar.append(picker, fitButton, statusHost);
-  card.append(toolbar);
+  // Notes about the selection that are not about the chart itself, such as a trade whose symbol this
+  // run never captured.
+  const tradeNotes = document.createElement('div');
+  tradeNotes.className = 'chart-trade-notes';
+  toolbar.append(picker, fitButton, tradeNav, statusHost);
+  card.append(toolbar, tradeNotes);
   if (list.reason) {
     card.append(noteBox('Charts', text(list.reason)));
   }
@@ -518,6 +740,56 @@ export async function mountCharts(panel, { id } = {}) {
     dropChartFrom(canvas);
   }
 
+  // The trade list is what previous/next, the marker click and the equity link resolve through, so
+  // the tab asks for it even when the Trades tab was never opened. A run without trade rows still
+  // charts; only the linking is unavailable.
+  loadTrades(id).then((trades) => {
+    if (!isCurrentResult(atMount, id)) return;
+    selection.setTrades(trades);
+  }).catch(() => {});
+
+  /** Names the selected trade in one glance; the tooltip carries its exact UTC span. */
+  function describe(snapshot) {
+    if (!snapshot) return 'No trade selected';
+    const trade = snapshot.trade;
+    return `Trade ${snapshot.index + 1}/${snapshot.count} · ${trade.symbol}`;
+  }
+
+  /**
+   * Points the whole tab at one selection: the nav buttons, the chip, the emphasised markers and the
+   * framed range. A trade in a symbol this run did not capture is stated, never guessed at.
+   */
+  function applySelection(snapshot) {
+    previousButton.disabled = !snapshot || snapshot.index <= 0;
+    nextButton.disabled = !snapshot || snapshot.index >= snapshot.count - 1;
+    clearButton.disabled = !snapshot;
+    tradeChip.textContent = describe(snapshot);
+    tradeChip.title = snapshot
+      ? `${snapshot.trade.entryTimeUtc} → ${snapshot.trade.exitTimeUtc}`
+      : 'Select a trade on the Trades tab, or click a marker on the chart';
+    clear(tradeNotes);
+    if (!snapshot) {
+      if (typeof canvas._wlShowTrade === 'function') canvas._wlShowTrade(null);
+      return;
+    }
+    const entry = chartEntryForSymbol(snapshot.trade.symbol, symbols);
+    if (!entry) {
+      const captured = symbols.map((item) => text(item.symbol || item.key)).join(', ');
+      tradeNotes.append(noteBox(
+        'Trade symbol was not captured',
+        `${snapshot.trade.symbol} has no captured chart in this run, so this trade cannot be drawn.`
+        + ` Captured: ${captured || 'none'}.`));
+      if (typeof canvas._wlShowTrade === 'function') canvas._wlShowTrade(null);
+      return;
+    }
+    if (entry.key !== select.value) {
+      select.value = entry.key;
+      showSelected().catch(() => {});
+      return;
+    }
+    if (typeof canvas._wlShowTrade === 'function') canvas._wlShowTrade(snapshot.trade);
+  }
+
   async function showSelected() {
     const mine = ++generation;
     clear(statusHost);
@@ -537,7 +809,7 @@ export async function mountCharts(panel, { id } = {}) {
       statusHost.append(noteBox('Unavailable', reasonOf(error)));
       return;
     }
-    if (mine !== generation) return;
+    if (mine !== generation || !isCurrentResult(atMount, id)) return;
 
     const status = text(artifact.status, 'unknown');
     statusHost.append(noteBox(
@@ -545,7 +817,17 @@ export async function mountCharts(panel, { id } = {}) {
       truncationSummary(artifact.truncations)));
     let built;
     try {
-      built = buildChart(canvas, artifact, { fill: true, legend: legendHost });
+      built = buildChart(canvas, artifact, {
+        fill: true,
+        legend: legendHost,
+        // A click resolves to the fill under the pointer, inside this chart's own symbol: the marker's
+        // time and side say which trade's entry or exit it is (an earlier trade still open covers the
+        // later entry's time, so the time alone would tie), and the symbol keeps another instrument's
+        // overlapping trade out of it.
+        onPickTrade: (seconds, marker, occurrence, partial) => selection.selectFill(
+          { seconds, side: marker && marker.side, occurrence, partial },
+          (trade) => chartEntryForSymbol(trade.symbol, [{ ...meta, key }]) !== null)
+      });
     } catch (error) {
       built = { ok: false, dropped: 0 };
       statusHost.append(noteBox('Could not render chart', reasonOf(error)));
@@ -558,6 +840,13 @@ export async function mountCharts(panel, { id } = {}) {
     if (!built.ok) {
       statusHost.append(noteBox('No plottable bars', 'The artifact has no usable OHLC rows.'));
     }
+    // A rebuilt chart renders the current selection again: the trade is only drawn on its own
+    // symbol, which is also the symbol this chart was built from.
+    const snapshot = selection.get();
+    if (built.ok && snapshot && typeof canvas._wlShowTrade === 'function') {
+      const entry = chartEntryForSymbol(snapshot.trade.symbol, symbols);
+      if (entry && entry.key === key) canvas._wlShowTrade(snapshot.trade);
+    }
   }
 
   fitButton.addEventListener('click', () => {
@@ -568,10 +857,17 @@ export async function mountCharts(panel, { id } = {}) {
       statusHost.append(noteBox('Unavailable', reasonOf(error)));
     });
   });
+  // Open on the symbol the selection names, so arriving from a Trades row shows that trade at once.
+  const opening = selection.get();
+  const openingEntry = opening ? chartEntryForSymbol(opening.trade.symbol, symbols) : null;
+  if (openingEntry) select.value = openingEntry.key;
   await showSelected();
+  applySelection(selection.get());
+  const unsubscribe = selection.subscribe((snapshot) => applySelection(snapshot));
   return {
     destroy() {
       generation += 1;
+      unsubscribe();
       window.removeEventListener('resize', fitPanel);
       panel.classList.remove('chart-fill');
       panel.style.height = '';

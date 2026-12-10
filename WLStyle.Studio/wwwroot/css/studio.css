@@ -68,6 +68,46 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
   flex: 1 1 auto;
   min-height: 0;
 }
+/* The trade inspector joins the shell as a third column only while a trade is selected, so the
+   results area keeps the whole width when nothing is chosen. */
+.shell.has-inspector { grid-template-columns: 240px minmax(0, 1fr) 320px; }
+
+.inspector {
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  padding: 12px 12px 20px;
+  overflow-y: auto;
+  min-width: 0;
+}
+.inspector[hidden] { display: none; }
+.inspector-head { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
+.inspector-titles { min-width: 0; flex: 1 1 auto; }
+.inspector-head h2 {
+  font-size: 13px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.inspector-subtitle { color: var(--muted); font-size: 11px; margin: 2px 0 0; }
+.inspector-close { padding: 2px 7px; line-height: 1.2; }
+.inspector-group { margin-bottom: 12px; }
+.inspector-group h3 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin: 0 0 4px;
+}
+.inspector-group dl { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 1px 10px; }
+.inspector-value { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.inspector-note { color: var(--muted); font-size: 11px; }
+.inspector-warning {
+  border-left: 2px solid #f5c451;
+  padding: 2px 0 2px 8px;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.inspector-source { color: var(--muted); font-size: 10px; margin: 10px 0 0; }
 
 .sidebar {
   border-right: 1px solid var(--line);
@@ -130,6 +170,12 @@ th.sortable:hover { color: var(--accent); }
 td.num { font-family: var(--mono); }
 tr.neg td.num { color: var(--bad); }
 tr.pos td.num { color: var(--good); }
+/* A selectable row is a link into the chart, so it says so on hover and keeps a chosen row marked. */
+tr.row-selectable { cursor: pointer; }
+tr.row-selectable:hover td { background: var(--panel-2); }
+tr.row-selectable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+tr.row-selectable.selected td { background: rgba(245, 196, 81, 0.1); }
+tr.row-selectable.selected td:first-child { box-shadow: inset 2px 0 0 #f5c451; }
 
 dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 0; }
 dt { color: var(--muted); }
@@ -153,6 +199,8 @@ dl h3 { grid-column: 1 / -1; }
 .chart { height: 360px; width: 100%; }
 .chart + .chart { margin-top: 10px; }
 .chart-label { color: var(--muted); font-size: 11px; margin: 0 0 4px; }
+/* The linked-selection caption above the equity curves: the trade the shading belongs to. */
+.chart-link-hint { color: #f5c451; margin-bottom: 8px; }
 .chart-note {
   margin: 0 0 10px;
   padding: 8px 10px;
@@ -187,6 +235,22 @@ dl h3 { grid-column: 1 / -1; }
 }
 .chart-fill .chart-note strong { margin: 0; white-space: nowrap; color: var(--muted); font-weight: 550; }
 .chart-fill .chart-note-body { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Selected-trade controls: a quiet group in the chart toolbar, amber to match the chart emphasis. */
+.chart-trade-nav { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.chart-trade-step { padding: 2px 8px; line-height: 1.2; }
+.chart-trade-step:disabled { opacity: 0.4; cursor: default; border-color: var(--line); }
+.chart-trade-chip {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #f5c451;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.chart-trade-notes:empty { display: none; }
+.chart-fill .chart-trade-notes .chart-note { margin: 0 0 6px; padding: 2px 6px; border: 0; background: none; }
 
 /* Crosshair readout: one quiet row of numbers above the chart, always showing a bar. */
 .chart-readout-host { min-height: 22px; }
@@ -253,8 +317,21 @@ dl h3 { grid-column: 1 / -1; }
 }
 .login-message { color: var(--muted); margin: 0; min-height: 1.2em; }
 
+@media (max-width: 1100px) {
+  /* A narrow window docks the inspector under the results instead of squeezing the charts. */
+  .shell.has-inspector { grid-template-columns: 240px minmax(0, 1fr); }
+  .shell.has-inspector .inspector {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    max-height: 45vh;
+  }
+}
+
 @media (max-width: 760px) {
   .shell { grid-template-columns: 1fr; }
+  .shell.has-inspector { grid-template-columns: 1fr; }
+  .shell.has-inspector .inspector { grid-column: auto; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
   .result-list { display: flex; overflow-x: auto; }
   .result-list button { width: auto; }
