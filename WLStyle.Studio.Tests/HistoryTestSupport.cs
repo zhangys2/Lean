@@ -41,7 +41,11 @@ internal sealed record HistoryTradeSpec(
     string Symbol, string Entry, string Exit, decimal Quantity,
     decimal NetProfit, decimal Fees, int BarsHeld = 1, decimal? ReturnPercent = null,
     decimal EntryPrice = 1m, decimal ExitPrice = 1m, decimal EntryBasis = 1m,
-    decimal? Mae = null, decimal? Mfe = null, decimal? MaePercent = null, decimal? MfePercent = null);
+    decimal? Mae = null, decimal? Mfe = null, decimal? MaePercent = null, decimal? MfePercent = null,
+    HistorySourceSpec EntrySource = null, HistorySourceSpec ExitSource = null);
+
+/// <summary>One recorded strategy source of a synthetic trade row, written as the producer writes it.</summary>
+internal sealed record HistorySourceSpec(string File, int Line);
 
 internal static class HistoryTestSupport
 {
@@ -119,6 +123,8 @@ internal static class HistoryTestSupport
                 if (trade.Mfe.HasValue) row["Mfe"] = trade.Mfe.Value;
                 if (trade.MaePercent.HasValue) row["MaePercent"] = trade.MaePercent.Value;
                 if (trade.MfePercent.HasValue) row["MfePercent"] = trade.MfePercent.Value;
+                if (trade.EntrySource != null) row["EntrySource"] = Source(trade.EntrySource);
+                if (trade.ExitSource != null) row["ExitSource"] = Source(trade.ExitSource);
                 return row;
             }).ToArray() ?? Array.Empty<object>();
             File.WriteAllText(Path.Combine(storage, "closed-trades.json"), Serialize(trades));
@@ -126,6 +132,9 @@ internal static class HistoryTestSupport
         }
         return run;
     }
+
+    private static Dictionary<string, object> Source(HistorySourceSpec source) =>
+        new(StringComparer.Ordinal) { ["File"] = source.File, ["Line"] = source.Line };
 
     /// <summary>
     /// The P5-B on-disk contract (RunStore): an empty <c>.run-owned</c> sentinel and a separate

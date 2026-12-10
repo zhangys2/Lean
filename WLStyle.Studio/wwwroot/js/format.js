@@ -74,6 +74,42 @@ export function excursionText(percent, amount, currency) {
   return parts.join(' · ');
 }
 
+// Characters that read as a path separator without being one. The importer rejects them too; the
+// view repeats the rule so a document that never went through the importer cannot show a directory.
+const SourceSeparatorLookalikes = new Set(['\u2215', '\u2044', '\u29f8', '\u2571', '\u2216', '\uff0f', '\uff3c']);
+const MaxSourceFileNameLength = 255;
+// The importer's two rejections, spelled the way it spells them: its control test is Unicode category
+// Cc (U+0000–U+001F and U+007F–U+009F), and the rest are the categories a view cannot render as text.
+// `for…of` yields scalars, like the importer's Rune decode: a well-formed pair is one character and
+// only an unpaired surrogate matches `Cs`.
+const ControlCategory = /\p{Cc}/u;
+const NonTextCategories = /\p{Cf}|\p{Cs}|\p{Co}|\p{Cn}/u;
+// The importer reads the line with `TryGetInt32`, so a value it accepted never exceeded this.
+const MaxSourceLine = 2147483647;
+
+// One path component and nothing else: no separator or lookalike, no control character, bounded.
+function plainFileName(name) {
+  if (typeof name !== 'string' || name === '' || name.length > MaxSourceFileNameLength) return false;
+  if (name === '.' || name === '..') return false;
+  if (name[0] === ' ' || name[name.length - 1] === ' ') return false;
+  for (const character of name) {
+    if (character === '/' || character === '\\' || SourceSeparatorLookalikes.has(character)) return false;
+    if (ControlCategory.test(character)) return false;
+    if (NonTextCategories.test(character)) return false;
+  }
+  return true;
+}
+
+// One strategy source location, printed the way a compiler names a place: File.cs:123. The producer
+// publishes only the file name and a line, so this is all a view may show; nothing here navigates.
+export function sourceText(source) {
+  if (!source || typeof source !== 'object') return null;
+  const file = plainFileName(source.file) ? source.file : null;
+  const line = Number.isInteger(source.line) && source.line <= MaxSourceLine ? source.line : null;
+  if (!file || line === null || line <= 0) return null;
+  return `${file}:${line}`;
+}
+
 export function date(iso) {
   if (!iso) return '—';
   const d = new Date(iso);

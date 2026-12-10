@@ -699,15 +699,18 @@ public sealed class HistoryComparer
 
     private sealed record TradeKey(string Symbol, string Entry, string Exit, string Direction);
 
+    /// <summary>Which optional fields of one key's trades take part in its detail strings.</summary>
+    private readonly record struct DetailMask(
+        bool Mae, bool Mfe, bool MaePercent, bool MfePercent, bool EntrySource, bool ExitSource);
+
     /// <summary>
-    /// Every recorded field of a closed trade that is not part of its key. An excursion field is
-    /// included only when both sides of this key recorded it. A run saved before those fields
+    /// Every recorded field of a closed trade that is not part of its key, minus the fields the mask
+    /// dropped because one side of this key never recorded them. A run saved before those fields
     /// existed then matches a re-run that differs only by having them.
     /// </summary>
-    private static string Detail(
-        Contract.ClosedTrade trade, bool mae, bool mfe, bool maePercent, bool mfePercent)
+    private static string Detail(Contract.ClosedTrade trade, DetailMask mask)
     {
-        var parts = new List<string>(12)
+        var parts = new List<string>(14)
         {
             trade.Quantity.ToString(CultureInfo.InvariantCulture),
             trade.EntryPrice.ToString(CultureInfo.InvariantCulture),
@@ -718,63 +721,60 @@ public sealed class HistoryComparer
             trade.ReturnPercent?.ToString(CultureInfo.InvariantCulture) ?? "none",
             trade.BarsHeld.ToString(CultureInfo.InvariantCulture)
         };
-        if (mae)
+        if (mask.Mae)
         {
             parts.Add(trade.Mae.Value?.ToString(CultureInfo.InvariantCulture) ?? "none");
         }
-        if (mfe)
+        if (mask.Mfe)
         {
             parts.Add(trade.Mfe.Value?.ToString(CultureInfo.InvariantCulture) ?? "none");
         }
-        if (maePercent)
+        if (mask.MaePercent)
         {
             parts.Add(trade.MaePercent.Value?.ToString(CultureInfo.InvariantCulture) ?? "none");
         }
-        if (mfePercent)
+        if (mask.MfePercent)
         {
             parts.Add(trade.MfePercent.Value?.ToString(CultureInfo.InvariantCulture) ?? "none");
+        }
+        if (mask.EntrySource)
+        {
+            parts.Add(trade.EntrySource.File);
+            parts.Add(trade.EntrySource.Line.ToString(CultureInfo.InvariantCulture));
+        }
+        if (mask.ExitSource)
+        {
+            parts.Add(trade.ExitSource.File);
+            parts.Add(trade.ExitSource.Line.ToString(CultureInfo.InvariantCulture));
         }
         return string.Join("\u0002", parts);
     }
 
     /// <summary>
-    /// A field participates only when every trade under the key, on both sides, actually recorded
-    /// it. One absent side drops that field for the key; the other three can still be compared.
+    /// The fields of a key's detail string that take part in the comparison. A field participates
+    /// only when every trade under the key, on both sides, actually recorded it: one absent side
+    /// drops that field for the key, and the others can still be compared. A source is kept or
+    /// dropped whole, because the importer reads its file and line together.
     /// </summary>
-    private static void ExcursionMask(
-        IReadOnlyList<Contract.ClosedTrade> left, IReadOnlyList<Contract.ClosedTrade> right,
-        out bool mae, out bool mfe, out bool maePercent, out bool mfePercent)
+    private static DetailMask Mask(
+        IReadOnlyList<Contract.ClosedTrade> left, IReadOnlyList<Contract.ClosedTrade> right)
     {
-        mae = mfe = maePercent = mfePercent = true;
-        foreach (var trade in left)
+        var mae = true;
+        var mfe = true;
+        var maePercent = true;
+        var mfePercent = true;
+        var entrySource = true;
+        var exitSource = true;
+        foreach (var trade in left.Concat(right))
         {
-            NoteExcursions(trade, ref mae, ref mfe, ref maePercent, ref mfePercent);
+            mae &= trade.Mae.Reason != Importer.NotRecorded;
+            mfe &= trade.Mfe.Reason != Importer.NotRecorded;
+            maePercent &= trade.MaePercent.Reason != Importer.NotRecorded;
+            mfePercent &= trade.MfePercent.Reason != Importer.NotRecorded;
+            entrySource &= trade.EntrySource != null;
+            exitSource &= trade.ExitSource != null;
         }
-        foreach (var trade in right)
-        {
-            NoteExcursions(trade, ref mae, ref mfe, ref maePercent, ref mfePercent);
-        }
-    }
-
-    private static void NoteExcursions(
-        Contract.ClosedTrade trade, ref bool mae, ref bool mfe, ref bool maePercent, ref bool mfePercent)
-    {
-        if (trade.Mae.Reason == Importer.NotRecorded)
-        {
-            mae = false;
-        }
-        if (trade.Mfe.Reason == Importer.NotRecorded)
-        {
-            mfe = false;
-        }
-        if (trade.MaePercent.Reason == Importer.NotRecorded)
-        {
-            maePercent = false;
-        }
-        if (trade.MfePercent.Reason == Importer.NotRecorded)
-        {
-            mfePercent = false;
-        }
+        return new DetailMask(mae, mfe, maePercent, mfePercent, entrySource, exitSource);
     }
 
     private static TradeComparison CompareTrades(
@@ -830,11 +830,11 @@ public sealed class HistoryComparer
                 continue;
             }
             // Multiset difference of recorded details: the number of trades under this key whose
-            // details have no equal counterpart on the other side. No pairing is chosen. Excursion
-            // fields stay out of that string when either side never recorded them.
-            ExcursionMask(aBucket.Trades, bBucket.Trades, out var mae, out var mfe, out var maePercent, out var mfePercent);
-            var detailsA = DetailCounts(aBucket.Trades, mae, mfe, maePercent, mfePercent);
-            var detailsB = DetailCounts(bBucket.Trades, mae, mfe, maePercent, mfePercent);
+            // details have no equal counterpart on the other side. No pairing is chosen. A field
+            // either side never recorded stays out of that string.
+            var mask = Mask(aBucket.Trades, bBucket.Trades);
+            var detailsA = DetailCounts(aBucket.Trades, mask);
+            var detailsB = DetailCounts(bBucket.Trades, mask);
             var unmatched = 0;
             foreach (var detail in detailsA.Keys.Concat(detailsB.Keys).Distinct(StringComparer.Ordinal))
             {
@@ -867,12 +867,12 @@ public sealed class HistoryComparer
     }
 
     private static Dictionary<string, int> DetailCounts(
-        List<Contract.ClosedTrade> trades, bool mae, bool mfe, bool maePercent, bool mfePercent)
+        List<Contract.ClosedTrade> trades, DetailMask mask)
     {
         var details = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var trade in trades)
         {
-            var detail = Detail(trade, mae, mfe, maePercent, mfePercent);
+            var detail = Detail(trade, mask);
             details[detail] = details.TryGetValue(detail, out var seen) ? seen + 1 : 1;
         }
         return details;

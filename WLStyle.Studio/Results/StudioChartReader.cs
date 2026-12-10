@@ -126,8 +126,14 @@ public sealed class StudioChartReader
                 ? $"list limited to {MaxListEntries} chart files; more artifacts exist in this run"
                 : null;
         // An empty partial list is not a usable list: say so instead of claiming availability.
-        var availability = byteBudgetHit && entries.Count == 0 ? "unavailable" : "available";
-        return new ChartListDocument(availability, listReason, entries);
+        // A folder that kept nothing and did not stop on the 64-file cap says the run captured no
+        // symbol the list route can show, the same reason the result document's price-bars gives.
+        // A capped response is still a usable partial list, and a byte-budget stop keeps its own
+        // explanation.
+        var empty = entries.Count == 0 && !capped && !byteBudgetHit;
+        var availability = empty || (byteBudgetHit && entries.Count == 0) ? "unavailable" : "available";
+        var responseReason = empty ? ResultImporter.NoChartCapturedReason : listReason;
+        return new ChartListDocument(availability, responseReason, entries);
     }
 
     /// <summary>Returns the stored artifact JSON after schema and size validation.</summary>

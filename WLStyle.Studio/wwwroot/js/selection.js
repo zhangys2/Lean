@@ -4,7 +4,7 @@
 //
 // State and lookups only: no DOM, no fetch. The node test drives every rule here directly.
 
-import { field, utcSeconds } from './format.js';
+import { field, sourceText, utcSeconds } from './format.js';
 
 /**
  * Field names a trade document may carry its excursions under: the amount in account currency and
@@ -118,6 +118,17 @@ function directionOf(row) {
 }
 
 /**
+ * One optional order source, `{file, line}`, as the artifact carries it. The importer rejected anything
+ * that is not a plain file name and a positive line, and the formatter holds the same rule, so a value
+ * that could not be printed is dropped here instead of reaching a view.
+ */
+function sourceOf(value) {
+  if (!value || typeof value !== 'object') return null;
+  const source = { file: field(value, 'file', 'File'), line: field(value, 'line', 'Line') };
+  return sourceText(source) === null ? null : source;
+}
+
+/**
  * One closed-trade row, read once into the shape every linked view uses, so no tab has to know the
  * result JSON's casing, numeric-string rules or optional fields.
  *
@@ -157,6 +168,8 @@ export function normalizeTrade(row, { key: givenKey = null, occurrence = 1 } = {
     returnPercent: finite(field(row, 'returnPercent', 'ReturnPercent')),
     barsHeld: finite(field(row, 'barsHeld', 'BarsHeld')),
     direction: directionOf(row),
+    entrySource: sourceOf(field(row, 'entrySource', 'EntrySource')),
+    exitSource: sourceOf(field(row, 'exitSource', 'ExitSource')),
     // Excursions arrive already unwrapped, so no view has to know they can be SourceValues, and the
     // reason survives for the case where the document has the fields but holds no number.
     mae: mae.value,

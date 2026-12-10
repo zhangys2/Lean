@@ -24,6 +24,9 @@ namespace QuantConnect.Algorithm.WLStyle
     /// <summary>One closing-equity observation made on an eligible real-data slice.</summary>
     public sealed record WLScoreCardEquityPoint(DateTime TimeUtc, decimal Equity, bool HasExposure);
 
+    /// <summary>Source location of an order-producing strategy call.</summary>
+    public sealed record WLOrderSource(string File, int Line);
+
     /// <summary>One fills-derived completed position supplied to the WL-style report.</summary>
     public sealed record WLScoreCardTrade(
         string Symbol,
@@ -62,6 +65,12 @@ namespace QuantConnect.Algorithm.WLStyle
 
         /// <summary>The favourable price move as a percentage of the entry price, or null when undefined.</summary>
         public decimal? MfePercent { get; init; }
+
+        /// <summary>Strategy source location of the first entry order, when recorded.</summary>
+        public WLOrderSource EntrySource { get; init; }
+
+        /// <summary>Strategy source location of the last closing order, when recorded.</summary>
+        public WLOrderSource ExitSource { get; init; }
     }
 
     /// <summary>A caller-owned snapshot of NSF position data.</summary>

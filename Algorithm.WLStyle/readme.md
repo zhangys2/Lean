@@ -411,6 +411,49 @@ linear: `TradeBuilder.ClosedTrades` returns a copy of the entire closed-trade
 list, and the sampler still reads it once per sampled slice, so per-slice cost
 keeps that pre-existing term proportional to the number of closed trades.
 
+## ScoreCard order sources (T10)
+
+Every row of `closed-trades.json` may also carry `EntrySource` and `ExitSource`:
+`{File, Line}`, the strategy source location that placed the first entry order
+and the last closing order of that row. A Studio run then shows the place as
+text (`SmaCrossWLStyle.cs:42`) in the Trades table and the trade inspector. This
+is a note about a fill, not a link: nothing here opens the editor or navigates.
+
+**Where the location comes from.** The order helpers take optional
+`[CallerFilePath]` and `[CallerLineNumber]` parameters, so the compiler passes
+the *caller's* file and line and no caller has to write them:
+
+- `PlaceTrade(...)` and `ClosePosition(...)`, and `QueueWLTrade(...)`, which
+  forwards its own caller's location to the intents it queues. `PlaceTrade`
+  overloads forward the parameters they were given, so a location is the line a
+  strategy itself wrote.
+- A queued intent passes its location to every order it submits, including
+  deferred and re-sized submissions, and to the protective bracket children that
+  intent's parent fill creates.
+- Callers that pass nothing (framework code, Python, or a strategy that hands in
+  explicit values) record nothing rather than a wrong place.
+
+**Where it is kept.** In a strategy-private `ConcurrentDictionary<int,
+WLOrderSource>` keyed by order id. The location never enters the order tag, the
+order properties, `OrderListHash`, the statistics, the order events or any other
+existing output: it is not part of an order at all, only of the report the
+ScoreCard writes afterwards. The dictionary is written on the submitting thread
+and the order-event thread, and the record for a given order id is written once
+(the first writer wins), so a repeated event cannot move a row to another line.
+
+**What is published.** Only `Path.GetFileName` of the recorded path and the
+line number, and only for an order this strategy placed through one of those
+helpers. A row whose first entry or last closing order has no record (a
+liquidation, a framework order, an order from another file path) reports no
+source rather than a guess. The directory a build ran in can therefore never
+appear in an artifact. The recorded label is the base name the compiler supplied
+for the call site, which a `#line` directive can change: it is a label for a
+human reader, not a trust boundary, and nothing downstream opens or resolves it.
+
+**Cost.** One small record per order this strategy places, kept for the run.
+It is not pruned, and it is dwarfed by the closed-trade list the same report
+already materialises.
+
 ## Per-symbol Studio chart artifacts (P5-F)
 
 Chart capture is opt-in for any `WLStrategyBase` backtest. When `wl-charts` is

@@ -8,7 +8,7 @@
 
 Dataset, resolution, and margin factor use the same nullable `SourceValue` representation and exact absence reason. Symbols can be derived from result events/trades and must be labelled as derived; do not imply they are the configured universe. Start/end bounds preserve source timestamps, including end-of-day semantics. Starting capital preserves the source summary string. Account currency comes from `AlgorithmConfiguration.AccountCurrency`.
 
-`ArtifactReference.PathKind` distinguishes a result-folder relative path from a per-run Lean ObjectStore key. ScoreCard ObjectStore artifacts may be read only from an ObjectStore root configured and isolated for that run. A shared/unattributed root is not evidence that an artifact belongs to this run; report it as unavailable with reason `object-store artifact not attributable to this run`. ObjectStore keys are logical keys (such as `wl-scorecard/closed-trades.json`), not physical files in the result folder. Media type is not emitted by Lean and remains nullable/inferred by the importer.
+`ArtifactReference.PathKind` distinguishes a result-folder relative path from a per-run Lean ObjectStore key, and from `chart-list-route`, which points at the chart list route instead of a file. ScoreCard ObjectStore artifacts may be read only from an ObjectStore root configured and isolated for that run. A shared/unattributed root is not evidence that an artifact belongs to this run; report it as unavailable with reason `object-store artifact not attributable to this run`. ObjectStore keys are logical keys (such as `wl-scorecard/closed-trades.json`), not physical files in the result folder. Media type is not emitted by Lean and remains nullable/inferred by the importer.
 
 Sources: `Engine/Results/BacktestingResultHandler.cs` (result/summary/order-event files); `Engine/Initializer.cs` (`log.txt`); `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`ObjectStore` keys); `Common/Statistics/StatisticsBuilder.cs` (`AlgorithmConfiguration`/summary fields).
 
@@ -31,6 +31,12 @@ Sources: `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`AddSummaryMetrics`, n
 The entire ScoreCard may be unavailable with a reason. When present, every scalar remains nullable where its source can be undefined or not present. The curve, closed-trade, and NSF payloads each have independent availability because P4 writes separate ObjectStore artifacts; missing one does not invalidate the others. Read these artifacts only through a per-run ObjectStore root; otherwise they are unavailable because they cannot be attributed to that run. A missing `nsf-positions.json` remains unavailable even when `WL_NsfCount` is zero. Counts and rows are distinct: `NsfCount` may exceed the number of exported NSF rows.
 
 `MaximumDrawdown` is a signed account-currency amount. `MaximumDrawdownPercent` and `MaximumDrawdownMagnitude` are percentage points, with magnitude nonnegative. `GrossLoss` is negative as emitted. `SharpeRatio` can be absent. Trade `netProfit` is after fees in the P4 report. The object-store closed-trade export contains `Direction`, `EntryBasis`, `ReturnPercent`, and `BarsHeld`; model `Direction` as optional `SourceValue<string>` because it is absent from some representations. When absent, set it to null with a reason rather than inferring a side from price or quantity. `Symbol` preserves the producer's symbol ID string, which may be a semicolon-separated multi-symbol value rather than a display ticker.
+
+`EntrySource` and `ExitSource` are optional per trade row and contain `{File, Line}`: the strategy source location that placed the first entry order and the final closing order of that row respectively (the same first-entry/last-close rule the excursions use). `File` is a label, not a link: only the file name of the strategy source, never a directory; `Line` is a positive 32-bit integer. A row whose entry or exit order this strategy did not place through a helper it can attribute - a liquidation, a framework order, a strategy that handed in no location - carries no source at all.
+
+Importer rules. Both spellings import: the producer writes `EntrySource`/`File`/`Line` and the API serves `entrySource`/`file`/`line`; each field is matched case-insensitively, so both read the same field, and two live spellings of one field (for example `File` and `file` together) is an ambiguous row that is rejected rather than guessed. An absent field and an explicit `null` both mean "no recorded place" and yield `null`; neither is a rejection. A field that is present but is not a plain file name and a positive integer rejects the whole closed-trade section, which then reports `unavailable` with the artifact and the field named: a path (`/`, `\`), a traversal (`.`, `..`), a separator lookalike (U+2215, U+2044, U+29F8, U+2571, U+2216, U+FF0F, U+FF3C), a leading or trailing space, a control or unpaired-surrogate character, a bidi/format, private-use or unassigned character, a name longer than 255 UTF-16 code units, a line that is zero, negative, beyond `Int32.MaxValue` or not an integer, a `File` that is not a string, a `Line` that is not a number, and a source that is not an object all reject it. The rejection reason names the row and the field and never echoes the rejected value. An artifact written before these fields existed therefore still loads, with no source rows.
+
+The API serves each source as `{file, line}` and the Trades table and the trade inspector print it as `File.cs:123` text; neither view navigates to source. The view applies the same plain-name rule as the importer, so a document that never passed through it cannot display a directory either.
 
 Trade excursions (`Mae`, `Mfe` in account currency and `MaePercent`, `MfePercent` in percentage points) are also optional per row and are modeled as `SourceValue<decimal?>`. `Mae` is non-positive and `Mfe` non-negative for the recorded side. An artifact written before these fields existed has no such key; report the value as absent with a reason instead of a zero, and never synthesize an excursion from entry/exit prices, Lean's equity chart, or Lean's fills-based `MAE`/`MFE`. A present but unparsable value still rejects the whole trade section. The producer's definition of the price window is in `Algorithm.WLStyle/readme.md` (`ScoreCard trade excursions`).
 
@@ -56,10 +62,27 @@ Sources: `Optimizer/OptimizationResult.cs` (Lean optimizer result); `Optimizer.L
 
 A run that opted into chart capture writes one artifact per symbol to the per-run ObjectStore folder
 `<run>/storage/wl-studio-chart/<symbol key>.json`; Studio serves and renders them on the Charts tab.
-Each artifact carries `schemaVersion`, `status` (`complete`, `truncated`, `missing`), the symbol and
-symbol id, decimal-string OHLCV `bars`, optional `indicators`, `markers` with an attachment or an
-attachment reason, and the `budget` and `truncations` records the producer applied. A truncated
-artifact is served as truncated with its truncation list; it is never padded or re-derived.
+Each artifact carries `schemaVersion`, `status`, the symbol and symbol id, decimal-string OHLCV
+`bars`, optional `indicators`, `markers` with an attachment or an attachment reason, and the `budget`
+and `truncations` records the producer applied. `status` is the producer's own label, and every value
+it writes is a persisted status the reader accepts:
+
+| `status` | What it means |
+| --- | --- |
+| `complete` | Every requested point was emitted inside the artifact's budgets; `truncations` is empty. |
+| `truncated` | Emitted with a non-empty `truncations` list naming what was dropped. Served as truncated with that list; it is never padded or re-derived. |
+| `missing` | The symbol had no bars inside the capture window, so `bars` is empty. The artifact still exists and is listed. |
+| `rejected` | The symbol's chart could not fit its own budgets even as a price-only artifact (`rejection.reason` `total-budget-exceeded`), so the producer refused it instead of writing an unusable chart. The body is short and fixed-size, with `rejection.reason` and `rejection.detail`, and `bars`, `markers` and `indicators` are empty. |
+| `unavailable` | The symbol was accepted but its artifact could not be built (`unavailable.reason` `build-failed`) or saved (`save-failed`); `unavailable.detail` says why and the arrays are empty. |
+| `budget-exhausted` | The run's cumulative byte budget ran out. This is not a per-symbol chart: it is one marker document `budget-exhausted.json` in the same folder with `reason: run-byte-budget`, `maxRunBytes` and `usedRunBytes`. |
+
+A rejected or unavailable artifact keeps a short body on purpose, so it can always be written inside
+the artifact byte cap. The marker document is skipped by the list route and has no symbol to open, so
+requesting it as a chart is `not available` rather than a chart with no bars.
+
+The result document's `artifacts` entry of kind `price-bars` points at the chart list route
+(`pathKind: chart-list-route`, `path: charts`) and states only whether this run captured any chart
+artifact; it never claims the artifacts are absent when they exist.
 
 The list route (`GET /api/results/{id}/charts`) is bounded twice: at most 64 entries, and one
 cumulative read budget (`Studio:Results:MaxChartListBytes`, 64 MiB by default, i.e. the same order as one artifact cap rather than 64 of them) across the artifacts it

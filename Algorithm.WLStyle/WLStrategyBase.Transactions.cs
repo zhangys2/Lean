@@ -174,8 +174,16 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
-        /// <summary>Queues one trade for the end of the current signal slice. Requires opt-in.</summary>
-        protected WLIntentId QueueWLTrade(BarHistory bars, WLTradeIntent intent)
+        /// <summary>
+        /// Queues one trade for the end of the current signal slice. Requires opt-in. The caller info
+        /// is recorded against the order this intent becomes, so a queued entry names the strategy
+        /// line that queued it just like <c>PlaceTrade</c> names its own call.
+        /// </summary>
+        protected WLIntentId QueueWLTrade(
+            BarHistory bars,
+            WLTradeIntent intent,
+            [System.Runtime.CompilerServices.CallerFilePath] string callerFilePath = "",
+            [System.Runtime.CompilerServices.CallerLineNumber] int callerLineNumber = 0)
         {
             EnsureTransactionsEnabled();
             ArgumentNullException.ThrowIfNull(bars);
@@ -224,7 +232,8 @@ namespace QuantConnect.Algorithm.WLStyle
                 intent,
                 EmissionIndex: _wlQueued.Count,
                 bars.DateTimes[bars.Count - 1],
-                RequestedDeferralSliceId: intent.DeferredSliceId);
+                RequestedDeferralSliceId: intent.DeferredSliceId,
+                Source: OrderSourceOf(callerFilePath, callerLineNumber));
             _wlQueued.Add(queued);
             _wlIntents[id] = queued with { Status = WLIntentStatus.Queued };
             return new WLIntentId(id);
@@ -671,6 +680,10 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 return;
             }
+
+            // A protective child and any other order of this intent belong to the strategy call that
+            // created the intent, so an exit the framework submitted still names that call.
+            RecordOrderSource(orderEvent.OrderId, intent.Source);
 
             var protective = Transactions.GetOrderById(orderEvent.OrderId)?.Properties is WLOrderProperties { ProtectiveChild: true };
             if (orderEvent.Status == OrderStatus.Filled || orderEvent.Status == OrderStatus.PartiallyFilled)
@@ -1278,6 +1291,12 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 ReconcileExceptionalSubmit(intent, request);
                 throw;
+            }
+
+            foreach (var submitted in tickets)
+            {
+                // The order a queued intent becomes names the strategy line that queued it.
+                RecordOrderSource(submitted.OrderId, intent.Source);
             }
 
             var ticket = tickets[0];
@@ -2242,6 +2261,8 @@ namespace QuantConnect.Algorithm.WLStyle
             DateTime SignalUtc = default,
             long SliceId = 0,
             long RequestedDeferralSliceId = 0,
+            /// <summary>Strategy source line that queued this intent, recorded on the order it becomes.</summary>
+            WLOrderSource Source = null,
             int? OrderId = null,
             WLAdmissionReason? AdmissionReason = null,
             bool HadExecutablePrice = false,

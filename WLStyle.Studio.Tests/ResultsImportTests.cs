@@ -1021,4 +1021,559 @@ public class ResultsImportTests
             Directory.Delete(scratch.Parent, recursive: true);
         }
     }
+
+    [Test]
+    public void ClosedTradeSerializesItsOrderSourcesAsTheApiServesThem()
+    {
+        // The sources are ordinary members, so the API's web serializer must still emit them next to the
+        // positional fields and read them back.
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var row = new Contract.ClosedTrade(
+            "SPY", DateTime.UnixEpoch, DateTime.UnixEpoch, 2m, 100m, 104m, 0.5m, 200m, 7.5m, 3, 3.75m,
+            new Contract.SourceValue<string>("Long", null),
+            new Contract.SourceValue<decimal?>(-4m, null),
+            new Contract.SourceValue<decimal?>(8m, null),
+            new Contract.SourceValue<decimal?>(-2m, null),
+            new Contract.SourceValue<decimal?>(4m, null))
+        {
+            EntrySource = new Contract.OrderSource("SmaCrossWLStyle.cs", 42),
+            ExitSource = new Contract.OrderSource("SmaCrossWLStyle.cs", 57)
+        };
+
+        var json = JsonSerializer.Serialize(row, options);
+        StringAssert.Contains("\"entrySource\":{\"file\":\"SmaCrossWLStyle.cs\",\"line\":42}", json);
+        StringAssert.Contains("\"exitSource\":{\"file\":\"SmaCrossWLStyle.cs\",\"line\":57}", json);
+
+        var roundTripped = JsonSerializer.Deserialize<Contract.ClosedTrade>(json, options);
+        Assert.AreEqual(row, roundTripped);
+        Assert.AreEqual(42, roundTripped.EntrySource.Line);
+        Assert.AreEqual(57, roundTripped.ExitSource.Line);
+    }
+
+    [Test]
+    public void CapturedChartsAreReportedAsAvailableByTheResultDocument()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartComplete);
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            // The same run's charts are served by the chart list route, so the document must not report
+            // the captured artifacts as absent.
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartComplete);
+
+            Assert.AreEqual("available", list.Availability);
+            Assert.AreEqual(1, list.Symbols.Count);
+            Assert.AreEqual("available", reference.Availability);
+            Assert.AreEqual("charts", reference.Path, "the document points at the route that serves them");
+            Assert.AreEqual("chart-list-route", reference.PathKind);
+            Assert.IsNull(reference.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void LegacyResultWithoutCapturedChartsKeepsTheChartReferenceUnavailable()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartMissing);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartMissing);
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartMissing);
+
+            Assert.AreEqual("unavailable", list.Availability, "this run captured nothing to list");
+            Assert.AreEqual("unavailable", reference.Availability);
+            Assert.AreEqual("charts", reference.Path);
+            StringAssert.Contains("no per-symbol chart artifact was captured", reference.Reason);
+            Assert.IsFalse(reference.Reason.Contains("not emitted"),
+                "the reference states what this run has, not that charts are never emitted");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ChartArtifactsAppearingLaterInvalidateTheCachedDocument()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartMissing);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var before = importer.Import(ResultsTestSupport.ChartMissing)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("unavailable", before.Availability);
+
+            var charts = Path.Combine(
+                scratch.Results, ResultsTestSupport.ChartMissing, "storage", "wl-studio-chart");
+            Directory.CreateDirectory(charts);
+            File.Copy(
+                Path.Combine(ResultsTestSupport.FixturesDirectory, "charts", "complete", "SPY_R735QTJ8XC9X.json"),
+                Path.Combine(charts, "SPY_R735QTJ8XC9X.json"));
+
+            var after = importer.Import(ResultsTestSupport.ChartMissing)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("available", after.Availability,
+                "the chart folder a result reads is part of the import cache key");
+            Assert.IsNull(after.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ChartFolderHoldingOnlyFilesTheListRouteDropsHasNoSymbols()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartMissing);
+        try
+        {
+            var charts = Path.Combine(
+                scratch.Results, ResultsTestSupport.ChartMissing, "storage", "wl-studio-chart");
+            Directory.CreateDirectory(charts);
+            File.WriteAllText(Path.Combine(charts, "budget-exhausted.json"), """{"status":"budget-exhausted"}""");
+            File.WriteAllText(Path.Combine(charts, "not a symbol.json"), "{}");
+
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartMissing);
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartMissing);
+
+            Assert.AreEqual("unavailable", reference.Availability,
+                "the budget marker and an unusable stem are not symbols the list route would show");
+            StringAssert.Contains("no per-symbol chart artifact was captured", reference.Reason);
+            Assert.AreEqual(reference.Availability, list.Availability,
+                "the chart route and the result document must agree about the same folder");
+            Assert.AreEqual(0, list.Symbols.Count);
+            Assert.AreEqual(reference.Reason, list.Reason,
+                "an empty list says the run captured nothing, not that a list is available");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ChartFolderReplacedByASymlinkIsNotReadThrough()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var before = importer.Import(ResultsTestSupport.ChartComplete)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("available", before.Availability);
+
+            var run = Path.Combine(scratch.Results, ResultsTestSupport.ChartComplete);
+            var charts = Path.Combine(run, "storage", "wl-studio-chart");
+            var elsewhere = Path.Combine(scratch.Parent, "chart-store");
+            // The move keeps every name, length and UTC write time: only the link bit changes.
+            Directory.Move(charts, elsewhere);
+            Directory.CreateSymbolicLink(charts, elsewhere);
+
+            var after = importer.Import(ResultsTestSupport.ChartComplete)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("unavailable", after.Availability,
+                "a chart folder replaced by a symlink is not a chart the run still has");
+            StringAssert.Contains("no per-symbol chart artifact was captured", after.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [TestCase("io")]
+    [TestCase("denied")]
+    public void ChartListingFailureMarksOnlyThatArtifactUnavailable(string failure)
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            Exception thrown = failure == "io"
+                ? new IOException("must-not-leak")
+                : new UnauthorizedAccessException("must-not-leak");
+            ResultsTestSupport.SetImporterSeam(importer, "ChartListingHook", (Action)(() => throw thrown));
+
+            var document = importer.Import(ResultsTestSupport.ChartComplete);
+            Assert.AreEqual(ResultsTestSupport.ChartComplete, document.Run.Id, "the result still imports");
+            var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("unavailable", reference.Availability);
+            StringAssert.Contains("could not be listed", reference.Reason);
+            StringAssert.DoesNotContain("must-not-leak", reference.Reason,
+                "the reason must not echo the framework's message");
+            Assert.AreEqual("available", document.ScoreCard.ClosedTrades.Availability,
+                "only the chart reference is affected");
+            Assert.AreEqual("available", document.LeanStatistics.Availability);
+
+            // A listing failure depends on the moment, not on the file stats: the next import must
+            // list the folder again rather than serve the failed document from the cache.
+            ResultsTestSupport.SetImporterSeam(importer, "ChartListingHook", null);
+            var after = importer.Import(ResultsTestSupport.ChartComplete)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("available", after.Availability,
+                "a failed listing must not be pinned by the import cache");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ATransientlyUnreadableArtifactIsNotCached()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        var artifact = Path.Combine(
+            scratch.Results, ResultsTestSupport.Populated, "storage", "wl-scorecard", "closed-trades.json");
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            File.SetUnixFileMode(artifact, UnixFileMode.None);
+            try
+            {
+                var document = importer.Import(ResultsTestSupport.Populated);
+                Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability);
+                Assert.AreEqual(ResultImporter.ScoreCardReadFailedReason, document.ScoreCard.ClosedTrades.Reason,
+                    "an unreadable artifact is a read failure, not corrupt JSON or a foreign object store");
+                Assert.AreEqual("available", document.ScoreCard.EquityAndDrawdownCurve.Availability,
+                    "the unreadable artifact is isolated to its own section");
+            }
+            finally
+            {
+                File.SetUnixFileMode(artifact, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+
+            var after = importer.Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("available", after.ScoreCard.ClosedTrades.Availability,
+                "an I/O failure must not be pinned by the import cache");
+        }
+        finally
+        {
+            try
+            {
+                File.SetUnixFileMode(artifact, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            catch (IOException)
+            {
+            }
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ClosedTradeKeepsThePositionalShapeCallersDeconstructed()
+    {
+        // A consumer written before order sources existed destructures the sixteen positional values in
+        // order. The two sources are set afterwards, so that code keeps compiling against the same
+        // arity and the same field order.
+        var row = new Contract.ClosedTrade(
+            "SPY", DateTime.UnixEpoch, DateTime.UnixEpoch, 2m, 100m, 104m, 0.5m, 200m, 7.5m, 3, 3.75m,
+            new Contract.SourceValue<string>("Long", null),
+            new Contract.SourceValue<decimal?>(-4m, null),
+            new Contract.SourceValue<decimal?>(8m, null),
+            new Contract.SourceValue<decimal?>(-2m, null),
+            new Contract.SourceValue<decimal?>(4m, null))
+        {
+            EntrySource = new Contract.OrderSource("SmaCrossWLStyle.cs", 42),
+            ExitSource = new Contract.OrderSource("SmaCrossWLStyle.cs", 57)
+        };
+
+        var (symbol, entryTimeUtc, exitTimeUtc, quantity, entryPrice, exitPrice, fees, entryBasis,
+            netProfit, barsHeld, returnPercent, direction, mae, mfe, maePercent, mfePercent) = row;
+
+        Assert.AreEqual("SPY", symbol);
+        Assert.AreEqual(DateTime.UnixEpoch, entryTimeUtc);
+        Assert.AreEqual(DateTime.UnixEpoch, exitTimeUtc);
+        Assert.AreEqual(2m, quantity);
+        Assert.AreEqual(100m, entryPrice);
+        Assert.AreEqual(104m, exitPrice);
+        Assert.AreEqual(0.5m, fees);
+        Assert.AreEqual(200m, entryBasis);
+        Assert.AreEqual(7.5m, netProfit);
+        Assert.AreEqual(3, barsHeld);
+        Assert.AreEqual(3.75m, returnPercent);
+        Assert.AreEqual("Long", direction.Value);
+        Assert.AreEqual(-4m, mae.Value);
+        Assert.AreEqual(8m, mfe.Value);
+        Assert.AreEqual(-2m, maePercent.Value);
+        Assert.AreEqual(4m, mfePercent.Value);
+        Assert.AreEqual(42, row.EntrySource.Line, "the sources ride along without widening the deconstruction");
+        Assert.AreEqual(57, row.ExitSource.Line);
+    }
+
+    [Test]
+    public void RecordedOrderSourcesAreImportedWithBothSpellings()
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = "SmaCrossWLStyle.cs", ["Line"] = 42 };
+            row["ExitSource"] = new JsonObject { ["file"] = "DualMomentumRotationWLStyle.cs", ["line"] = 7 };
+        });
+        try
+        {
+            var trade = run.Import().ScoreCard.ClosedTrades.Value[0];
+            Assert.AreEqual("SmaCrossWLStyle.cs", trade.EntrySource.File);
+            Assert.AreEqual(42, trade.EntrySource.Line);
+            Assert.AreEqual("DualMomentumRotationWLStyle.cs", trade.ExitSource.File,
+                "the camelCase spelling the API serializes is read too");
+            Assert.AreEqual(7, trade.ExitSource.Line);
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void AbsentAndNullOrderSourcesAreBothMissingRatherThanMalformed()
+    {
+        var absent = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var trade = new ResultImporter(absent.Paths, new RootedPathResolver(absent.Paths))
+                .Import(ResultsTestSupport.Populated).ScoreCard.ClosedTrades.Value[0];
+            Assert.IsNull(trade.EntrySource, "an artifact written before this ticket has no source");
+            Assert.IsNull(trade.ExitSource);
+        }
+        finally
+        {
+            Directory.Delete(absent.Parent, recursive: true);
+        }
+
+        var nulled = EditedRun.With(row =>
+        {
+            row["EntrySource"] = null;
+            row["ExitSource"] = null;
+        });
+        try
+        {
+            var trade = nulled.Import().ScoreCard.ClosedTrades.Value[0];
+            Assert.IsNull(trade.EntrySource, "a null source is an unknown source, not a rejection");
+            Assert.IsNull(trade.ExitSource);
+        }
+        finally
+        {
+            nulled.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Every hostile value a producer could publish: a path, a traversal, a separator lookalike, an
+    /// oversized or non-positive line, a control character, and the wrong JSON type. Each one must
+    /// reject the closed-trade section instead of being displayed, and the reported reason must name
+    /// the field rather than echo the value.
+    /// </summary>
+    [TestCase("/etc/passwd", 1, TestName = "OrderSourceRejects(AbsolutePath)")]
+    [TestCase("..\\SmaCrossWLStyle.cs", 1, TestName = "OrderSourceRejects(BackslashPath)")]
+    [TestCase(".", 1, TestName = "OrderSourceRejects(Dot)")]
+    [TestCase("..", 1, TestName = "OrderSourceRejects(DotDot)")]
+    [TestCase(" SmaCrossWLStyle.cs", 1, TestName = "OrderSourceRejects(LeadingSpace)")]
+    [TestCase("SmaCrossWLStyle.cs ", 1, TestName = "OrderSourceRejects(TrailingSpace)")]
+    [TestCase("Sma\u0001Cross.cs", 1, TestName = "OrderSourceRejects(ControlCharacter)")]
+    [TestCase("Sma\u202eCross.cs", 1, TestName = "OrderSourceRejects(BidiOverride)")]
+    [TestCase("Sma\u2215Cross.cs", 1, TestName = "OrderSourceRejects(DivisionSlash)")]
+    [TestCase("Sma\uff0fCross.cs", 1, TestName = "OrderSourceRejects(FullwidthSolidus)")]
+    [TestCase("SmaCrossWLStyle.cs", 0, TestName = "OrderSourceRejects(ZeroLine)")]
+    [TestCase("SmaCrossWLStyle.cs", -1, TestName = "OrderSourceRejects(NegativeLine)")]
+    [TestCase("SmaCrossWLStyle.cs", 2147483648, TestName = "OrderSourceRejects(LineBeyondInt32)")]
+    public void OrderSourceRejectsValuesThatAreNotAPlainFileNameAndLine(string file, long line)
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = file, ["Line"] = line };
+        });
+        try
+        {
+            var document = run.Import();
+            Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability, $"file '{file}' line {line}");
+            StringAssert.Contains("EntrySource", document.ScoreCard.ClosedTrades.Reason);
+            StringAssert.Contains("malformed artifact: closed-trades.json", document.ScoreCard.ClosedTrades.Reason);
+            Assert.IsNull(document.ScoreCard.ClosedTrades.Value);
+            if (file.Length > 5)
+            {
+                StringAssert.DoesNotContain(file, document.ScoreCard.ClosedTrades.Reason,
+                    "the rejection reason must not echo the rejected value");
+            }
+            Assert.AreEqual("available", document.ScoreCard.EquityAndDrawdownCurve.Availability,
+                "only the closed-trade section is rejected");
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void OrderSourceRejectsAWrongShapeAndAnAmbiguousSpelling()
+    {
+        var shapes = new (string Name, JsonNode Value)[]
+        {
+            ("name is a number", new JsonObject { ["File"] = 12, ["Line"] = 1 }),
+            ("line is a string", new JsonObject { ["File"] = "SmaCrossWLStyle.cs", ["Line"] = "12" }),
+            ("file is null", new JsonObject { ["File"] = null, ["Line"] = 1 }),
+            ("line is missing", new JsonObject { ["File"] = "SmaCrossWLStyle.cs" }),
+            ("source is a string", JsonValue.Create("SmaCrossWLStyle.cs:12")),
+            ("source is an array", new JsonArray("SmaCrossWLStyle.cs", 12)),
+            ("both spellings disagree", new JsonObject
+            {
+                ["File"] = "SmaCrossWLStyle.cs",
+                ["file"] = "DualMomentumRotationWLStyle.cs",
+                ["Line"] = 12
+            })
+        };
+
+        foreach (var (name, value) in shapes)
+        {
+            var run = EditedRun.With(row => row["ExitSource"] = value);
+            try
+            {
+                var document = run.Import();
+                Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability, name);
+                StringAssert.Contains("ExitSource", document.ScoreCard.ClosedTrades.Reason, name);
+            }
+            finally
+            {
+                run.Dispose();
+            }
+        }
+    }
+
+    [Test]
+    public void OrderSourceRejectsAnOverlongFileName()
+    {
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = new string('a', 256) + ".cs", ["Line"] = 1 };
+        });
+        try
+        {
+            Assert.AreEqual("unavailable", run.Import().ScoreCard.ClosedTrades.Availability);
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void OrderSourceAcceptsWellFormedSupplementaryPlaneFileNames()
+    {
+        // A supplementary scalar is stored as a surrogate pair, and a real strategy file may carry
+        // one. It is a character, so it is a plain file name and the section stays available.
+        const string emoji = "Sma\uD83D\uDE00CrossWLStyle.cs";
+        const string cjkExtensionB = "\uD840\uDC00MomentumWLStyle.cs";
+        var run = EditedRun.With(row =>
+        {
+            row["EntrySource"] = new JsonObject { ["File"] = emoji, ["Line"] = 42 };
+            row["ExitSource"] = new JsonObject { ["File"] = cjkExtensionB, ["Line"] = 7 };
+        });
+        try
+        {
+            var document = run.Import();
+            Assert.AreEqual("available", document.ScoreCard.ClosedTrades.Availability,
+                "a supplementary-plane character is not an unpaired surrogate");
+            var trade = document.ScoreCard.ClosedTrades.Value[0];
+            Assert.AreEqual(emoji, trade.EntrySource.File);
+            Assert.AreEqual(cjkExtensionB, trade.ExitSource.File);
+        }
+        finally
+        {
+            run.Dispose();
+        }
+    }
+
+    [Test]
+    public void PlainFileNameJudgesScalarsRatherThanUtf16CodeUnits()
+    {
+        // The predicate decodes one scalar at a time: a valid pair is a character, and an unpaired
+        // surrogate, a control, a format character, a private-use character and an unassigned
+        // character are not names.
+        object Judged(string name) => ResultsTestSupport.CallInternalStatic(
+            typeof(ResultImporter), "IsPlainFileName", new[] { typeof(string) }, name);
+
+        Assert.IsTrue((bool)Judged("Sma\uD83D\uDE00CrossWLStyle.cs"));
+        Assert.IsTrue((bool)Judged("\uD840\uDC00MomentumWLStyle.cs"));
+        Assert.IsTrue((bool)Judged("СмаКросс\u00a0.cs"));
+        Assert.IsFalse((bool)Judged("Sma\uD800CrossWLStyle.cs"), "unpaired high surrogate");
+        Assert.IsFalse((bool)Judged("Sma\uDC00CrossWLStyle.cs"), "unpaired low surrogate");
+        Assert.IsFalse((bool)Judged("Sma\u202ECrossWLStyle.cs"), "format character");
+        Assert.IsFalse((bool)Judged("Sma\uE000CrossWLStyle.cs"), "private-use character");
+        Assert.IsFalse((bool)Judged("Sma\uDBFF\uDFFFCrossWLStyle.cs"), "unassigned U+10FFFF");
+        Assert.IsFalse((bool)Judged("Sma\u0085CrossWLStyle.cs"), "control character");
+        Assert.IsFalse((bool)Judged("Sma\uD83D\uDE00\u2215CrossWLStyle.cs"), "lookalike after a pair");
+    }
+
+    [Test]
+    public void OrderSourceRejectsAnEscapedUnpairedSurrogate()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var path = Path.Combine(
+                scratch.Results, ResultsTestSupport.Populated, "storage", "wl-scorecard", "closed-trades.json");
+            var rows = JsonNode.Parse(File.ReadAllText(path)).AsArray();
+            rows[0].AsObject()["EntrySource"] = new JsonObject { ["File"] = "Sma@@UNPAIRED@@Cross.cs", ["Line"] = 1 };
+            // System.Text.Json writes an unpaired surrogate as U+FFFD, so the escape is put into the
+            // artifact directly: this is the shape a hostile producer could publish.
+            File.WriteAllText(path, rows.ToJsonString().Replace("@@UNPAIRED@@", "\\ud800", StringComparison.Ordinal));
+
+            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+            Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability);
+            StringAssert.Contains("EntrySource", document.ScoreCard.ClosedTrades.Reason);
+            StringAssert.Contains("malformed artifact: closed-trades.json", document.ScoreCard.ClosedTrades.Reason);
+            Assert.IsFalse(document.ScoreCard.ClosedTrades.Reason.Contains("surrogate", StringComparison.OrdinalIgnoreCase),
+                "the rejection reason must not echo the host decoder's message");
+            Assert.AreEqual("available", document.ScoreCard.EquityAndDrawdownCurve.Availability,
+                "only the closed-trade section is rejected");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// One scratch run whose closed-trade artifact has been rewritten, so each case states only the
+    /// fields it is about. The other artifacts stay exactly as the producer captured them.
+    /// </summary>
+    private sealed class EditedRun : IDisposable
+    {
+        private readonly ScratchRoots _scratch;
+
+        private EditedRun(ScratchRoots scratch) => _scratch = scratch;
+
+        public static EditedRun With(Action<JsonObject> edit)
+        {
+            var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+            var path = ArtifactPath(scratch);
+            var rows = JsonNode.Parse(File.ReadAllText(path)).AsArray();
+            edit(rows[0].AsObject());
+            File.WriteAllText(path, rows.ToJsonString());
+            return new EditedRun(scratch);
+        }
+
+        public Contract.StudioResultDocument Import() =>
+            new ResultImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths))
+                .Import(ResultsTestSupport.Populated);
+
+        private static string ArtifactPath(ScratchRoots scratch) => Path.Combine(
+            scratch.Results, ResultsTestSupport.Populated, "storage", "wl-scorecard", "closed-trades.json");
+
+        public void Dispose() => Directory.Delete(_scratch.Parent, recursive: true);
+    }
 }

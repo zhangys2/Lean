@@ -229,7 +229,11 @@ namespace QuantConnect.Algorithm.WLStyle
                 entryBasis,
                 trade.ProfitLoss - fees,
                 barsHeld,
-                trade.Direction.ToString());
+                trade.Direction.ToString())
+            {
+                EntrySource = OrderSource(trade, entry: true),
+                ExitSource = OrderSource(trade, entry: false)
+            };
 
             // The multiplier and conversion rate come from the security, so without one the excursions
             // are genuinely unavailable.
@@ -258,10 +262,13 @@ namespace QuantConnect.Algorithm.WLStyle
         }
 
         /// <summary>
-        /// Classifies where inside its bar one side of a trade filled. Lean stamps every fill at the
-        /// bar's end, so the order type is the only evidence of the price's position in the bar.
+        /// The order that opened or closed the trade, chosen the way the excursion window already
+        /// chooses it: this trade's own orders on that side of the position, in submission order, the
+        /// first for the entry and the last for the exit. A reversal order is an exit here and an
+        /// entry for the trade it opens, which is what the fills say.
         /// </summary>
-        private WLScoreCardFillTiming FillTiming(Trade trade, bool entry)
+        /// <returns>the order, or null when the trade carries no order id on that side</returns>
+        private Order SideOrder(Trade trade, bool entry)
         {
             var direction = trade.Direction == TradeDirection.Long
                 ? (entry ? OrderDirection.Buy : OrderDirection.Sell)
@@ -269,9 +276,31 @@ namespace QuantConnect.Algorithm.WLStyle
             var orders = trade.OrderIds
                 .Select(Transactions.GetOrderById)
                 .Where(order => order != null && order.Direction == direction)
+                // Submission order; the id breaks a tie so two orders stamped in one slice still have
+                // a stable first and last.
                 .OrderBy(order => order.Time)
+                .ThenBy(order => order.Id)
                 .ToArray();
-            var order = entry ? orders.FirstOrDefault() : orders.LastOrDefault();
+            return entry ? orders.FirstOrDefault() : orders.LastOrDefault();
+        }
+
+        /// <summary>
+        /// The strategy source line that placed one side of a trade, or null when that order came from
+        /// anywhere else (a liquidation, a framework-submitted order, an older run).
+        /// </summary>
+        private WLOrderSource OrderSource(Trade trade, bool entry)
+        {
+            var order = SideOrder(trade, entry);
+            return order != null && _wlOrderSources.TryGetValue(order.Id, out var source) ? source : null;
+        }
+
+        /// <summary>
+        /// Classifies where inside its bar one side of a trade filled. Lean stamps every fill at the
+        /// bar's end, so the order type is the only evidence of the price's position in the bar.
+        /// </summary>
+        private WLScoreCardFillTiming FillTiming(Trade trade, bool entry)
+        {
+            var order = SideOrder(trade, entry);
             return order?.Type switch
             {
                 // A market order fills at the security's price, which is the bar's close, and a
@@ -567,7 +596,9 @@ namespace QuantConnect.Algorithm.WLStyle
                 trade.Mfe,
                 trade.MaePercent,
                 trade.MfePercent,
-                Direction = trade.Direction
+                Direction = trade.Direction,
+                trade.EntrySource,
+                trade.ExitSource
             }).ToArray();
             SaveArtifact($"{prefix}/closed-trades.json", tradeRows);
             SaveArtifact($"{prefix}/nsf-positions.json", report.NsfPositions);
