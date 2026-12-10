@@ -95,6 +95,16 @@ function renderSettings() {
     element.required = !capability.applicable && capability.fixedValue != null;
   }
   $('start').disabled = !strategy.runnable;
+  const publishedUniverse = strategy.capabilities?.find((item) => item.key === 'wl-symbols')?.fixedValue;
+  const requestedUniverse = $('symbols')?.value;
+  const chartSymbols = $('chartSymbols');
+  if (chartSymbols) {
+    // Never invent a symbol: chart what the strategy published, else what the run was typed for,
+    // else nothing. An empty field keeps its placeholder and the submit check names the field.
+    const universe = (publishedUniverse || requestedUniverse || '').trim();
+    chartSymbols.value = universe.toUpperCase();
+    chartSymbols.placeholder = universe ? '' : 'Enter at least one chart symbol';
+  }
   $('runnable-note').textContent = strategy.runnable ? '' : (strategy.runnableReason || 'Not runnable.');
 
   const holder = $('parameters');
@@ -132,7 +142,7 @@ function payload() {
   });
   // Blank fields are omitted (null / empty): the engine default of that strategy applies.
   const symbols = $('symbols').value.split(',').map((value) => value.trim()).filter(Boolean);
-  return {
+  const body = {
     strategy: $('strategy').value,
     dataset: 'local-lean',
     symbols,
@@ -147,6 +157,14 @@ function payload() {
     slippagePercent: optionalNumber('slippagePercent'),
     parameters
   };
+  if ($('captureCharts')?.checked) {
+    body.captureCharts = {
+      enabled: true,
+      symbols: ($('chartSymbols')?.value || '').split(',').map((value) => value.trim().toUpperCase()).filter(Boolean),
+      indicators: [...document.querySelectorAll('#chartIndicators input:checked')].map((input) => input.value)
+    };
+  }
+  return body;
 }
 
 function clientErrors(body) {
@@ -165,6 +183,9 @@ function clientErrors(body) {
   }
   if (body.slippagePercent != null && (body.slippagePercent < 0 || body.slippagePercent > 10)) {
     errors.push('slippagePercent: Slippage percent must be between 0 and 10');
+  }
+  if (body.captureCharts && body.captureCharts.symbols.length === 0) {
+    errors.push('captureCharts.symbols: Enter at least one chart symbol to capture.');
   }
   return errors;
 }
@@ -212,7 +233,10 @@ function renderManifest(manifest) {
     'traded symbols (from result events/trades, not the universe)': manifest.effective?.tradedSymbols,
     'requested dates': `${manifest.requested?.start} → ${manifest.requested?.end}`,
     'effective dates': `${manifest.effective?.start} → ${manifest.effective?.end}`,
-    'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
+    'chart capture': manifest.requested?.chartCapture?.enabled
+      ? `enabled · ${manifest.requested.chartCapture.symbols.join(', ')} · ${manifest.requested.chartCapture.indicators.join(', ') || 'no indicators'}`
+      : 'disabled',
+    'passed wl-* parameters': Object.entries(manifest.passedParameters || {}).filter(([key]) => !key.startsWith('wl-charts')) .map(([key, value]) => `${key}=${value}`).join(', ') || 'none',
     'requested capital': manifest.requested?.cash,
     'effective capital': manifest.effective?.cash,
     'failure code': manifest.failureCode || 'none'
@@ -337,4 +361,9 @@ $('cancel').addEventListener('click', async () => {
 });
 
 $('strategy').addEventListener('change', renderSettings);
+$('captureCharts')?.addEventListener('change', () => {
+  const enabled = $('captureCharts').checked;
+  if ($('chartSymbols')) $('chartSymbols').disabled = !enabled;
+  document.querySelectorAll('#chartIndicators input').forEach((input) => { input.disabled = !enabled; });
+});
 loadStrategies();

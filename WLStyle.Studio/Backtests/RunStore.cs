@@ -73,10 +73,59 @@ public sealed record RunEvent(
     long Sequence, DateTimeOffset AtUtc, string Phase, string Level, string Code,
     IReadOnlyDictionary<string, long> Counters);
 
+public sealed record ChartCaptureRequest(bool Enabled, string[] Symbols, string[] Indicators);
+
+public sealed class ChartCaptureRequestConverter : JsonConverter<ChartCaptureRequest>
+{
+    public override ChartCaptureRequest Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            using var ignored = JsonDocument.ParseValue(ref reader);
+            return Invalid();
+        }
+        using var document = JsonDocument.ParseValue(ref reader);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !TryReadList(root, "symbols", out var symbols) || !TryReadList(root, "indicators", out var indicators))
+            return Invalid();
+        return new ChartCaptureRequest(enabled.GetBoolean(), symbols, indicators);
+    }
+
+    public override void Write(Utf8JsonWriter writer, ChartCaptureRequest value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        writer.WriteBoolean("enabled", value.Enabled);
+        writer.WritePropertyName("symbols");
+        JsonSerializer.Serialize(writer, value.Symbols, options);
+        writer.WritePropertyName("indicators");
+        JsonSerializer.Serialize(writer, value.Indicators, options);
+        writer.WriteEndObject();
+    }
+
+    private static bool TryReadList(JsonElement root, string key, out string[] values)
+    {
+        values = Array.Empty<string>();
+        if (!root.TryGetProperty(key, out var element) || element.ValueKind != JsonValueKind.Array
+            || element.GetArrayLength() > 8) return false;
+        var items = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not { Length: <= 32 } text) return false;
+            items.Add(text);
+        }
+        values = items.ToArray();
+        return true;
+    }
+
+    /// <summary>An unreadable capture is a disabled one: the reader sees no capture, not a fake one.</summary>
+    private static ChartCaptureRequest Invalid() => new(false, Array.Empty<string>(), Array.Empty<string>());
+}
+
 public sealed record RequestedSettings(
     string[] Symbols, string Resolution, string Start, string End, string Cash,
     string Margin, string Sizer, string SizerAmount, string Commission, string Slippage,
-    Dictionary<string, string> Parameters);
+    Dictionary<string, string> Parameters, ChartCaptureRequest? ChartCapture = null);
 
 /// <summary>On-disk manifest. It is never serialized to the browser directly; see <see cref="RunView"/>.</summary>
 public sealed record RunManifest
@@ -147,7 +196,8 @@ public sealed class RunStore
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.Never
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        Converters = { new ChartCaptureRequestConverter() }
     };
 
     [DllImport("libc", SetLastError = true)]

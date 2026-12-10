@@ -977,7 +977,10 @@ public sealed class RunCoordinator
                 settings.SizerAmount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 settings.CommissionPerShare?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
                 settings.SlippagePercent?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-                new Dictionary<string, string>(parameters, StringComparer.Ordinal)),
+                new Dictionary<string, string>(parameters, StringComparer.Ordinal),
+                settings.CaptureCharts is { Enabled: true } chartCapture
+                    ? new ChartCaptureRequest(true, chartCapture.Symbols.ToArray(), chartCapture.Indicators.ToArray())
+                    : new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>())),
             Effective = EffectiveSettings.Unknown(),
             BuildAssembly = _options.AlgorithmAssembly,
             BuiltType = descriptor.TypeName,

@@ -53,6 +53,9 @@ fieldset { border: 1px solid var(--line); border-radius: 5px; padding: .8rem; }
 legend { color: var(--muted); padding: 0 .3rem; }
 .parameter { display: grid; grid-template-columns: 1fr 8rem; gap: .4rem; align-items: center; }
 .parameter small { grid-column: 1 / -1; color: var(--warn); }
+.chart-indicators { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; color: var(--muted); }
+.chart-indicators label, #chart-capture > label:first-of-type { display: inline-flex; gap: .4rem; align-items: center; }
+.chart-indicators input, #chart-capture input[type="checkbox"] { width: auto; padding: 0; }
 .error { color: var(--error); min-height: 1.2rem; }
 .hidden { display: none; }
 .actions { display: flex; gap: 1rem; align-items: center; margin-top: .8rem; }

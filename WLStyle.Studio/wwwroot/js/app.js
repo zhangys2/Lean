@@ -11,7 +11,7 @@ import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
 
 const tabNames = ['metrics', 'equity', 'trades', 'nsf', 'returns', 'optimizer', 'chart'];
-const state = { id: '', doc: null, rendered: new Set() };
+const state = { id: '', doc: null, rendered: new Set(), activeTab: '' };
 let resultLoadGeneration = 0;
 
 function isCurrentLoad(generation, requestGeneration) {
@@ -54,18 +54,35 @@ async function mountOptimizerTab(panel) {
   optimizerController = controller;
 }
 
+/**
+ * Mounts the Charts tab. Returns whether the controller was kept: a mount that resolves after the
+ * reader left the tab or changed the result is destroyed and reported as discarded, so the caller
+ * must not record the tab as rendered for it.
+ */
 async function mountChartsTab(panel) {
+  destroyChartsTab();
   const mine = ++chartsMountGeneration;
+  const controller = await mountCharts(panel, { id: state.id });
+  if (mine !== chartsMountGeneration) {
+    controller.destroy();
+    return false;
+  }
+  chartsController = controller;
+  return true;
+}
+
+/**
+ * Tears the chart tab down: its chart, resize observer, window listener and the panel height it
+ * measured all belong to the mounted tab and must not outlive it. Forgetting the rendered key lets
+ * the tab mount again from scratch the next time it is opened.
+ */
+function destroyChartsTab() {
+  chartsMountGeneration += 1;
   if (chartsController) {
     chartsController.destroy();
     chartsController = null;
   }
-  const controller = await mountCharts(panel, { id: state.id });
-  if (mine !== chartsMountGeneration) {
-    controller.destroy();
-    return;
-  }
-  chartsController = controller;
+  state.rendered.delete(`${state.id}:chart`);
 }
 
 function activeTab() {
@@ -87,6 +104,8 @@ function shortLabel(label, maximum = 28) {
 }
 
 function activate(tab, { render = true } = {}) {
+  if (state.activeTab === 'chart' && tab !== 'chart') destroyChartsTab();
+  state.activeTab = tab;
   for (const name of tabNames) {
     const selected = name === tab;
     tabs.get(name).setAttribute('aria-selected', String(selected));
@@ -102,14 +121,15 @@ async function renderTab(tab) {
   const key = `${state.id}:${tab}`;
   if (state.rendered.has(key)) return;
   try {
+    let kept = true;
     if (tab === 'metrics') renderMetrics(panels.get(tab), doc);
     else if (tab === 'equity') await renderEquity(panels.get(tab), doc, state.id);
     else if (tab === 'trades') await renderTrades(panels.get(tab), doc, state.id);
     else if (tab === 'nsf') await renderNsf(panels.get(tab), doc);
     else if (tab === 'returns') renderReturns(panels.get(tab), doc);
     else if (tab === 'optimizer') await mountOptimizerTab(panels.get(tab));
-    else if (tab === 'chart') await mountChartsTab(panels.get(tab));
-    state.rendered.add(key);
+    else if (tab === 'chart') kept = await mountChartsTab(panels.get(tab));
+    if (kept) state.rendered.add(key);
   } catch (error) {
     if (!isStaleSessionRequest(error)) showError(`Could not render ${tab}: ${error.message}`);
   }
@@ -191,7 +211,7 @@ async function loadSelectedResult(id, { refresh = false, startup = false } = {})
   const requestGeneration = captureSessionGeneration();
   clearError();
   optimizerMountGeneration++;
-  chartsMountGeneration++;
+  destroyChartsTab();
 
   const resultId = id || '';
   if (!resultId && !(startup && isFixtureMode())) {

@@ -191,6 +191,7 @@ public sealed class BacktestSettings
     public Dictionary<string, JsonElement> Unknown { get; set; } = new(StringComparer.Ordinal);
 
     public string Strategy { get; set; } = string.Empty;
+    public ChartCaptureSettings? CaptureCharts { get; set; }
     public string Dataset { get; set; } = BacktestValidation.LocalDataset;
     public string[] Symbols { get; set; } = Array.Empty<string>();
     public string Resolution { get; set; } = string.Empty;
@@ -211,6 +212,16 @@ public sealed class BacktestSettings
     public Dictionary<string, string> Parameters { get; set; } = new(StringComparer.Ordinal);
 }
 
+public sealed class ChartCaptureSettings
+{
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement> Unknown { get; set; } = new(StringComparer.Ordinal);
+
+    public bool Enabled { get; set; }
+    public string[] Symbols { get; set; } = Array.Empty<string>();
+    public string[] Indicators { get; set; } = Array.Empty<string>();
+}
+
 public sealed record ValidationError(string Field, string Message);
 
 /// <summary>
@@ -229,6 +240,7 @@ public static class BacktestValidation
 
     public static readonly string[] Resolutions = { "Tick", "Second", "Minute", "Hour", "Daily" };
     public static readonly string[] Sizers = { "Quantity", "FixedValue", "PercentEquity", "MaxRiskPercent" };
+    public static readonly string[] ChartIndicators = { "SMA", "EMA", "BB", "RSI", "MACD", "ATR" };
 
     internal static readonly Regex SymbolPattern = new("^[A-Za-z][A-Za-z0-9._-]{0,19}$", RegexOptions.Compiled);
 
@@ -267,6 +279,29 @@ public static class BacktestValidation
         foreach (var name in settings.Unknown?.Keys ?? new Dictionary<string, JsonElement>().Keys)
         {
             errors.Add(new ValidationError(SafeField(name), "Unrecognized setting."));
+        }
+        if (settings.CaptureCharts is { } chartCapture)
+        {
+            foreach (var name in chartCapture.Unknown?.Keys.AsEnumerable() ?? Enumerable.Empty<string>())
+                errors.Add(new ValidationError("captureCharts", "Unrecognized chart-capture setting."));
+            if (chartCapture.Enabled)
+            {
+                if (descriptor == null)
+                    errors.Add(new ValidationError("captureCharts", "Chart capture requires a catalog-verified WLStrategyBase strategy."));
+                var chartSymbols = chartCapture.Symbols ?? Array.Empty<string>();
+                if (chartSymbols.Length is < 1 or > 8 || chartSymbols.Any(symbol => !IsEngineSymbol(symbol)))
+                    errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 uppercase US equity tickers accepted by the engine."));
+                else if (chartSymbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != chartSymbols.Length)
+                    errors.Add(new ValidationError("captureCharts.symbols", "Duplicate chart symbols are not allowed."));
+                var chartIndicators = chartCapture.Indicators ?? Array.Empty<string>();
+                if (chartIndicators.Length > ChartIndicators.Length
+                    || chartIndicators.Any(name => !ChartIndicators.Contains(name, StringComparer.Ordinal)))
+                    errors.Add(new ValidationError("captureCharts.indicators", "Indicators must be selected from SMA, EMA, BB, RSI, MACD, ATR."));
+                else if (chartIndicators.Distinct(StringComparer.Ordinal).Count() != chartIndicators.Length)
+                    errors.Add(new ValidationError("captureCharts.indicators", "Duplicate chart indicators are not allowed."));
+            }
+            else if ((chartCapture.Symbols?.Length ?? 0) != 0 || (chartCapture.Indicators?.Length ?? 0) != 0)
+                errors.Add(new ValidationError("captureCharts", "Disabled chart capture cannot include symbols or indicators."));
         }
         if ((settings.Parameters?.Count ?? 0) > MaxParameterCount)
         {
@@ -762,6 +797,17 @@ public static class BacktestValidation
                     }
                     break;
             }
+        }
+        if (settings.CaptureCharts is { Enabled: true } capture)
+        {
+            passed["wl-charts"] = "true";
+            passed["wl-charts-symbols"] = string.Join(",", capture.Symbols);
+            if (capture.Indicators.Length > 0)
+                passed["wl-charts-indicators"] = string.Join(",", capture.Indicators);
+            // The engine's own limits are too small for a real capture: state ours, sized from the
+            // indicators and symbols asked for, so the artifact covers the whole bar range.
+            foreach (var (key, value) in ChartCaptureBudget.Parameters(capture.Symbols.Length, capture.Indicators))
+                passed[key] = value;
         }
         return passed;
     }

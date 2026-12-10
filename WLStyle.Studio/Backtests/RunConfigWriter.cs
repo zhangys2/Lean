@@ -77,7 +77,8 @@ public sealed class RunConfigWriter
         foreach (var (name, value) in (studioParameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
                      .OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
-            if (!SettingKeys.IsEngineKey(name) || value == null)
+            if ((!SettingKeys.IsEngineKey(name) && !ChartCaptureBudget.IsKey(name))
+                || value == null)
             {
                 throw new ArgumentException("An unrecognized Studio override reached the config writer.");
             }

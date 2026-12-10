@@ -24,6 +24,15 @@ universe/resolution are known.
 The run view shows the **catalog universe, not manifest text**: symbols, traded symbols and the
 recorded `wl-symbols` value are projected only as the full admitting set (no subsets or duplicates).
 
+Backtest requests may opt into chart capture with `captureCharts: { enabled: true, symbols: [...], indicators: [...] }`.
+The catalog must verify the selected strategy as a `WLStrategyBase` subclass. Studio accepts 1–8 unique
+uppercase engine-format symbols and any unique subset of SMA, EMA, BB, RSI, MACD, and ATR. It writes
+`wl-charts=true`, `wl-charts-symbols`, and (when selected) `wl-charts-indicators`; omitted capture
+leaves the existing Lean parameters unchanged. The Backtest form seeds chart symbols from the catalog-published
+strategy universe, else from the symbols typed for the run, else it leaves the field empty: it never invents a
+ticker or keeps another strategy's, and an empty field must be filled before capture can be submitted. Chart
+capture is off unless explicitly checked and remains subject to the engine's bounded artifact budgets.
+
 ### Limits of the declaration check
 
 - The strategy and engine assemblies are read with a **64 MiB ceiling** (`StudioCapabilityReader.MaxAssemblyBytes`); a larger file is treated as unreadable and fails closed to `unknown`.

@@ -28,7 +28,7 @@ export function lineChart(container, points, { color = '#64b5f6', title = '' } =
     timeScale: { timeVisible: true, secondsVisible: false },
     rightPriceScale: { borderColor: '#33404e' }
   });
-  const series = chart.addLineSeries({ color, lineWidth: 2, title });
+  const series = chart.addSeries(lib.LineSeries, { color, lineWidth: 2, title });
   series.setData(points);
   chart.timeScale().fitContent();
   const observer = new ResizeObserver(() => {
@@ -49,7 +49,7 @@ export function candlestickChart(container, bars) {
     grid: { vertLines: { color: '#33404e' }, horzLines: { color: '#33404e' } },
     timeScale: { timeVisible: true, secondsVisible: false }
   });
-  const series = chart.addCandlestickSeries();
+  const series = chart.addSeries(lib.CandlestickSeries);
   series.setData(bars.map((bar) => ({
     time: bar.time,
     open: Number(bar.open),

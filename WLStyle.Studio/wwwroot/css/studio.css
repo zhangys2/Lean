@@ -22,6 +22,11 @@ body {
   line-height: 1.45;
   background: var(--bg);
   color: var(--text);
+  /* A column, so the shell can take exactly the room left under the real header height: the guessed
+     pixel height in its min-height is what pushed a two-pixel scrollbar onto every tab. */
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
 }
 
 .topbar {
@@ -38,7 +43,9 @@ body {
 .brand { font-weight: 650; letter-spacing: 0.02em; font-size: 15px; }
 .brand-sub { color: var(--muted); font-weight: 400; }
 .view-tabs { display: flex; gap: 4px; }
-.editor-view { padding: 14px 18px 32px; min-height: calc(100vh - 49px); }
+.editor-view { padding: 14px 18px 32px; flex: 1 1 auto; min-height: 0; }
+/* The two top-level views carry a display of their own, which beats the UA rule for [hidden]. */
+.shell[hidden], .editor-view[hidden] { display: none; }
 .topbar-actions { display: flex; gap: 8px; align-items: center; }
 .field-inline { color: var(--muted); }
 
@@ -58,7 +65,8 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .shell {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
-  min-height: calc(100vh - 49px);
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .sidebar {
@@ -156,6 +164,58 @@ dl h3 { grid-column: 1 / -1; }
 .chart-symbol-picker { display: inline-flex; gap: 8px; align-items: center; margin-bottom: 10px; }
 .chart-status-host { margin-bottom: 8px; }
 
+/* Charts tab layout: the pane stack owns whatever height the window leaves for it. The tab label
+   already says Charts, so the card heading steps aside and the status line joins the toolbar. */
+.chart-fill { display: flex; flex-direction: column; min-height: 0; }
+.chart-fill-card { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.chart-fill-card > h2 { display: none; }
+.chart-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; min-width: 0; }
+.chart-toolbar .chart-symbol-picker { margin-bottom: 0; }
+.chart-fit { padding: 3px 12px; }
+.chart-stack { flex: 1 1 auto; height: auto; min-height: 0; width: 100%; }
+.chart-fill .chart-status-host { margin: 0 0 0 auto; min-width: 0; }
+.chart-fill .chart-note {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+.chart-fill .chart-note strong { margin: 0; white-space: nowrap; color: var(--muted); font-weight: 550; }
+.chart-fill .chart-note-body { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Crosshair readout: one quiet row of numbers above the chart, always showing a bar. */
+.chart-readout-host { min-height: 22px; }
+.chart-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 16px;
+  padding: 2px 2px 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.chart-readout[hidden] { display: none; }
+.readout-time { color: var(--text); font-variant-numeric: tabular-nums; }
+.readout-item { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.readout-change.readout-up { color: var(--good); }
+.readout-change.readout-down { color: var(--bad); }
+.readout-indicators { display: inline-flex; flex-wrap: wrap; gap: 2px 14px; }
+.readout-indicator { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.readout-series { opacity: 0.85; }
+.readout-c0 { color: #64b5f6; }
+.readout-c1 { color: #e6c07b; }
+.readout-c2 { color: #c678dd; }
+.readout-c3 { color: #56b6c2; }
+.readout-c4 { color: #d19a66; }
+.readout-c5 { color: #98c379; }
+
 .error {
   border: 1px solid var(--bad);
   border-radius: 6px;
@@ -199,6 +259,7 @@ dl h3 { grid-column: 1 / -1; }
   .result-list { display: flex; overflow-x: auto; }
   .result-list button { width: auto; }
   .content { padding: 12px; }
+  .chart-readout { font-size: 11px; gap: 2px 12px; }
   .panel-grid { grid-template-columns: 1fr; }
   .table-scroll { max-height: 320px; }
 }

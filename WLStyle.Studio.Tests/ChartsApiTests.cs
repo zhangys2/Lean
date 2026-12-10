@@ -349,7 +349,7 @@ public class ChartsApiTests
     {
         if (!OperatingSystem.IsLinux())
         {
-            Assert.Ignore("The Node chart-layout harness is Linux-only.");
+            Assert.Ignore("The Node chart harness is Linux-only.");
             return;
         }
 
@@ -362,8 +362,11 @@ public class ChartsApiTests
             RedirectStandardError = true
         };
         start.ArgumentList.Add("--test");
-        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-layout.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-panes.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-render.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-readout.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-tab-lifecycle.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-timezone.test.mjs"));
 
         Process process;
         try

@@ -61,6 +61,23 @@
           <input id="slippagePercent" name="slippagePercent" type="number" min="0" max="10" step="any" value="">
         </label>
 
+        <fieldset id="chart-capture">
+          <legend>Chart data</legend>
+          <label><input id="captureCharts" type="checkbox"> Capture chart data</label>
+          <label>Chart symbols (comma separated; up to 8)
+            <input id="chartSymbols" type="text" value="" placeholder="Enter at least one chart symbol" disabled>
+          </label>
+          <div id="chartIndicators" class="chart-indicators">
+            <span>Indicators</span>
+            <label><input type="checkbox" value="SMA" disabled> SMA</label>
+            <label><input type="checkbox" value="EMA" disabled> EMA</label>
+            <label><input type="checkbox" value="BB" disabled> BB</label>
+            <label><input type="checkbox" value="RSI" disabled> RSI</label>
+            <label><input type="checkbox" value="MACD" disabled> MACD</label>
+            <label><input type="checkbox" value="ATR" disabled> ATR</label>
+          </div>
+        </fieldset>
+
         <fieldset id="parameters">
           <legend>Strategy parameters</legend>
           <p class="muted" id="parameter-note">Select a strategy to see its parameters.</p>

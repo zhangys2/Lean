@@ -1,6 +1,7 @@
-// Node test for the real chart.js render path with a recording stub of lightweight-charts 4.x.
+// Node test for the real chart.js render path with a recording stub of lightweight-charts 5.x.
 // Run with: node --test WLStyle.Studio.Tests/TestData/chart-render.test.mjs
-// Like the real library, the stub drops scaleMargins applied to a price scale that has no series yet.
+// Like the real library, the stub keeps a pane per requested index, tiles them by explicit pixel
+// height, and only draws markers through the separate series-markers plugin the 5.x build exposes.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,35 +15,45 @@ globalThis.ResizeObserver = class {
 };
 const chartModule = await import('../../WLStyle.Studio/wwwroot/js/sections/chart.js');
 const { buildChart, MaxPlotPoints } = chartModule;
+const { DefaultChartHeight, OscillatorPaneHeight, panePlan } =
+  await import('../../WLStyle.Studio/wwwroot/js/sections/chart-panes.js');
+
+/** Stub container height, i.e. what the .chart CSS box offers before the plan is applied. */
+const BoxHeight = 360;
 
 function makeLibrary() {
-  const scales = new Map();
-  const chartState = { series: [], scales, markers: [], appliedOptions: [] };
-  const scaleOf = (id) => {
-    if (!scales.has(id)) scales.set(id, { id, seriesCount: 0, margins: null });
-    return scales.get(id);
+  const chartState = {
+    series: [], panes: [], markers: [], markerSeries: null, appliedOptions: [], fits: 0
   };
-  const addSeries = (kind, options = {}) => {
-    const id = options.priceScaleId || 'right';
-    const scale = scaleOf(id);
-    scale.seriesCount += 1;
-    const entry = { kind, id, options };
-    chartState.series.push(entry);
-    return {
-      setData() {},
-      setMarkers(markers) { chartState.markers = markers; },
-      priceScale: () => ({ applyOptions: (o) => apply(scale, o) })
-    };
-  };
-  const apply = (scale, o) => {
-    if (o.scaleMargins && scale.seriesCount > 0) scale.margins = o.scaleMargins;
+  const paneAt = (index) => {
+    while (chartState.panes.length <= index) {
+      const pane = { index: chartState.panes.length, stretch: 0, series: [] };
+      pane.setStretchFactor = (value) => { pane.stretch = value; };
+      pane.getStretchFactor = () => pane.stretch;
+      pane.paneIndex = () => pane.index;
+      chartState.panes.push(pane);
+    }
+    return chartState.panes[index];
   };
   const chart = {
-    addCandlestickSeries: (o) => addSeries('candles', o),
-    addHistogramSeries: (o) => addSeries('histogram', o),
-    addLineSeries: (o) => addSeries('line', o),
-    priceScale: (id) => ({ applyOptions: (o) => apply(scaleOf(id), o) }),
-    timeScale: () => ({ fitContent() {} }),
+    addSeries: (definition, options = {}, paneIndex = 0) => {
+      const entry = { kind: definition.type, options, paneIndex, margins: null, scaleMarginsCalls: [] };
+      entry.api = {
+        setData() {},
+        priceScale: () => ({
+          applyOptions: (o) => {
+            entry.scaleMarginsCalls.push(o);
+            if (o.scaleMargins) entry.margins = o.scaleMargins;
+          }
+        })
+      };
+      chartState.series.push(entry);
+      paneAt(paneIndex).series.push(entry);
+      return entry.api;
+    },
+    panes: () => chartState.panes,
+    priceScale: (id) => ({ applyOptions: () => {} }),
+    timeScale: () => ({ fitContent() { chartState.fits += 1; } }),
     applyOptions(options) { chartState.appliedOptions.push(options); },
     remove() {}
   };
@@ -51,6 +62,14 @@ function makeLibrary() {
       createChart: (container, options) => {
         chartState.options = options;
         return chart;
+      },
+      CandlestickSeries: { type: 'Candlestick' },
+      HistogramSeries: { type: 'Histogram' },
+      LineSeries: { type: 'Line' },
+      createSeriesMarkers: (series, markers) => {
+        chartState.markerSeries = series;
+        chartState.markers = markers;
+        return { setMarkers(next) { chartState.markers = next; } };
       }
     },
     chartState
@@ -79,60 +98,99 @@ const artifact = {
   ]
 };
 
-function render(source = artifact) {
+/** Container stub: the real one is a DOM element, so it carries size, style and input listeners. */
+function makeContainer({ width = 800, height = BoxHeight } = {}) {
+  const listeners = new Map();
+  return {
+    clientWidth: width,
+    clientHeight: height,
+    style: {},
+    listeners,
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    },
+    fire(type) {
+      for (const handler of listeners.get(type) || []) handler({ type });
+    }
+  };
+}
+
+function render(source = artifact, options = {}, size = {}) {
   const { lib, chartState } = makeLibrary();
   window.LightweightCharts = lib;
-  const container = { clientWidth: 800, style: {} };
-  const result = buildChart(container, source);
+  const container = makeContainer(size);
+  const result = buildChart(container, source, options);
   assert.ok(result.ok);
   chartState.container = container;
   return chartState;
 }
 
-test('every oscillator scale keeps its margins because they are applied after its series exists', () => {
+const paneKinds = (state, paneIndex) => state.panes[paneIndex].series.map((s) => s.kind);
+
+test('each oscillator family owns a pane with its own value scale', () => {
   const state = render();
-  const oscillatorIds = [...new Set(state.series
-    .filter((s) => s.id.startsWith('studio-osc-')).map((s) => s.id))];
-  assert.equal(oscillatorIds.length, 3, 'RSI, MACD and ATR each own a scale');
-  for (const id of oscillatorIds) {
-    assert.ok(state.scales.get(id).margins, `margins for ${id} were lost (applied before its series)`);
+  const families = state.series
+    .filter((s) => ['RSI', 'MACD', 'Signal', 'Histogram', 'ATR'].includes(s.options.title));
+  const panesOf = new Set(families.map((s) => s.paneIndex));
+  assert.equal(panesOf.size, 3, 'RSI, MACD and ATR each own a pane');
+  assert.ok(!panesOf.has(0), 'no oscillator shares the price pane');
+  assert.ok(!panesOf.has(1), 'no oscillator shares the volume pane');
+  for (const paneIndex of panesOf) {
+    const first = state.series.find((s) => s.paneIndex === paneIndex);
+    assert.ok(first.margins, `pane ${paneIndex} keeps its margins`);
+    assert.ok(first.margins.top > 0 && first.margins.bottom > 0);
+    assert.equal(first.scaleMarginsCalls.length, 1, 'margins are applied once per pane');
   }
 });
 
-test('bands are disjoint and candles keep at least 45 percent of the pane', () => {
+test('panes tile the chart height with no gap and no overlap', () => {
   const state = render();
-  const spans = [...state.scales.values()]
-    .filter((s) => s.id.startsWith('studio-osc-') || s.id === 'volume')
-    .map((s) => ({ id: s.id, from: s.margins.bottom, to: 1 - s.margins.top }))
-    .sort((a, b) => a.from - b.from);
-  assert.equal(spans.length, 4, 'volume plus three oscillator bands');
-  for (let i = 1; i < spans.length; i += 1) {
-    assert.ok(spans[i].from >= spans[i - 1].to - 1e-9,
-      `${spans[i - 1].id} and ${spans[i].id} overlap`);
-  }
-  const right = state.scales.get('right').margins;
-  assert.ok(right, 'candle scale margins must be set');
-  assert.ok(1 - right.top - right.bottom >= 0.45, 'candles keep >= 45% of the pane');
-  assert.ok(right.bottom >= Math.max(...spans.map((s) => s.to)) - 1e-9,
-    'candles do not overlap the bands below');
+  const heights = state.panes.map((pane) => pane.stretch);
+  assert.equal(heights.length, 5, 'price, volume and three oscillator panes');
+  assert.equal(heights.reduce((total, value) => total + value, 0), state.options.height,
+    'the pane weights add up to the chart height');
+  assert.ok(heights.every((value) => value > 0));
+  assert.ok(heights[0] > heights[2], 'price keeps the tallest pane');
+  assert.deepEqual(heights, panePlan(['RSI', 'MACD', 'ATR'], true, DefaultChartHeight).panes
+    .map((pane) => pane.height), 'the stub receives exactly the planned heights');
 });
 
-test('moving-average overlays stay on the candle scale', () => {
+test('volume plots in its own pane, not under the candles', () => {
+  const state = render();
+  assert.equal(paneKinds(state, 0).filter((kind) => kind === 'Histogram').length, 0,
+    'no histogram in the price pane');
+  assert.deepEqual(paneKinds(state, 1), ['Histogram']);
+  assert.ok(state.series.find((s) => s.kind === 'Histogram').options.priceFormat.type === 'volume');
+});
+
+test('moving-average overlays stay in the price pane', () => {
   const state = render();
   const sma = state.series.find((s) => s.options.title === 'SMA');
-  assert.equal(sma.id, 'right');
+  assert.equal(sma.paneIndex, 0);
+  assert.equal(state.series.find((s) => s.kind === 'Candlestick').paneIndex, 0);
 });
 
-test('chart height grows with the three oscillator families and stays bounded', () => {
+test('chart height follows the pane stack, not a per-family band', () => {
   const state = render();
-  assert.equal(state.options.height, 690, '360 px base plus 110 px per family');
-  assert.ok(state.options.height <= 720);
+  assert.equal(state.options.height, DefaultChartHeight,
+    'the default stack height, shared out between the panes');
+  assert.ok(state.options.autoSize, 'the chart follows its container size');
+  assert.equal(state.container.style.height, `${state.options.height}px`);
 });
 
 test('markers use only allowlisted attachment and reason labels', () => {
   const state = render();
   assert.deepEqual(state.markers.map((m) => m.text),
     ['S (nearest)', 'B (exact)', 'S', 'B (no price)', 'S']);
+});
+
+test('markers are bound to the candlestick series through the markers plugin', () => {
+  const state = render();
+  const candles = state.series.find((s) => s.kind === 'Candlestick');
+  assert.ok(candles, 'a candlestick series exists');
+  assert.equal(state.markerSeries, candles.api,
+    'markers are attached to the series the chart drew candles on');
 });
 
 test('more than 60 plotted markers keep shapes but drop all text', () => {
@@ -151,17 +209,33 @@ test('more than 60 plotted markers keep shapes but drop all text', () => {
   assert.ok(state.markers.every((marker) => marker.shape), 'shapes remain');
 });
 
-test('container height follows the pure layout for zero and three families', () => {
+test('container height follows the pane plan for zero and three families', () => {
   let state = render({ ...artifact, indicators: [] });
-  assert.equal(state.container.style.height, '360px', 'no families keeps the base height');
+  assert.equal(state.container.style.height, `${DefaultChartHeight}px`);
+  assert.equal(state.panes.length, 2, 'price and volume');
   state = render();
-  assert.equal(state.container.style.height, '690px', 'three families grow the container');
+  assert.equal(state.container.style.height, `${DefaultChartHeight}px`);
+  assert.equal(state.panes.length, 5, 'price, volume and three oscillator panes');
+});
+
+test('a caller that sized the box keeps its height and only takes the pane ratios', () => {
+  const { lib, chartState } = makeLibrary();
+  window.LightweightCharts = lib;
+  const container = { clientWidth: 900, clientHeight: 480, style: {} };
+  assert.ok(buildChart(container, artifact, { fill: true }).ok);
+  chartState.container = container;
+  assert.equal(container.style.height, undefined,
+    'the full-window chart leaves the height to the caller, not an inline style');
+  const weights = chartState.panes.map((pane) => pane.stretch);
+  assert.equal(weights.reduce((total, value) => total + value, 0),
+    panePlan(['RSI', 'MACD', 'ATR'], true, 480).height,
+    'the stack weights follow the measured box height');
 });
 
 test('switching away from a tall chart clears its inline height', () => {
   const state = render();
   const container = state.container;
-  assert.equal(container.style.height, '690px');
+  assert.equal(container.style.height, '640px');
   let removed = 0;
   let disconnected = 0;
   container._wlChart = { remove() { removed += 1; } };
@@ -177,7 +251,7 @@ test('switching away from a tall chart clears its inline height', () => {
   assert.equal(disconnected, 1);
 });
 
-test('indicators dropped by the plot budget reserve no band and no extra height', () => {
+test('indicators dropped by the plot budget reserve no pane and no extra height', () => {
   const base = Date.parse(iso(1));
   const source = {
     ...artifact,
@@ -190,23 +264,119 @@ test('indicators dropped by the plot budget reserve no band and no extra height'
   };
   const state = render(source);
 
-  assert.equal(state.container.style.height, '360px', 'no oscillator actually rendered');
-  assert.ok(state.series.every((series) => !series.id.startsWith('studio-osc-')));
-  assert.ok(![...state.scales.keys()].some((id) => id.startsWith('studio-osc-')));
-  assert.ok(Math.abs(state.scales.get('right').margins.bottom - 0.1) < 1e-9);
-  assert.ok(Math.abs(state.scales.get('volume').margins.top - 0.92) < 1e-9);
+  assert.equal(state.container.style.height, `${DefaultChartHeight}px`,
+    'the stack is price and volume only');
+  assert.equal(state.panes.length, 2, 'just price and volume');
+  assert.ok(state.series.every((series) => series.kind !== 'Line'));
 });
 
-test('resize observer changes width only and leaves the container height unchanged', () => {
+test('the chart is fitted once when it is built', () => {
   const state = render();
-  const height = state.container.style.height;
-  state.container.clientWidth = 1024;
+  assert.equal(state.fits, 1, 'the whole history is in view after the build');
+});
+
+test('a fitted chart is fitted again when its box changes width', () => {
+  const state = render();
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 2, 'a wider box would otherwise leave empty space on the left');
+
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 2, 'an unchanged width does not refit');
+});
+
+test('a chart the user zoomed keeps its range when the box is resized', () => {
+  const state = render();
+  state.container.fire('wheel');
+  state.container.fire('pointerdown');
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 1, 'the user’s zoom wins over the fitted state');
+});
+
+test('the Fit hook refits and puts the chart back into the fitted state', () => {
+  const state = render();
+  state.container.fire('wheel');
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 1);
+
+  state.container._wlFitToContent();
+  assert.equal(state.fits, 2);
+  state.container.clientWidth = 1300;
+  state.container._wlResizeObserver.callback();
+  assert.equal(state.fits, 3, 'after Fit the chart follows the box again');
+});
+
+test('a resize re-tiles the panes while the split is still ours', () => {
+  const state = render();
+  state.container.clientHeight = 900;
   state.container._wlResizeObserver.callback();
 
-  assert.deepEqual(state.appliedOptions, [{ width: 1024 }]);
-  assert.equal(state.container.style.height, height);
+  const weights = state.panes.map((pane) => pane.stretch);
+  assert.equal(weights.length, 5);
+  assert.equal(weights.reduce((total, value) => total + value, 0), DefaultChartHeight,
+    'the default stack keeps its planned height on resize');
+  assert.equal(weights[2], OscillatorPaneHeight, 'oscillators keep their reference height');
+  assert.deepEqual(state.appliedOptions, [],
+    'autoSize owns the width, so the resize handler never calls applyOptions');
+});
+
+test('a split the user dragged between panes survives a resize', () => {
+  const state = render();
+  const dragged = 400;
+  state.panes[0].setStretchFactor(dragged);
+  state.container.clientHeight = 900;
+  state.container.clientWidth = 1200;
+  state.container._wlResizeObserver.callback();
+
+  assert.equal(state.panes[0].getStretchFactor(), dragged, 'the dragged price pane keeps its share');
+  assert.equal(state.panes[0].stretch, dragged);
+});
+
+test('dropping the chart releases its input listeners and its fit hook', () => {
+  const state = render();
+  const container = state.container;
+  const signal = container._wlInputAbort.signal;
+  assert.equal(signal.aborted, false);
+  chartModule.dropChartFrom(container);
+  assert.equal(signal.aborted, true, 'the wheel/pointer listeners are removed with the chart');
+  assert.equal(container._wlFitToContent, null);
+});
+
+test('the time axis and crosshair label read the artifact exchange zone', () => {
+  const state = render({ ...artifact, range: { timeZone: 'America/New_York' } });
+  const instant = Math.floor(Date.parse('2013-10-07T13:31:00Z') / 1000);
+  assert.equal(state.options.localization.timeFormatter(instant), '2013-10-07 09:31',
+    'the crosshair label is the exchange clock, not 13:31 UTC');
+  assert.equal(state.options.timeScale.tickMarkFormatter(instant, 3, 'en-US'), '09:31',
+    'the axis ticks use the same clock');
+  assert.equal(state.options.timeScale.timeVisible, true, 'the axis keeps its other options');
+  assert.equal(state.options.timeScale.minBarSpacing, 0.05);
+});
+
+test('an artifact without an exchange zone keeps the library defaults', () => {
+  const state = render();
+  assert.equal(state.options.localization, undefined,
+    'no zone to convert from, so the library formats its own labels');
+  assert.equal(state.options.timeScale.tickMarkFormatter, undefined);
+});
+
+test('the Charts tab fits the window and adds no page scrollbar of its own', () => {
+  const { panelHeight } = chartModule;
+  const height = panelHeight({ viewport: 1000, top: 64, paddingBottom: 32 });
+  assert.equal(height, 904, 'the panel ends on the bottom padding line');
+  assert.equal(height + 32 + 64, 1000, 'nothing below the panel pushes the page');
+  assert.notEqual(height, 1000 - 64 - 18,
+    'a guessed bottom gap leaves the page 14 px too tall, which is the scrollbar this replaces');
+  assert.equal(panelHeight({ viewport: 400, top: 300, paddingBottom: 32 }), 320,
+    'a short window keeps the stack above its minimum instead of collapsing');
+  assert.equal(panelHeight({ viewport: 1000, top: -100, paddingBottom: 32 }), 1068,
+    'a scrolled page measures from the panel edge, so the tab grows no further');
 });
 
 test('plot budget constant is exported unchanged', () => {
-  assert.equal(MaxPlotPoints, 8000);
+  assert.equal(MaxPlotPoints, 45000,
+    'the cap covers a Studio capture whole: 4000 bars, 1000 markers and 40000 indicator values');
 });
