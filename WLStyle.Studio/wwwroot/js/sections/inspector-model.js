@@ -159,7 +159,7 @@ export function buildInspector({ snapshot, currency = 'USD', artifact = null, ch
   const entryBar = artifact ? barAt(artifact, trade.entrySeconds) : null;
   const exitBar = artifact ? barAt(artifact, trade.exitSeconds) : null;
 
-  // The strategy source line that placed each order, when the run recorded one. It is a place noted
+  // The strategy call recorded for each order, when the run recorded one. It is a place noted
   // beside the fill, not a link: the panel never navigates into the strategy.
   const entrySource = sourceText(trade.entrySource);
   const exitSource = sourceText(trade.exitSource);
@@ -169,7 +169,7 @@ export function buildInspector({ snapshot, currency = 'USD', artifact = null, ch
       row('Time (UTC)', dateTime(trade.entryTimeUtc), entryBar ? `bar ${entryBar.timeLocal}` : ''),
       row('Price', metric(trade.entryPrice, currency)),
       row('Quantity', number(trade.quantity)),
-      ...(entrySource ? [row('Source', entrySource, 'strategy line that placed the entry order')] : [])
+      ...(entrySource ? [row('Source', entrySource, 'strategy call recorded for this order')] : [])
     ]
   });
   groups.push({
@@ -177,7 +177,7 @@ export function buildInspector({ snapshot, currency = 'USD', artifact = null, ch
     rows: [
       row('Time (UTC)', dateTime(trade.exitTimeUtc), exitBar ? `bar ${exitBar.timeLocal}` : ''),
       row('Price', metric(trade.exitPrice, currency)),
-      ...(exitSource ? [row('Source', exitSource, 'strategy line that placed the closing order')] : [])
+      ...(exitSource ? [row('Source', exitSource, 'strategy call recorded for this order')] : [])
     ]
   });
 

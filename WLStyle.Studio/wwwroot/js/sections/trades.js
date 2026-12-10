@@ -37,7 +37,7 @@ function columns(currency) {
     { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'maePercent', 'mae', currency) },
     { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfePercent', 'mfe', currency) },
     { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) },
-    // Which strategy source line placed the order, as text: the cell names a place, it is not a link.
+    // The strategy call recorded for each order, as text: the cell names a place, it is not a link.
     { label: 'Entry source', key: 'entrySource', render: (row) => text(sourceText(row.entrySource)) },
     { label: 'Exit source', key: 'exitSource', render: (row) => text(sourceText(row.exitSource)) }
   ];

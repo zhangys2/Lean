@@ -319,6 +319,43 @@ public class HistoryBoundsTests
     }
 
     [Test]
+    public async Task TradesSavedBeforeSourcesMatchARerunThatOnlyAddsThem()
+    {
+        await using var host = await Host.StartAsync();
+        var legacy = new HistoryTradeSpec("SPY", "2013-10-07T10:00:00Z", "2013-10-07T11:00:00Z",
+            1m, 2m, 0.5m);
+        var sourced = legacy with
+        {
+            EntrySource = new HistorySourceSpec("SmaCrossWLStyle.cs", 42),
+            ExitSource = new HistorySourceSpec("SmaCrossWLStyle.cs", 87)
+        };
+        var entryOnly = legacy with { EntrySource = new HistorySourceSpec("SmaCrossWLStyle.cs", 42) };
+        var movedExit = sourced with { ExitSource = new HistorySourceSpec("SmaCrossWLStyle.cs", 88) };
+
+        Stage(host.Scratch, new HistoryRunSpec("no-sources", Curve: Two, Trades: new[] { legacy }));
+        Stage(host.Scratch, new HistoryRunSpec("sourced", Curve: Two, Trades: new[] { sourced }));
+        Stage(host.Scratch, new HistoryRunSpec("entry-only", Curve: Two, Trades: new[] { entryOnly }));
+        Stage(host.Scratch, new HistoryRunSpec("moved-exit", Curve: Two, Trades: new[] { movedExit }));
+
+        var added = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=no-sources&b=sourced")).Get("trades");
+        Assert.AreEqual(1, added.Get("commonTrades").GetInt32());
+        Assert.AreEqual(0, added.Get("differingDetails").GetInt32(),
+            "an older row is not changed merely because the re-run recorded sources");
+
+        var half = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=entry-only&b=sourced")).Get("trades");
+        Assert.AreEqual(0, half.Get("differingDetails").GetInt32(),
+            "a source one side never recorded is dropped on its own, without dropping the other");
+
+        var moved = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=sourced&b=moved-exit")).Get("trades");
+        Assert.AreEqual(1, moved.Get("differingKeys").GetInt32(),
+            "the strategy line that placed an order is a detail once both sides recorded one");
+        Assert.AreEqual(2, moved.Get("differingDetails").GetInt32());
+    }
+
+    [Test]
     public async Task CompareErrorsNameTheCorrectRunAndUseOneJsonShape()
     {
         await using var host = await Host.StartAsync();

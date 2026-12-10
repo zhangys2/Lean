@@ -8,7 +8,7 @@ using NUnit.Framework;
 namespace QuantConnect.WLStyle.Studio.Tests;
 
 /// <summary>
-/// The Trades tab and the trade inspector name the strategy line that placed each order. The value is a
+/// The Trades tab and the trade inspector name the strategy call recorded for each order. The value is a
 /// place printed as text — never a link, never a path — and a trade the run did not record one for says
 /// nothing rather than guessing.
 /// </summary>
@@ -89,8 +89,8 @@ public class TradeSourceDisplayTests
         var selection = File.ReadAllText(Path.Combine(
             ResultsTestSupport.TestsDirectory, "..", "WLStyle.Studio", "wwwroot", "js", "selection.js"));
 
-        StringAssert.Contains("row('Source', entrySource, 'strategy line that placed the entry order')", inspector);
-        StringAssert.Contains("row('Source', exitSource, 'strategy line that placed the closing order')", inspector);
+        StringAssert.Contains("row('Source', entrySource, 'strategy call recorded for this order')", inspector);
+        StringAssert.Contains("row('Source', exitSource, 'strategy call recorded for this order')", inspector);
         // A trade whose source is unknown adds no row at all.
         StringAssert.Contains("...(entrySource ? [", inspector);
         StringAssert.Contains("...(exitSource ? [", inspector);

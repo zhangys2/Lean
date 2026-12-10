@@ -27,6 +27,7 @@ using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Interfaces;
 using QuantConnect.Orders;
+using QuantConnect.Orders.Fees;
 using QuantConnect.Packets;
 using QuantConnect.Securities;
 using QuantConnect.Statistics;
@@ -63,7 +64,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(2, probe.Placed.Count, "the probe placed its entry and its exit");
             var entry = probe.Entries.Single();
             var exit = probe.Exits.Single();
-            InjectClosedTrade(probe, Utc(2024, 1, 3), Utc(2024, 1, 4), entry, new[] { exit.OrderId });
+            InjectClosedTrade(probe, Utc(2024, 1, 3), Utc(2024, 1, 4), new[] { entry }, new[] { exit.OrderId });
             probe.Feed(Utc(2024, 1, 5), 103m);
             probe.Complete();
 
@@ -106,8 +107,9 @@ namespace QuantConnect.Tests.Algorithm
 
             var orders = probe.Placed;
             Assert.AreEqual(4, orders.Count);
+            // Both entry orders and both closing orders belong to the one pyramided trade.
             InjectClosedTrade(
-                probe, Utc(2024, 2, 3), Utc(2024, 2, 4), orders[0], orders.Skip(2).Select(order => order.OrderId));
+                probe, Utc(2024, 2, 3), Utc(2024, 2, 4), orders.Take(2), orders.Skip(2).Select(order => order.OrderId));
             probe.Feed(Utc(2024, 2, 5), 103m);
             probe.Complete();
 
@@ -116,6 +118,48 @@ namespace QuantConnect.Tests.Algorithm
                 "a pyramided trade names the first entry order");
             Assert.AreEqual(LineAfter("// T10-PROBE-EXIT-LAST"), row.ExitSource.Line,
                 "a trade closed in pieces names the last closing order");
+        }
+
+        [Test]
+        public void OrdersStampedInOneSliceAreOrderedByTheirId()
+        {
+            var probe = new SourceProbe();
+            probe.InitializeAlgorithm();
+            var store = new RecordingObjectStore();
+            probe.SetObjectStore(store);
+
+            probe.Feed(Utc(2024, 7, 2), 100m);
+            // Each pair is placed inside one slice, so the two orders share their submission time and
+            // only the order id says which came first.
+            probe.Feed(Utc(2024, 7, 3), 101m, bars =>
+            {
+                probe.BuyFromMarkedLine(bars);
+                probe.BuyFromSecondMarkedLine(bars);
+            });
+            probe.Feed(Utc(2024, 7, 4), 102m, bars =>
+            {
+                probe.SellPartFromMarkedLine(bars);
+                probe.SellRestFromMarkedLine(bars);
+            });
+
+            var orders = probe.Placed;
+            Assert.AreEqual(4, orders.Count);
+            var submitted = orders.Select(order => probe.OrderById(order.OrderId)).ToArray();
+            Assert.AreEqual(submitted[0].Time, submitted[1].Time, "the two entries share a submission time");
+            Assert.AreEqual(submitted[2].Time, submitted[3].Time, "the two closing orders share a submission time");
+            Assert.Less(submitted[0].Id, submitted[1].Id);
+            Assert.Less(submitted[2].Id, submitted[3].Id);
+
+            InjectClosedTrade(
+                probe, Utc(2024, 7, 3), Utc(2024, 7, 4), orders.Take(2), orders.Skip(2).Select(order => order.OrderId));
+            probe.Feed(Utc(2024, 7, 5), 103m);
+            probe.Complete();
+
+            var row = probe.Report.ClosedTrades.Single();
+            Assert.AreEqual(LineAfter("// T10-PROBE-ENTRY"), row.EntrySource.Line,
+                "a tie on submission time names the lower id as the entry");
+            Assert.AreEqual(LineAfter("// T10-PROBE-EXIT-LAST"), row.ExitSource.Line,
+                "and the higher id as the exit");
         }
 
         [Test]
@@ -134,10 +178,10 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(2, orders.Count);
             var reversalLine = LineAfter("// T10-PROBE-REVERSAL");
             // The long trade is closed by the reversal order; the short trade is opened by it.
-            InjectClosedTrade(probe, Utc(2024, 3, 3), Utc(2024, 3, 4), orders[0], new[] { orders[1].OrderId },
-                direction: TradeDirection.Long, id: "probe-long");
-            InjectClosedTrade(probe, Utc(2024, 3, 3), Utc(2024, 3, 4), orders[1], new[] { orders[1].OrderId },
-                direction: TradeDirection.Short, id: "probe-short", quantity: -1m);
+            InjectClosedTrade(probe, Utc(2024, 3, 3), Utc(2024, 3, 4), new[] { orders[0] },
+                new[] { orders[1].OrderId }, direction: TradeDirection.Long, id: "probe-long");
+            InjectClosedTrade(probe, Utc(2024, 3, 3), Utc(2024, 3, 4), new[] { orders[1] },
+                new[] { orders[1].OrderId }, direction: TradeDirection.Short, id: "probe-short", quantity: -1m);
             probe.Feed(Utc(2024, 3, 5), 103m);
             probe.Complete();
 
@@ -164,7 +208,7 @@ namespace QuantConnect.Tests.Algorithm
             var entry = probe.Entries.Single();
             // An order this strategy never submitted through a helper: the framework path.
             var liquidation = probe.PlaceFrameworkOrder();
-            InjectClosedTrade(probe, Utc(2024, 4, 3), Utc(2024, 4, 4), entry, new[] { liquidation });
+            InjectClosedTrade(probe, Utc(2024, 4, 3), Utc(2024, 4, 4), new[] { entry }, new[] { liquidation });
             probe.Feed(Utc(2024, 4, 4), 102m);
             probe.Complete();
 
@@ -194,7 +238,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsNotNull(queued);
             probe.Register(queued);
             Assert.AreEqual(QueueSignal, probe.OrderById(queued.OrderId).Tag);
-            InjectClosedTrade(probe, Utc(2024, 5, 3), Utc(2024, 5, 4), queued, Array.Empty<int>());
+            InjectClosedTrade(probe, Utc(2024, 5, 3), Utc(2024, 5, 4), new[] { queued }, Array.Empty<int>());
             probe.Feed(Utc(2024, 5, 5), 102m);
             probe.Complete();
 
@@ -202,6 +246,44 @@ namespace QuantConnect.Tests.Algorithm
             Assert.IsNotNull(row.EntrySource, "a queued entry is an order the strategy placed");
             Assert.AreEqual(LineAfter("// T10-PROBE-QUEUE"), row.EntrySource.Line);
             Assert.AreEqual(ThisFileName, row.EntrySource.File);
+        }
+
+        [Test]
+        public void AFilledBracketChildNamesTheCallThatQueuedTheEntry()
+        {
+            var probe = new SourceProbe();
+            probe.InitializeAlgorithm(enableTransactions: true);
+            var store = new RecordingObjectStore();
+            probe.SetObjectStore(store);
+
+            probe.Feed(Utc(2024, 8, 2), 100m);
+            probe.Feed(Utc(2024, 8, 3), 101m, bars => probe.QueueBracketFromMarkedLine(bars));
+            probe.Opening(Utc(2024, 8, 4), 101m);
+
+            var state = probe.Intent(1);
+            Assert.AreEqual(WLIntentStatus.Submitted, state.Status, "the queued bracket entry was submitted");
+            var entry = probe.TicketForIntent(1);
+            Assert.IsNotNull(entry);
+            probe.Register(entry);
+            var stop = probe.ProtectiveChild(1);
+            Assert.IsNotNull(stop, "the queued entry carried its stop-loss child");
+            probe.Register(stop);
+
+            // The engine delivers both fills to the same handler: the entry, then the child that
+            // closes the position, which no strategy line submitted.
+            probe.Fill(entry, 101m);
+            probe.Fill(stop, 99m);
+            InjectClosedTrade(
+                probe, Utc(2024, 8, 3), Utc(2024, 8, 4), new[] { entry }, new[] { stop.OrderId });
+            probe.Feed(Utc(2024, 8, 5), 103m);
+            probe.Complete();
+
+            var row = probe.Report.ClosedTrades.Single();
+            Assert.AreEqual(LineAfter("// T10-PROBE-BRACKET"), row.EntrySource.Line,
+                "the entry child of the queued intent names that call as well");
+            Assert.AreEqual(LineAfter("// T10-PROBE-BRACKET"), row.ExitSource.Line,
+                "a protective child names the call its intent came from, not a line that closed the position");
+            Assert.AreEqual(ThisFileName, row.ExitSource.File);
         }
 
         [Test]
@@ -228,7 +310,7 @@ namespace QuantConnect.Tests.Algorithm
 
             var store = new RecordingObjectStore();
             probe.SetObjectStore(store);
-            InjectClosedTrade(probe, Utc(2024, 6, 3), Utc(2024, 6, 4), probe.Entries.Single(),
+            InjectClosedTrade(probe, Utc(2024, 6, 3), Utc(2024, 6, 4), new[] { probe.Entries.Single() },
                 new[] { probe.Exits.Single().OrderId });
             probe.Feed(Utc(2024, 6, 4), 102m);
             probe.Complete();
@@ -334,13 +416,17 @@ namespace QuantConnect.Tests.Algorithm
             WLStrategyBase algorithm,
             DateTime entry,
             DateTime exit,
-            OrderTicket entryTicket,
+            IEnumerable<OrderTicket> entryTickets,
             IEnumerable<int> exitOrderIds,
             TradeDirection direction = TradeDirection.Long,
             string id = "probe-source",
             decimal quantity = 1m)
         {
-            var orderIds = new HashSet<int> { entryTicket.OrderId };
+            var orderIds = new HashSet<int>();
+            foreach (var entryTicket in entryTickets)
+            {
+                orderIds.Add(entryTicket.OrderId);
+            }
             foreach (var exitOrderId in exitOrderIds)
             {
                 orderIds.Add(exitOrderId);
@@ -429,6 +515,30 @@ namespace QuantConnect.Tests.Algorithm
             }
 
             public Order OrderById(int orderId) => Transactions.GetOrderById(orderId);
+
+            /// <summary>The protective child the intent's submitted order carries, if it carried one.</summary>
+            public OrderTicket ProtectiveChild(long intentId) =>
+                Transactions.GetOrderTickets()
+                    .Where(ticket => ticket.SubmitRequest?.OrderProperties is WLOrderProperties properties
+                        && properties.IntentId == intentId
+                        && properties.ProtectiveChild)
+                    .OrderBy(ticket => ticket.OrderId)
+                    .FirstOrDefault();
+
+            /// <summary>Delivers one fill, which the engine reports to the strategy through its handler.</summary>
+            public void Fill(OrderTicket ticket, decimal price)
+            {
+                var order = OrderById(ticket.OrderId);
+                OnOrderEvent(new OrderEvent(
+                    order.Id,
+                    order.Symbol,
+                    UtcTime,
+                    OrderStatus.Filled,
+                    order.Direction,
+                    price,
+                    order.Quantity,
+                    OrderFee.Zero));
+            }
 
             /// <summary>Places a market order the way framework code does: no caller info.</summary>
             public int PlaceFrameworkOrder()
@@ -551,6 +661,16 @@ namespace QuantConnect.Tests.Algorithm
                 return QueueWLTrade(
                     bars,
                     new WLTradeIntent(WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m, Tag: QueueSignal));
+            }
+
+            public WLIntentId QueueBracketFromMarkedLine(BarHistory bars)
+            {
+                // T10-PROBE-BRACKET
+                return QueueWLTrade(
+                    bars,
+                    new WLTradeIntent(
+                        WLIntentSide.Entry, TransactionType.Buy, OrderType.Market, 1m,
+                        BracketStopLoss: 90m, Tag: QueueSignal));
             }
         }
 
