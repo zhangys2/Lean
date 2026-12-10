@@ -163,6 +163,20 @@ export function table(rows, columns, { pageSize = 25, sortable = true, rowSelect
   }
 
   render();
+  // A linked view can point the table at a row the reader cannot see, e.g. a selection made from the
+  // chart while page 1 is showing. The row is found in the table's own order and its page is shown.
+  if (rowSelect && rowSelect.keyOf) {
+    wrap.showRow = (key) => {
+      const index = ordered().findIndex((row) => String(rowSelect.keyOf(row)) === String(key));
+      if (index < 0) return false;
+      const target = Math.floor(index / pageSize);
+      if (target !== page) {
+        page = target;
+        render();
+      }
+      return true;
+    };
+  }
   const root = document.createDocumentFragment();
   root.append(wrap, controls);
   return root;

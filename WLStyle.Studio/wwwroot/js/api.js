@@ -156,8 +156,8 @@ export async function getTradesPage(id, paging) {
   return getPaged(`/api/results/${encodeURIComponent(id)}/trades`, paging);
 }
 
-export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50 } = {}) {
-  return collectPages((offset) => getCurvePage(id, { offset, limit: pageSize }), { maxPages });
+export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50, onLimit = null } = {}) {
+  return collectPages((offset) => getCurvePage(id, { offset, limit: pageSize }), { maxPages, onLimit });
 }
 
 export async function listCharts(id) {

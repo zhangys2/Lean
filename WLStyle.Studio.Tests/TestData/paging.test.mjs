@@ -60,3 +60,20 @@ test('the page cap stops a list whose total never arrives', async () => {
   assert.equal(rows.length, 3);
   assert.equal(served, 3);
 });
+
+test('a finite total past the page cap reports how much was kept', async () => {
+  const server = clampedServer(1000, 200);
+  const limits = [];
+  const rows = await collectPages(server.fetchPage, { maxPages: 2, onLimit: (info) => limits.push(info) });
+  assert.equal(rows.length, 400, 'the cap still bounds the walk');
+  assert.deepEqual(limits, [{ kept: 400, total: 1000 }],
+    'the caller hears that the list is a prefix, not the whole list');
+});
+
+test('a complete walk reports no limit', async () => {
+  const server = clampedServer(390, 200);
+  const limits = [];
+  const rows = await collectPages(server.fetchPage, { maxPages: 50, onLimit: (info) => limits.push(info) });
+  assert.equal(rows.length, 390);
+  assert.deepEqual(limits, [], 'nothing was cut, so nothing is reported');
+});
