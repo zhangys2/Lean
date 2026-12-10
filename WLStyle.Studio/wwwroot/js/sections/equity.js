@@ -89,8 +89,9 @@ export async function renderEquity(panel, doc, id) {
   }
 
   let curve;
+  let curveLimit = null;
   try {
-    curve = await loadAllCurve(id);
+    curve = await loadAllCurve(id, { onLimit: (info) => { curveLimit = info; } });
   } catch (error) {
     const endpoint = `/api/results/${id}/curve`;
     const detail = error.status === 404
@@ -136,6 +137,10 @@ export async function renderEquity(panel, doc, id) {
   const drawdownPoints_ = drawdownPoints(curve);
   const equityTimes = equityPoints_.map((point) => point.time);
   const drawdownTimes = drawdownPoints_.map((point) => point.time);
+  const loadedThrough = equityTimes.length > 0 ? equityTimes[equityTimes.length - 1] : null;
+  const truncatedNote = curveLimit
+    ? ` The API returned the first ${curveLimit.kept} of ${curveLimit.total} points.`
+    : '';
 
   // One click handler for both curves: the trade open at that time is the same answer from either.
   const pickTime = (seconds) => selection.selectNearest(seconds);
@@ -157,14 +162,20 @@ export async function renderEquity(panel, doc, id) {
     if (!snapshot || !snapshot.trade) {
       shades[0].setSpan(null);
       shades[1].setSpan(null);
-      hint.textContent = 'Click a point to select the trade open at that time.';
+      hint.textContent = 'Click a point to select the trade open at that time.'
+        + truncatedNote;
       return;
     }
     const trade = snapshot.trade;
-    shades[0].setSpan(spanBounds(equityTimes, trade.entrySeconds, trade.exitSeconds));
-    shades[1].setSpan(spanBounds(drawdownTimes, trade.entrySeconds, trade.exitSeconds));
+    // A curve cut at the page cap has no point for a trade past its last one. Shading it would snap
+    // the band onto that last point and put it on the wrong dates, so it is stated instead.
+    const beyondLoaded = loadedThrough !== null && trade.entrySeconds > loadedThrough;
+    shades[0].setSpan(beyondLoaded ? null : spanBounds(equityTimes, trade.entrySeconds, trade.exitSeconds));
+    shades[1].setSpan(beyondLoaded ? null : spanBounds(drawdownTimes, trade.entrySeconds, trade.exitSeconds));
     hint.textContent = `Selected trade ${snapshot.index + 1} of ${snapshot.count}: ${trade.symbol}, `
-      + `${dateTime(trade.entryTimeUtc)} → ${dateTime(trade.exitTimeUtc)} (shaded on both curves).`;
+      + `${dateTime(trade.entryTimeUtc)} → ${dateTime(trade.exitTimeUtc)} `
+      + (beyondLoaded ? '(past the loaded curve, so not shaded).' : '(shaded on both curves).')
+      + truncatedNote;
   }
 
   paint(selection.get());
