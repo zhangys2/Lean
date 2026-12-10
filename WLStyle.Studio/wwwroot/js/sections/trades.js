@@ -2,7 +2,7 @@ import { artifactInfo } from '../api.js';
 import { dateTime, excursionText, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
 import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
-import { loadTrades } from '../trade-data.js';
+import { loadTrades, tradesLimit } from '../trade-data.js';
 import { isCurrentResult, resultGeneration } from '../result-generation.js';
 
 // MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
@@ -83,6 +83,8 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
     return;
   }
   if (!isCurrentResult(atRender, id)) return;
+  const limit = await tradesLimit(id);
+  if (!isCurrentResult(atRender, id)) return;
   // The Charts tab, the equity link and the inspector read the same list, so it enters the store
   // from whichever view loads it first.
   selection.setTrades(trades);
@@ -91,6 +93,13 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
     return;
   }
 
+  if (limit) {
+    const truncated = document.createElement('p');
+    truncated.className = 'chart-label';
+    truncated.textContent = `Showing the first ${limit.kept} of ${limit.total} closed trades; `
+      + 'the rest are not loaded, so they cannot be selected or linked from here.';
+    card.append(truncated);
+  }
   const hint = document.createElement('p');
   hint.className = 'chart-label';
   hint.textContent = 'Select a trade to open it on the chart.';
@@ -111,12 +120,15 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
   }));
   card.append(hint, host);
 
-  // A selection can also arrive from the equity chart or the trade inspector; the row it belongs to
-  // is marked without rebuilding the table, so the reader keeps their page and scroll position.
-  const rows = host.querySelectorAll('tr.row-selectable');
+  // A selection can also arrive from the equity chart or the trade inspector. The pager replaces the
+  // tbody's rows, so the paint re-reads the live rows instead of the ones captured at first paint, and
+  // turns to the selected row's page when it is not the one on screen.
   function paint(snapshot) {
-    for (const row of rows) {
-      const chosen = Boolean(snapshot) && Boolean(snapshot.trade) && row.dataset.rowKey === snapshot.trade.key;
+    const key = snapshot && snapshot.trade ? snapshot.trade.key : '';
+    const table = host.querySelector('.table-scroll');
+    if (key && table && typeof table.showRow === 'function') table.showRow(key);
+    for (const row of host.querySelectorAll('tr.row-selectable')) {
+      const chosen = Boolean(key) && row.dataset.rowKey === key;
       row.classList.toggle('selected', chosen);
       if (chosen) row.setAttribute('aria-current', 'true');
       else row.removeAttribute('aria-current');

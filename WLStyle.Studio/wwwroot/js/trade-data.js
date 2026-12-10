@@ -19,10 +19,11 @@ const RowsKey = 'rows';
 const cache = createResultCache();
 
 async function fetchAll(id) {
+  let limit = null;
   const rows = await collectPages(
     (offset) => getTradesPage(id, { offset, limit: PageSize }),
-    { maxPages: MaxPages });
-  return normalizeTrades(rows);
+    { maxPages: MaxPages, onLimit: (info) => { limit = info; } });
+  return { trades: normalizeTrades(rows), limit };
 }
 
 /**
@@ -34,7 +35,19 @@ async function fetchAll(id) {
  */
 export function loadTrades(id) {
   if (!id) return Promise.resolve([]);
-  return cache.get(id, RowsKey, () => fetchAll(id));
+  return cache.get(id, RowsKey, () => fetchAll(id)).then((loaded) => loaded.trades);
+}
+
+/**
+ * The page limit that cut this result's closed-trade list, or null when the whole list was read.
+ * Call it after `loadTrades(id)`: it shares that read instead of asking again.
+ *
+ * @param {string} id result id
+ * @returns {Promise<{kept: number, total: number}|null>} kept and reported rows, null when complete
+ */
+export function tradesLimit(id) {
+  if (!id) return Promise.resolve(null);
+  return cache.get(id, RowsKey, () => fetchAll(id)).then((loaded) => loaded.limit);
 }
 
 /** Drops the cached rows for one result, so a refresh re-reads an artifact that changed on disk. */
