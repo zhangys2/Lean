@@ -88,10 +88,10 @@ test('the marker tolerance follows the artifact bucket span', () => {
   assert.equal(markerTolerance(null), 90);
   const hourly = { ...artifact, range: { bucketSpanTicks: 3_600_000_000 } };
   assert.equal(markerTolerance(hourly), 720, 'a downsampled artifact has wider buckets');
-  // Five minutes away from the last marker: too far for minute buckets, inside an hourly bucket.
+  // Markers carry the fill's own stamp: a warehouse-wide bucket window no longer lends a tag.
   const near = at('2013-10-07T13:38:00Z');
   assert.equal(tagAt(artifact, near, markerTolerance(artifact)), '', 'a minute artifact rejects it');
-  assert.equal(tagAt(hourly, near, markerTolerance(hourly)), 'WL ScoreCard exit', 'an hourly artifact accepts it');
+  assert.equal(tagAt(hourly, near, markerTolerance(hourly)), '', 'an hourly artifact rejects it too');
 });
 
 test('entry, exit and result rows carry the trade document numbers with their units', () => {
@@ -228,4 +228,16 @@ test('a fill hangs from the last plotted bar at or before it', () => {
   assert.equal(barAt(daily, at('2024-01-01T12:00:00Z')).timeLocal, '2024-01-02T00:00:00',
     'a fill earlier than every bar takes the first bar');
   assert.equal(barAt({ bars: [] }, at('2024-01-03T00:00:00Z')), null);
+});
+
+test('a tag never comes from another fill on a wide bucket', () => {
+  const artifact = {
+    bars: [],
+    range: { bucketSpanTicks: 864000000000 },
+    markers: [{ timeUtc: '2024-01-01T15:00:00Z', tag: 'OTHER' }]
+  };
+  assert.equal(tagAt(artifact, at('2024-01-03T10:00:00Z')), '',
+    'a marker two days away is not this fill, even inside the bucket tolerance');
+  assert.equal(tagAt(artifact, at('2024-01-01T15:00:03Z')), 'OTHER',
+    'a few seconds of stamp slack still accepts the fill’s own marker');
 });

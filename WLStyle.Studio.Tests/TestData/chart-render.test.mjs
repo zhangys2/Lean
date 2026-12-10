@@ -63,6 +63,7 @@ function makeLibrary() {
     priceScale: (id) => ({ applyOptions: () => {} }),
     timeScale: () => ({
       fitContent() { chartState.fits += 1; },
+      options: () => ({ barSpacing: chartState.barSpacing || 6 }),
       timeToCoordinate: (time) => (Number.isFinite(time)
         ? (time - chartState.firstBar) / 86400 * chartState.xPerDay + chartState.xPerDay
         : null)
@@ -495,7 +496,7 @@ test('a same-bar round trip labels the buy Entry and the sell Exit', () => {
     'the shared timestamp does not restyle both fills as the entry');
 });
 
-test('two same-side fills on one bar are each clickable', () => {
+test('three same-side fills stack vertically where the library paints them', () => {
   const picks = [];
   const early = '2024-01-03T10:00:00Z';
   const middle = '2024-01-03T12:00:00Z';
@@ -506,33 +507,38 @@ test('two same-side fills on one bar are each clickable', () => {
       { timeUtc: early, side: 'buy', quantity: '1' },
       { timeUtc: middle, side: 'buy', quantity: '1' }
     ] },
-    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+    { fill: true, onPickTrade: (seconds, marker, occurrence) => picks.push({ seconds, occurrence }) });
 
-  // All three hang from the 3 January bar; each owns a slot across it, in fill order.
+  // barSpacing 6: size 12, base 3, text gap 14.4, so the three centres are low+9, +38.4, +67.8
+  // (the vendored Or.AM/Lr layout). A click on each arrow picks its own fill.
   const x = dayX(3);
-  const y = 420;
-  state.click({ time: daySeconds(3), point: { x: x - 8, y } });
-  state.click({ time: daySeconds(3), point: { x, y } });
-  state.click({ time: daySeconds(3), point: { x: x + 8, y } });
-  assert.deepEqual(picks, [Math.floor(Date.parse(early) / 1000),
-    Math.floor(Date.parse(middle) / 1000), Math.floor(Date.parse(late) / 1000)],
-    'array order does not decide a click on a cluster');
+  const low = 410;
+  state.click({ time: daySeconds(3), point: { x, y: low + 6 } });
+  state.click({ time: daySeconds(3), point: { x, y: low + 35.4 } });
+  state.click({ time: daySeconds(3), point: { x, y: low + 64.8 } });
+  assert.deepEqual(picks.map((pick) => pick.seconds),
+    [Math.floor(Date.parse(early) / 1000), Math.floor(Date.parse(middle) / 1000),
+      Math.floor(Date.parse(late) / 1000)],
+    'each stacked arrow selects the fill it paints');
+  assert.deepEqual(picks.map((pick) => pick.occurrence), [0, 0, 0],
+    'distinct fill seconds need no occurrence');
 });
 
-test('a cluster of two fills breaks a centre tie by fill time, not array order', () => {
-  const picks = [];
-  const early = '2024-01-03T10:00:00Z';
-  const late = '2024-01-03T15:30:00Z';
+test('two fills sharing a second and side select by ordinal', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(3, 4), tradeOf(3, 4)]));
+  const fill = iso(3);
   const state = render(
-    { ...artifact, markers: [
-      { timeUtc: late, side: 'buy', quantity: '1' },
-      { timeUtc: early, side: 'buy', quantity: '1' }
-    ] },
-    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+    { ...artifact, markers: [{ timeUtc: fill, side: 'buy', quantity: '1' },
+      { timeUtc: fill, side: 'buy', quantity: '1' }] },
+    { fill: true, onPickTrade: (seconds, marker, occurrence) =>
+      store.selectFill({ seconds, side: marker.side, occurrence }) });
 
-  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 420 } });
-  assert.deepEqual(picks, [Math.floor(Date.parse(early) / 1000)],
-    'the midpoint tie goes to the earlier fill');
+  const x = dayX(3);
+  state.click({ time: daySeconds(3), point: { x, y: 416 } });
+  assert.equal(store.get().index, 0, 'the first arrow is the first order');
+  state.click({ time: daySeconds(3), point: { x, y: 446 } });
+  assert.equal(store.get().index, 1, 'the second arrow is the second order, not the first');
 });
 
 test('emphasis restyles only the chosen fill, not every same-side fill on its bar', () => {

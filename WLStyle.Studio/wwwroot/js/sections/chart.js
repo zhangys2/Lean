@@ -151,6 +151,15 @@ function takeNewest(rows, remaining) {
   return { rows: rows.slice(rows.length - remaining), dropped: rows.length - remaining };
 }
 
+/** Half the arrow the library paints for size 1: (max(1,12) - 1) / 2, as its hit test uses. */
+const ArrowHitPixels = 5.5;
+
+/** The vendored library's marker size: clamp(barSpacing, 12, 30), evened. */
+function evenClamp(barSpacing) {
+  const rounded = Math.ceil(Math.min(Math.max(barSpacing, 12), 30));
+  return rounded % 2 === 0 ? rounded : rounded - 1;
+}
+
 function markerLabel(marker) {
   const attachment = text(marker.attachment);
   if (MarkerAttachments.has(attachment)) return ` (${attachment})`;
@@ -371,23 +380,6 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     }
   }
   markerShapes.sort((a, b) => a.time - b.time || a.fillSeconds - b.fillSeconds);
-  // Same-bar, same-side fills all hang from one coordinate, so their glyphs overlap. Give each a
-  // slot across the bar for hit-testing, in fill order, so every fill can be clicked by aiming at its
-  // side of the cluster instead of letting array order decide.
-  const GlyphSlotPixels = 8;
-  const glyphGroups = new Map();
-  for (const shape of markerShapes) {
-    const key = `${shape.time}|${shape.side}`;
-    glyphGroups.set(key, (glyphGroups.get(key) || 0) + 1);
-  }
-  const glyphSlots = new Map();
-  for (const shape of markerShapes) {
-    const key = `${shape.time}|${shape.side}`;
-    const slot = glyphSlots.get(key) || 0;
-    glyphSlots.set(key, slot + 1);
-    const count = glyphGroups.get(key);
-    shape.glyphOffsetX = count > 1 ? (slot - (count - 1) / 2) * GlyphSlotPixels : 0;
-  }
   let markerHandle = null;
   if (markerShapes.length > 0) {
     // v5 moved trade markers off the series API into an opt-in plugin primitive. The handle is kept
@@ -570,38 +562,61 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
         : null;
       if (!click) return;
       const scale = chart.timeScale();
-      // Every glyph is hit-tested, not just the first marker at the nearest time: a same-bar round
-      // trip draws a buy and a sell on one bar, and the side under the pointer decides which fill.
+      // The vendored library ignores extra marker fields: same-bar markers share the bar's x and
+      // stack vertically (its Or.AM/Lr layout). Hit-test exactly those painted positions.
+      const barSpacing = Number(scale.options && scale.options().barSpacing) || 6;
+      const glyphSize = evenClamp(barSpacing);
+      const stackStep = Math.max(glyphSize * 0.1, 3);
+      const half = glyphSize / 2;
+      let stackAbove = stackStep;
+      let stackBelow = stackStep;
+      let stackedTime = NaN;
       let best = null;
       let bestDistance = MarkerClickPixels;
+      let bestOrdinal = 0;
+      const ordinals = new Map();
       for (const marker of markerShapes) {
+        const ordinalKey = `${marker.fillSeconds}|${marker.side}`;
+        const ordinal = ordinals.get(ordinalKey) || 0;
+        ordinals.set(ordinalKey, ordinal + 1);
+        if (marker.time !== stackedTime) {
+          stackAbove = stackStep;
+          stackBelow = stackStep;
+          stackedTime = marker.time;
+        }
         const bar = barEdges.get(marker.time);
         if (!bar) continue;
-        const barX = typeof scale.timeToCoordinate === 'function'
+        const markerX = typeof scale.timeToCoordinate === 'function'
           ? scale.timeToCoordinate(marker.time)
           : null;
-        const markerX = Number.isFinite(barX) ? barX + (marker.glyphOffsetX || 0) : null;
         const anchorPrice = marker.position === 'belowBar' ? bar.low : bar.high;
         const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
           ? candles.priceToCoordinate(anchorPrice)
           : null;
+        const below = marker.position === 'belowBar';
+        const offset = below ? stackBelow : stackAbove;
+        const centreY = Number.isFinite(anchorY) ? anchorY + (below ? 1 : -1) * (half + offset) : null;
         const distance = markerHitDistance(click, {
           x: markerX,
-          anchorY,
-          belowBar: marker.position === 'belowBar'
-        });
-        // An exact tie goes to the earlier fill, never to whichever shape the array happened to
-        // list first, so repeated clicks on the same cluster are stable.
+          anchorY: centreY,
+          // The painted arrow extends from the centre toward the bar: up for a buy, down for a sell.
+          belowBar: !below
+        }, ArrowHitPixels);
+        // An exact tie goes to the earlier fill, never to array order.
         if (distance < bestDistance
             || (distance === bestDistance && best && marker.fillSeconds < best.fillSeconds)) {
           bestDistance = distance;
           best = marker;
+          bestOrdinal = ordinal;
         }
+        const advance = (marker.text ? 1.2 * 12 : 0) + glyphSize + stackStep;
+        if (below) stackBelow += advance;
+        else stackAbove += advance;
       }
       if (!best) return;
-      // The fill's own second, not the plotted bucket: the selection store resolves a trade endpoint
-      // by the stamp the producer recorded.
-      onPickTrade(best.fillSeconds, best);
+      // The fill's own second and its ordinal among same-second, same-side fills, not the plotted
+      // bucket: the store resolves the trade endpoint the producer recorded.
+      onPickTrade(best.fillSeconds, best, bestOrdinal);
     });
   }
   return {
@@ -838,8 +853,8 @@ export async function mountCharts(panel, { id } = {}) {
         // time and side say which trade's entry or exit it is (an earlier trade still open covers the
         // later entry's time, so the time alone would tie), and the symbol keeps another instrument's
         // overlapping trade out of it.
-        onPickTrade: (seconds, marker) => selection.selectFill(
-          { seconds, side: marker && marker.side },
+        onPickTrade: (seconds, marker, occurrence) => selection.selectFill(
+          { seconds, side: marker && marker.side, occurrence },
           (trade) => chartEntryForSymbol(trade.symbol, [{ ...meta, key }]) !== null)
       });
     } catch (error) {

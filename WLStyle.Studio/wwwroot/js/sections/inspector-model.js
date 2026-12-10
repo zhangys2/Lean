@@ -79,7 +79,10 @@ export function tagAt(artifact, seconds, tolerance = DefaultMarkerTolerance) {
       best = marker;
     }
   }
-  if (!best || bestDistance > tolerance) return '';
+  // Markers are stamped with the fill's own timeUtc, so a bucket-wide tolerance would borrow another
+  // order's tag when this fill's marker was dropped by the capture budget. Match the fill itself.
+  const slack = Math.min(tolerance, 5);
+  if (!best || bestDistance > slack) return '';
   return label(best.tag);
 }
 
