@@ -49,6 +49,8 @@ public sealed class ResultImporter
     public const string NotRecorded = "not recorded by source";
     public const string NotAttributable = "object-store artifact not attributable to this run";
     public const string NotPersisted = "object-store artifact not persisted";
+    /// <summary>The artifact is this run's own, but the attempt to read it failed for an I/O reason.</summary>
+    public const string ScoreCardReadFailedReason = "the scorecard artifact could not be read";
     public const string ProvisionalOptimizer = "provisional-pr-9";
     /// <summary>Key used in additionalStatistics when the source status casing was normalized.</summary>
     public const string StatusRawKey = "state.status (raw)";
@@ -410,11 +412,18 @@ public sealed class ResultImporter
         {
             var builder = new System.Text.StringBuilder();
             AppendFingerprint(builder, runDirectory, string.Empty);
-            AppendFingerprint(
-                builder, Path.Combine(runDirectory, "storage", "wl-scorecard"), "wl-scorecard/");
-            AppendFingerprint(
-                builder, Path.Combine(runDirectory, "storage", StudioChartReader.FolderName),
-                StudioChartReader.FolderName + "/");
+            // Both nested folders are read only through this run's own storage: a linked storage or
+            // folder is refused by the readers, so its link bit is recorded and its target is never
+            // enumerated or statted.
+            var storage = Path.Combine(runDirectory, "storage");
+            if (!ResultFileAccess.IsLink(storage))
+            {
+                AppendFingerprint(
+                    builder, Path.Combine(storage, "wl-scorecard"), "wl-scorecard/");
+                AppendFingerprint(
+                    builder, Path.Combine(storage, StudioChartReader.FolderName),
+                    StudioChartReader.FolderName + "/");
+            }
             return builder.ToString();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -427,7 +436,11 @@ public sealed class ResultImporter
 
     private static void AppendFingerprint(System.Text.StringBuilder builder, string directory, string prefix)
     {
-        if (!Directory.Exists(directory))
+        // A directory replaced by a symlink is a different input even when its target holds the same
+        // names, lengths and times: the readers refuse the link. Record that bit and stop here.
+        var linked = ResultFileAccess.IsLink(directory);
+        builder.Append(prefix).Append(".link\u001f").Append(linked ? 'L' : 'D').Append('\u001e');
+        if (linked || !Directory.Exists(directory))
         {
             return;
         }
@@ -438,7 +451,8 @@ public sealed class ResultImporter
             var info = new FileInfo(entry);
             builder.Append(prefix).Append(Path.GetFileName(entry)).Append('\u001f')
                 .Append(info.Exists ? info.Length : -1).Append('\u001f')
-                .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : 0).Append('\u001e');
+                .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : 0).Append('\u001f')
+                .Append(ResultFileAccess.IsLink(entry) ? 'L' : '-').Append('\u001e');
         }
     }
 
@@ -829,7 +843,7 @@ public sealed class ResultImporter
                 // Every ResultImportException message is importer-owned and safe. Framework I/O
                 // and JSON messages are not: keep their details server-side instead of echoing.
                 ResultImportException safe => safe.Message,
-                UnauthorizedAccessException => NotAttributable,
+                IOException or UnauthorizedAccessException => ScoreCardReadFailedReason,
                 _ => $"malformed artifact: {fileName}"
             };
             artifacts.Add(new Contract.ArtifactReference(
@@ -907,7 +921,7 @@ public sealed class ResultImporter
             "application/json");
     }
 
-    private const string NoChartCapturedReason =
+    internal const string NoChartCapturedReason =
         "no per-symbol chart artifact was captured for this run";
 
     private const string ChartListingFailedReason =
@@ -978,8 +992,10 @@ public sealed class ResultImporter
     };
 
     /// <summary>
-    /// The longest file name an artifact may name. One component of a path is 255 bytes on the
-    /// filesystems this runs on, and a longer value is not a name a compiler could have emitted.
+    /// The longest file name an artifact may name, in UTF-16 code units: the unit the importer and
+    /// the view both count. A supplementary character costs two units. These filesystems cap a name
+    /// at 255 bytes, and UTF-8 takes at least one byte per code unit, so nothing longer could have
+    /// been emitted.
     /// </summary>
     private const int MaxSourceFileNameLength = 255;
 

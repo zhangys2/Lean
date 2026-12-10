@@ -1144,12 +1144,50 @@ public class ResultsImportTests
             File.WriteAllText(Path.Combine(charts, "budget-exhausted.json"), """{"status":"budget-exhausted"}""");
             File.WriteAllText(Path.Combine(charts, "not a symbol.json"), "{}");
 
-            var document = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths))
-                .Import(ResultsTestSupport.ChartMissing);
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.ChartMissing);
             var reference = document.Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            var list = new StudioChartReader(scratch.Paths, importer, new ResultImportOptions())
+                .List(ResultsTestSupport.ChartMissing);
+
             Assert.AreEqual("unavailable", reference.Availability,
                 "the budget marker and an unusable stem are not symbols the list route would show");
             StringAssert.Contains("no per-symbol chart artifact was captured", reference.Reason);
+            Assert.AreEqual(reference.Availability, list.Availability,
+                "the chart route and the result document must agree about the same folder");
+            Assert.AreEqual(0, list.Symbols.Count);
+            Assert.AreEqual(reference.Reason, list.Reason,
+                "an empty list says the run captured nothing, not that a list is available");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void ChartFolderReplacedByASymlinkIsNotReadThrough()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var before = importer.Import(ResultsTestSupport.ChartComplete)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("available", before.Availability);
+
+            var run = Path.Combine(scratch.Results, ResultsTestSupport.ChartComplete);
+            var charts = Path.Combine(run, "storage", "wl-studio-chart");
+            var elsewhere = Path.Combine(scratch.Parent, "chart-store");
+            // The move keeps every name, length and UTC write time: only the link bit changes.
+            Directory.Move(charts, elsewhere);
+            Directory.CreateSymbolicLink(charts, elsewhere);
+
+            var after = importer.Import(ResultsTestSupport.ChartComplete)
+                .Artifacts.Single(artifact => artifact.Kind == "price-bars");
+            Assert.AreEqual("unavailable", after.Availability,
+                "a chart folder replaced by a symlink is not a chart the run still has");
+            StringAssert.Contains("no per-symbol chart artifact was captured", after.Reason);
         }
         finally
         {
@@ -1209,6 +1247,8 @@ public class ResultsImportTests
             {
                 var document = importer.Import(ResultsTestSupport.Populated);
                 Assert.AreEqual("unavailable", document.ScoreCard.ClosedTrades.Availability);
+                Assert.AreEqual(ResultImporter.ScoreCardReadFailedReason, document.ScoreCard.ClosedTrades.Reason,
+                    "an unreadable artifact is a read failure, not corrupt JSON or a foreign object store");
                 Assert.AreEqual("available", document.ScoreCard.EquityAndDrawdownCurve.Availability,
                     "the unreadable artifact is isolated to its own section");
             }
