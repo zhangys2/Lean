@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -70,6 +71,70 @@ public class ResultsApiTests
         Assert.AreEqual(ResultsEndpoints.MaxLimit.ToString(), trades.Headers.GetValues("X-Limit").Single());
         using var tradesJson = JsonDocument.Parse(await trades.Content.ReadAsStringAsync());
         Assert.AreEqual(1, tradesJson.RootElement.GetArrayLength());
+    }
+
+    [Test]
+    public async Task CurvePageWalkImportsTheResultOnce()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var id = ResultsTestSupport.Populated;
+        var importer = host.Services.GetRequiredService<ResultImporter>();
+        var imports = 0;
+        ResultsTestSupport.SetImporterSeam(importer, "FilesEnumeratedHook", (Action)(() => imports++));
+
+        var rows = new List<JsonElement>();
+        var total = -1;
+        foreach (var offset in new[] { 0, 2, 4 })
+        {
+            var response = await host.Client.GetAsync($"/api/results/{id}/curve?offset={offset}&limit=2");
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            total = int.Parse(response.Headers.GetValues("X-Total-Count").Single(), CultureInfo.InvariantCulture);
+            using var page = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            rows.AddRange(page.RootElement.EnumerateArray().Select(row => row.Clone()));
+        }
+
+        Assert.AreEqual(4, total);
+        Assert.AreEqual(4, rows.Count);
+        Assert.AreEqual(100000m, rows[0].GetProperty("equity").GetDecimal());
+        Assert.AreEqual(-2.086462660m, rows[2].GetProperty("drawdown").GetDecimal());
+        Assert.AreEqual(1, imports, "one page walk must import the result once, not once per page");
+    }
+
+    [Test]
+    public async Task ChangedCurveArtifactIsReimported()
+    {
+        await using var host = await HostFixture.StartAsync(ResultsTestSupport.Populated);
+        var id = ResultsTestSupport.Populated;
+        var importer = host.Services.GetRequiredService<ResultImporter>();
+        var imports = 0;
+        ResultsTestSupport.SetImporterSeam(importer, "FilesEnumeratedHook", (Action)(() => imports++));
+        var artifact = Path.Combine(
+            host.Scratch.Results, id, "storage", "wl-scorecard", "equity-drawdown.json");
+
+        var before = await host.Client.GetAsync($"/api/results/{id}/curve?offset=0&limit=2");
+        Assert.AreEqual(HttpStatusCode.OK, before.StatusCode);
+        Assert.AreEqual("4", before.Headers.GetValues("X-Total-Count").Single());
+        using (var beforeJson = JsonDocument.Parse(await before.Content.ReadAsStringAsync()))
+        {
+            Assert.AreEqual(100000m, beforeJson.RootElement[0].GetProperty("equity").GetDecimal());
+        }
+        Assert.AreEqual(1, imports);
+
+        File.WriteAllText(artifact, """
+            [
+              { "Drawdown": 0.0, "DrawdownPercent": 0, "Equity": 250000.0, "TimeUtc": "2013-10-07T13:31:00Z" },
+              { "Drawdown": -4.0, "DrawdownPercent": -0.004, "Equity": 249996.0, "TimeUtc": "2013-10-07T13:32:00Z" }
+            ]
+            """);
+
+        var after = await host.Client.GetAsync($"/api/results/{id}/curve?offset=0&limit=2");
+        Assert.AreEqual(HttpStatusCode.OK, after.StatusCode);
+        Assert.AreEqual("2", after.Headers.GetValues("X-Total-Count").Single());
+        using (var afterJson = JsonDocument.Parse(await after.Content.ReadAsStringAsync()))
+        {
+            Assert.AreEqual(250000m, afterJson.RootElement[0].GetProperty("equity").GetDecimal());
+        }
+        Assert.AreEqual(2, imports, "a rewritten artifact must be re-read rather than served from the cache");
     }
 
     [Test]

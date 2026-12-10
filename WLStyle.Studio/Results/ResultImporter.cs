@@ -79,6 +79,7 @@ public sealed class ResultImporter
     private readonly RootedPathResolver _resolver;
     private readonly string _resultsRoot;
     private readonly ResultImportOptions _options;
+    private readonly ResultDocumentCache _cache = new();
 
     /// <summary>
     /// Test seams. They are only set by the regression suite to simulate a race (a file deleted
@@ -249,6 +250,39 @@ public sealed class ResultImporter
             throw new ResultNotFoundException($"Result folder '{id}' does not exist.");
         }
 
+        // A paged read of one result asks for this also once per page. Serve repeated reads from a
+        // document imported once, as long as the files it was built from (name, length, mtime) are
+        // unchanged, so a rewritten result is imported again rather than served stale.
+        var fingerprint = Fingerprint(runDirectory);
+        if (fingerprint == null)
+        {
+            return ImportUncached(id, configuredRun, runDirectory);
+        }
+        var cached = _cache.Get(id, fingerprint);
+        if (cached != null)
+        {
+            return cached;
+        }
+        lock (_cache.Gate(id))
+        {
+            cached = _cache.Get(id, fingerprint);
+            if (cached != null)
+            {
+                return cached;
+            }
+            var document = ImportUncached(id, configuredRun, runDirectory);
+            // Only a completely imported document is cached, and only when nothing it read changed
+            // while it was being read: a half-read artifact must never be pinned by a fingerprint.
+            if (string.Equals(fingerprint, Fingerprint(runDirectory), StringComparison.Ordinal))
+            {
+                _cache.Set(id, fingerprint, document);
+            }
+            return document;
+        }
+    }
+
+    private Contract.StudioResultDocument ImportUncached(string id, string configuredRun, string runDirectory)
+    {
         // Enumeration skips symlinked entries, but an explicitly named result artifact must be
         // rejected rather than silently ignored in favour of another file. Check the configured
         // path as well as the canonical one before A1 follows the link.
@@ -348,6 +382,46 @@ public sealed class ResultImporter
             new Contract.ChartSection(
                 "unavailable", "No per-symbol price-bar artifact is present in this result.",
                 Array.Empty<Contract.PriceBar>()));
+    }
+
+    /// <summary>
+    /// Identity of the files one import reads: the run folder's own entries and the scorecard
+    /// storage. Comparing it costs a directory scan and stats; re-reading the artifacts costs their
+    /// full parse. Null when the folder cannot be scanned, which disables caching for that call.
+    /// </summary>
+    private static string Fingerprint(string runDirectory)
+    {
+        try
+        {
+            var builder = new System.Text.StringBuilder();
+            AppendFingerprint(builder, runDirectory, string.Empty);
+            AppendFingerprint(
+                builder, Path.Combine(runDirectory, "storage", "wl-scorecard"), "wl-scorecard/");
+            return builder.ToString();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Fingerprinting is an optimisation: an unreadable folder must still import (and fail)
+            // through the same path as before rather than fail here with a different error.
+            return null;
+        }
+    }
+
+    private static void AppendFingerprint(System.Text.StringBuilder builder, string directory, string prefix)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+        var entries = Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.TopDirectoryOnly)
+            .OrderBy(entry => entry, StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            var info = new FileInfo(entry);
+            builder.Append(prefix).Append(Path.GetFileName(entry)).Append('\u001f')
+                .Append(info.Exists ? info.Length : -1).Append('\u001f')
+                .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : 0).Append('\u001e');
+        }
     }
 
     private static string FindSummaryPath(string[] files)
