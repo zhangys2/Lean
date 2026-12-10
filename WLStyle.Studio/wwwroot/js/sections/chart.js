@@ -12,8 +12,7 @@ import {
   chartEntryForSymbol,
   frameWindow,
   MarkerClickPixels,
-  markerHitDistance,
-  nearestMarkerIndex
+  markerHitDistance
 } from './chart-link.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
@@ -89,6 +88,32 @@ function parseUtcSeconds(timeUtc) {
   if (!timeUtc || typeof timeUtc !== 'string') return NaN;
   const millis = Date.parse(timeUtc);
   return Number.isFinite(millis) ? Math.floor(millis / 1000) : NaN;
+}
+
+/**
+ * The plotted bar a fill hangs from: the last bar whose bucket starts at or before the fill. A
+ * downsampled capture stamps the bucket on the bar and the fill at its own second, so the two do not
+ * share a timestamp; a fill before the first bar hangs from that first bar.
+ *
+ * @param {number[]} barTimes ascending plotted bar seconds
+ * @param {number} seconds the fill's own second
+ * @returns {number} a plotted bar time
+ */
+function barTimeForFill(barTimes, seconds) {
+  if (!Array.isArray(barTimes) || barTimes.length === 0) return seconds;
+  let low = 0;
+  let high = barTimes.length - 1;
+  let found = 0;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (barTimes[middle] <= seconds) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return barTimes[found];
 }
 
 /**
@@ -344,13 +369,18 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   const droppedMarkers = keptMarkers.dropped;
   const markerShapes = [];
   for (const marker of keptMarkers.rows) {
-    const time = parseUtcSeconds(marker.timeUtc);
-    if (!Number.isFinite(time)) continue;
+    const fillSeconds = parseUtcSeconds(marker.timeUtc);
+    if (!Number.isFinite(fillSeconds)) continue;
+    // The glyph is drawn on a plotted bar, which is the bucket for a downsampled capture and the
+    // fill's own bar when the capture is at native resolution. The fill's own second travels with the
+    // shape, because that — not the bucket — is what names the trade endpoint a click landed on.
+    const time = barTimeForFill(barTimes, fillSeconds);
     const quantity = decimal(marker.quantity);
     const side = text(marker.side).toLowerCase();
     const buy = side === 'buy' || quantity > 0;
     markerShapes.push({
       time,
+      fillSeconds,
       // The side travels with the shape: a click on it is a click on this fill, and the selection
       // has to know whether it landed on an entry or an exit to answer the trade it belongs to.
       side: buy ? 'buy' : 'sell',
@@ -391,7 +421,25 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     }
     return connector;
   }
-  const markerTimes = markerShapes.map((shape) => shape.time);
+  /** Nearest fill of the requested side, so a same-second buy and sell are told apart. */
+  function nearestFillIndex(seconds, side) {
+    if (!Number.isFinite(seconds)) return -1;
+    let best = -1;
+    let bestDistance = Infinity;
+    for (let index = 0; index < markerShapes.length; index += 1) {
+      const shape = markerShapes[index];
+      if (!Number.isFinite(shape.fillSeconds)) continue;
+      const distance = Math.abs(shape.fillSeconds - seconds);
+      const tieWins = distance === bestDistance && side && shape.side === side
+        && best >= 0 && markerShapes[best].side !== side;
+      if (distance < bestDistance || tieWins) {
+        bestDistance = distance;
+        best = index;
+      }
+    }
+    return best;
+  }
+
   /** Shows the selected trade on this chart, or clears the emphasis. */
   function showTrade(trade) {
     if (!trade) {
@@ -399,16 +447,20 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
       if (connector) connector.setData([]);
       return null;
     }
-    const entryAt = nearestMarkerIndex(markerTimes, trade.entrySeconds);
-    const exitAt = nearestMarkerIndex(markerTimes, trade.exitSeconds);
-    const entryTime = entryAt >= 0 ? markerTimes[entryAt] : null;
-    const exitTime = exitAt >= 0 ? markerTimes[exitAt] : null;
+    // The side is part of the match: a same-bar round trip puts a buy and a sell on one time, and
+    // the buy is the entry, the sell the exit. Time alone would restyle both as Entry.
+    const entrySide = /short/i.test(String(trade.direction || '')) ? 'sell' : 'buy';
+    const exitSide = entrySide === 'buy' ? 'sell' : 'buy';
+    const entryAt = nearestFillIndex(trade.entrySeconds, entrySide);
+    const exitAt = nearestFillIndex(trade.exitSeconds, exitSide);
+    const entryTime = entryAt >= 0 ? markerShapes[entryAt].time : null;
+    const exitTime = exitAt >= 0 ? markerShapes[exitAt].time : null;
     if (markerHandle) {
       markerHandle.setMarkers(markerShapes.map((shape) => {
-        if (entryTime !== null && shape.time === entryTime) {
+        if (entryTime !== null && shape.time === entryTime && shape.side === entrySide) {
           return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Entry' };
         }
-        if (exitTime !== null && shape.time === exitTime) {
+        if (exitTime !== null && shape.time === exitTime && shape.side === exitSide) {
           return { ...shape, color: EmphasisColor, shape: 'circle', size: 2, text: 'Exit' };
         }
         return shape;
@@ -515,29 +567,40 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   const barEdges = new Map(candleData.map((bar) => [bar.time, bar]));
   if (typeof chart.subscribeClick === 'function') {
     chart.subscribeClick((param) => {
-      if (!param || !Number.isFinite(param.time) || typeof onPickTrade !== 'function') return;
-      const at = nearestMarkerIndex(markerTimes, param.time);
-      if (at < 0) return;
-      const scale = chart.timeScale();
-      const marker = markerShapes[at];
-      const bar = barEdges.get(marker.time);
-      const markerX = typeof scale.timeToCoordinate === 'function'
-        ? scale.timeToCoordinate(marker.time)
-        : null;
-      const anchorPrice = marker.position === 'belowBar' ? bar && bar.low : bar && bar.high;
-      const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
-        ? candles.priceToCoordinate(anchorPrice)
-        : null;
+      if (!param || typeof onPickTrade !== 'function') return;
       const click = param.point && Number.isFinite(param.point.x) && Number.isFinite(param.point.y)
         ? { x: param.point.x, y: param.point.y }
         : null;
-      const distance = markerHitDistance(click, {
-        x: markerX,
-        anchorY,
-        belowBar: marker.position === 'belowBar'
-      });
-      if (!(distance <= MarkerClickPixels)) return;
-      onPickTrade(marker.time, markerShapes[at]);
+      if (!click) return;
+      const scale = chart.timeScale();
+      // Every glyph is hit-tested, not just the first marker at the nearest time: a same-bar round
+      // trip draws a buy and a sell on one bar, and the side under the pointer decides which fill.
+      let best = null;
+      let bestDistance = MarkerClickPixels;
+      for (const marker of markerShapes) {
+        const bar = barEdges.get(marker.time);
+        if (!bar) continue;
+        const markerX = typeof scale.timeToCoordinate === 'function'
+          ? scale.timeToCoordinate(marker.time)
+          : null;
+        const anchorPrice = marker.position === 'belowBar' ? bar.low : bar.high;
+        const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
+          ? candles.priceToCoordinate(anchorPrice)
+          : null;
+        const distance = markerHitDistance(click, {
+          x: markerX,
+          anchorY,
+          belowBar: marker.position === 'belowBar'
+        });
+        if (distance <= bestDistance) {
+          bestDistance = distance;
+          best = marker;
+        }
+      }
+      if (!best) return;
+      // The fill's own second, not the plotted bucket: the selection store resolves a trade endpoint
+      // by the stamp the producer recorded.
+      onPickTrade(best.fillSeconds, best);
     });
   }
   return {

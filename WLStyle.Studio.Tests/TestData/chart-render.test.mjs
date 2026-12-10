@@ -456,3 +456,41 @@ test('a reversal click highlights the trade the fill closed', () => {
   clickMarker(state, 7, 'buy');
   assert.equal(store.get().index, 1, 'the buy that covered the short is its exit');
 });
+
+test('a downsampled marker click selects the fill’s own second, not the bucket', () => {
+  const picks = [];
+  const fill = '2024-01-03T04:00:00Z';
+  const state = render(
+    { ...artifact, markers: [{ timeUtc: fill, side: 'buy', quantity: '1', attachment: 'nearest' }] },
+    { fill: true, onPickTrade: (seconds, marker) => picks.push({ seconds, marker }) });
+
+  // The fill sits inside the 2024-01-03 daily bucket: the glyph hangs from that bar.
+  clickMarker(state, 3, 'buy');
+  assert.equal(picks.length, 1, 'the click is not discarded because the times differ');
+  assert.equal(picks[0].seconds, Math.floor(Date.parse(fill) / 1000),
+    'the selection resolves the trade by the fill’s own stamp');
+  assert.equal(picks[0].marker.time, daySeconds(3), 'the glyph is plotted on the bar it hangs from');
+});
+
+test('a same-bar round trip hit-tests each glyph under the pointer', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 4), markerOf('sell', 4)] },
+    { fill: true, onPickTrade: (seconds, marker) => picks.push(marker.side) });
+
+  clickMarker(state, 4, 'buy');
+  clickMarker(state, 4, 'sell');
+  assert.deepEqual(picks, ['buy', 'sell'],
+    'both fills share one bar, and the pointer’s side picks the fill');
+});
+
+test('a same-bar round trip labels the buy Entry and the sell Exit', () => {
+  const trades = normalizeTrades([tradeOf(4, 4)]);
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 4), markerOf('sell', 4)] },
+    { fill: true });
+
+  state.container._wlShowTrade(trades[0], { frame: false });
+  assert.deepEqual(state.markers.map((marker) => marker.text), ['Entry', 'Exit'],
+    'the shared timestamp does not restyle both fills as the entry');
+});
