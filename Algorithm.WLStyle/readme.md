@@ -301,6 +301,116 @@ pinned run has 77 admitted entries, 77 NSF events, `OrderListHash`
 the adjusted 2010-01-29 close `85.97480958` with a 5% stop. The hand-check log
 prints the session date (2010-01-29), not the Friday bar's end timestamp.
 
+## ScoreCard trade excursions (T9)
+
+Every row of the ScoreCard `closed-trades.json` artifact carries the maximum
+adverse excursion (MAE) and maximum favourable excursion (MFE) of that trade.
+They are `Mae` and `Mfe` in account currency and `MaePercent` and `MfePercent`
+as percentage points of the entry price. With a security, the entry and exit
+fill prices always seed both extremes, so a trade that saw no delivered bar
+still stores numbers: `Mae` is the adverse move from the entry fill to the
+exit fill (0 when the entry was the worst price). Null `Mae` and `Mfe` occur
+only when that symbol has no security, so there is no multiplier or conversion
+rate. A recorded 0 is a real excursion. An older artifact that predates these
+fields omits the keys; that absence is not a 0. `MaePercent` and `MfePercent`
+are also null when `EntryPrice` is not positive.
+
+**Definition.** `Mae` is the worst and `Mfe` the best unrealized move away from
+`EntryPrice` that the position actually saw while it was open, gross of fees:
+
+- Long: `Mae = |Qty| × multiplier × conversionRate × (min − EntryPrice)`,
+  `Mfe = |Qty| × multiplier × conversionRate × (max − EntryPrice)`.
+- Short: the same with `max` for `Mae` and `min` for `Mfe`, which the side sign
+  makes non-positive and non-negative in both cases.
+- `MaePercent` and `MfePercent` are the same price moves as
+  `100 × (price − EntryPrice) / EntryPrice`, signed the same way, and stay null
+  when `EntryPrice` is not positive (`Mae` and `Mfe` are still reported).
+
+`min` and `max` run over a price set that always contains the entry and exit
+fill prices and, in addition, the low and high of every delivered trade bar the
+position was open for. Fees are excluded, so `Mae` can be smaller in magnitude
+than the reported net loss of the same trade.
+
+**Which prices count, and why there is no look-ahead.** Lean stamps every fill at
+`Security.LocalTime`, which is the end of the bar the fill happened in, but the
+fill *price* comes from a point of that bar that depends on the order type:
+
+| Fill | Priced at | Where the position was open |
+| --- | --- | --- |
+| market (`EquityFillModel.MarketFill`) | the security price, i.e. the bar's close | the whole bar |
+| market on close (`MarketOnCloseFill`) | `tradeBar.Close` | the whole bar |
+| market on open (`MarketOnOpenFill`) | `tradeBar.Open`, still stamped at the bar's end | an entry from the bar's open; an exit ends at its open |
+| stop, limit, trailing | a price inside the bar, at an unknown time | not attributed — the bar is dropped rather than guessed |
+
+The window therefore starts and ends at the instant the fill model implies, not
+at the stamp, and a bar counts only when its whole interval sits inside it:
+
+| Bar | Counted? | Reason |
+| --- | --- | --- |
+| entry bar, end-priced or interior fill | no — entry price only | the whole bar printed while the position was still flat |
+| entry bar, market-on-open fill | yes, full low and high | the position was open from the bar's open |
+| interior bars | yes, full low and high | fully inside the holding window |
+| exit bar, end-priced fill | yes, full low and high | every price in it printed at or before the exit fill |
+| exit bar, market-on-open or interior fill | no — exit price only | the bar printed after the position was closed, or at an unknown time |
+| bar straddling either boundary | no | part of it belongs to flat time; not guessed at |
+| fill-forward bar | no | repeats the previous prices, adds nothing new |
+
+In code the test is `bar.StartTimeLocal >= entryBoundary` and
+`bar.EndTimeLocal <= exitBoundary` in the security's exchange time zone, where a
+market-on-open boundary is the start of the bar that ends at the stamp, and an
+interior exit boundary is that bar's start as well so the bar is excluded. The
+excursion never uses a price from outside the holding window, so a daily
+market-on-open exit no longer contributes the rest of its day. This window is
+intentionally narrower than the `BarsHeld` count, which keeps its own pinned
+convention.
+
+**Edge cases the same rule covers.**
+
+- *Same-bar entry and exit*: no bar is fully inside the window, so both extremes
+  come from the two fill prices. A round trip that closes at its entry price
+  reports `0` for both, not a range it never held.
+- *Partial exits*: each exported row is one fills-derived slice of the position
+  with its own exit stamp, so the row that closed early measures only the bars
+  up to that earlier exit; the remaining row keeps its own, longer window.
+- *Gaps and missing bars*: with no bar in the gap the window simply contributes
+  nothing; the fill prices still bound both extremes, so no excursion is missing
+  and no interpolation is invented.
+- *Reversals*: a fill that flips the net position closes one row and opens the
+  next in the same bar. The closing row is measured against the old hold, and the
+  new hold starts its own window at that bar, as every open position does.
+- *Multi-symbol trades*: the bars of the first symbol in the row are used, the
+  same representative symbol as the row's entry basis and bars held.
+- *Out-of-order or duplicated bars*: a bar is only kept when it is newer than the
+  retained one, so a repeated or stale bar cannot widen an excursion.
+- *Unknown or absent order records*: a fill whose order cannot be classified
+  attributes no bar range (`BarInterior`), which can only understate an excursion
+  and never invents one.
+
+Excursions are per trade and per artifact row. They add no `WL_*` summary
+statistic and change no existing metric, so pinned `OrderListHash` values and
+the summary statistics of earlier runs are unaffected. They are also not Lean's
+own `Trade.MAE`/`Trade.MFE`, which are derived from fills only and do not see
+bar extremes; a consumer comparing the two should expect them to differ.
+
+**Retained state and cost.** `WLScoreCardExcursionWindow` keeps the bars of one
+open hold per symbol. A symbol that is flat retains nothing, and the window is
+dropped when its position closes, so the retained bars are bounded by the open
+holds rather than by the length of the run. A hold ends only when the units open
+before a slice are gone or the net position flips: a pyramid is one hold of its
+total size, so closing one of its tranches keeps the window and the bars the
+tranche still open will need. Each delivered bar is folded once
+into running low and high, so the per-bar cost is one fold. A closing row is
+constant work when it entered at the window's episode start and closed on the
+newest bar; it otherwise scans its own window, which is what a pyramided slice
+(its own later entry) or a row converted after its window moved on needs. The
+window's bars are also the sequence `BarsHeld` counts, so bars held keeps its
+pinned meaning.
+
+This is a bound on the excursion path, not a claim that a whole backtest is
+linear: `TradeBuilder.ClosedTrades` returns a copy of the entire closed-trade
+list, and the sampler still reads it once per sampled slice, so per-slice cost
+keeps that pre-existing term proportional to the number of closed trades.
+
 ## Per-symbol Studio chart artifacts (P5-F)
 
 Chart capture is opt-in for any `WLStrategyBase` backtest. When `wl-charts` is

@@ -155,6 +155,11 @@ internal static class ResultsTestSupport
                 CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
                 WriteClosedTradesWithoutDirection(target);
                 break;
+            case "excursions":
+                // The current producer's row shape: the captured P4 artifact plus T9 excursions.
+                CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
+                WriteClosedTradesWithExcursions(target);
+                break;
             case "no-trades":
                 CopyDirectory(Path.Combine(FixturesDirectory, "p4-scorecard"), target);
                 File.Delete(Path.Combine(target, "storage", "wl-scorecard", "closed-trades.json"));
@@ -198,6 +203,27 @@ internal static class ResultsTestSupport
                     copy[property.Name] = property.Value.Clone();
                 }
             }
+            return copy;
+        }).ToArray();
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(rows));
+    }
+
+    /// <summary>Rewrites the captured trade row with the T9 excursion fields the producer now emits.</summary>
+    private static void WriteClosedTradesWithExcursions(string runDirectory)
+    {
+        var path = Path.Combine(runDirectory, "storage", "wl-scorecard", "closed-trades.json");
+        using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        var rows = document.RootElement.EnumerateArray().Select(row =>
+        {
+            var copy = new Dictionary<string, object>();
+            foreach (var property in row.EnumerateObject())
+            {
+                copy[property.Name] = property.Value.Clone();
+            }
+            copy["Mae"] = -1.4409m;
+            copy["Mfe"] = 0.7240m;
+            copy["MaePercent"] = -0.9954m;
+            copy["MfePercent"] = 0.5001m;
             return copy;
         }).ToArray();
         File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(rows));

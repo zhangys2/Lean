@@ -39,6 +39,60 @@ public class ChartsApiTests
     }
 
     [Test]
+    public void ListStopsAtItsReadBudgetAndSaysSo()
+    {
+        // Listing needs summary fields only, so one request must not parse the whole folder: a run with
+        // several near-cap artifacts has to come back as an explicitly partial list.
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.ChartComplete);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var storage = Path.Combine(scratch.Results, ResultsTestSupport.ChartComplete, "storage",
+                StudioChartReader.FolderName);
+            var template = File.ReadAllText(Path.Combine(storage, SpyKey + ".json"));
+            for (var index = 0; index < 4; index++)
+            {
+                File.WriteAllText(Path.Combine(storage, $"AAA{index}_R{index}.json"), template);
+            }
+
+            var artifactBytes = new FileInfo(Path.Combine(storage, SpyKey + ".json")).Length;
+            var reader = new StudioChartReader(
+                scratch.Paths, importer, new ResultImportOptions { MaxChartListBytes = artifactBytes });
+            var list = reader.List(ResultsTestSupport.ChartComplete);
+
+            Assert.AreEqual("available", list.Availability);
+            Assert.AreEqual(1, list.Symbols.Count, "one artifact fits the budget");
+            Assert.IsNotNull(list.Reason);
+            StringAssert.Contains("list stopped after 1 chart files", list.Reason);
+            StringAssert.Contains(artifactBytes.ToString(CultureInfo.InvariantCulture), list.Reason);
+
+            // A budget smaller than the first artifact leaves nothing usable, which is not "available".
+            var tooSmall = new StudioChartReader(
+                scratch.Paths, importer, new ResultImportOptions { MaxChartListBytes = artifactBytes - 1 });
+            var none = tooSmall.List(ResultsTestSupport.ChartComplete);
+            Assert.AreEqual("unavailable", none.Availability);
+            Assert.AreEqual(0, none.Symbols.Count);
+            StringAssert.Contains("list stopped after 0 chart files", none.Reason);
+
+            // The per-artifact cap still rejects a single oversized file rather than listing it.
+            var perArtifact = new StudioChartReader(
+                scratch.Paths, importer, new ResultImportOptions { MaxArtifactBytes = 16 });
+            var rejected = perArtifact.List(ResultsTestSupport.ChartComplete);
+            Assert.AreEqual(5, rejected.Symbols.Count, "every candidate is an entry, none is silently skipped");
+            foreach (var entry in rejected.Symbols)
+            {
+                Assert.AreEqual("unavailable", entry.Status);
+                Assert.IsNotNull(entry.Reason);
+            }
+            Assert.IsNull(rejected.Reason, "a rejected artifact is an entry, not a list-level budget stop");
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
     public async Task DetailReturnsStoredArtifactJson()
     {
         await using var host = await HostFixture.StartAsync(ResultsTestSupport.ChartComplete);

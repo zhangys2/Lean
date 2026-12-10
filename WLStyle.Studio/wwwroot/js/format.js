@@ -62,6 +62,18 @@ export function metric(value, unit) {
   return number(n, label === 'ratio' ? 6 : 4);
 }
 
+// One excursion cell: the percentage of the entry price and the account-currency amount of the same
+// move. Null means the source did not record it, which is not the same as a recorded zero.
+export function excursion(percentSource, amountSource, currency) {
+  const percent = unwrap(percentSource).value;
+  const amount = unwrap(amountSource).value;
+  if (percent === null && amount === null) return null;
+  const parts = [];
+  if (percent !== null) parts.push(metric(percent, 'percent'));
+  if (amount !== null) parts.push(metric(amount, currency));
+  return parts.join(' · ');
+}
+
 export function date(iso) {
   if (!iso) return '—';
   const d = new Date(iso);

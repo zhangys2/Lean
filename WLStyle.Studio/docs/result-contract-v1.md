@@ -32,6 +32,8 @@ The entire ScoreCard may be unavailable with a reason. When present, every scala
 
 `MaximumDrawdown` is a signed account-currency amount. `MaximumDrawdownPercent` and `MaximumDrawdownMagnitude` are percentage points, with magnitude nonnegative. `GrossLoss` is negative as emitted. `SharpeRatio` can be absent. Trade `netProfit` is after fees in the P4 report. The object-store closed-trade export contains `Direction`, `EntryBasis`, `ReturnPercent`, and `BarsHeld`; model `Direction` as optional `SourceValue<string>` because it is absent from some representations. When absent, set it to null with a reason rather than inferring a side from price or quantity. `Symbol` preserves the producer's symbol ID string, which may be a semicolon-separated multi-symbol value rather than a display ticker.
 
+Trade excursions (`Mae`, `Mfe` in account currency and `MaePercent`, `MfePercent` in percentage points) are also optional per row and are modeled as `SourceValue<decimal?>`. `Mae` is non-positive and `Mfe` non-negative for the recorded side. An artifact written before these fields existed has no such key; report the value as absent with a reason instead of a zero, and never synthesize an excursion from entry/exit prices, Lean's equity chart, or Lean's fills-based `MAE`/`MFE`. A present but unparsable value still rejects the whole trade section. The producer's definition of the price window is in `Algorithm.WLStyle/readme.md` (`ScoreCard trade excursions`).
+
 ScoreCard wire casing follows the actual serializer used by the producer (`JsonSerializer.Serialize` default PascalCase); parsers should also tolerate fixture/API camelCase. `EntryBasis`, bars held, return percent, curve points, and NSF rows are only available when a corresponding real artifact exists. Never synthesize these from Lean's equity chart or closed-trade rows.
 
 Sources: `Algorithm.WLStyle/WLScoreCard.cs` (`WLBacktestReport`, trade/curve/NSF records, signed gross loss and drawdown units); `Algorithm.WLStyle/WLStrategyBase.ScoreCard.cs` (`SaveArtifacts`, summary publication); `Common/Statistics/StatisticsResults.cs` (string summary values).
@@ -52,6 +54,24 @@ Sources: `Optimizer/OptimizationResult.cs` (Lean optimizer result); `Optimizer.L
 
 ## Price chart
 
-Price chart remains explicitly unavailable until P5-F defines and emits its per-symbol bar/indicator/marker artifact. Existing Lean equity chart values are not symbol OHLCV. Do not convert them into price bars or synthesize fills from trade rows.
+A run that opted into chart capture writes one artifact per symbol to the per-run ObjectStore folder
+`<run>/storage/wl-studio-chart/<symbol key>.json`; Studio serves and renders them on the Charts tab.
+Each artifact carries `schemaVersion`, `status` (`complete`, `truncated`, `missing`), the symbol and
+symbol id, decimal-string OHLCV `bars`, optional `indicators`, `markers` with an attachment or an
+attachment reason, and the `budget` and `truncations` records the producer applied. A truncated
+artifact is served as truncated with its truncation list; it is never padded or re-derived.
 
-Sources: `SPEC.md`, P5-F and Result contract; `Algorithm.WLStyle/WLScoreCard.cs` (ScoreCard has no per-symbol bar artifact).
+The list route (`GET /api/results/{id}/charts`) is bounded twice: at most 64 entries, and one
+cumulative read budget (`Studio:Results:MaxChartListBytes`, 64 MiB by default, i.e. the same order as one artifact cap rather than 64 of them) across the artifacts it
+inspects, because listing needs summary fields only. When the byte budget or the entry cap is reached
+the response is an explicitly partial list with a `reason` saying where it stopped (and `unavailable`
+when nothing fitted), rather than an error or a silently short list. A single oversized artifact is
+still rejected by the per-artifact cap and appears as an `unavailable` entry with its own reason.
+Reading one symbol's chart is the way to get full detail.
+
+Existing Lean equity chart values are still not symbol OHLCV. Do not convert them into price bars and
+do not synthesize fills from trade rows.
+
+Sources: `Algorithm.WLStyle/WLStrategyBase.StudioCharts.cs` (producer and its budgets);
+`WLStyle.Studio/Results/StudioChartReader.cs` (validation, list caps and the list byte budget);
+`WLStyle.Studio/Results/ResultImportOptions.cs` (`MaxArtifactBytes`, `MaxChartListBytes`).

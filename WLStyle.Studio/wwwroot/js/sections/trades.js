@@ -1,6 +1,20 @@
 import { getTradesPage, artifactInfo } from '../api.js';
-import { dateTime, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
+import { dateTime, excursion, field, isAvailable, metric, number, pick, sourceReason } from '../format.js';
 import { clear, pagedTable, section, unavailable } from '../ui.js';
+
+// MAE/MFE cells carry both the percentage and the account-currency amount of the same move, or the
+// source's own reason when the run recorded neither.
+function excursionCell(row, amountKey, percentKey, currency) {
+  const amountSource = field(row, amountKey, amountKey.charAt(0).toUpperCase() + amountKey.slice(1));
+  const percentSource = field(row, percentKey, percentKey.charAt(0).toUpperCase() + percentKey.slice(1));
+  const text = excursion(percentSource, amountSource, currency);
+  const span = document.createElement('span');
+  span.textContent = text === null ? 'not recorded' : text;
+  span.title = text === null
+    ? (sourceReason(amountSource) || sourceReason(percentSource) || 'not recorded in this result')
+    : text;
+  return span;
+}
 
 export async function renderTrades(panel, doc, id) {
   clear(panel);
@@ -33,6 +47,8 @@ export async function renderTrades(panel, doc, id) {
     { label: 'Basis', key: 'entryBasis', numeric: true, render: (row) => metric(field(row, 'entryBasis', 'EntryBasis'), currency) },
     { label: 'Net', key: 'netProfit', numeric: true, render: (row) => metric(field(row, 'netProfit', 'NetProfit'), currency) },
     { label: 'Return %', key: 'returnPercent', numeric: true, render: (row) => metric(field(row, 'returnPercent', 'ReturnPercent'), 'percent') },
+    { label: 'MAE', key: 'mae', numeric: true, render: (row) => excursionCell(row, 'mae', 'maePercent', currency) },
+    { label: 'MFE', key: 'mfe', numeric: true, render: (row) => excursionCell(row, 'mfe', 'mfePercent', currency) },
     { label: 'Bars', key: 'barsHeld', numeric: true, render: (row) => number(field(row, 'barsHeld', 'BarsHeld')) }
   ];
 

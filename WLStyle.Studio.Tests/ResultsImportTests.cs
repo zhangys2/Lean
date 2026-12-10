@@ -84,6 +84,61 @@ public class ResultsImportTests
     }
 
     [Test]
+    public void MissingTradeExcursionsAreNotRecordedAndNeverZero()
+    {
+        var scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var document = importer.Import(ResultsTestSupport.Populated);
+
+            // The captured P4 artifact predates T9: every row must still load.
+            Assert.AreEqual("available", document.ScoreCard.ClosedTrades.Availability);
+            var trade = document.ScoreCard.ClosedTrades.Value[0];
+            Assert.AreEqual(-2.08646266m, trade.NetProfit, "existing fields are unchanged");
+            Assert.AreEqual("Long", trade.Direction.Value);
+            foreach (var excursion in new[] { trade.Mae, trade.Mfe, trade.MaePercent, trade.MfePercent })
+            {
+                Assert.IsNull(excursion.Value, "an absent excursion is not a zero");
+                Assert.AreEqual(ResultImporter.NotRecorded, excursion.Reason);
+            }
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
+    public void RecordedTradeExcursionsAreImportedVerbatim()
+    {
+        var scratch = ResultsTestSupport.NewScratch("excursions", ResultsTestSupport.Populated);
+        try
+        {
+            var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
+            var recorded = importer.Import("excursions").ScoreCard.ClosedTrades.Value[0];
+
+            Assert.AreEqual(-1.4409m, recorded.Mae.Value);
+            Assert.AreEqual(0.7240m, recorded.Mfe.Value);
+            Assert.AreEqual(-0.9954m, recorded.MaePercent.Value);
+            Assert.AreEqual(0.5001m, recorded.MfePercent.Value);
+            foreach (var excursion in new[] { recorded.Mae, recorded.Mfe, recorded.MaePercent, recorded.MfePercent })
+            {
+                Assert.IsNull(excursion.Reason);
+            }
+
+            // The same tree without the fields stays distinguishable from a recorded zero.
+            var legacy = importer.Import(ResultsTestSupport.Populated).ScoreCard.ClosedTrades.Value[0];
+            Assert.IsNull(legacy.Mae.Value);
+            Assert.AreEqual(ResultImporter.NotRecorded, legacy.Mae.Reason);
+        }
+        finally
+        {
+            Directory.Delete(scratch.Parent, recursive: true);
+        }
+    }
+
+    [Test]
     public void MissingTradeDirectionIsNullAndNeverInferred()
     {
         var scratch = ResultsTestSupport.NewScratch("no-direction");
@@ -552,6 +607,7 @@ public class ResultsImportTests
 
     [TestCase("equity-drawdown.json", "missing", "malformed artifact: equity-drawdown.json row 0 field Drawdown")]
     [TestCase("closed-trades.json", "timestamp", "malformed artifact: closed-trades.json row 0 field EntryTimeUtc")]
+    [TestCase("closed-trades.json", "excursion", "malformed artifact: closed-trades.json row 0 field Mae")]
     [TestCase("nsf-positions.json", "decimal", "malformed artifact: nsf-positions.json row 0 field Quantity")]
     public void MalformedArtifactRowRejectsWholeSection(string file, string defect, string expectedReason)
     {
@@ -569,6 +625,12 @@ public class ResultsImportTests
                     var trades = JsonNode.Parse(File.ReadAllText(path));
                     trades[0]["EntryTimeUtc"] = "not-a-date";
                     File.WriteAllText(path, trades.ToJsonString());
+                    break;
+                case "excursion":
+                    // Present but unparsable excursions are malformed, not absent.
+                    var excursionTrades = JsonNode.Parse(File.ReadAllText(path));
+                    excursionTrades[0]["Mae"] = "not-a-number";
+                    File.WriteAllText(path, excursionTrades.ToJsonString());
                     break;
                 default:
                     File.WriteAllText(path,
