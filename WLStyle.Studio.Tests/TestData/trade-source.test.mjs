@@ -45,6 +45,36 @@ test('a line that is not a positive integer is not a place', () => {
   }
 });
 
+test('a control character anywhere in the name is not a plain file name', () => {
+  // `char.IsControl` in the importer rejects every code point of Unicode category Cc: C0, DEL, and the
+  // C1 range a document could carry without ever reaching the importer.
+  const controls = [];
+  for (let code = 0x00; code <= 0x1f; code++) controls.push(code);
+  controls.push(0x7f);
+  for (let code = 0x80; code <= 0x9f; code++) controls.push(code);
+  for (const code of controls) {
+    const character = String.fromCharCode(code);
+    for (const file of [`a${character}b.cs`, `${character}ab.cs`, `ab.cs${character}`]) {
+      assert.equal(sourceText({ file, line: 1 }), null, `U+${code.toString(16).padStart(4, '0')}`);
+    }
+  }
+});
+
+test('a name that is printable to the importer is still a plain file name', () => {
+  // The view holds the importer's rule and no broader one: a printable non-ASCII name passes both.
+  assert.equal(sourceText({ file: 'Sma\u00a0Cross.cs', line: 7 }), 'Sma\u00a0Cross.cs:7');
+  assert.equal(sourceText({ file: 'СмаКросс.cs', line: 7 }), 'СмаКросс.cs:7');
+});
+
+test('a line beyond the importer\'s 32-bit bound is not a place', () => {
+  // The importer reads the line with `TryGetInt32`, so anything past Int32.MaxValue was never recorded.
+  for (const line of [2147483648, 4294967296, 9999999999, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(sourceText({ file: 'a.cs', line }), null, String(line));
+    assert.equal(trade({ EntrySource: { file: 'a.cs', line } }).entrySource, null, String(line));
+  }
+  assert.equal(sourceText({ file: 'a.cs', line: 2147483647 }), 'a.cs:2147483647');
+});
+
 test('the API casing and the raw export casing both normalize to one shape', () => {
   assert.deepEqual(
     trade({ EntrySource: { file: 'SmaCrossWLStyle.cs', line: 42 }, ExitSource: { File: 'SmaCrossWLStyle.cs', Line: 87 } })
