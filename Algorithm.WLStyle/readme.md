@@ -306,9 +306,14 @@ prints the session date (2010-01-29), not the Friday bar's end timestamp.
 Every row of the ScoreCard `closed-trades.json` artifact carries the maximum
 adverse excursion (MAE) and maximum favourable excursion (MFE) of that trade.
 They are `Mae` and `Mfe` in account currency and `MaePercent` and `MfePercent`
-as percentage points of the entry price. All four are null when the run
-delivered no bar for the traded symbol, or when an older artifact simply does
-not have the fields; null is never a zero.
+as percentage points of the entry price. With a security, the entry and exit
+fill prices always seed both extremes, so a trade that saw no delivered bar
+still stores numbers: `Mae` is the adverse move from the entry fill to the
+exit fill (0 when the entry was the worst price). Null `Mae` and `Mfe` occur
+only when that symbol has no security, so there is no multiplier or conversion
+rate. A recorded 0 is a real excursion. An older artifact that predates these
+fields omits the keys; that absence is not a 0. `MaePercent` and `MfePercent`
+are also null when `EntryPrice` is not positive.
 
 **Definition.** `Mae` is the worst and `Mfe` the best unrealized move away from
 `EntryPrice` that the position actually saw while it was open, gross of fees:

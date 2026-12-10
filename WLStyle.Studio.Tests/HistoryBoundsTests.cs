@@ -267,6 +267,58 @@ public class HistoryBoundsTests
     }
 
     [Test]
+    public async Task TradesSavedBeforeExcursionsMatchARerunThatOnlyAddsThem()
+    {
+        await using var host = await Host.StartAsync();
+        var legacy = new HistoryTradeSpec("SPY", "2013-10-07T10:00:00Z", "2013-10-07T11:00:00Z",
+            1m, 2m, 0.5m);
+        var recorded = legacy with { Mae = -1.5m, Mfe = 0.4m, MaePercent = -1.25m, MfePercent = 0.3m };
+        var recordedZero = legacy with { Mae = 0m, Mfe = 0.4m, MaePercent = 0m, MfePercent = 0.3m };
+        var otherMae = recorded with { Mae = -2.5m, MaePercent = -2m };
+        // A non-positive entry has no percentage. The currency excursions are still recorded, and a
+        // difference in them must survive even though the percent keys are absent on both sides.
+        var percentAbsentA = legacy with { EntryPrice = 0m, Mae = -1m, Mfe = 1m };
+        var percentAbsentB = percentAbsentA with { Mae = -2m };
+
+        Stage(host.Scratch, new HistoryRunSpec("old", Curve: Two, Trades: new[] { legacy }));
+        Stage(host.Scratch, new HistoryRunSpec("rerun", Curve: Two, Trades: new[] { recorded }));
+        Stage(host.Scratch, new HistoryRunSpec("zero", Curve: Two, Trades: new[] { recordedZero }));
+        Stage(host.Scratch, new HistoryRunSpec("moved", Curve: Two, Trades: new[] { otherMae }));
+        Stage(host.Scratch, new HistoryRunSpec("profit", Curve: Two,
+            Trades: new[] { legacy with { NetProfit = 9m } }));
+        Stage(host.Scratch, new HistoryRunSpec("pct-a", Curve: Two, Trades: new[] { percentAbsentA }));
+        Stage(host.Scratch, new HistoryRunSpec("pct-b", Curve: Two, Trades: new[] { percentAbsentB }));
+
+        var sameTrade = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=old&b=rerun")).Get("trades");
+        Assert.AreEqual(1, sameTrade.Get("commonTrades").GetInt32());
+        Assert.AreEqual(0, sameTrade.Get("differingKeys").GetInt32(),
+            "an older row is not changed merely because the re-run recorded excursions");
+        Assert.AreEqual(0, sameTrade.Get("differingDetails").GetInt32());
+
+        var zeroVersusAbsent = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=old&b=zero")).Get("trades");
+        Assert.AreEqual(0, zeroVersusAbsent.Get("differingDetails").GetInt32(),
+            "a recorded zero is not a difference against a row that has no excursion fields");
+
+        var bothRecorded = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=rerun&b=moved")).Get("trades");
+        Assert.AreEqual(1, bothRecorded.Get("differingKeys").GetInt32());
+        Assert.AreEqual(2, bothRecorded.Get("differingDetails").GetInt32(),
+            "when both sides recorded excursions, a different MAE is a real detail change");
+
+        var profit = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=profit&b=rerun")).Get("trades");
+        Assert.AreEqual(2, profit.Get("differingDetails").GetInt32(),
+            "dropping unrecorded excursions must not hide a net-profit change");
+
+        var percentAbsent = Parse(await host.Client.GetStringAsync(
+            "/api/history/compare?a=pct-a&b=pct-b")).Get("trades");
+        Assert.AreEqual(2, percentAbsent.Get("differingDetails").GetInt32(),
+            "a missing percent on both sides does not drop a recorded MAE difference");
+    }
+
+    [Test]
     public async Task CompareErrorsNameTheCorrectRunAndUseOneJsonShape()
     {
         await using var host = await Host.StartAsync();
