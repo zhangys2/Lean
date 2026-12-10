@@ -20,7 +20,13 @@ function payloadFor(url) {
     const id = /results\/([^/]+)\/trades/.exec(url)[1];
     return [{ Symbol: 'SPY', EntryTimeUtc: '2013-10-07T13:32:00Z', ExitTimeUtc: '2013-10-07T13:33:00Z', Quantity: 1, EntryPrice: 100, ExitPrice: 101, Fees: 1, EntryBasis: 100, NetProfit: 1, BarsHeld: 1, id }];
   }
-  if (/\/curve\?/.test(url)) return [];
+  if (/\/curve\?/.test(url)) {
+    const parsed = new URL(url, 'http://studio');
+    const offset = Number(parsed.searchParams.get('offset') || 0);
+    const limit = Number(parsed.searchParams.get('limit') || 0);
+    return Array.from({ length: 450 }, (_, index) => ({ timeUtc: '2013-10-07T13:32:00Z', equity: index }))
+      .slice(offset, offset + limit);
+  }
   if (/\/charts$/.test(url)) return { availability: 'available', symbols: [] };
   if (/\/charts\/.+/.test(url)) return { key: 'SPY', bars: [], markers: [] };
   return {};
@@ -31,7 +37,9 @@ globalThis.fetch = async (url) => {
   return {
     ok: true,
     status: 200,
-    headers: { get: (name) => (name.toLowerCase() === 'x-total-count' ? String(Array.isArray(body) ? body.length : 0) : null) },
+    headers: { get: (name) => (name.toLowerCase() === 'x-total-count'
+      ? String(/\/curve\?/.test(url) ? 450 : (Array.isArray(body) ? body.length : 0))
+      : null) },
     json: async () => body
   };
 };
@@ -40,6 +48,7 @@ const { createResultCache, MaxCachedResults } = await import('../../WLStyle.Stud
 const { loadTrades, forgetTrades, retainTrades } = await import('../../WLStyle.Studio/wwwroot/js/trade-data.js');
 const { loadChartArtifact, loadChartList, forgetCharts, retainCharts } =
   await import('../../WLStyle.Studio/wwwroot/js/chart-data.js');
+const { loadAllCurve } = await import('../../WLStyle.Studio/wwwroot/js/api.js');
 
 test('one promise per (result, key): concurrent callers share one read', async () => {
   const cache = createResultCache();
@@ -138,4 +147,16 @@ test('the chart module keeps only the current result’s artifacts', async () =>
   forgetCharts('run-b');
   await loadChartArtifact('run-b', 'SPY');
   assert.ok(requested.length > beforeForget + 1, 'a refresh itself drops the result it re-reads');
+});
+
+test('the curve walk asks for the server page and is cached per result', async () => {
+  const rows = await loadAllCurve('run-curve');
+  assert.equal(rows.length, 450);
+  const urls = requested.filter((url) => url.includes('/results/run-curve/curve'));
+  assert.equal(urls.length, 3, 'three pages of 200 for 450 rows');
+  assert.ok(urls.every((url) => url.includes('limit=200')), 'the walk asks for the server cap');
+
+  await loadAllCurve('run-curve');
+  assert.equal(requested.filter((url) => url.includes('/results/run-curve/curve')).length, urls.length,
+    'a second Equity mount reuses the one walk');
 });

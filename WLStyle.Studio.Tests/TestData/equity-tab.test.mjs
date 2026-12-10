@@ -157,6 +157,7 @@ globalThis.fetch = async (url) => {
 };
 
 const { renderEquity } = await import('../../WLStyle.Studio/wwwroot/js/sections/equity.js');
+const { forgetCurve } = await import('../../WLStyle.Studio/wwwroot/js/api.js');
 const { beginResultLoad } = await import('../../WLStyle.Studio/wwwroot/js/result-generation.js');
 const { selection } = await import('../../WLStyle.Studio/wwwroot/js/selection.js');
 
@@ -256,6 +257,7 @@ test('a stale render answering late leaves the newer result’s panel alone', as
   selection.clear();
   selection.setTrades([]);
   heldCurves.set('run-a', []);
+  forgetCurve('run-a');
   beginResultLoad('run-a');
 
   const panel = new StubElement('section');

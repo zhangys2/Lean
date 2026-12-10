@@ -11,6 +11,7 @@ import { mountOptimizer } from '/optimizer/optimizer.js';
 import { mountCharts } from './sections/chart.js';
 import { selection } from './selection.js';
 import { forgetTrades, retainTrades } from './trade-data.js';
+import { forgetCurve, retainCurve } from './api.js';
 import { forgetCharts, retainCharts } from './chart-data.js';
 import { beginResultLoad, isCurrentResult, resultGeneration } from './result-generation.js';
 import { mountInspector } from './sections/inspector.js';
@@ -265,9 +266,11 @@ async function loadSelectedResult(id, { refresh = false, startup = false } = {})
   selection.setTrades([]);
   retainTrades(resultId);
   retainCharts(resultId);
+  retainCurve(resultId);
   if (refresh) {
     forgetTrades(resultId);
     forgetCharts(resultId);
+    forgetCurve(resultId);
   }
   if (!resultId && !(startup && isFixtureMode())) {
     state.id = '';

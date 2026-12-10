@@ -4,6 +4,7 @@
 import { pick, sectionValue, sourceReason } from './format.js';
 import { announceAuthRequired, assertSessionCurrent, fetchInSession, markAuthenticated } from './auth-session.js';
 import { collectPages } from './paging.js';
+import { createResultCache } from './result-cache.js';
 
 async function failureReason(response, url) {
   const fallback = `Request failed (${response.status}) for ${url}`;
@@ -156,8 +157,49 @@ export async function getTradesPage(id, paging) {
   return getPaged(`/api/results/${encodeURIComponent(id)}/trades`, paging);
 }
 
-export async function loadAllCurve(id, { pageSize = 1000, maxPages = 50, onLimit = null } = {}) {
-  return collectPages((offset) => getCurvePage(id, { offset, limit: pageSize }), { maxPages, onLimit });
+/** What the server actually returns per page, so the walk does not ask for 1000 and receive 200. */
+const CurvePageSize = 200;
+const MaxCurvePages = 50;
+
+/**
+ * One walk per result, shared by every Equity mount. The API re-imports the artifact for every page,
+ * so a second mount must not repeat the walk; the cache entry holds the rows and the page-limit
+ * signal together.
+ */
+const curveCache = createResultCache();
+
+async function fetchCurve(id) {
+  let limit = null;
+  const rows = await collectPages(
+    (offset) => getCurvePage(id, { offset, limit: CurvePageSize }),
+    { maxPages: MaxCurvePages, onLimit: (info) => { limit = info; } });
+  return { rows, limit };
+}
+
+/**
+ * Every equity/drawdown point of one result, from a walk cached per result.
+ *
+ * @param {string} id result id
+ * @param {{onLimit?: (info: {kept: number, total: number}) => void}} [options]
+ *   hears the truncation signal when the page cap, not the total, ended the walk
+ * @returns {Promise<object[]>} the rows in source order
+ */
+export async function loadAllCurve(id, { onLimit = null } = {}) {
+  if (!id) throw new ApiError('No result selected.', 400);
+  const loaded = await curveCache.get(id, 'curve', () => fetchCurve(id));
+  if (loaded.limit && typeof onLimit === 'function') onLimit(loaded.limit);
+  return loaded.rows;
+}
+
+/** Drops the cached curve for one result (a refresh), or for every result. */
+export function forgetCurve(id) {
+  if (id) curveCache.forget(id);
+  else curveCache.clear();
+}
+
+/** Keeps the curve of the result on screen and drops those of the result it replaced. */
+export function retainCurve(id) {
+  curveCache.retain(id || '');
 }
 
 export async function listCharts(id) {

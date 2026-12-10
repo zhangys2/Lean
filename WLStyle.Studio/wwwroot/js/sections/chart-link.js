@@ -159,6 +159,32 @@ export function frameWindow(times, from, to, { fraction = 0.15, minPad = 2, maxP
 }
 
 /**
+ * The plotted bar a fill hangs from: the last bar at or before the fill, or the first bar when the
+ * fill is earlier than all of them. A downsampled capture floors the fill onto the bucket that
+ * contains it, which is this bar; the producer's own marker attachment uses the same rule.
+ *
+ * @param {number[]} barTimes ascending plotted bar seconds
+ * @param {number} seconds the fill's own second
+ * @returns {number} a plotted bar time (`seconds` when there are no bars)
+ */
+export function barTimeForFill(barTimes, seconds) {
+  if (!Array.isArray(barTimes) || barTimes.length === 0) return seconds;
+  let low = 0;
+  let high = barTimes.length - 1;
+  let found = 0;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (barTimes[middle] <= seconds) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return barTimes[found];
+}
+
+/**
  * Index of the plotted marker nearest to `target`, or -1. Used for "the marker this click landed
  * on": the library reports the clicked time, and the nearest marker in time is the trade endpoint
  * under the pointer.
