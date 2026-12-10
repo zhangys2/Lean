@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using QuantConnect.WLStyle.Studio.Configuration;
@@ -87,6 +89,7 @@ public sealed class ResultImporter
     /// </summary>
     internal Func<Stream, Stream> ReadStreamTransform { get; set; }
     internal Action FilesEnumeratedHook { get; set; }
+    internal Action ChartListingHook { get; set; }
 
     public ResultImporter(StudioRootPaths roots, RootedPathResolver resolver)
         : this(roots, resolver, new ResultImportOptions())
@@ -256,7 +259,7 @@ public sealed class ResultImporter
         var fingerprint = Fingerprint(runDirectory);
         if (fingerprint == null)
         {
-            return ImportUncached(id, configuredRun, runDirectory);
+            return ImportUncached(id, configuredRun, runDirectory, out _);
         }
         var cached = _cache.Get(id, fingerprint);
         if (cached != null)
@@ -270,10 +273,12 @@ public sealed class ResultImporter
             {
                 return cached;
             }
-            var document = ImportUncached(id, configuredRun, runDirectory);
-            // Only a completely imported document is cached, and only when nothing it read changed
-            // while it was being read: a half-read artifact must never be pinned by a fingerprint.
-            if (string.Equals(fingerprint, Fingerprint(runDirectory), StringComparison.Ordinal))
+            var document = ImportUncached(id, configuredRun, runDirectory, out var cacheable);
+            // Only a completely imported document is cached, only when every artifact read succeeded,
+            // and only when nothing it read changed while it was being read: a half-read artifact or a
+            // read that failed for an I/O reason must never be pinned by a fingerprint.
+            if (cacheable
+                && string.Equals(fingerprint, Fingerprint(runDirectory), StringComparison.Ordinal))
             {
                 _cache.Set(id, fingerprint, document);
             }
@@ -281,8 +286,13 @@ public sealed class ResultImporter
         }
     }
 
-    private Contract.StudioResultDocument ImportUncached(string id, string configuredRun, string runDirectory)
+    private Contract.StudioResultDocument ImportUncached(
+        string id, string configuredRun, string runDirectory, out bool cacheable)
     {
+        // An artifact read can fail for a reason a later attempt would survive (a locked or briefly
+        // unreadable file) while its name, length and mtime are unchanged. Such a document is served
+        // for this call but not cached, so the next read tries the files again.
+        var reads = new TransientReadTracker();
         // Enumeration skips symlinked entries, but an explicitly named result artifact must be
         // rejected rather than silently ignored in favour of another file. Check the configured
         // path as well as the canonical one before A1 follows the link.
@@ -361,8 +371,12 @@ public sealed class ResultImporter
             additionalStatistics[StatusRawKey] = rawStatus;
         }
         var additional = new VerbatimMetricDictionary<string>(additionalStatistics);
-        var scoreCard = ReadScoreCard(id, runDirectory, statistics, runtime, out var scoreCardArtifacts);
-        var artifacts = BuildArtifacts(id, runDirectory, summaryPath, resultPath, scoreCardArtifacts);
+        var scoreCard = ReadScoreCard(id, runDirectory, statistics, runtime, reads, out var scoreCardArtifacts);
+        var artifacts = BuildArtifacts(id, runDirectory, summaryPath, resultPath, scoreCardArtifacts, reads);
+
+        // A read that failed for an I/O reason leaves the document honest for this call but unfit to
+        // pin: the failure is not a property of the file stats the fingerprint compares.
+        cacheable = !reads.Occurred;
 
         return new Contract.StudioResultDocument(
             1,
@@ -385,9 +399,10 @@ public sealed class ResultImporter
     }
 
     /// <summary>
-    /// Identity of the files one import reads: the run folder's own entries and the scorecard
-    /// storage. Comparing it costs a directory scan and stats; re-reading the artifacts costs their
-    /// full parse. Null when the folder cannot be scanned, which disables caching for that call.
+    /// Identity of the files one import reads: the run folder's own entries, the scorecard storage,
+    /// and the chart folder whose presence decides the price-bars reference. Comparing it costs a
+    /// directory scan and stats; re-reading the artifacts costs their full parse. Null when the
+    /// folder cannot be scanned, which disables caching for that call.
     /// </summary>
     private static string Fingerprint(string runDirectory)
     {
@@ -397,6 +412,9 @@ public sealed class ResultImporter
             AppendFingerprint(builder, runDirectory, string.Empty);
             AppendFingerprint(
                 builder, Path.Combine(runDirectory, "storage", "wl-scorecard"), "wl-scorecard/");
+            AppendFingerprint(
+                builder, Path.Combine(runDirectory, "storage", StudioChartReader.FolderName),
+                StudioChartReader.FolderName + "/");
             return builder.ToString();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -662,6 +680,7 @@ public sealed class ResultImporter
 
     private Contract.ScoreCardSection ReadScoreCard(
         string id, string runDirectory, JsonElement statistics, JsonElement runtime,
+        TransientReadTracker reads,
         out IReadOnlyList<Contract.ArtifactReference> artifacts)
     {
         var artifactList = new List<Contract.ArtifactReference>();
@@ -698,13 +717,13 @@ public sealed class ResultImporter
         {
             curve = ReadArtifact(
                 id, storage, "equity-drawdown.json", "scorecard-equity-drawdown", missingReason,
-                ParseEquityPoint, artifactList);
+                ParseEquityPoint, artifactList, reads);
             trades = ReadArtifact(
                 id, storage, "closed-trades.json", "scorecard-closed-trades", missingReason,
-                ParseClosedTrade, artifactList);
+                ParseClosedTrade, artifactList, reads);
             nsf = ReadArtifact(
                 id, storage, "nsf-positions.json", "scorecard-nsf-positions", missingReason,
-                ParseNsfPosition, artifactList);
+                ParseNsfPosition, artifactList, reads);
         }
 
         var any = curve.Availability == "available" || trades.Availability == "available"
@@ -743,9 +762,20 @@ public sealed class ResultImporter
         return section;
     }
 
+    /// <summary>
+    /// One import's record of a read that failed for an I/O reason. The document still describes the
+    /// failure, but it is not pinned in the cache: the file stats the fingerprint compares can be
+    /// unchanged while a locked or unreadable file imports on the next attempt.
+    /// </summary>
+    private sealed class TransientReadTracker
+    {
+        public bool Occurred { get; set; }
+    }
+
     private Contract.ArtifactSection<IReadOnlyList<T>> ReadArtifact<T>(
         string id, string storageDirectory, string fileName, string kind, string missingReason,
-        Func<JsonElement, int, T> parse, List<Contract.ArtifactReference> artifacts)
+        Func<JsonElement, int, T> parse, List<Contract.ArtifactReference> artifacts,
+        TransientReadTracker reads)
     {
         var key = "wl-scorecard/" + fileName;
         var physical = Path.Combine(storageDirectory, fileName);
@@ -787,6 +817,12 @@ public sealed class ResultImporter
         catch (Exception exception) when (exception is ArtifactRowException or ResultImportException
                                           or JsonException or UnauthorizedAccessException or IOException)
         {
+            // An I/O failure says nothing about the artifact's content: the same bytes may import on
+            // the next attempt, so this document must not be cached. A malformed artifact is stable.
+            if (exception is IOException or UnauthorizedAccessException)
+            {
+                reads.Occurred = true;
+            }
             var reason = exception switch
             {
                 ArtifactRowException row => $"malformed artifact: {fileName} row {row.Row} field {row.Field}",
@@ -804,7 +840,7 @@ public sealed class ResultImporter
 
     private IReadOnlyList<Contract.ArtifactReference> BuildArtifacts(
         string id, string runDirectory, string summaryPath, string resultPath,
-        IReadOnlyList<Contract.ArtifactReference> scoreCardArtifacts)
+        IReadOnlyList<Contract.ArtifactReference> scoreCardArtifacts, TransientReadTracker reads)
     {
         var artifacts = new List<Contract.ArtifactReference>(scoreCardArtifacts);
         foreach (var (kind, path, mediaType) in CandidateArtifacts(id, summaryPath, resultPath, runDirectory))
@@ -823,7 +859,7 @@ public sealed class ResultImporter
         artifacts.Add(new Contract.ArtifactReference(
             "walk-forward-summary", "wl-walk-forward-summary.json", "object-store-key", "unavailable",
             "PR #9 walk-forward output is not a stable import contract", "application/json"));
-        artifacts.Add(PriceChartReference(runDirectory));
+        artifacts.Add(PriceChartReference(runDirectory, reads));
         artifacts.Add(new Contract.ArtifactReference(
             "monthly-returns", "monthly-returns", "unavailable", "unavailable",
             "WLBacktestReport does not expose a monthly return series", null));
@@ -838,19 +874,58 @@ public sealed class ResultImporter
     /// only says whether the run captured any and points at the route that lists them; a result without a
     /// chart folder says so rather than claiming the artifacts are never emitted.
     /// </summary>
-    private static Contract.ArtifactReference PriceChartReference(string runDirectory)
+    private Contract.ArtifactReference PriceChartReference(string runDirectory, TransientReadTracker reads)
     {
         // The same folder and file rules the chart reader applies before it lists anything.
         var storage = Path.Combine(runDirectory, "storage");
         var charts = Path.Combine(storage, StudioChartReader.FolderName);
-        var captured = Directory.Exists(storage) && !ResultFileAccess.IsLink(storage)
-            && Directory.Exists(charts) && !ResultFileAccess.IsLink(charts)
-            && ResultFileAccess.EnumerateFiles(charts, "*.json").Any(ResultFileAccess.IsRegularFile);
+        var captured = false;
+        var reason = NoChartCapturedReason;
+        if (Directory.Exists(storage) && !ResultFileAccess.IsLink(storage)
+            && Directory.Exists(charts) && !ResultFileAccess.IsLink(charts))
+        {
+            try
+            {
+                ChartListingHook?.Invoke();
+                // Count only files the list route would keep: the budget marker is not a symbol, and
+                // neither is a stem the route rejects.
+                captured = ResultFileAccess.EnumerateFiles(charts, "*.json").Any(IsListedChartFile);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // A folder that cannot be listed says nothing about the rest of the result: report the
+                // chart artifact as unavailable instead of failing the whole import, without echoing
+                // the framework's message.
+                reads.Occurred = true;
+                reason = ChartListingFailedReason;
+            }
+        }
         return new Contract.ArtifactReference(
             "price-bars", "charts", "chart-list-route",
             captured ? "available" : "unavailable",
-            captured ? null : "no per-symbol chart artifact was captured for this run",
+            captured ? null : reason,
             "application/json");
+    }
+
+    private const string NoChartCapturedReason =
+        "no per-symbol chart artifact was captured for this run";
+
+    private const string ChartListingFailedReason =
+        "the captured chart artifacts could not be listed for this run";
+
+    /// <summary>True when <see cref="StudioChartReader.List"/> would keep this chart file.</summary>
+    private static bool IsListedChartFile(string path)
+    {
+        if (!ResultFileAccess.IsRegularFile(path))
+        {
+            return false;
+        }
+        var fileName = Path.GetFileName(path);
+        if (string.Equals(fileName, "budget-exhausted.json", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return StudioChartReader.IsSafeSymbolKey(Path.GetFileNameWithoutExtension(fileName));
     }
 
     private IEnumerable<(string Kind, string Path, string MediaType)> CandidateArtifacts(
@@ -951,7 +1026,17 @@ public sealed class ResultImporter
             throw new ArtifactRowException(index, field);
         }
 
-        var name = file.GetString();
+        string name;
+        try
+        {
+            name = file.GetString();
+        }
+        catch (InvalidOperationException)
+        {
+            // An escaped unpaired surrogate is not text System.Text.Json can read as a string, so it
+            // is not a name either; reject the row rather than letting the decoder exception escape.
+            throw new ArtifactRowException(index, field);
+        }
         if (!IsPlainFileName(name))
         {
             throw new ArtifactRowException(index, field);
@@ -959,22 +1044,33 @@ public sealed class ResultImporter
         return new Contract.OrderSource(name, lineNumber);
     }
 
-    /// <summary>A file name only: one path component, printable, bounded, and not a dot-dot.</summary>
+    /// <summary>
+    /// A file name only: one path component, printable, bounded, and not a dot-dot. Characters are
+    /// decoded as scalars, so a supplementary-plane character stored as a surrogate pair is legal and
+    /// an unpaired surrogate is not a character at all.
+    /// </summary>
     private static bool IsPlainFileName(string name)
     {
         if (string.IsNullOrEmpty(name) || name.Length > MaxSourceFileNameLength) return false;
         if (name is "." or "..") return false;
         if (name[0] == ' ' || name[name.Length - 1] == ' ') return false;
-        foreach (var character in name)
+        var remaining = name.AsSpan();
+        while (!remaining.IsEmpty)
         {
-            if (character is '/' or '\\') return false;
-            if (char.IsControl(character)) return false;
-            if (char.GetUnicodeCategory(character) is UnicodeCategory.Format or UnicodeCategory.Surrogate
-                or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned)
+            if (Rune.DecodeFromUtf16(remaining, out var rune, out var consumed) != OperationStatus.Done)
+            {
+                // An unpaired high or low surrogate: UTF-16 that is not a character.
+                return false;
+            }
+            if (rune.Value is '/' or '\\') return false;
+            if (Rune.IsControl(rune)) return false;
+            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
+                or UnicodeCategory.OtherNotAssigned)
             {
                 return false;
             }
-            if (Array.IndexOf(SourceSeparatorLookalikes, character) >= 0) return false;
+            if (rune.IsBmp && Array.IndexOf(SourceSeparatorLookalikes, (char)rune.Value) >= 0) return false;
+            remaining = remaining[consumed..];
         }
         return true;
     }

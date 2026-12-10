@@ -78,8 +78,10 @@ export function excursionText(percent, amount, currency) {
 // view repeats the rule so a document that never went through the importer cannot show a directory.
 const SourceSeparatorLookalikes = new Set(['\u2215', '\u2044', '\u29f8', '\u2571', '\u2216', '\uff0f', '\uff3c']);
 const MaxSourceFileNameLength = 255;
-// The importer's two rejections, spelled the way it spells them: `char.IsControl` is Unicode category
+// The importer's two rejections, spelled the way it spells them: its control test is Unicode category
 // Cc (U+0000–U+001F and U+007F–U+009F), and the rest are the categories a view cannot render as text.
+// `for…of` yields scalars, like the importer's Rune decode: a well-formed pair is one character and
+// only an unpaired surrogate matches `Cs`.
 const ControlCategory = /\p{Cc}/u;
 const NonTextCategories = /\p{Cf}|\p{Cs}|\p{Co}|\p{Cn}/u;
 // The importer reads the line with `TryGetInt32`, so a value it accepted never exceeded this.

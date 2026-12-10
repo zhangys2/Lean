@@ -66,6 +66,24 @@ test('a name that is printable to the importer is still a plain file name', () =
   assert.equal(sourceText({ file: 'СмаКросс.cs', line: 7 }), 'СмаКросс.cs:7');
 });
 
+test('a supplementary-plane character is one scalar, not a surrogate', () => {
+  // The importer decodes scalars, and so does `for…of` here: a well-formed pair is one character,
+  // so a strategy file whose name carries an emoji or a CJK Extension B character still has a place.
+  for (const file of ['Sma\u{1F600}Cross.cs', '\u{20000}Momentum.cs', 'Sma\u00a0\u{1F600}.cs']) {
+    assert.equal(sourceText({ file, line: 7 }), `${file}:7`, JSON.stringify(file));
+    assert.deepEqual(trade({ EntrySource: { file, line: 7 } }).entrySource, { file, line: 7 },
+      JSON.stringify(file));
+  }
+});
+
+test('an unpaired surrogate is not a character and not a name', () => {
+  // `\p{Cs}` matches a lone surrogate code unit, which is exactly what the importer refuses to decode.
+  for (const file of ['Sma\ud800Cross.cs', 'Sma\udc00Cross.cs', '\ud83d.cs']) {
+    assert.equal(sourceText({ file, line: 1 }), null, JSON.stringify(file));
+    assert.equal(trade({ EntrySource: { file, line: 1 } }).entrySource, null, JSON.stringify(file));
+  }
+});
+
 test('a line beyond the importer\'s 32-bit bound is not a place', () => {
   // The importer reads the line with `TryGetInt32`, so anything past Int32.MaxValue was never recorded.
   for (const line of [2147483648, 4294967296, 9999999999, Number.MAX_SAFE_INTEGER]) {
