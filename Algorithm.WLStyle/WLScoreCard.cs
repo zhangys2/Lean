@@ -43,8 +43,11 @@ namespace QuantConnect.Algorithm.WLStyle
 
         /// <summary>
         /// Maximum adverse excursion: the worst unrealized move away from the entry price, in account
-        /// currency and non-positive for the recorded side. Null when no delivered bar carried prices
-        /// for the traded symbol while the position was open.
+        /// currency and non-positive for the recorded side. Null only when the row has no security,
+        /// so there is no multiplier or conversion rate. With a security, the entry and exit fill
+        /// prices always seed both extremes, including when no delivered bar carried prices: the
+        /// value is then the fill-to-fill move, and it is zero when the entry price was the worst
+        /// price. A zero is that result, not a stand-in for a missing bar.
         /// </summary>
         public decimal? Mae { get; init; }
 

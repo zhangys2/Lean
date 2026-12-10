@@ -547,8 +547,9 @@ namespace QuantConnect.Algorithm.WLStyle
             var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
             SaveArtifact($"{prefix}/equity-drawdown.json", report.EquityAndDrawdownCurve);
             // The artifact adds two fields the calculator row derives from the producer: the side of the
-            // fills-derived trade, and the excursions from the bars delivered while it was open. A row
-            // with no delivered bars keeps null excursions, never a zero.
+            // fills-derived trade, and the excursions. With a security, the entry and exit fills always
+            // seed both extremes, so a row with no delivered bars still stores numbers (zero when the
+            // entry price was that extreme). Null is only the no-security row, which has no multiplier.
             var tradeRows = report.ClosedTrades.Select(trade => new
             {
                 trade.Symbol,
