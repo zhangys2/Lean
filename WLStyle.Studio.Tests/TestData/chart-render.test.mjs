@@ -425,7 +425,7 @@ const shapesAt = (state, seconds, side) =>
  */
 function clickShape(state, shape, point = { x: 0, y: 0 }) {
   state.nextHit = shape.id;
-  state.click({ time: shape.time, point, hoveredObjectId: 'marker-stale' });
+  state.click({ time: shape.time, point, paneIndex: 0, hoveredObjectId: 'marker-stale' });
 }
 
 function clickMarker(state, day, side, occurrence = 0) {
@@ -455,7 +455,7 @@ test('a click the library reports on no marker selects nothing', () => {
     { ...artifact, markers: [markerOf('buy', 3)] },
     { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
   state.nextHit = null;
-  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: 'marker-0' });
+  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, paneIndex: 0, hoveredObjectId: 'marker-0' });
   assert.deepEqual(picks, [], 'a null primitive hit must not fall back to a stale hover');
 });
 
@@ -546,7 +546,7 @@ test('a touch tap resolves by the primitive hit test, with no hoveredObjectId', 
     { fill: true, onPickTrade: (seconds, marker) => picks.push(marker.id) });
 
   state.nextHit = state.markers[1].id;
-  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 0 }, hoveredObjectId: null });
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 0 }, paneIndex: 0, hoveredObjectId: null });
   assert.deepEqual(picks, [state.markers[1].id],
     'the tap hit-tests the painted marker instead of reading an empty hover');
 });
@@ -656,4 +656,22 @@ test('a partial fill matching no closed trade leaves the selection alone', () =>
   clickShape(state, state.markers[0]);
   assert.equal(store.get().index, 1,
     'a partial with no endpoint does not fall through to the nearest trade');
+});
+
+test('a click on a non-price pane never selects a price-pane marker', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 3)] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+
+  state.nextHit = state.markers[0].id;
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 20 }, paneIndex: 1 });
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 20 }, paneIndex: 3 });
+  assert.deepEqual(picks, [], 'the volume and oscillator panes own their own local point');
+
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 20 }, paneIndex: undefined });
+  assert.deepEqual(picks, [], 'an axis click carries no pane and selects nothing');
+
+  state.click({ time: daySeconds(3), point: { x: dayX(3), y: 20 }, paneIndex: 0 });
+  assert.deepEqual(picks, [daySeconds(3)], 'the price pane still resolves through the primitive');
 });

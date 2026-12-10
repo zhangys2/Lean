@@ -569,6 +569,10 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
   if (typeof chart.subscribeClick === 'function') {
     chart.subscribeClick((param) => {
       if (!param || typeof onPickTrade !== 'function') return;
+      // `point` is pane-local: a click on the volume pane with a marker's y would otherwise hit a
+      // price-pane glyph. The library only hit-tests primitives on the pane under the pointer; match
+      // that by ignoring every pane but price. Axis clicks carry no pane index and select nothing.
+      if (param.paneIndex !== paneIndexOf.get('price')) return;
       const point = param.point;
       let id = param.hoveredObjectId;
       if (markerPrimitive && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
