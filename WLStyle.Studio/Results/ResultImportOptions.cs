@@ -21,8 +21,10 @@ public sealed class ResultImportOptions
     public long MaxCandidateProbeBytes { get; set; } = DefaultMaxCandidateProbeBytes;
 
     /// <summary>
-    /// Cumulative bytes one chart list request may read. Listing needs only summary fields, so this is
-    /// far below the per-artifact cap: it bounds the work a single request can trigger.
+    /// Cumulative bytes one chart list request may read before it stops and reports where it stopped.
+    /// The default equals <see cref="DefaultMaxArtifactBytes"/> (64 MiB), the same as the per-artifact
+    /// cap, so one list may read as much as one artifact. It still stops the walk once that budget is
+    /// reached instead of opening every file in the folder.
     /// </summary>
     public long MaxChartListBytes { get; set; } = DefaultMaxChartListBytes;
     public int MaxJsonDepth { get; set; } = DefaultMaxJsonDepth;
