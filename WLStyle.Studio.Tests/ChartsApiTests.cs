@@ -417,6 +417,7 @@ public class ChartsApiTests
         };
         start.ArgumentList.Add("--test");
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-panes.test.mjs"));
+        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "charts-curve.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-render.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-readout.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-tab-lifecycle.test.mjs"));

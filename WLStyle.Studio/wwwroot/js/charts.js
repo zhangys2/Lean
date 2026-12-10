@@ -45,15 +45,28 @@ export function lineChart(container, points, { color = '#64b5f6', title = '', on
   // would leave it un-fitted for good.
   let fitActive = true;
   let pressed = false;
+  let press = null;
+  // A click a pixel off its target is still a click: the curve only stops fitting once the pointer has
+  // travelled far enough to be a pan. The pick below runs on click, not on this gesture.
+  const PanPixels = 4;
   const stopFitting = () => { fitActive = false; };
   const inputOptions = { passive: true };
   if (typeof container.addEventListener === 'function') {
     container.addEventListener('wheel', stopFitting, inputOptions);
     container.addEventListener('touchstart', stopFitting, inputOptions);
-    container.addEventListener('pointerdown', () => { pressed = true; }, inputOptions);
-    container.addEventListener('pointermove', () => { if (pressed) stopFitting(); }, inputOptions);
-    container.addEventListener('pointerup', () => { pressed = false; }, inputOptions);
-    container.addEventListener('pointercancel', () => { pressed = false; }, inputOptions);
+    container.addEventListener('pointerdown', (event) => {
+      pressed = true;
+      press = event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+        ? { x: event.clientX, y: event.clientY }
+        : null;
+    }, inputOptions);
+    container.addEventListener('pointermove', (event) => {
+      if (!pressed || !press) return;
+      if (!event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) >= PanPixels) stopFitting();
+    }, inputOptions);
+    container.addEventListener('pointerup', () => { pressed = false; press = null; }, inputOptions);
+    container.addEventListener('pointercancel', () => { pressed = false; press = null; }, inputOptions);
   }
   const observer = new ResizeObserver(() => {
     chart.applyOptions({ width: Math.max(320, container.clientWidth || 640) });
