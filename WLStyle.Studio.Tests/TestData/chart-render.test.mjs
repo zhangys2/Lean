@@ -63,7 +63,6 @@ function makeLibrary() {
     priceScale: (id) => ({ applyOptions: () => {} }),
     timeScale: () => ({
       fitContent() { chartState.fits += 1; },
-      options: () => ({ barSpacing: chartState.barSpacing || 6 }),
       timeToCoordinate: (time) => (Number.isFinite(time)
         ? (time - chartState.firstBar) / 86400 * chartState.xPerDay + chartState.xPerDay
         : null)
@@ -410,11 +409,19 @@ const tradeOf = (entryDay, exitDay, quantity = 1) => ({
   Quantity: quantity, EntryPrice: 10, ExitPrice: 11, Fees: 1, EntryBasis: 10, NetProfit: 1, BarsHeld: 1
 });
 
-/** Clicks the glyph the library would have drawn for a marker at `day`, on `side` of its bar. */
-function clickMarker(state, day, side) {
-  const anchorY = side === 'buy' ? 500 - 9 * 10 : 500 - 12 * 10;
-  const y = side === 'buy' ? anchorY + 10 : anchorY - 10;
-  state.click({ time: daySeconds(day), point: { x: dayX(day), y } });
+/** The rendered shapes the library's hit test would report for one fill group. */
+const shapesAt = (state, seconds, side) =>
+  state.markers.filter((marker) => marker.fillSeconds === seconds && marker.side === side);
+
+/** A click that the fake library hit-tests to this shape, as `hoveredObjectId` carries its id. */
+function clickShape(state, shape, point = { x: 0, y: 0 }) {
+  state.click({ time: shape.time, point, hoveredObjectId: shape.id });
+}
+
+function clickMarker(state, day, side, occurrence = 0) {
+  const shapes = shapesAt(state, daySeconds(day), side);
+  assert.ok(shapes[occurrence], `a rendered ${side} marker at day ${day}`);
+  clickShape(state, shapes[occurrence]);
 }
 
 test('a marker click hands over the fill’s own time and side', () => {
@@ -428,6 +435,18 @@ test('a marker click hands over the fill’s own time and side', () => {
   assert.deepEqual(picks.map((pick) => pick.seconds), [daySeconds(3), daySeconds(6)]);
   assert.deepEqual(picks.map((pick) => pick.marker.side), ['buy', 'sell'],
     'the shape carries the side it was drawn for, so the pick knows which fill it is');
+  assert.deepEqual(state.markers.map((marker) => marker.id).filter((id) => !id), [],
+    'every shape carries the id the primitive returns as externalId');
+});
+
+test('a click the library reports on no marker selects nothing', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [markerOf('buy', 3)] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: '' });
+  state.click({ time: daySeconds(3), point: { x: 1, y: 1 }, hoveredObjectId: 'marker-404' });
+  assert.deepEqual(picks, []);
 });
 
 test('the later entry marker of a pyramided pair selects its own trade', () => {
@@ -465,8 +484,7 @@ test('a downsampled marker click selects the fill’s own second, not the bucket
     { ...artifact, markers: [{ timeUtc: fill, side: 'buy', quantity: '1', attachment: 'nearest' }] },
     { fill: true, onPickTrade: (seconds, marker) => picks.push({ seconds, marker }) });
 
-  // The fill sits inside the 2024-01-03 daily bucket: the glyph hangs from that bar.
-  clickMarker(state, 3, 'buy');
+  clickShape(state, state.markers[0]);
   assert.equal(picks.length, 1, 'the click is not discarded because the times differ');
   assert.equal(picks[0].seconds, Math.floor(Date.parse(fill) / 1000),
     'the selection resolves the trade by the fill’s own stamp');
@@ -482,7 +500,7 @@ test('a same-bar round trip hit-tests each glyph under the pointer', () => {
   clickMarker(state, 4, 'buy');
   clickMarker(state, 4, 'sell');
   assert.deepEqual(picks, ['buy', 'sell'],
-    'both fills share one bar, and the pointer’s side picks the fill');
+    'both fills share one bar, and the library reports the fill under the pointer');
 });
 
 test('a same-bar round trip labels the buy Entry and the sell Exit', () => {
@@ -494,9 +512,24 @@ test('a same-bar round trip labels the buy Entry and the sell Exit', () => {
   state.container._wlShowTrade(trades[0], { frame: false });
   assert.deepEqual(state.markers.map((marker) => marker.text), ['Entry', 'Exit'],
     'the shared timestamp does not restyle both fills as the entry');
+  assert.ok(state.markers.every((marker) => marker.id), 're-styling keeps each shape’s id');
 });
 
-test('three same-side fills stack vertically where the library paints them', () => {
+test('a click on the first buy’s label selects that fill, not the next one', () => {
+  const picks = [];
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: '2024-01-03T10:00:00Z', side: 'buy', quantity: '1' },
+      { timeUtc: '2024-01-03T15:30:00Z', side: 'buy', quantity: '1' }
+    ] },
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
+
+  // The label sits below the arrow; the library's own hit test attributes it to the first id.
+  clickShape(state, state.markers[0], { x: dayX(3), y: 500 - 9 * 10 + 23.2 });
+  assert.deepEqual(picks, [Math.floor(Date.parse('2024-01-03T10:00:00Z') / 1000)]);
+});
+
+test('three same-side fills on one bar each select their own fill', () => {
   const picks = [];
   const early = '2024-01-03T10:00:00Z';
   const middle = '2024-01-03T12:00:00Z';
@@ -507,21 +540,12 @@ test('three same-side fills stack vertically where the library paints them', () 
       { timeUtc: early, side: 'buy', quantity: '1' },
       { timeUtc: middle, side: 'buy', quantity: '1' }
     ] },
-    { fill: true, onPickTrade: (seconds, marker, occurrence) => picks.push({ seconds, occurrence }) });
+    { fill: true, onPickTrade: (seconds) => picks.push(seconds) });
 
-  // barSpacing 6: size 12, base 3, text gap 14.4, so the three centres are low+9, +38.4, +67.8
-  // (the vendored Or.AM/Lr layout). A click on each arrow picks its own fill.
-  const x = dayX(3);
-  const low = 410;
-  state.click({ time: daySeconds(3), point: { x, y: low + 6 } });
-  state.click({ time: daySeconds(3), point: { x, y: low + 35.4 } });
-  state.click({ time: daySeconds(3), point: { x, y: low + 64.8 } });
-  assert.deepEqual(picks.map((pick) => pick.seconds),
-    [Math.floor(Date.parse(early) / 1000), Math.floor(Date.parse(middle) / 1000),
-      Math.floor(Date.parse(late) / 1000)],
-    'each stacked arrow selects the fill it paints');
-  assert.deepEqual(picks.map((pick) => pick.occurrence), [0, 0, 0],
-    'distinct fill seconds need no occurrence');
+  for (const marker of state.markers.filter((m) => m.time === daySeconds(3) && m.side === 'buy')) clickShape(state, marker);
+  assert.deepEqual(picks, [Math.floor(Date.parse(early) / 1000),
+    Math.floor(Date.parse(middle) / 1000), Math.floor(Date.parse(late) / 1000)],
+    'markers sharing a bar are told apart by the library’s id, not array position in a hit radius');
 });
 
 test('two fills sharing a second and side select by ordinal', () => {
@@ -534,11 +558,49 @@ test('two fills sharing a second and side select by ordinal', () => {
     { fill: true, onPickTrade: (seconds, marker, occurrence) =>
       store.selectFill({ seconds, side: marker.side, occurrence }) });
 
-  const x = dayX(3);
-  state.click({ time: daySeconds(3), point: { x, y: 416 } });
+  clickMarker(state, 3, 'buy', 0);
   assert.equal(store.get().index, 0, 'the first arrow is the first order');
-  state.click({ time: daySeconds(3), point: { x, y: 446 } });
+  clickMarker(state, 3, 'buy', 1);
   assert.equal(store.get().index, 1, 'the second arrow is the second order, not the first');
+});
+
+test('a partial fill does not consume a closed trade’s ordinal', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(3, 4), tradeOf(3, 4)]));
+  const fill = iso(3);
+  const state = render(
+    { ...artifact, markers: [
+      { timeUtc: fill, side: 'buy', quantity: '-1', status: 'PartiallyFilled' },
+      { timeUtc: fill, side: 'buy', quantity: '1', status: 'Filled' },
+      { timeUtc: fill, side: 'buy', quantity: '1', status: 'Filled' },
+      { timeUtc: iso(4), side: 'sell', quantity: '-1', status: 'Filled' },
+      { timeUtc: iso(4), side: 'sell', quantity: '-1', status: 'Filled' }
+    ] },
+    { fill: true, onPickTrade: (seconds, marker, occurrence) =>
+      store.selectFill({ seconds, side: marker.side, occurrence }) });
+
+  const filled = state.markers.filter((marker) => marker.side === 'buy' && marker.status === 'Filled');
+  assert.equal(filled.length, 2);
+  clickShape(state, filled[0]);
+  assert.equal(store.get().index, 0, 'the partial marker above it did not shift this order');
+  clickShape(state, filled[1]);
+  assert.equal(store.get().index, 1);
+});
+
+test('an ordinal past the matching trades leaves the selection alone', () => {
+  const store = createSelectionStore();
+  store.setTrades(normalizeTrades([tradeOf(3, 4)]));
+  const fill = iso(3);
+  const state = render(
+    { ...artifact, markers: [{ timeUtc: fill, side: 'buy', quantity: '1', status: 'Filled' },
+      { timeUtc: fill, side: 'buy', quantity: '1', status: 'Filled' }] },
+    { fill: true, onPickTrade: (seconds, marker, occurrence) =>
+      store.selectFill({ seconds, side: marker.side, occurrence }) });
+
+  clickMarker(state, 3, 'buy', 0);
+  assert.equal(store.get().index, 0);
+  clickMarker(state, 3, 'buy', 1);
+  assert.equal(store.get().index, 0, 'a fill with no matching closed trade keeps the current selection');
 });
 
 test('emphasis restyles only the chosen fill, not every same-side fill on its bar', () => {

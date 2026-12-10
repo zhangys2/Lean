@@ -256,7 +256,9 @@ export function fillTradeIndex(trades, fill, accept = null) {
     }
     if (exact.length > 0) {
       const ordinal = Number.isInteger(fill.occurrence) && fill.occurrence > 0 ? fill.occurrence : 0;
-      return exact[Math.min(ordinal, exact.length - 1)];
+      // A marker ordinal past the matching trades describes a fill no closed trade ends (a partial
+      // order, a marker of another run): keep the current selection rather than guessing.
+      return ordinal < exact.length ? exact[ordinal] : -1;
     }
   }
   // A fill that is neither this trade's entry nor its exit (a partial exit, a marker of another run)
@@ -335,7 +337,10 @@ export function createSelectionStore() {
     },
     /** Selects the trade a chart marker's fill belongs to; see `fillTradeIndex`. */
     selectFill(fill, accept) {
-      select(fillTradeIndex(trades, fill, accept));
+      const index = fillTradeIndex(trades, fill, accept);
+      if (index >= 0) select(index);
+      // An unusable click still clears; only an ordinal past the matching trades keeps the row.
+      else if (!fill || !Number.isFinite(fill.seconds)) select(-1);
     },
     /** Steps one trade on and stops at the end rather than dropping the selection. */
     next() {

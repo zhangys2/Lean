@@ -6,9 +6,6 @@ import assert from 'node:assert/strict';
 import {
   chartEntryForSymbol,
   frameWindow,
-  MarkerClickPixels,
-  MarkerGlyphPixels,
-  markerHitDistance,
   nearestMarkerIndex,
   nearestTimeIndex,
   spanBounds,
@@ -94,27 +91,4 @@ test('a shaded span is clamped to the points the curve actually draws', () => {
   assert.deepEqual(inverted, { from: minute(2), to: minute(12) }, 'a reversed span is still one band');
   assert.equal(spanBounds([], minute(1), minute(2)), null);
   assert.equal(spanBounds(times, NaN, NaN), null);
-});
-
-// A marker click is a click on a glyph, not on a vertical band: the pointer has to land near it in
-// both directions, or clicking empty price action above or below a marker selects a trade anyway.
-test('a marker click is measured in two dimensions, from the glyph the library draws', () => {
-  const buy = { x: 300, anchorY: 400, belowBar: true };
-  assert.equal(markerHitDistance({ x: 300, y: 400 + 10 }, buy), 0, 'inside the glyph below the bar low');
-  assert.equal(markerHitDistance({ x: 300, y: 400 + MarkerGlyphPixels }, buy), 0, 'at the glyph’s outer edge');
-  assert.equal(markerHitDistance({ x: 290, y: 410 }, buy), 10, 'beside the glyph, the horizontal gap');
-  assert.ok(markerHitDistance({ x: 300, y: 400 + MarkerGlyphPixels + 60 }, buy) > MarkerClickPixels,
-    'far below the glyph is not that marker');
-  assert.ok(markerHitDistance({ x: 300, y: 130 }, buy) > MarkerClickPixels,
-    'and neither is a click far above it, inside the bar');
-
-  const sell = { x: 300, anchorY: 400, belowBar: false };
-  assert.equal(markerHitDistance({ x: 300, y: 400 - 10 }, sell), 0, 'a sell marker sits above the bar high');
-  assert.ok(markerHitDistance({ x: 300, y: 400 + 60 }, sell) > MarkerClickPixels,
-    'below a sell marker is empty price action again');
-  assert.equal(markerHitDistance({ x: 300, y: 400 - MarkerGlyphPixels - 4 }, sell), 4);
-
-  assert.equal(markerHitDistance({ x: 300, y: 410 }, { x: NaN, anchorY: 400, belowBar: true }), Infinity);
-  assert.equal(markerHitDistance({ x: undefined, y: 410 }, buy), Infinity);
-  assert.equal(markerHitDistance(null, buy), Infinity);
 });

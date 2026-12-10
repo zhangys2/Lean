@@ -11,9 +11,7 @@ import { exchangeTimeOptions } from './chart-timezone.js';
 import {
   barTimeForFill,
   chartEntryForSymbol,
-  frameWindow,
-  MarkerClickPixels,
-  markerHitDistance
+  frameWindow
 } from './chart-link.js';
 import { selection } from '../selection.js';
 import { loadTrades } from '../trade-data.js';
@@ -149,15 +147,6 @@ function takeNewest(rows, remaining) {
   if (remaining <= 0) return { rows: [], dropped: rows.length };
   if (rows.length <= remaining) return { rows, dropped: 0 };
   return { rows: rows.slice(rows.length - remaining), dropped: rows.length - remaining };
-}
-
-/** Half the arrow the library paints for size 1: (max(1,12) - 1) / 2, as its hit test uses. */
-const ArrowHitPixels = 5.5;
-
-/** The vendored library's marker size: clamp(barSpacing, 12, 30), evened. */
-function evenClamp(barSpacing) {
-  const rounded = Math.ceil(Math.min(Math.max(barSpacing, 12), 30));
-  return rounded % 2 === 0 ? rounded : rounded - 1;
 }
 
 function markerLabel(marker) {
@@ -363,6 +352,8 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     const side = text(marker.side).toLowerCase();
     const buy = side === 'buy' || quantity > 0;
     markerShapes.push({
+      id: `marker-${markerShapes.length}`,
+      status: text(marker.status),
       time,
       fillSeconds,
       // The side travels with the shape: a click on it is a click on this fill, and the selection
@@ -547,76 +538,27 @@ export function buildChart(container, artifact, { fill = false, legend = null, o
     chart.timeScale().setVisibleRange(view);
     return view;
   };
-  // A click on the canvas picks the trade whose entry or exit marker lies nearest under the pointer:
-  // the library hands over the clicked time, and the marker is confirmed against the glyph's own
-  // rendered position in both directions, so a click on empty price action — above, below or beside
-  // the marker — selects nothing. The bar a marker hangs from gives its y: a buy marker is anchored
-  // on the bar's low, a sell marker on its high, in the price pane, which is the top pane, so a
-  // pane-local coordinate is also the canvas coordinate.
-  const barEdges = new Map(candleData.map((bar) => [bar.time, bar]));
+  // A click resolves through the library's own marker hit test: each shape carries a unique `id`,
+  // the markers primitive returns it as `externalId`, and the click param's `hoveredObjectId` is
+  // that id for both the arrow and its text label, before and after a setMarkers re-style.
+  const markerById = new Map();
+  const markerOrdinals = new Map();
+  for (const marker of markerShapes) {
+    const ordinalKey = `${marker.fillSeconds}|${marker.side}`;
+    const partial = /partially/i.test(marker.status || '');
+    const ordinal = markerOrdinals.get(ordinalKey) || 0;
+    // A partial fill is not a closed-trade endpoint: it must not consume an endpoint ordinal.
+    if (!partial) markerOrdinals.set(ordinalKey, ordinal + 1);
+    markerById.set(marker.id, { marker, ordinal });
+  }
   if (typeof chart.subscribeClick === 'function') {
     chart.subscribeClick((param) => {
       if (!param || typeof onPickTrade !== 'function') return;
-      const click = param.point && Number.isFinite(param.point.x) && Number.isFinite(param.point.y)
-        ? { x: param.point.x, y: param.point.y }
-        : null;
-      if (!click) return;
-      const scale = chart.timeScale();
-      // The vendored library ignores extra marker fields: same-bar markers share the bar's x and
-      // stack vertically (its Or.AM/Lr layout). Hit-test exactly those painted positions.
-      const barSpacing = Number(scale.options && scale.options().barSpacing) || 6;
-      const glyphSize = evenClamp(barSpacing);
-      const stackStep = Math.max(glyphSize * 0.1, 3);
-      const half = glyphSize / 2;
-      let stackAbove = stackStep;
-      let stackBelow = stackStep;
-      let stackedTime = NaN;
-      let best = null;
-      let bestDistance = MarkerClickPixels;
-      let bestOrdinal = 0;
-      const ordinals = new Map();
-      for (const marker of markerShapes) {
-        const ordinalKey = `${marker.fillSeconds}|${marker.side}`;
-        const ordinal = ordinals.get(ordinalKey) || 0;
-        ordinals.set(ordinalKey, ordinal + 1);
-        if (marker.time !== stackedTime) {
-          stackAbove = stackStep;
-          stackBelow = stackStep;
-          stackedTime = marker.time;
-        }
-        const bar = barEdges.get(marker.time);
-        if (!bar) continue;
-        const markerX = typeof scale.timeToCoordinate === 'function'
-          ? scale.timeToCoordinate(marker.time)
-          : null;
-        const anchorPrice = marker.position === 'belowBar' ? bar.low : bar.high;
-        const anchorY = Number.isFinite(anchorPrice) && typeof candles.priceToCoordinate === 'function'
-          ? candles.priceToCoordinate(anchorPrice)
-          : null;
-        const below = marker.position === 'belowBar';
-        const offset = below ? stackBelow : stackAbove;
-        const centreY = Number.isFinite(anchorY) ? anchorY + (below ? 1 : -1) * (half + offset) : null;
-        const distance = markerHitDistance(click, {
-          x: markerX,
-          anchorY: centreY,
-          // The painted arrow extends from the centre toward the bar: up for a buy, down for a sell.
-          belowBar: !below
-        }, ArrowHitPixels);
-        // An exact tie goes to the earlier fill, never to array order.
-        if (distance < bestDistance
-            || (distance === bestDistance && best && marker.fillSeconds < best.fillSeconds)) {
-          bestDistance = distance;
-          best = marker;
-          bestOrdinal = ordinal;
-        }
-        const advance = (marker.text ? 1.2 * 12 : 0) + glyphSize + stackStep;
-        if (below) stackBelow += advance;
-        else stackAbove += advance;
-      }
-      if (!best) return;
-      // The fill's own second and its ordinal among same-second, same-side fills, not the plotted
-      // bucket: the store resolves the trade endpoint the producer recorded.
-      onPickTrade(best.fillSeconds, best, bestOrdinal);
+      const hit = markerById.get(param.hoveredObjectId);
+      if (!hit) return;
+      // The fill's own second and its endpoint ordinal, not the plotted bucket: the store resolves
+      // the trade endpoint the producer recorded.
+      onPickTrade(hit.marker.fillSeconds, hit.marker, hit.ordinal);
     });
   }
   return {
