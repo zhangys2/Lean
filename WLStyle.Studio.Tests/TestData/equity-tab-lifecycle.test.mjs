@@ -99,6 +99,8 @@ async function boot({ holdEquity = false } = {}) {
     forgetCharts() {},
     retainTrades() {},
     retainCharts() {},
+    forgetCurve() {},
+    retainCurve() {},
     mountInspector: () => ({ destroy() {} }),
     mountCharts: async () => ({ destroy() {} }),
     renderEquity: async (panel, _doc, id) => {

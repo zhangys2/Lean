@@ -118,6 +118,8 @@ async function boot({ mountCharts } = {}) {
     forgetCharts() {},
     retainTrades() {},
     retainCharts() {},
+    forgetCurve() {},
+    retainCurve() {},
     mountInspector: () => ({ destroy() {} }),
     mountCharts: mountCharts ?? stubMountCharts
   };
