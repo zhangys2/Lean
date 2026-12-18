@@ -325,6 +325,71 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void ARecordedNameWithATrailingSpaceStillWritesTheClosedTradeWithNoSource()
+        {
+            var probe = new SourceProbe();
+            probe.InitializeAlgorithm();
+            var store = new RecordingObjectStore();
+            probe.SetObjectStore(store);
+
+            probe.Feed(Utc(2024, 9, 2), 100m);
+            probe.Feed(Utc(2024, 9, 3), 101m, bars => probe.BuyFromTrailingSpaceMarkedLine(bars));
+            probe.Feed(Utc(2024, 9, 4), 102m, bars => probe.CloseFromMarkedLine(bars));
+
+            var entry = probe.Entries.Single();
+            var exit = probe.Exits.Single();
+            InjectClosedTrade(probe, Utc(2024, 9, 3), Utc(2024, 9, 4), new[] { entry }, new[] { exit.OrderId });
+            probe.Feed(Utc(2024, 9, 5), 103m);
+            probe.Complete();
+
+            var row = probe.Report.ClosedTrades.Single();
+            Assert.IsNotNull(row, "a source name the importer would reject must not drop the row");
+            Assert.IsNull(row.EntrySource, "the rejected source name is not published");
+            Assert.IsNotNull(row.ExitSource);
+            var json = store.Text("wl-scorecard/closed-trades.json");
+            StringAssert.Contains("\"EntrySource\":null", json);
+        }
+
+        [Test]
+        public void SourceNamesTheImporterWouldRejectAreDropped()
+        {
+            var rejected = new[]
+            {
+                "..",
+                ".",
+                " lead.cs", // a leading space
+                "trail.cs ", // a trailing space
+                "a\u0007b.cs", // a control character
+                "a\u202eb.cs", // a bidi override, a format character
+                "a\u2215b.cs", // a division slash, a separator lookalike
+                "a\uD800b.cs", // an unpaired surrogate
+                "a\uE000b.cs", // a private-use character
+                "a\u0380b.cs", // an unassigned character
+                new string('a', 256) // longer than the importer's limit
+            };
+            foreach (var name in rejected)
+            {
+                Assert.IsNull(CallOrderSourceOf(name, 1),
+                    $"name '{EscapeForMessage(name)}' must not be recorded");
+            }
+        }
+
+        [Test]
+        public void OrdinaryAndSupplementaryPlaneNamesAreStillRecorded()
+        {
+            var ordinary = CallOrderSourceOf("SmaCrossWLStyle.cs", 42);
+            Assert.IsNotNull(ordinary);
+            Assert.AreEqual("SmaCrossWLStyle.cs", ordinary.File);
+            Assert.AreEqual(42, ordinary.Line);
+
+            const string supplementary = "SmaCross\U0001F600.cs";
+            var recorded = CallOrderSourceOf(supplementary, 7);
+            Assert.IsNotNull(recorded, "a supplementary-plane character is one legal scalar");
+            Assert.AreEqual(supplementary, recorded.File);
+            Assert.AreEqual(7, recorded.Line);
+        }
+
+        [Test]
         public void TheRealBacktestKeepsItsPinnedOrdersAndPublishesNoSourceInStatistics()
         {
             var run = AlgorithmRunner.RunLocalBacktest(
@@ -394,6 +459,19 @@ namespace QuantConnect.Tests.Algorithm
             Assert.Fail($"cannot find {relative} above {TestContext.CurrentContext.TestDirectory}");
             return null;
         }
+
+        private static WLOrderSource CallOrderSourceOf(string filePath, int lineNumber) =>
+            (WLOrderSource)typeof(WLStrategyBase)
+                .GetMethod("OrderSourceOf", BindingFlags.Static | BindingFlags.NonPublic)
+                .Invoke(null, new object[] { filePath, lineNumber });
+
+        private static string EscapeForMessage(string name) =>
+            string.Concat(name.Select(character => char.IsControl(character) || char.IsSurrogate(character)
+                || char.GetUnicodeCategory(character) is System.Globalization.UnicodeCategory.Format
+                    or System.Globalization.UnicodeCategory.PrivateUse
+                    or System.Globalization.UnicodeCategory.OtherNotAssigned
+                ? $"\\u{(int)character:X4}"
+                : character.ToString()));
 
         private static string ThisFileName => Path.GetFileName(ThisFilePath);
 
@@ -603,6 +681,16 @@ namespace QuantConnect.Tests.Algorithm
             {
                 // T10-PROBE-ENTRY
                 var ticket = Register(PlaceTrade(bars, TransactionType.Buy, OrderType.Market, 1m, signalName: EntrySignal));
+                Entries.Add(ticket);
+                Placed.Add(ticket);
+                return ticket;
+            }
+
+            public OrderTicket BuyFromTrailingSpaceMarkedLine(BarHistory bars)
+            {
+#line 1 "probe "
+                var ticket = Register(PlaceTrade(bars, TransactionType.Buy, OrderType.Market, 1m, signalName: EntrySignal));
+#line default
                 Entries.Add(ticket);
                 Placed.Add(ticket);
                 return ticket;

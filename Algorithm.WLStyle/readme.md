@@ -430,8 +430,10 @@ the *caller's* file and line and no caller has to write them:
 - A queued intent passes its location to every order it submits, including
   deferred and re-sized submissions, and to the protective bracket children that
   intent's parent fill creates.
-- Callers that pass nothing (framework code, Python, or a strategy that hands in
-  explicit values) record nothing rather than a wrong place.
+- An omitted argument uses the compiler's location; an explicit argument is
+  used instead, and only its file name is recorded, after the name check
+  described under "What is published".
+  Python, reflection, a non-positive line and an empty path record nothing.
 
 **Where it is kept.** In a strategy-private `ConcurrentDictionary<int,
 WLOrderSource>` keyed by order id. The location never enters the order tag, the
@@ -443,12 +445,19 @@ and the order-event thread, and the record for a given order id is written once
 
 **What is published.** Only `Path.GetFileName` of the recorded path and the
 line number, and only for an order this strategy placed through one of those
-helpers. A row whose first entry or last closing order has no record (a
-liquidation, a framework order, an order from another file path) reports no
-source rather than a guess. The directory a build ran in can therefore never
-appear in an artifact. The recorded label is the base name the compiler supplied
-for the call site, which a `#line` directive can change: it is a label for a
-human reader, not a trust boundary, and nothing downstream opens or resolves it.
+helpers, and only when the name passes the same rule the Studio importer
+applies to artifact file names (`IsPlainFileName` in
+`WLStyle.Studio/Results/ResultImporter.cs`): a name it would reject - too long,
+`.` or `..`, a leading or trailing space, an unpaired surrogate, a separator or
+a listed lookalike, a control, format, private-use or unassigned character - is
+recorded as no source, so a run of this build never writes a name that makes
+the closed-trades section unavailable. A row whose first entry or last closing
+order has no record (a liquidation, a framework order, an order from another
+file path) reports no source rather than a guess. The directory a build ran in
+can therefore never appear in an artifact. The recorded label is the base name
+the compiler supplied for the call site, which a `#line` directive can change:
+it is a label for a human reader, not a trust boundary, and nothing downstream
+opens or resolves it.
 
 **Cost.** One small record per order this strategy places, kept for the run.
 It is not pruned, and it is dwarfed by the closed-trade list the same report

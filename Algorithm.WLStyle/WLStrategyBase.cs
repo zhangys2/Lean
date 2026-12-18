@@ -263,7 +263,8 @@ namespace QuantConnect.Algorithm.WLStyle
         /// directory the strategy was compiled from, which is why this is the only value stored.
         /// </summary>
         /// <returns>the source, or null when the call carries no usable location (Python callers, a
-        /// helper invoked through reflection, a synthetic call in a test)</returns>
+        /// helper invoked through reflection, a synthetic call in a test) or when the file name is one
+        /// the Studio importer would reject</returns>
         private static WLOrderSource OrderSourceOf(string callerFilePath, int callerLineNumber)
         {
             if (callerLineNumber <= 0 || string.IsNullOrEmpty(callerFilePath))
@@ -279,7 +280,65 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 fileName = fileName[(separator + 1)..];
             }
-            return string.IsNullOrEmpty(fileName) ? null : new WLOrderSource(fileName, callerLineNumber);
+            // A name the Studio importer would reject is recorded as no source: one rejected name
+            // makes its whole closed-trades section unavailable, dropping trades, excursions and P&L.
+            return IsPlainFileName(fileName) ? new WLOrderSource(fileName, callerLineNumber) : null;
+        }
+
+        /// <summary>
+        /// The longest source file name that may be recorded, in UTF-16 code units. A private copy of
+        /// MaxSourceFileNameLength in WLStyle.Studio/Results/ResultImporter.cs, which this assembly
+        /// cannot reference; keep the two in sync.
+        /// </summary>
+        private const int MaxSourceFileNameLength = 255;
+
+        /// <summary>
+        /// Characters that read as a path separator to a person but are not one to the filesystem.
+        /// A private copy of SourceSeparatorLookalikes in WLStyle.Studio/Results/ResultImporter.cs,
+        /// which this assembly cannot reference; keep the two in sync.
+        /// </summary>
+        private static readonly char[] SourceSeparatorLookalikes =
+        {
+            '\u2215', // division slash
+            '\u2044', // fraction slash
+            '\u29f8', // big solidus
+            '\u2571', // box drawings light diagonal upper right to lower left
+            '\u2216', // set minus (backslash-like)
+            '\uff0f', // fullwidth solidus
+            '\uff3c'  // fullwidth reverse solidus
+        };
+
+        /// <summary>
+        /// A private copy of IsPlainFileName in WLStyle.Studio/Results/ResultImporter.cs, which this
+        /// assembly cannot reference. The importer treats artifact names as untrusted and rejects the
+        /// whole closed-trades section over one bad name, so the engine never records a name the
+        /// importer would reject; the row is then published with a null source. Keep the two in sync.
+        /// </summary>
+        private static bool IsPlainFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > MaxSourceFileNameLength) return false;
+            if (name is "." or "..") return false;
+            if (name[0] == ' ' || name[name.Length - 1] == ' ') return false;
+            var remaining = name.AsSpan();
+            while (!remaining.IsEmpty)
+            {
+                if (System.Text.Rune.DecodeFromUtf16(remaining, out var rune, out var consumed)
+                    != System.Buffers.OperationStatus.Done)
+                {
+                    // An unpaired high or low surrogate: UTF-16 that is not a character.
+                    return false;
+                }
+                if (rune.Value is '/' or '\\') return false;
+                if (System.Text.Rune.IsControl(rune)) return false;
+                if (System.Text.Rune.GetUnicodeCategory(rune) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
+                    or UnicodeCategory.OtherNotAssigned)
+                {
+                    return false;
+                }
+                if (rune.IsBmp && Array.IndexOf(SourceSeparatorLookalikes, (char)rune.Value) >= 0) return false;
+                remaining = remaining[consumed..];
+            }
+            return true;
         }
 
         /// <summary>Records which strategy source line placed an order. Framework orders are not recorded.</summary>

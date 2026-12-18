@@ -1063,7 +1063,9 @@ public sealed class ResultImporter
     /// <summary>
     /// A file name only: one path component, printable, bounded, and not a dot-dot. Characters are
     /// decoded as scalars, so a supplementary-plane character stored as a surrogate pair is legal and
-    /// an unpaired surrogate is not a character at all.
+    /// an unpaired surrogate is not a character at all. The engine keeps a private copy of this rule
+    /// in OrderSourceOf (Algorithm.WLStyle/WLStrategyBase.cs), which cannot reference this assembly,
+    /// so a name rejected here is never published; keep the two in sync.
     /// </summary>
     private static bool IsPlainFileName(string name)
     {
