@@ -4,12 +4,15 @@
 
 import { workspaceApi } from './api.js';
 
-/** Builds one tree item button. */
+/** Builds one tree item button: one line, ellipsized, with the full path as the tooltip. */
 function itemButton(label, { current, badge, dirty, title, onClick }) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'workspace-tree-item';
-  button.textContent = label;
+  const text = document.createElement('span');
+  text.className = 'workspace-tree-label';
+  text.textContent = label;
+  button.append(text);
   if (title) button.title = title;
   if (current) button.setAttribute('aria-current', 'true');
   if (badge) {
@@ -89,19 +92,30 @@ export function renderTree(host, listing, state) {
     host.append(group(folder === '' ? 'Workspace' : folder, items));
   }
 
-  // Built-ins: a read-only group; opening one shows it read-only with Clone to edit.
+  // Built-ins: a read-only group the reader can collapse; the heading already says built-in, so
+  // the rows carry no per-row badge. Opening one shows it read-only with Clone to edit.
   const builtIns = (Array.isArray(listing?.builtIns) ? listing.builtIns : [])
     .filter((builtIn) => matches(builtIn.displayName ?? builtIn.typeName));
   if (builtIns.length > 0) {
     const items = builtIns.map((builtIn) => itemButton(builtIn.displayName ?? builtIn.typeName, {
       current: state.openBuiltIn === builtIn.typeName,
-      badge: 'built-in',
       title: builtIn.cloneable
         ? `${builtIn.typeName} — read-only; clone to edit`
         : `${builtIn.typeName} — read-only${builtIn.reason ? `: ${builtIn.reason}` : ''}`,
       onClick: () => state.onOpenBuiltIn(builtIn.typeName)
     }));
-    host.append(group('Built-in strategies (read-only)', items));
+    const details = document.createElement('details');
+    details.className = 'workspace-tree-group workspace-tree-builtins';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Built-in strategies (read-only)';
+    const list = document.createElement('ul');
+    for (const item of items) {
+      const li = document.createElement('li');
+      li.append(item);
+      list.append(li);
+    }
+    details.append(summary, list);
+    host.append(details);
   }
 }
 

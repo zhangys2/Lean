@@ -178,6 +178,18 @@ async function restoreTrashEntry(entry) {
   }
 }
 
+// ---------------------------------------------------------------- tree drawer (narrow screens)
+
+function setTreeDrawer(open) {
+  document.body.classList.toggle('tree-open', open);
+  const toggle = $('tree-toggle');
+  if (toggle) toggle.setAttribute('aria-expanded', String(open));
+}
+
+function treeDrawerOpen() {
+  return document.body.classList.contains('tree-open');
+}
+
 // ---------------------------------------------------------------- editor
 
 /** Shows the read-only notice in the Code panel (the editor root stays mounted underneath). */
@@ -228,6 +240,7 @@ async function ensureEditor() {
 
 async function openStrategy(path, options = {}) {
   clearError();
+  setTreeDrawer(false);
   const sessionGeneration = captureSessionGeneration();
   const generation = beginResultLoad(`strategy:${path}`);
   state.openPath = path;
@@ -312,6 +325,7 @@ async function openStrategy(path, options = {}) {
 
 async function openBuiltIn(typeName) {
   clearError();
+  setTreeDrawer(false);
   const sessionGeneration = captureSessionGeneration();
   const generation = beginResultLoad(`builtIn:${typeName}`);
   state.openPath = '';
@@ -748,7 +762,9 @@ async function renderChartTab() {
     return;
   }
   const generation = resultGeneration();
-  const controller = await mountCharts(host, { id: state.resultId });
+  // The page owns the trade navigation above the chart, so the chart's own previous/next set is
+  // not shown here (one set on this page).
+  const controller = await mountCharts(host, { id: state.resultId, tradeNav: false });
   if (resultGeneration() !== generation || state.tab !== 'chart') {
     controller.destroy();
     return;
@@ -986,6 +1002,11 @@ function wireEvents() {
   $('tree-filter').addEventListener('input', (event) => {
     state.filter = event.target.value;
     rerenderTree();
+  });
+  $('tree-toggle').addEventListener('click', () => setTreeDrawer(!treeDrawerOpen()));
+  $('tree-backdrop').addEventListener('click', () => setTreeDrawer(false));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && treeDrawerOpen()) setTreeDrawer(false);
   });
   $('tree-new').addEventListener('click', () => { void onNew(); });
   $('tree-clone').addEventListener('click', () => { void onClone(); });

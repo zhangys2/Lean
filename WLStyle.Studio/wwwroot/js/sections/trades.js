@@ -7,6 +7,7 @@ import { selection } from '../selection.js';
 import { loadTrades, tradesLimit } from '../trade-data.js';
 import { isCurrentResult, resultGeneration } from '../result-generation.js';
 import { filterBySymbol } from '../symbolfilter.js';
+import { symbolLabels } from '../symbollabel.js';
 
 // MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
 // same move, or the source's own reason when the run recorded neither. The row is the normalized
@@ -23,9 +24,18 @@ function excursionCell(trade, percentKey, amountKey, currency) {
 }
 
 /** Column layout of the closed-trade table, shared by the first render and every repaint. */
-function columns(currency) {
+function columns(currency, labels = new Map()) {
+  const symbolCell = (row) => {
+    const symbol = field(row, 'symbol', 'Symbol');
+    const entry = labels.get(symbol);
+    if (!entry) return text(symbol);
+    const span = document.createElement('span');
+    span.textContent = entry.label;
+    span.title = entry.title;
+    return span;
+  };
   return [
-    { label: 'Symbol', key: 'symbol', render: (row) => field(row, 'symbol', 'Symbol') },
+    { label: 'Symbol', key: 'symbol', render: symbolCell },
     { label: 'Entry (UTC)', key: 'entryTimeUtc', render: (row) => dateTime(field(row, 'entryTimeUtc', 'EntryTimeUtc')) },
     { label: 'Exit (UTC)', key: 'exitTimeUtc', render: (row) => dateTime(field(row, 'exitTimeUtc', 'ExitTimeUtc')) },
     { label: 'Qty', key: 'quantity', numeric: true, render: (row) => number(field(row, 'quantity', 'Quantity')) },
@@ -113,10 +123,13 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
   hint.className = 'chart-label';
   hint.textContent = 'Select a trade to open it on the chart.';
   const host = document.createElement('div');
+  // The ticker on screen, the full symbol id in the tooltip; the id is shown only when two
+  // symbols of this run share a ticker.
+  const labels = symbolLabels(trades.map((trade) => trade.symbol));
 
   /** (Re)builds the table for the given rows; the paint subscription below reads the live DOM. */
   function mountTable(rows) {
-    host.replaceChildren(table(rows, columns(currency), {
+    host.replaceChildren(table(rows, columns(currency, labels), {
       pageSize: 25,
       rowSelect: {
         keyOf: (trade) => trade.key,

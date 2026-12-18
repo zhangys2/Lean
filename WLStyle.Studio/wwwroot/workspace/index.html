@@ -21,7 +21,8 @@
   </header>
 
   <main class="workspace-shell">
-    <aside class="workspace-tree" aria-label="Strategies">
+    <div id="tree-backdrop" class="workspace-tree-backdrop"></div>
+    <aside class="workspace-tree" id="workspace-tree" aria-label="Strategies">
       <div class="workspace-tree-head">
         <h2>Strategies</h2>
         <div class="workspace-tree-actions">
@@ -45,6 +46,8 @@
 
     <section class="workspace-main">
       <div class="workspace-topbar">
+        <button type="button" id="tree-toggle" class="workspace-tree-toggle"
+          aria-controls="workspace-tree" aria-expanded="false" title="Show the strategy tree">Strategies</button>
         <h1 id="strategy-name" class="workspace-strategy-name">No strategy open</h1>
         <span id="outdated-badge" class="workspace-outdated" hidden></span>
         <div class="workspace-topbar-actions">

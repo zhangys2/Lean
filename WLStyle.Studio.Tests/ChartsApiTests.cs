@@ -485,6 +485,7 @@ public class ChartsApiTests
         foreach (var name in new[]
                  {
                      "bysymbol.test.mjs", "distributions.test.mjs", "symbolfilter.test.mjs",
+                     "symbollabel.test.mjs",
                      "outdated.test.mjs", "unsaved.test.mjs"
                  })
         {

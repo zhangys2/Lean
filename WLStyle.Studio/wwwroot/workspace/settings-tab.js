@@ -276,7 +276,7 @@ export function createSettingsTab(panel, options = {}) {
         : 'This strategy declares no parameters.';
       return;
     }
-    paramsEmpty.textContent = 'Win, loss and flat are defined by net profit; parameter values are validated at run time.';
+    paramsEmpty.textContent = 'Parameter values are validated at run time.';
     for (const parameter of list) {
       const name = String(parameter.name ?? '');
       const editable = parameter.editable === true;

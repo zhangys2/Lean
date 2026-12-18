@@ -5,7 +5,7 @@
 // the DOM as textContent.
 
 import { getResult } from '../js/api.js';
-import { metric, number, pick } from '../js/format.js';
+import { metric, number, pick, text } from '../js/format.js';
 import { clear, section, table, unavailable } from '../js/ui.js';
 import { selection } from '../js/selection.js';
 import { loadTrades, tradesLimit } from '../js/trade-data.js';
@@ -15,6 +15,7 @@ import { renderTrades } from '../js/sections/trades.js';
 import { renderReturns } from '../js/sections/returns.js';
 import { bySymbol } from '../js/bysymbol.js';
 import { distribution, DistributionMetrics } from '../js/distributions.js';
+import { symbolLabels } from '../js/symbollabel.js';
 import { isCurrentResult, resultGeneration } from '../js/result-generation.js';
 
 const SubTabs = ['metrics', 'equity', 'positions', 'returns', 'bysymbol', 'distributions'];
@@ -138,8 +139,19 @@ export function createResultsTab(elements, options = {}) {
     }
     const { rows, totals } = bySymbol(trades);
     const currency = pick(state.doc?.configuration ?? {}, 'accountCurrency', 'AccountCurrency') || 'USD';
+    // The ticker on screen, the full symbol id in the tooltip; the id is shown only when two
+    // symbols of this run share a ticker.
+    const labels = symbolLabels(rows.map((row) => row.symbol));
+    const symbolCell = (row) => {
+      const entry = labels.get(row.symbol);
+      if (!entry) return text(row.symbol);
+      const span = document.createElement('span');
+      span.textContent = entry.label;
+      span.title = entry.title;
+      return span;
+    };
     const columns = [
-      { label: 'Symbol', key: 'symbol', sortValue: (row) => row.symbol },
+      { label: 'Symbol', key: 'symbol', sortValue: (row) => row.symbol, render: symbolCell },
       { label: 'Trades', key: 'trades', numeric: true, sortValue: (row) => row.trades },
       { label: 'Wins', key: 'wins', numeric: true, sortValue: (row) => row.wins },
       { label: 'Losses', key: 'losses', numeric: true, sortValue: (row) => row.losses },
