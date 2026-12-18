@@ -65,6 +65,7 @@ export function createSettingsTab(panel, options = {}) {
 
   const fields = {};
   const addField = (cardRef, key, labelText, input, note) => {
+    input.dataset.field = key;
     const row = fieldRow(labelText, input, note);
     fields[key] = row;
     cardRef.form.append(row.label);
@@ -281,6 +282,7 @@ export function createSettingsTab(panel, options = {}) {
       const editable = parameter.editable === true;
       const input = document.createElement('input');
       input.type = 'text';
+      input.dataset.field = `parameter:${name}`;
       input.disabled = !editable || !enabled;
       const range = [parameter.min, parameter.max].map((v) => (v === null || v === undefined ? '' : String(v)));
       const note = editable
@@ -329,6 +331,9 @@ export function createSettingsTab(panel, options = {}) {
     /** Renders the read-only notice for a built-in or a non-strategy file. */
     showNotice(title, reason) {
       clearFieldErrors();
+      // A notice means no editable strategy is loaded: the form must not accept input that a
+      // later load would silently wipe.
+      setEnabled(false);
       noticeBox.replaceChildren();
       const heading = document.createElement('h2');
       heading.textContent = title;

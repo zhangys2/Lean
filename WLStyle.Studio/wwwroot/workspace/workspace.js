@@ -253,6 +253,7 @@ async function openStrategy(path, options = {}) {
   updateOutdatedBadge();
   $('strategy-name').textContent = path;
   hideCodeNotice();
+  updateRunButtons();
   rerenderTree();
   setUrl();
 
@@ -286,11 +287,11 @@ async function openStrategy(path, options = {}) {
       if (!isCurrent(generation, sessionGeneration)) return;
       state.runs = Array.isArray(runsResponse?.runs) ? runsResponse.runs : [];
     }
+    // Only a completed run holds results to show; a cancelled or failed run has none.
     const wantedRunId = options.runId || readUrl().run;
     const completed = state.runs.filter((run) => run.status === 'completed');
-    const shown = (wantedRunId && state.runs.find((run) => run.id === wantedRunId))
+    const shown = (wantedRunId && completed.find((run) => run.id === wantedRunId))
       || completed[0]
-      || state.runs[0]
       || null;
     renderRunSelect();
     if (shown) {
@@ -356,11 +357,16 @@ async function openBuiltIn(typeName) {
 function renderRunSelect() {
   const select = $('run-select');
   select.replaceChildren();
+  // The dropdown lists the runs that hold results: completed ones only. A cancelled or
+  // failed run has no result document, so offering it would open an empty view.
+  const runs = state.runs.filter((run) => run.status === 'completed');
   const none = document.createElement('option');
   none.value = '';
-  none.textContent = state.runs.length === 0 ? 'no runs yet' : 'no run shown';
+  none.textContent = runs.length === 0
+    ? (state.runs.length === 0 ? 'no runs yet' : 'no completed runs yet')
+    : 'no run shown';
   select.append(none);
-  for (const run of state.runs) {
+  for (const run of runs) {
     const option = document.createElement('option');
     option.value = run.id;
     const when = run.completedUtc ?? run.createdUtc ?? '';
@@ -369,7 +375,7 @@ function renderRunSelect() {
     select.append(option);
   }
   select.value = state.shownRun?.id ?? '';
-  select.disabled = state.runs.length === 0;
+  select.disabled = runs.length === 0;
   $('run-view-source').disabled = !state.shownRun;
   $('run-restore').disabled = !state.shownRun;
 }
@@ -378,7 +384,13 @@ async function showRun(runId, context = {}) {
   const run = state.runs.find((entry) => entry.id === runId) ?? null;
   if (!run) return;
   const sessionGeneration = context.sessionGeneration ?? captureSessionGeneration();
-  const generation = context.generation ?? resultGeneration();
+  // The caller's read must still belong to the strategy and session on screen: an answer that
+  // started under an earlier one must not paint into the current one.
+  if (context.generation !== undefined && !isCurrent(context.generation, sessionGeneration)) return;
+  // Showing a run is a result load of its own. The result sections compare the generation
+  // module's current result id with the run's result id, so the load is marked with that id;
+  // the strategy open marked `strategy:<path>`, which no run result id ever equals.
+  const generation = beginResultLoad(run.resultId ?? '');
   state.shownRun = run;
   state.runSource = null;
   state.resultDoc = null;
@@ -905,6 +917,7 @@ async function onDelete() {
     updateBottomBar();
     renderRunSelect();
     updateOutdatedBadge();
+    updateRunButtons();
     setUrl();
     rerenderTree();
   } catch (error) {
