@@ -41,6 +41,7 @@ public static class WorkspaceSettingsEndpoints
                     return Results.Json(new { error = "A workspace path is required." }, Json,
                         statusCode: StatusCodes.Status400BadRequest);
                 }
+                workspace.RefuseIfRenamePendingPath(path);
                 workspace.ValidateSourcePath(path);
                 var snapshot = store.Read(path);
                 if (snapshot.Corrupt)
@@ -60,6 +61,11 @@ public static class WorkspaceSettingsEndpoints
             {
                 return Results.Json(new { error = exception.Message }, Json,
                     statusCode: StatusCodes.Status404NotFound);
+            }
+            catch (EditorRenamePendingException)
+            {
+                return Results.Json(new { error = "rename-pending" }, Json,
+                    statusCode: StatusCodes.Status409Conflict);
             }
             catch (Exception exception) when (exception is EditorPathException or EditorValidationException)
             {
@@ -115,6 +121,7 @@ public static class WorkspaceSettingsEndpoints
                         errors = new[] { new ValidationError("request", "A JSON body with baseRevision and settings is required; unknown fields are refused.") }
                     });
                 }
+                workspace.RefuseIfRenamePendingPath(path);
                 workspace.ValidateSourcePath(path);
                 var snapshot = store.Write(path, request.BaseRevision ?? string.Empty, request.Settings);
                 return Results.Json(new
@@ -128,6 +135,11 @@ public static class WorkspaceSettingsEndpoints
             catch (SettingsConflictException conflict)
             {
                 return Results.Json(new { error = conflict.Message, revision = conflict.CurrentRevision }, Json,
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            catch (EditorRenamePendingException)
+            {
+                return Results.Json(new { error = "rename-pending" }, Json,
                     statusCode: StatusCodes.Status409Conflict);
             }
             catch (EditorNotFoundException exception)

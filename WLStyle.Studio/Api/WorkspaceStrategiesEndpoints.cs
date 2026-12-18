@@ -90,7 +90,7 @@ public static class WorkspaceStrategiesEndpoints
                 }).ToArray();
                 // cloneable/reason come from the same code the clone endpoint uses.
                 var builtInSources = WorkspaceBuiltInSources.FindAll(coordinator, resolver,
-                    compile.RunAssemblyReferences);
+                    compile.RunAssemblyReferences, compile.Configuration);
                 var builtIns = coordinator.Catalog.List().Select(descriptor =>
                 {
                     var match = builtInSources.TryGetValue(descriptor.TypeName, out var found)
@@ -164,7 +164,7 @@ public static class WorkspaceStrategiesEndpoints
                         statusCode: StatusCodes.Status201Created);
                 }
                 var builtIn = CloneBuiltIn(request.BuiltIn!, request.Path, className, files, coordinator,
-                    resolver, compile.RunAssemblyReferences);
+                    resolver, compile.RunAssemblyReferences, compile.Configuration);
                 return Results.Json(new { path = builtIn.Path, sourceHash = builtIn.SourceHash }, Json,
                     statusCode: StatusCodes.Status201Created);
             }
@@ -334,9 +334,9 @@ public static class WorkspaceStrategiesEndpoints
     /// </summary>
     private static SourceFileDto CloneBuiltIn(string typeName, string targetPath, string className,
         WorkspaceStrategyFiles files, RunCoordinator coordinator, RootedPathResolver resolver,
-        IReadOnlyList<string> referencePaths)
+        IReadOnlyList<string> referencePaths, string configuration)
     {
-        var sources = WorkspaceBuiltInSources.FindAll(coordinator, resolver, referencePaths);
+        var sources = WorkspaceBuiltInSources.FindAll(coordinator, resolver, referencePaths, configuration);
         if (!sources.TryGetValue(typeName, out var match))
         {
             throw new EditorNotFoundException($"'{typeName}' is not a built-in strategy in the catalog.");
@@ -357,7 +357,7 @@ public static class WorkspaceStrategiesEndpoints
             [match.FileName!] = System.Text.Encoding.UTF8.GetBytes(match.Text!)
         };
         var renamed = StrategySourceEditor.RenameStrategyClass(builtInSources, match.FileName!,
-                className, references, out var reason)
+                className, references, out var reason, configuration)
             ?? throw new EditorValidationException(
                 $"The class '{match.OldName}' could not be renamed to '{className}': {reason}.");
         // Built-ins carry no workspace settings; only the source is copied.
@@ -384,6 +384,8 @@ public static class WorkspaceStrategiesEndpoints
     {
         EditorConflictException conflict => Results.Json(
             new { error = conflict.Message, currentSourceHash = conflict.CurrentSourceHash }, Json,
+            statusCode: StatusCodes.Status409Conflict),
+        EditorRenamePendingException => Results.Json(new { error = "rename-pending" }, Json,
             statusCode: StatusCodes.Status409Conflict),
         EditorCompileBusyException => Results.Json(new { error = "compile-busy" }, Json,
             statusCode: StatusCodes.Status409Conflict),

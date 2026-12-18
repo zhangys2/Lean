@@ -43,7 +43,7 @@ internal static class WorkspaceBuiltInSources
 
     /// <summary>Cloneability of every catalog built-in, computed in one pass over the sources.</summary>
     public static IReadOnlyDictionary<string, Match> FindAll(RunCoordinator coordinator,
-        RootedPathResolver resolver, IReadOnlyList<string> referencePaths)
+        RootedPathResolver resolver, IReadOnlyList<string> referencePaths, string configuration)
     {
         var results = new Dictionary<string, Match>(StringComparer.Ordinal);
         var catalog = coordinator.Catalog.List();
@@ -96,8 +96,8 @@ internal static class WorkspaceBuiltInSources
             }
             var fileName = Path.GetFileName(file);
             var text = Encoding.UTF8.GetString(bytes);
-            var key = referencesKey + "\n" + fileName + "\n" + SourceHash.Compute(bytes);
-            var analysis = Cache.GetOrAdd(key, _ => Analyze(fileName, text, references));
+            var key = configuration + "\n" + referencesKey + "\n" + fileName + "\n" + SourceHash.Compute(bytes);
+            var analysis = Cache.GetOrAdd(key, _ => Analyze(fileName, text, references, configuration));
             analyses.Add((fileName, text, analysis));
         }
 
@@ -146,12 +146,15 @@ internal static class WorkspaceBuiltInSources
     /// recompiles with no new errors and no changed bindings.
     /// </summary>
     private static FileAnalysis Analyze(string fileName, string text,
-        IReadOnlyList<MetadataReference> references)
+        IReadOnlyList<MetadataReference> references, string configuration)
     {
         var sources = new Dictionary<string, byte[]>(StringComparer.Ordinal)
         {
             [fileName] = Encoding.UTF8.GetBytes(text)
         };
+        // The declared type names are syntax-only and always computed, so a built-in whose
+        // semantic analysis fails is still matched to its file and reported not cloneable with
+        // a reason — never a 500 for the whole list.
         var typeNames = StrategySourceEditor.DeclaredTypeFullNames(text);
         var simpleNames = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var typeName in typeNames)
@@ -162,11 +165,20 @@ internal static class WorkspaceBuiltInSources
                 simpleNames[typeName] = simpleName;
             }
         }
-        var runnable = WorkspaceParameters.RunnableStrategyTypeNames(sources, fileName, references).Count;
-        var probeName = ProbeName(text);
-        var renamed = StrategySourceEditor.RenameStrategyClass(sources, fileName, probeName,
-            references, out var probeReason);
-        return new FileAnalysis(typeNames, simpleNames, runnable, renamed != null, probeReason);
+        try
+        {
+            var runnable = WorkspaceParameters.RunnableStrategyTypeNames(sources, fileName, references,
+                configuration).Count;
+            var probeName = ProbeName(text);
+            var renamed = StrategySourceEditor.RenameStrategyClass(sources, fileName, probeName,
+                references, out var probeReason, configuration);
+            return new FileAnalysis(typeNames, simpleNames, runnable, renamed != null, probeReason);
+        }
+        catch (Exception)
+        {
+            // An unexpected analysis failure: not cloneable, with a reason.
+            return new FileAnalysis(typeNames, simpleNames, 0, false, WorkspaceParameters.ScanFailedReason);
+        }
     }
 
     /// <summary>The first probe class name that does not appear as an identifier in the file.</summary>

@@ -131,7 +131,9 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
         // out-of-range values are rejected with 400 before any run is admitted — and only supplied
         // values reach Lean through the existing manifest.Parameters path.
         var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
-        var scan = WorkspaceParameters.Scan(compiled.Sources, request.Path, references);
+        // The scan parses with the symbols of the configuration the run build itself uses.
+        var scan = WorkspaceParameters.Scan(compiled.Sources, request.Path, references,
+            WorkspaceBuildIdentity.Configuration);
         var parameterDescriptors = scan.Parameters.Select(parameter => new ParameterDescriptor(
                 parameter.Name, parameter.Type, parameter.Default, parameter.Min, parameter.Max,
                 parameter.Step,

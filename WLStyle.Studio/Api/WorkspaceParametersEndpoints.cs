@@ -33,7 +33,7 @@ public static class WorkspaceParametersEndpoints
                 workspace.ValidateSourcePath(path);
                 var snapshot = workspace.SnapshotScoped(path);
                 var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
-                var scan = WorkspaceParameters.Scan(snapshot, path, references);
+                var scan = WorkspaceParameters.Scan(snapshot, path, references, compile.Configuration);
                 return Results.Json(new
                 {
                     path,
