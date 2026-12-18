@@ -80,6 +80,9 @@ public static class StudioHost
         app.MapHistoryEndpoints();
         app.MapBacktestsEndpoints().MapStrategiesEndpoints();
         app.MapWorkspaceRunsEndpoints();
+        app.MapWorkspaceParametersEndpoints();
+        app.MapWorkspaceSettingsEndpoints();
+        app.MapWorkspaceStrategiesEndpoints();
         app.MapOptimizationsEndpoints();
         // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
         app.MapEditorEndpoints();
@@ -109,13 +112,31 @@ public static class StudioHost
 
     /// <summary>
     /// A build meant for a run references the same assemblies beside the configured launcher, so it
-    /// is compiled against the exact engine identities that will run it.
+    /// is compiled against the exact engine identities that will run it. Two further assemblies
+    /// that sit beside the launcher and that catalog built-in sources require are referenced when
+    /// present: Python.Runtime (QCAlgorithm.Log has a PyObject overload, so any strategy calling
+    /// Log fails CS0012 without it — e.g. BollingerSqueezeWLStyle), QuantConnect.Configuration
+    /// (WLParityDemo reads Config.Get) and NodaTime (the WLPhase4Transactions* algorithms bind
+    /// market-hours APIs whose signatures expose DateTimeZone). Editor (diagnostics) compiles
+    /// keep the per-project reference set, where these are not present.
     /// </summary>
+    private static readonly string[] OptionalRunAssemblies =
+        { "Python.Runtime.dll", "QuantConnect.Configuration.dll", "NodaTime.dll" };
+
     private static IReadOnlyList<string> ResolveRunAssemblyReferences(string leanCheckout, string launcherAssembly)
     {
         var directory = Path.GetDirectoryName(launcherAssembly) ?? string.Empty;
-        return LeanReferences.Select(reference => Path.Combine(
-            leanCheckout, directory, reference.Assembly)).ToArray();
+        var references = LeanReferences.Select(reference => Path.Combine(
+            leanCheckout, directory, reference.Assembly)).ToList();
+        foreach (var name in OptionalRunAssemblies)
+        {
+            var candidate = Path.Combine(leanCheckout, directory, name);
+            if (File.Exists(candidate))
+            {
+                references.Add(candidate);
+            }
+        }
+        return references;
     }
 
     private static void RejectAlternateBindSources(WebApplicationBuilder builder)
