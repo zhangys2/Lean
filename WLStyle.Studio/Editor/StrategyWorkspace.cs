@@ -346,6 +346,14 @@ public sealed class StrategyWorkspace
                     continue;
                 }
 
+                // Dot-files (".hidden.cs", AppleDouble "._Foo.cs", Studio's own temporary
+                // files) are skipped like dot-directories: a stray dot-file must not break
+                // listing, snapshots, compiles, runs or creates.
+                if (Path.GetFileName(entry).StartsWith('.'))
+                {
+                    continue;
+                }
+
                 if (!IsAllowedExtension(entry)) continue;
                 EnsureNoLinksAbsolute(entry, allowMissing: false);
                 yield return (entry, new FileInfo(entry).Length);

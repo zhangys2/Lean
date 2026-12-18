@@ -169,12 +169,22 @@ public sealed class StudioSettingsStore
     /// <summary>
     /// The strategy id a workspace run records. Created on first need: a missing settings file is
     /// created with a fresh id and empty settings. A corrupt file is left untouched and yields
-    /// null (the run proceeds without an id rather than overwriting the file silently).
+    /// null (the run proceeds without an id rather than overwriting the file silently). A source
+    /// that no longer exists (renamed or deleted while the compile ran) yields null too: no
+    /// settings file is created for a path that is not a strategy anymore, and the run has no id.
     /// </summary>
     public string? GetOrCreateId(string strategyPath)
     {
         lock (_workspace.Gate)
         {
+            try
+            {
+                _workspace.ValidateSourcePath(strategyPath);
+            }
+            catch (EditorNotFoundException)
+            {
+                return null;
+            }
             var current = Read(strategyPath);
             if (current.Corrupt)
             {
@@ -186,6 +196,43 @@ public sealed class StudioSettingsStore
             }
             var written = Write(strategyPath, current.Revision, new StrategySettingsData());
             return written.Id;
+        }
+    }
+
+    /// <summary>
+    /// Moves a leftover settings file aside: settings exist at <paramref name="strategyPath"/>
+    /// but the source does not. New, Clone, Rename and Restore to that path must not inherit
+    /// them, so the file is moved — without loss, bytes and id intact — to a unique dot-name
+    /// next to it that the settings API never reads (strategy paths may not contain dot
+    /// segments). Does nothing when there are no settings or the source exists. Returns true
+    /// when a file was moved.
+    /// </summary>
+    public bool MoveLeftoverAside(string strategyPath)
+    {
+        lock (_workspace.Gate)
+        {
+            var fullPath = FullPath(SettingsRelativePath(strategyPath));
+            StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+            if (!File.Exists(fullPath))
+            {
+                return false;
+            }
+            StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: false);
+            try
+            {
+                _workspace.ValidateSourcePath(strategyPath);
+                return false; // the source exists: these are live settings, not a leftover
+            }
+            catch (EditorNotFoundException)
+            {
+            }
+            var directory = Path.GetDirectoryName(fullPath)!;
+            var asidePath = Path.Combine(directory,
+                ".leftover-" + Guid.NewGuid().ToString("N") + "-" + Path.GetFileName(fullPath));
+            StrategyWorkspace.EnsureNoLinksAbsolute(asidePath, allowMissing: true);
+            WorkspaceFileSystem.MoveNoReplace(fullPath, asidePath);
+            SyncDirectory(directory);
+            return true;
         }
     }
 

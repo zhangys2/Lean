@@ -28,10 +28,17 @@ public sealed class TrashOrigin
 ///
 /// Two-file operations define their order so a failure between the moves loses neither file and
 /// the leftover state is recoverable:
-/// - rename moves the settings first (a no-op when the from-side file is already gone), then the
-///   source; a retry after an interruption completes because the source hash still matches;
+/// - rename checks everything before moving anything (compile idle, source exists, source hash,
+///   different target, target source absent, target settings absent or a leftover), moves a
+///   leftover settings file at the target aside, then moves the source, then the settings; a
+///   failed source move leaves the settings untouched at the old path, and an interrupted rename
+///   is completed by a retry (the source already at the target is recognized by its hash);
 /// - delete writes origin.json (with content hashes) first, then moves the source, then the
-///   settings; restore verifies hashes, skips files already back in place, and never overwrites.
+///   settings; restore checks both targets and compares hashes before moving either file, so a
+///   refusal leaves the trash entry complete.
+/// A settings file whose source does not exist is a leftover: New, Clone, Rename and Restore to
+/// that path never inherit it — it is moved aside, without loss, to a unique dot-name the
+/// settings API never reads (restoring the trash entry it belongs to, same hash, uses it).
 /// </summary>
 public sealed class WorkspaceStrategyFiles
 {
@@ -63,7 +70,7 @@ public sealed class WorkspaceStrategyFiles
     }
 
     /// <summary>Test seam: returning true injects a failure at the named point ("between-moves").</summary>
-    public Func<string, bool> FaultSeam { get; set; }
+    internal Func<string, bool>? FaultSeam { get; set; }
 
     private void Fault(string point)
     {
@@ -106,9 +113,9 @@ public sealed class WorkspaceStrategyFiles
             }
             var bytes = snapshot[fromPath];
             var text = SourceTextFormat.Detect(bytes).Decode(bytes);
-            var renamed = StrategySourceEditor.RenameClass(text, oldName, className)
+            var renamed = StrategySourceEditor.RenameClass(text, oldName, className, out var reason)
                 ?? throw new EditorValidationException(
-                    $"The strategy class '{oldName}' could not be renamed in '{fromPath}'.");
+                    $"The strategy class '{oldName}' could not be renamed in '{fromPath}': {reason}.");
             return Clone(fromPath, toPath, renamed);
         }
     }
@@ -119,13 +126,26 @@ public sealed class WorkspaceStrategyFiles
         return index < 0 ? fullName : fullName[(index + 1)..];
     }
 
-    /// <summary>Creates a brand-new source file; an existing target is a conflict.</summary>
-    public SourceFileDto CreateNew(string path, string text) => _workspace.CreateNew(path, text);
+    /// <summary>
+    /// Creates a brand-new source file; an existing target is a conflict. A leftover settings
+    /// file at the target (settings exist, source does not) is moved aside first, without loss,
+    /// so the new file never inherits it.
+    /// </summary>
+    public SourceFileDto CreateNew(string path, string text)
+    {
+        lock (_workspace.Gate)
+        {
+            _settings.MoveLeftoverAside(path);
+            return _workspace.CreateNew(path, text);
+        }
+    }
 
     /// <summary>
     /// Clones a workspace strategy: the renamed source text is created at the target (no-replace)
     /// and the source's settings are copied under a new id. A corrupt source settings file
-    /// refuses the clone rather than silently dropping the settings.
+    /// refuses the clone rather than silently dropping the settings. A leftover settings file at
+    /// the target (settings exist, source does not) is moved aside, without loss, so the copy
+    /// never inherits it; an existing target source is a conflict.
     /// </summary>
     public SourceFileDto Clone(string fromPath, string toPath, string newText)
     {
@@ -137,38 +157,147 @@ public sealed class WorkspaceStrategyFiles
                 throw new EditorValidationException(
                     $"Settings for '{fromPath}' are corrupt; repair them before cloning.");
             }
-            var targetSettings = _settings.Read(toPath);
-            if (targetSettings.Exists)
-            {
-                throw new EditorConflictException(
-                    $"Settings for '{toPath}' already exist.", targetSettings.Revision);
-            }
+            _settings.MoveLeftoverAside(toPath);
             var created = _workspace.CreateNew(toPath, newText);
             if (snapshot.Exists)
             {
                 // The target settings file is absent, so the store mints a new id for the copy.
-                _settings.Write(toPath, targetSettings.Revision, snapshot.Settings);
+                var target = _settings.Read(toPath);
+                _settings.Write(toPath, target.Revision, snapshot.Settings);
             }
             return created;
         }
     }
 
     /// <summary>
-    /// Renames/moves a strategy: settings first (idempotent), then the source, keeping the id.
-    /// Refused while a compile is running; the source must match the expected hash and the target
-    /// must not exist.
+    /// Renames/moves a strategy, keeping the settings id. Everything is checked before anything
+    /// moves: no compile running, the source exists and matches the expected hash, the target
+    /// differs from the source (same path: 400, nothing touched), the target source is absent,
+    /// and the target settings are absent or a leftover. A leftover settings file at the target
+    /// is moved aside first (never inherited, never deleted); then the source moves, then the
+    /// settings. A failed source move leaves the settings untouched at the old path. An
+    /// interrupted rename is completed by a retry: a source already at the target with the
+    /// expected hash is recognized as this rename's own earlier move.
     /// </summary>
     public void Rename(string fromPath, string toPath, string expectedSourceHash)
     {
         lock (_workspace.Gate)
         {
             EnsureNoCompileRunning();
-            _workspace.ValidateSourcePath(fromPath);
-            ValidateTargetPath(toPath);
-            MoveSettingsForRename(fromPath, toPath);
-            Fault("between-moves");
-            MoveSource(fromPath, toPath, expectedSourceHash);
+            var fromFull = ResolveTarget(fromPath); // path shape, containment, extension, links
+            var sourceExists = File.Exists(fromFull);
+            if (sourceExists)
+            {
+                var source = _workspace.Read(fromPath); // validates the path and the existence
+                if (!SourceHash.Matches(expectedSourceHash ?? string.Empty, source.SourceHash))
+                {
+                    throw new EditorConflictException(
+                        $"Source file '{fromPath}' changed since it was read.", source.SourceHash);
+                }
+            }
+            var toFull = ResolveTarget(toPath);
+            if (string.Equals(fromPath, toPath, StringComparison.Ordinal))
+            {
+                throw new EditorValidationException(
+                    $"'{toPath}' is the same path as '{fromPath}'; nothing was moved.");
+            }
+
+            if (sourceExists)
+            {
+                if (File.Exists(toFull))
+                {
+                    throw new EditorConflictException($"Source file '{toPath}' already exists.",
+                        ComputeFileHash(toFull));
+                }
+
+                var fromSettingsFull = FullPath(_settings.SettingsRelativePath(fromPath));
+                var toSettingsFull = FullPath(_settings.SettingsRelativePath(toPath));
+                var hasSettings = File.Exists(fromSettingsFull);
+                if (hasSettings)
+                {
+                    StrategyWorkspace.EnsureNoLinksAbsolute(fromSettingsFull, allowMissing: false);
+                }
+                if (File.Exists(toSettingsFull))
+                {
+                    // The target source is absent (checked above), so these settings are a
+                    // leftover: move them aside, without loss, before anything else moves.
+                    StrategyWorkspace.EnsureNoLinksAbsolute(toSettingsFull, allowMissing: false);
+                    _settings.MoveLeftoverAside(toPath);
+                }
+
+                Fault("source-move");
+                var directory = Path.GetDirectoryName(toFull)!;
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
+                WorkspaceFileSystem.CreateDirectory(directory);
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
+                StrategyWorkspace.EnsureNoLinksAbsolute(fromFull, allowMissing: false);
+                WorkspaceFileSystem.MoveNoReplace(fromFull, toFull);
+                Fault("between-moves");
+
+                if (hasSettings)
+                {
+                    var settingsDirectory = Path.GetDirectoryName(toSettingsFull)!;
+                    StrategyWorkspace.EnsureNoLinksAbsolute(settingsDirectory, allowMissing: true);
+                    WorkspaceFileSystem.CreateDirectory(settingsDirectory);
+                    StrategyWorkspace.EnsureNoLinksAbsolute(settingsDirectory, allowMissing: false);
+                    WorkspaceFileSystem.MoveNoReplace(fromSettingsFull, toSettingsFull);
+                    StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(fromSettingsFull)!);
+                }
+                StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(fromFull)!);
+                return;
+            }
+
+            // The source is gone from the old path. A retry of an interrupted rename finds it at
+            // the target with the expected hash; anything else is a plain conflict or a 404.
+            if (File.Exists(toFull))
+            {
+                var targetHash = ComputeFileHash(toFull);
+                if (!SourceHash.Matches(expectedSourceHash ?? string.Empty, targetHash))
+                {
+                    throw new EditorConflictException($"Source file '{toPath}' already exists.", targetHash);
+                }
+                CompleteInterruptedRename(fromPath, toPath);
+                return;
+            }
+            throw new EditorNotFoundException($"Source file '{fromPath}' does not exist.");
         }
+    }
+
+    /// <summary>
+    /// Completes the settings phase of an interrupted rename whose source already moved to the
+    /// target (recognized by its hash). Settings still at the old path move over; settings
+    /// already at the target mean the rename finished; live settings put at the target meanwhile
+    /// are a conflict, never overwritten.
+    /// </summary>
+    private void CompleteInterruptedRename(string fromPath, string toPath)
+    {
+        var fromSettingsFull = FullPath(_settings.SettingsRelativePath(fromPath));
+        var toSettingsFull = FullPath(_settings.SettingsRelativePath(toPath));
+        var hasSettings = File.Exists(fromSettingsFull);
+        var targetExists = File.Exists(toSettingsFull);
+        if (hasSettings)
+        {
+            StrategyWorkspace.EnsureNoLinksAbsolute(fromSettingsFull, allowMissing: false);
+        }
+        if (targetExists)
+        {
+            StrategyWorkspace.EnsureNoLinksAbsolute(toSettingsFull, allowMissing: false);
+        }
+        if (!hasSettings)
+        {
+            return; // settings already moved (or the source never had any): the rename is done
+        }
+        if (targetExists)
+        {
+            throw new EditorConflictException(
+                $"Settings for '{toPath}' already exist.", ComputeFileHash(toSettingsFull));
+        }
+        var directory = Path.GetDirectoryName(toSettingsFull)!;
+        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
+        WorkspaceFileSystem.CreateDirectory(directory);
+        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
+        WorkspaceFileSystem.MoveNoReplace(fromSettingsFull, toSettingsFull);
+        StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(fromSettingsFull)!);
     }
 
     /// <summary>
@@ -275,10 +404,13 @@ public sealed class WorkspaceStrategyFiles
     }
 
     /// <summary>
-    /// Restores one trash entry to the original path (or <paramref name="targetPath"/>). Files
-    /// are hash-verified against the origin record, never overwrite an existing different target,
-    /// and files already back in place (an interrupted earlier restore) are skipped. The entry is
-    /// removed only when every file is back.
+    /// Restores one trash entry to the original path (or <paramref name="targetPath"/>). Both
+    /// targets are checked and hashes compared before either file moves, so a refusal leaves the
+    /// trash entry complete. Files already back in place with the recorded bytes are skipped; a
+    /// different existing target is a conflict, never overwritten; a leftover settings file at
+    /// the target (settings exist, source does not) is moved aside without loss — unless its
+    /// hash matches the entry's settings, in which case it is the entry's own file coming back
+    /// and is used. The entry is removed only when every file is back.
     /// </summary>
     public string RestoreTrash(string entryId, string? targetPath)
     {
@@ -298,41 +430,126 @@ public sealed class WorkspaceStrategyFiles
             var origin = ReadOrigin(entryFull)
                 ?? throw new EditorValidationException($"Trash entry '{entryId}' has no readable origin record.");
             var target = targetPath ?? origin.Path;
-            ValidateTargetPath(target);
+            var targetFull = ResolveTarget(target);
 
-            // Source file back into the workspace.
             var entrySource = FullPath(entryRelative + "/source");
-            var targetFull = FullPath(target);
+            var entrySettings = FullPath(entryRelative + "/settings");
+            var settingsTarget = FullPath(_settings.SettingsRelativePath(target));
+
+            // Phase 1: check both targets and compare hashes; move nothing.
+            bool moveSource;
             if (File.Exists(entrySource))
             {
                 StrategyWorkspace.EnsureNoLinksAbsolute(entrySource, allowMissing: false);
                 VerifyHash(entrySource, origin.SourceHash, entryId);
-                EnsureCanAddFile(new FileInfo(entrySource).Length, targetFull);
-                MoveRecoverably(entrySource, targetFull, origin.SourceHash);
+                if (File.Exists(targetFull))
+                {
+                    StrategyWorkspace.EnsureNoLinksAbsolute(targetFull, allowMissing: false);
+                    var existingHash = ComputeFileHash(targetFull);
+                    if (!string.Equals(existingHash, origin.SourceHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new EditorConflictException("The restore target already exists.", existingHash);
+                    }
+                    moveSource = false; // already back in place with the recorded bytes
+                }
+                else
+                {
+                    EnsureCanAddFile(new FileInfo(entrySource).Length, targetFull);
+                    moveSource = true;
+                }
             }
-            else if (!File.Exists(targetFull) || ComputeFileHash(targetFull) != origin.SourceHash)
+            else
             {
-                throw new EditorValidationException(
-                    $"Trash entry '{entryId}' is incomplete: the source file is neither in the entry nor back in place.");
+                // The entry's source file is gone: it must already be back with the recorded bytes.
+                if (!File.Exists(targetFull))
+                {
+                    throw new EditorValidationException(
+                        $"Trash entry '{entryId}' is incomplete: the source file is neither in the entry nor back in place.");
+                }
+                StrategyWorkspace.EnsureNoLinksAbsolute(targetFull, allowMissing: false);
+                if (!string.Equals(ComputeFileHash(targetFull), origin.SourceHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new EditorValidationException(
+                        $"Trash entry '{entryId}' is incomplete: the source file is neither in the entry nor back in place.");
+                }
+                moveSource = false;
             }
 
-            // Settings file back under .studio, when the entry had one.
+            var moveSettings = false;
+            var asideLeftover = false;
             if (origin.SettingsPath != null)
             {
-                var entrySettings = FullPath(entryRelative + "/settings");
-                var settingsTarget = FullPath(_settings.SettingsRelativePath(target));
                 if (File.Exists(entrySettings))
                 {
                     StrategyWorkspace.EnsureNoLinksAbsolute(entrySettings, allowMissing: false);
                     VerifyHash(entrySettings, origin.SettingsHash ?? string.Empty, entryId);
-                    MoveRecoverably(entrySettings, settingsTarget, origin.SettingsHash ?? string.Empty);
+                    if (File.Exists(settingsTarget))
+                    {
+                        StrategyWorkspace.EnsureNoLinksAbsolute(settingsTarget, allowMissing: false);
+                        var existingHash = ComputeFileHash(settingsTarget);
+                        if (string.Equals(existingHash, origin.SettingsHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // The entry's own settings are already back (same hash): use them.
+                            moveSettings = false;
+                        }
+                        else if (File.Exists(targetFull))
+                        {
+                            throw new EditorConflictException("The restore target already exists.", existingHash);
+                        }
+                        else
+                        {
+                            // A leftover that is not the entry's: move it aside, without loss.
+                            asideLeftover = true;
+                            moveSettings = true;
+                        }
+                    }
+                    else
+                    {
+                        moveSettings = true;
+                    }
                 }
-                else if (!File.Exists(settingsTarget)
-                         || ComputeFileHash(settingsTarget) != origin.SettingsHash)
+                else
                 {
-                    throw new EditorValidationException(
-                        $"Trash entry '{entryId}' is incomplete: the settings file is neither in the entry nor back in place.");
+                    // The entry's settings file is gone: it must already be back with the recorded bytes.
+                    if (!File.Exists(settingsTarget))
+                    {
+                        throw new EditorValidationException(
+                            $"Trash entry '{entryId}' is incomplete: the settings file is neither in the entry nor back in place.");
+                    }
+                    StrategyWorkspace.EnsureNoLinksAbsolute(settingsTarget, allowMissing: false);
+                    if (!string.Equals(ComputeFileHash(settingsTarget), origin.SettingsHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new EditorValidationException(
+                            $"Trash entry '{entryId}' is incomplete: the settings file is neither in the entry nor back in place.");
+                    }
                 }
+            }
+
+            // Phase 2: only now move anything.
+            if (asideLeftover)
+            {
+                _settings.MoveLeftoverAside(target);
+            }
+            if (moveSource)
+            {
+                var directory = Path.GetDirectoryName(targetFull)!;
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
+                WorkspaceFileSystem.CreateDirectory(directory);
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
+                WorkspaceFileSystem.MoveNoReplace(entrySource, targetFull);
+            }
+            if (moveSettings)
+            {
+                var directory = Path.GetDirectoryName(settingsTarget)!;
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
+                WorkspaceFileSystem.CreateDirectory(directory);
+                StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
+                WorkspaceFileSystem.MoveNoReplace(entrySettings, settingsTarget);
+                StudioSettingsStore.SyncDirectory(directory);
+            }
+            if (moveSource)
+            {
+                StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(targetFull)!);
             }
 
             // Every file is back: remove the entry (origin record last removed with the folder).
@@ -340,79 +557,6 @@ public sealed class WorkspaceStrategyFiles
             Directory.Delete(entryFull, recursive: true);
             return target;
         }
-    }
-
-    private void MoveSettingsForRename(string fromPath, string toPath)
-    {
-        var fromRelative = _settings.SettingsRelativePath(fromPath);
-        var toRelative = _settings.SettingsRelativePath(toPath);
-        var fromFull = FullPath(fromRelative);
-        var toFull = FullPath(toRelative);
-        if (!File.Exists(fromFull))
-        {
-            return; // no settings (or already moved by an interrupted earlier attempt)
-        }
-        StrategyWorkspace.EnsureNoLinksAbsolute(fromFull, allowMissing: false);
-        if (File.Exists(toFull))
-        {
-            StrategyWorkspace.EnsureNoLinksAbsolute(toFull, allowMissing: false);
-            if (ComputeFileHash(fromFull) == ComputeFileHash(toFull))
-            {
-                // Identical bytes at the target: the move already happened; drop the leftover.
-                WorkspaceFileSystem.DeleteFile(fromFull);
-                return;
-            }
-            throw new EditorConflictException(
-                $"Settings for '{toPath}' already exist.", ComputeFileHash(toFull));
-        }
-        var directory = Path.GetDirectoryName(toFull)!;
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
-        WorkspaceFileSystem.CreateDirectory(directory);
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
-        WorkspaceFileSystem.MoveNoReplace(fromFull, toFull);
-    }
-
-    private void MoveSource(string fromPath, string toPath, string expectedSourceHash)
-    {
-        var source = _workspace.Read(fromPath);
-        if (!SourceHash.Matches(expectedSourceHash ?? string.Empty, source.SourceHash))
-        {
-            throw new EditorConflictException(
-                $"Source file '{fromPath}' changed since it was read.", source.SourceHash);
-        }
-        var fromFull = FullPath(fromPath);
-        var toFull = FullPath(toPath);
-        if (File.Exists(toFull))
-        {
-            throw new EditorConflictException($"Source file '{toPath}' already exists.",
-                ComputeFileHash(toFull));
-        }
-        var directory = Path.GetDirectoryName(toFull)!;
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
-        WorkspaceFileSystem.CreateDirectory(directory);
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
-        StrategyWorkspace.EnsureNoLinksAbsolute(fromFull, allowMissing: false);
-        WorkspaceFileSystem.MoveNoReplace(fromFull, toFull);
-    }
-
-    /// <summary>Moves a file to a target that must not exist; an identical target is left in place.</summary>
-    private static void MoveRecoverably(string fromFull, string toFull, string expectedHash)
-    {
-        if (File.Exists(toFull))
-        {
-            StrategyWorkspace.EnsureNoLinksAbsolute(toFull, allowMissing: false);
-            if (ComputeFileHash(toFull) == expectedHash)
-            {
-                WorkspaceFileSystem.DeleteFile(fromFull);
-                return;
-            }
-            throw new EditorConflictException("The restore target already exists.", ComputeFileHash(toFull));
-        }
-        var directory = Path.GetDirectoryName(toFull)!;
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: true);
-        WorkspaceFileSystem.CreateDirectory(directory);
-        StrategyWorkspace.EnsureNoLinksAbsolute(directory, allowMissing: false);
-        WorkspaceFileSystem.MoveNoReplace(fromFull, toFull);
     }
 
     private void EnsureNoCompileRunning()
@@ -448,12 +592,6 @@ public sealed class WorkspaceStrategyFiles
             throw new EditorValidationException(
                 $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
         }
-    }
-
-    /// <summary>Validates a target source path (may not exist yet) and returns nothing.</summary>
-    private void ValidateTargetPath(string path)
-    {
-        ResolveTarget(path);
     }
 
     /// <summary>
