@@ -33,6 +33,7 @@ public static class StudioHost
         var roots = ResolveRoots(options.Roots);
         var resolver = new RootedPathResolver(roots);
         var credentialPath = ResolveCredentialPath(options.CredentialPath, resolver.CanonicalRoots);
+        var backtestOptions = BacktestRunOptions.Load(builder.Configuration);
 
         builder.WebHost.ConfigureKestrel(kestrel => kestrel.Listen(bind.Address, bind.Port));
         builder.Services.AddSingleton(options);
@@ -63,8 +64,10 @@ public static class StudioHost
                 Configuration = ResolveEditorConfiguration(options.Editor.Configuration),
                 Timeout = TimeSpan.FromSeconds(Math.Clamp(options.Editor.TimeoutSeconds, 1, 3600)),
                 MaxCpuCount = Math.Clamp(options.Editor.MaxCpuCount, 1, 8),
-                AssemblyReferences = ResolveLeanAssemblyReferences(roots.LeanCheckout, options.Editor.Configuration)
+                AssemblyReferences = ResolveLeanAssemblyReferences(roots.LeanCheckout, options.Editor.Configuration),
+                RunAssemblyReferences = ResolveRunAssemblyReferences(roots.LeanCheckout, backtestOptions.LauncherAssembly)
             });
+        builder.Services.AddSingleton<WorkspaceRunService>();
 
         var app = builder.Build();
         app.UseStudioSecurity();
@@ -76,6 +79,7 @@ public static class StudioHost
         app.MapResultsEndpoints();
         app.MapHistoryEndpoints();
         app.MapBacktestsEndpoints().MapStrategiesEndpoints();
+        app.MapWorkspaceRunsEndpoints();
         app.MapOptimizationsEndpoints();
         // Behind UseStudioSecurity: remote-mode login and CSRF apply to these too.
         app.MapEditorEndpoints();
@@ -90,18 +94,28 @@ public static class StudioHost
         _ => throw new InvalidOperationException("Editor build configuration must be Debug or Release.")
     };
 
-    private static IReadOnlyList<string> ResolveLeanAssemblyReferences(string leanCheckout, string configuration)
+    private static readonly (string Project, string Assembly)[] LeanReferences =
     {
-        var references = new (string Project, string Assembly)[]
-        {
-            ("Algorithm.WLStyle", "QuantConnect.Algorithm.WLStyle.dll"),
-            ("Algorithm.Framework", "QuantConnect.Algorithm.Framework.dll"),
-            ("Algorithm", "QuantConnect.Algorithm.dll"),
-            ("Common", "QuantConnect.Common.dll"),
-            ("Indicators", "QuantConnect.Indicators.dll")
-        };
-        return references.Select(reference => Path.Combine(
+        ("Algorithm.WLStyle", "QuantConnect.Algorithm.WLStyle.dll"),
+        ("Algorithm.Framework", "QuantConnect.Algorithm.Framework.dll"),
+        ("Algorithm", "QuantConnect.Algorithm.dll"),
+        ("Common", "QuantConnect.Common.dll"),
+        ("Indicators", "QuantConnect.Indicators.dll")
+    };
+
+    private static IReadOnlyList<string> ResolveLeanAssemblyReferences(string leanCheckout, string configuration) =>
+        LeanReferences.Select(reference => Path.Combine(
             leanCheckout, reference.Project, "bin", configuration, reference.Assembly)).ToArray();
+
+    /// <summary>
+    /// A build meant for a run references the same assemblies beside the configured launcher, so it
+    /// is compiled against the exact engine identities that will run it.
+    /// </summary>
+    private static IReadOnlyList<string> ResolveRunAssemblyReferences(string leanCheckout, string launcherAssembly)
+    {
+        var directory = Path.GetDirectoryName(launcherAssembly) ?? string.Empty;
+        return LeanReferences.Select(reference => Path.Combine(
+            leanCheckout, directory, reference.Assembly)).ToArray();
     }
 
     private static void RejectAlternateBindSources(WebApplicationBuilder builder)

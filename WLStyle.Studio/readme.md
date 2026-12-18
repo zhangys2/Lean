@@ -40,6 +40,57 @@ capture is off unless explicitly checked and remains subject to the engine's bou
 - The engine DLL is **re-verified by digest at launch**; a replacement between that check and the child's load is not excluded. This is a same-user local race on a single-user tool, and running the launcher from a pinned copy of the tree is deliberately not done.
 - Chart artifacts are opened only as regular files inside the run's chart folder; symlinks, FIFOs, devices and sockets are refused. A **hard link** to another file is not detected and is served under its in-folder name. The regular-file check can race another process that swaps the entry for a FIFO before the descriptor is opened, so the open may block before containment is verified. The non-Linux, non-Windows fallback checks file attributes only, so it does not prove the entry is a regular file.
 
+## Workspace runs
+
+`POST /api/workspace/runs` with `{ path, sourceHash, settings }` compiles one
+workspace file plus `shared/**/*.cs` and backtests exactly that build; built-in
+strategies keep running through `POST /api/backtests` unchanged. `sourceHash` is
+the saved file's hash from the editor API. The build references the five Lean
+assemblies beside the configured launcher, uses the fixed assembly name
+`WLStyle.Workspace.Strategy` with a portable pdb, and must yield exactly one
+runnable `WLStrategyBase` type (metadata reads only; the assembly is never
+loaded into Studio), and that type must be declared in the selected file — a
+strategy that lives only in `shared/**` is refused (decided from the build's
+portable pdb, so a partial class with a part in the selected file counts).
+`settings.strategy` is not authoritative — the compiled file defines the
+strategy. A workspace descriptor uses only facts from its own bytes plus the
+engine contract: a workspace type that shares a built-in's name does not
+inherit the built-in's pinned settings. Workspace strategies do not accept
+`settings.parameters` yet (parameter parsing is a later PR); supplying them is
+refused with **400**.
+
+Responses: **202** `{ id, status, resultUrl }` as `/api/backtests`;
+**409** `source-changed` when the file no longer matches, also if it (or a
+compiled shared file) changes during the compile; **409** `another-run-active`,
+checked before compiling and again at admission; **422** `compile-failed` with
+the existing diagnostic shape (compile errors, zero or several strategies, or
+the one strategy not declared in the selected file); **400** for bad paths or
+settings, and for a compiled source path that is nested deeper or longer than
+the run delete budget allows (the run would otherwise be undeletable; refused
+before any run folder is created, naming the file); **404** for a missing file;
+**429** when a compile is already running. Same body cap, login and CSRF
+protection as the existing endpoints. If the client disconnects during the
+compile or before admission, the compile is cancelled and no run starts; after
+the run is created a disconnect changes nothing. No failure before admission
+creates a run folder.
+
+The run snapshots the compiled bytes into its `build/` folder under the fixed
+name and launches them through the existing digest checks — never the
+configured DLL or an earlier build. Before launch the exact compiled sources
+are written read-only to the run's `source/` folder, keeping relative paths,
+and the manifest records the workspace path, per-file hashes and one aggregate
+hash (`workspaceSource`; `sourceRevision` carries the aggregate hash).
+`GET /api/runs/{id}/source` returns them (`404 source-unavailable` for runs
+without a record, `409 source-changed` if a stored file no longer matches its
+recorded hash). History shows the recorded source hash instead of
+"unavailable", and the run view describes a workspace run from its own manifest
+record — never from a built-in catalog entry of the same name. A run whose source
+record is present but invalid still shows its recorded dates, resolution, capital,
+sizer and costs, but not its strategy, symbols or parameters. Run deletion and
+its fingerprint cover `source/` automatically (the fingerprint walks the whole
+run tree). Manifests written before these fields existed still load and show as
+before.
+
 ## Tests
 
 The real-engine integration tests are **not hermetic**: they need the checkout's **Release** artifacts

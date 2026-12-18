@@ -161,6 +161,8 @@ public sealed record RunManifest
     /// <summary>Digest of the engine (WLStyle) DLL bytes used for the capability contract probe.</summary>
     public string EngineDigest { get; set; } = "unavailable";
     public string SourceRevision { get; set; } = "unavailable";
+    /// <summary>Recorded workspace source of this run's build; null for built-in catalog runs.</summary>
+    public WorkspaceSourceRecord WorkspaceSource { get; set; }
     public string BuiltType { get; set; } = string.Empty;
     public string ConfigPath { get; set; } = string.Empty;
     public string StdoutPath { get; set; } = string.Empty;

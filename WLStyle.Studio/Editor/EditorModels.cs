@@ -18,8 +18,13 @@ public sealed record EditorFileListDto(
     [property: JsonPropertyName("files")] IReadOnlyList<string> Files);
 
 /// <summary>Wire shape of the body of POST /api/editor/compile.</summary>
+/// <param name="SourceHash">
+/// Whole-workspace aggregate hash, or the selected file's hash when <see cref="Path"/> is set.
+/// </param>
+/// <param name="Path">Optional workspace-relative file: compiles that file plus shared/** only.</param>
 public sealed record CompileRequestDto(
-    [property: JsonPropertyName("sourceHash")] string? SourceHash = null);
+    [property: JsonPropertyName("sourceHash")] string? SourceHash = null,
+    [property: JsonPropertyName("path")] string? Path = null);
 
 /// <summary>Wire shape of one diagnostic in a compile result.</summary>
 public sealed record CompileDiagnosticDto(
@@ -38,6 +43,35 @@ public sealed record CompileResultDto(
     [property: JsonPropertyName("success")] bool Success,
     [property: JsonPropertyName("durationMs")] long DurationMs,
     [property: JsonPropertyName("diagnostics")] IReadOnlyList<CompileDiagnosticDto> Diagnostics);
+
+/// <summary>Outcome of a workspace run build (<see cref="CompileService.CompileWorkspaceAsync"/>).</summary>
+public enum WorkspaceCompileOutcome
+{
+    Success,
+    /// <summary>The selected file (or a compiled shared file) no longer matches; no output is kept.</summary>
+    SourceChanged,
+    Failed,
+    /// <summary>The caller cancelled (client disconnect); no output is kept and no run may start.</summary>
+    Cancelled
+}
+
+/// <summary>
+/// Result of a workspace run build. <see cref="Sources"/>, <see cref="Assembly"/> and
+/// <see cref="Symbols"/> are present only on <see cref="WorkspaceCompileOutcome.Success"/>;
+/// <see cref="AggregateHash"/> is the aggregate hash over exactly the compiled sources.
+/// <see cref="TypeDeclarations"/> maps each compiled type to the workspace-relative files that
+/// declare it (from the build's portable pdb); null when the symbols could not be read.
+/// </summary>
+public sealed record WorkspaceCompileResult(
+    WorkspaceCompileOutcome Outcome,
+    string SourceHash,
+    string AggregateHash,
+    long DurationMs,
+    IReadOnlyList<CompileDiagnosticDto> Diagnostics,
+    IReadOnlyDictionary<string, byte[]> Sources,
+    byte[] Assembly,
+    byte[] Symbols,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? TypeDeclarations = null);
 
 public sealed class EditorValidationException(string message) : Exception(message);
 

@@ -1,0 +1,164 @@
+using System.Net;
+using System.Text.Json;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Backtests;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>
+/// One real-engine test: a workspace SMA strategy on the local SPY sample data completes with
+/// trades, then a changed parameter default in the source changes the result. Needs the Release
+/// solution built and the repo Data tree; otherwise inconclusive.
+/// </summary>
+[TestFixture]
+[Category("RealBacktest")]
+public class WorkspaceRunRealEngineTests
+{
+    private static string RealDotnet()
+    {
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet");
+        return Path.Combine(dotnetRoot, "dotnet");
+    }
+
+    private static string SmaSource(int fastDefault) =>
+        "using System.Collections.Generic;\n" +
+        "using QuantConnect;\n" +
+        "using QuantConnect.Algorithm.WLStyle;\n" +
+        "using QuantConnect.Data;\n" +
+        "using QuantConnect.Orders;\n" +
+        "\n" +
+        "namespace WorkspaceStrategies\n" +
+        "{\n" +
+        "    public sealed class SmaWorkspaceStrategy : WLStrategyBase\n" +
+        "    {\n" +
+        "        private readonly Dictionary<Symbol, TimeSeries> _fast = new();\n" +
+        "        private readonly Dictionary<Symbol, TimeSeries> _slow = new();\n" +
+        "\n" +
+        "        public override void Initialize()\n" +
+        "        {\n" +
+        "            SetStartDate(2013, 10, 7);\n" +
+        "            SetEndDate(2013, 10, 11);\n" +
+        "            SetCash(100000);\n" +
+        "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Initialize(BarHistory bars)\n" +
+        "        {\n" +
+        "            var fastPeriod = AddParameter(\"Fast\", " + fastDefault + ", 5, 15, 1);\n" +
+        "            var slowPeriod = AddParameter(\"Slow\", 30, 20, 50, 1);\n" +
+        "            _fast.Add(bars.Symbol, WLSeries.SMA(bars.Close, fastPeriod));\n" +
+        "            _slow.Add(bars.Symbol, WLSeries.SMA(bars.Close, slowPeriod));\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Execute(BarHistory bars, int idx)\n" +
+        "        {\n" +
+        "            if (idx == 0)\n" +
+        "            {\n" +
+        "                return;\n" +
+        "            }\n" +
+        "            if (_fast[bars.Symbol].CrossesOver(_slow[bars.Symbol], idx)\n" +
+        "                && !HasOpenPosition(bars, PositionType.Long))\n" +
+        "            {\n" +
+        "                PlaceTrade(bars, TransactionType.Buy, OrderType.Market, 1m, signalName: \"SMA crossover\");\n" +
+        "            }\n" +
+        "            else if (_fast[bars.Symbol].CrossesUnder(_slow[bars.Symbol], idx)\n" +
+        "                && HasOpenPosition(bars, PositionType.Long))\n" +
+        "            {\n" +
+        "                ClosePosition(bars, \"SMA crossunder\");\n" +
+        "            }\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+
+    private const string TypeName = "WorkspaceStrategies.SmaWorkspaceStrategy";
+
+    private static string ResultPath(string results, string id) =>
+        Path.Combine(results, id, TypeName + ".json");
+
+    private static int TradeCount(string results, string id)
+    {
+        Assert.IsTrue(File.Exists(ResultPath(results, id)), "result document missing for " + id);
+        using var document = JsonDocument.Parse(File.ReadAllText(ResultPath(results, id)));
+        return document.RootElement.GetProperty("totalPerformance").GetProperty("closedTrades").GetArrayLength();
+    }
+
+    private static string ClosedTradesText(string results, string id)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(ResultPath(results, id)));
+        return document.RootElement.GetProperty("totalPerformance").GetProperty("closedTrades").GetRawText();
+    }
+
+    [Test]
+    public async Task WorkspaceSmaStrategyCompletesWithTradesAndAChangedDefaultChangesTheResult()
+    {
+        var checkout = BacktestTestSupport.RepoRoot;
+        var release = Path.Combine(checkout, "Launcher", "bin", "Release");
+        var launcher = Path.Combine(release, "QuantConnect.Lean.Launcher.dll");
+        var engine = Path.Combine(release, "QuantConnect.Algorithm.WLStyle.dll");
+        var spyData = Path.Combine(checkout, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip");
+        if (!File.Exists(launcher) || !File.Exists(engine) || !File.Exists(spyData) || !File.Exists(RealDotnet()))
+        {
+            Assert.Inconclusive("Release solution or SPY sample data not present");
+        }
+        Assert.IsTrue(StudioCapabilityReader.HasEngineContract(engine),
+            "The built WLStyle engine assembly must declare the P5-G adapter contract.");
+
+        var scratch = BacktestTestSupport.NewScratch("ws-real-engine");
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        var sourcePath = Path.Combine(roots.Strategy, "SmaWorkspace.cs");
+        File.WriteAllText(sourcePath, SmaSource(10));
+
+        var dotnet = RealDotnet();
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "180",
+            ["Studio:Editor:DotnetPath"] = dotnet,
+            ["Studio:Editor:BuildRoot"] = Path.Combine(WorkspaceRunApiTests.ScratchParent(scratch), "build"),
+            ["Studio:Editor:TimeoutSeconds"] = "300"
+        };
+        await using var host = await BacktestHostFixture.StartAsync(roots, overrides);
+
+        // First run: the workspace SMA strategy as saved.
+        var firstHash = await WorkspaceRunApiTests.SourceHashOf(host, "SmaWorkspace.cs");
+        var first = await WorkspaceRunApiTests.PostRun(host, "SmaWorkspace.cs", firstHash);
+        Assert.AreEqual(HttpStatusCode.Accepted, first.StatusCode, await first.Content.ReadAsStringAsync());
+        using var firstDocument = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+        var firstId = firstDocument.RootElement.GetProperty("id").GetString()!;
+        var firstManifest = await BacktestTestSupport.WaitForTerminal(host, firstId, 240);
+        Assert.AreEqual(RunStatus.Completed, firstManifest.Status,
+            "first workspace run failed: " + firstManifest.FailureCode + " " + firstManifest.FailureReason);
+        var firstTrades = TradeCount(roots.Results, firstId);
+        Assert.Greater(firstTrades, 0, "the workspace SMA strategy completes with trades");
+        var firstClosedTrades = ClosedTradesText(roots.Results, firstId);
+
+        // A changed parameter default in the source changes the result.
+        File.WriteAllText(sourcePath, SmaSource(6));
+        var secondHash = await WorkspaceRunApiTests.SourceHashOf(host, "SmaWorkspace.cs");
+        Assert.AreNotEqual(firstHash, secondHash);
+        var second = await WorkspaceRunApiTests.PostRun(host, "SmaWorkspace.cs", secondHash);
+        Assert.AreEqual(HttpStatusCode.Accepted, second.StatusCode, await second.Content.ReadAsStringAsync());
+        using var secondDocument = JsonDocument.Parse(await second.Content.ReadAsStringAsync());
+        var secondId = secondDocument.RootElement.GetProperty("id").GetString()!;
+        Assert.AreNotEqual(firstId, secondId);
+        var secondManifest = await BacktestTestSupport.WaitForTerminal(host, secondId, 240);
+        Assert.AreEqual(RunStatus.Completed, secondManifest.Status,
+            "second workspace run failed: " + secondManifest.FailureCode + " " + secondManifest.FailureReason);
+        var secondClosedTrades = ClosedTradesText(roots.Results, secondId);
+
+        Assert.AreNotEqual(firstClosedTrades, secondClosedTrades,
+            "a changed parameter default in the source changes the result");
+
+        // Each run kept its own exact build and source.
+        Assert.AreNotEqual(
+            File.ReadAllBytes(Path.Combine(roots.Results, firstId, "build", "WLStyle.Workspace.Strategy.dll")),
+            File.ReadAllBytes(Path.Combine(roots.Results, secondId, "build", "WLStyle.Workspace.Strategy.dll")),
+            "the two runs launched different builds");
+    }
+}

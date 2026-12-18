@@ -156,3 +156,9 @@ internal sealed class SourceTextFormat
         return true;
     }
 }
+
+/// <summary>Decodes stored source bytes to the text the editor API presents (LF-normalized).</summary>
+public static class SourceText
+{
+    public static string Decode(byte[] bytes) => SourceTextFormat.Detect(bytes).Decode(bytes);
+}

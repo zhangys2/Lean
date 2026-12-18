@@ -171,7 +171,7 @@ public static class BacktestsEndpoints
         return endpoints;
     }
 
-    private static IResult Failure(Exception exception) => exception switch
+    internal static IResult Failure(Exception exception) => exception switch
     {
         UnauthorizedAccessException => Results.Json(new { error = "path-rejected" }, Json,
             statusCode: StatusCodes.Status403Forbidden),

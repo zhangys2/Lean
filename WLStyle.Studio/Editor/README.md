@@ -17,7 +17,15 @@ server version; ordinary file switches preserve unsaved edits.
 | GET | `/api/editor/files` | – | `{ "files": ["AlphaOne.cs", "sub/Beta.cs"] }`; client errors are JSON 400s |
 | GET | `/api/editor/files/{path}` | – | `{ "path", "text", "sourceHash" }` |
 | PUT | `/api/editor/files/{path}` | `{ "text", "baseSourceHash" }` | same shape as GET; **409** on hash mismatch |
-| POST | `/api/editor/compile` | `{ "sourceHash": "<optional sha256 hex>" }` | `{ "sourceHash", "success", "durationMs", "diagnostics" }` |
+| POST | `/api/editor/compile` | `{ "sourceHash": "<optional sha256 hex>", "path": "<optional file>" }` | `{ "sourceHash", "success", "durationMs", "diagnostics" }` |
+
+With no `path`, the compile snapshots the whole workspace and `sourceHash` is the
+workspace aggregate hash, exactly as before. With `path`, the compile is scoped:
+it snapshots only that file plus every file under `shared/` (`shared/**/*.cs`),
+and `sourceHash` is the selected file's own hash from the editor API. An
+unrelated broken file cannot block a scoped compile; a broken `shared/` file
+can. A hash mismatch, or any compiled file changing during the build, returns
+the usual stale result (`STUDIO001`) and builds nothing.
 
 Mutating editor requests use same-origin credentials and send the `studio-csrf`
 cookie value in `X-CSRF-Token`. Save requires non-null `text`; an empty string is
@@ -71,6 +79,20 @@ replacement characters, but saves are rejected and leave the original bytes inta
   `TEMP`, `TMP`, `USERPROFILE` and `ComSpec` are copied from the parent.
 - A single compile runs per Studio service instance. Concurrent compile requests
   receive 429. Stale scratch directories older than 24 hours are removed.
+- A build meant for a run (`POST /api/workspace/runs`, see the Studio readme)
+  uses the same sandboxed child, timeout, redaction and gate, but references the
+  same five assemblies **beside the configured launcher** (the engine that will
+  run it, not the editor's per-project `bin/<configuration>` outputs), compiles
+  in `Release` under the fixed assembly name `WLStyle.Workspace.Strategy` (no
+  Lean assembly uses that name) with a portable pdb, and returns the built DLL
+  and pdb bytes to the caller together with the exact compiled sources and their
+  hashes. The output directory is deleted after the bytes are read. The result
+  also carries the type-to-declaring-file map read from the portable pdb (method
+  sequence-point documents plus Roslyn's TypeDefinitionDocuments custom debug
+  information), which the run admission uses to require the one runnable strategy
+  to be declared in the selected file, and an explicit outcome: success,
+  source-changed (the selected file or a compiled shared file changed before or
+  during the build), failed, or cancelled (client disconnect — no run may start).
 - On Linux the child starts in a new process group; timeout/cancellation kills
   that group and uses bounded waits. Captured stdout/stderr are synchronized and
   capped by UTF-8 bytes, including line separators. Diagnostic messages scrub

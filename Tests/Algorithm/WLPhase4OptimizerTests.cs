@@ -443,6 +443,61 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void WalkForwardGateChildAppendsCloseAutomaticallyTrueWithoutRewritingCallerText()
+        {
+            // The gate child must exit on its own whatever the test runner's stdin is: Lean waits
+            // at "Press any key to continue" (Queues/JobQueue.cs) when close-automatically is
+            // false and stdin is open, which hangs the check until the 5-minute timeout. The
+            // caller's argument text is never rewritten (a quote-unaware rewrite collapses double
+            // spaces, drops option-like words inside quotes and misses the ':' form); Program
+            // passes the gate's arguments without the option and the builder appends it once.
+            const string caller = "--algorithm-type-name Some.Type --algorithm-location \"C:\\\\lean  path\\\\alg.dll\"";
+            var built = WLWalkForward.BuildGateChildArguments("/tmp/gate-root", "wl-wf-start:20130107,wl-wf-end:20130109", caller);
+
+            // The caller's text survives byte for byte, the double space inside the quotes included.
+            StringAssert.Contains(caller, built);
+            StringAssert.Contains("--results-destination-folder \"/tmp/gate-root\"", built);
+            StringAssert.Contains("--algorithm-id \"gate\"", built);
+            StringAssert.Contains("--parameters wl-wf-start:20130107,wl-wf-end:20130109", built);
+            // The option appears exactly once, with value true, appended after the caller's text.
+            var tokens = built.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var occurrences = tokens.Count(token =>
+                string.Equals(token, "--close-automatically", StringComparison.OrdinalIgnoreCase));
+            Assert.AreEqual(1, occurrences, built);
+            var index = Array.FindIndex(tokens, token =>
+                string.Equals(token, "--close-automatically", StringComparison.OrdinalIgnoreCase));
+            Assert.AreEqual("true", tokens[index + 1], built);
+            StringAssert.EndsWith("--close-automatically true", built);
+
+            // Program builds the gate's arguments without the option while the out-of-sample
+            // child's arguments still carry it.
+            var previousTypeName = Config.Get("algorithm-type-name");
+            var previousLocation = Config.Get("algorithm-location");
+            var previousClose = Config.Get("optimizer-close-automatically");
+            try
+            {
+                Config.Set("algorithm-type-name", "Some.Type");
+                Config.Set("algorithm-location", "C:\\lean  path\\alg.dll");
+                Config.Set("optimizer-close-automatically", "true");
+
+                var gateArguments = Program.BuildLeanAlgorithmArguments(includeCloseAutomatically: false);
+                StringAssert.Contains("--algorithm-type-name \"Some.Type\"", gateArguments);
+                StringAssert.Contains("--algorithm-location \"C:\\lean  path\\alg.dll\"", gateArguments);
+                StringAssert.DoesNotContain("--close-automatically", gateArguments);
+
+                var outOfSampleArguments = Program.BuildLeanAlgorithmArguments();
+                StringAssert.Contains("--algorithm-location \"C:\\lean  path\\alg.dll\"", outOfSampleArguments);
+                StringAssert.Contains("--close-automatically True", outOfSampleArguments);
+            }
+            finally
+            {
+                Config.Set("algorithm-type-name", previousTypeName ?? string.Empty);
+                Config.Set("algorithm-location", previousLocation ?? string.Empty);
+                Config.Set("optimizer-close-automatically", previousClose ?? string.Empty);
+            }
+        }
+
+        [Test]
         public void FeasibilityGateUsesConfiguredWindowsAndValidatesChildDates()
         {
             var options = new WLWalkForwardOptions
