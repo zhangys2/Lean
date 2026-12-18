@@ -407,6 +407,8 @@ public class WorkspaceParametersTests
     [Test]
     public void BaseClassInSharedSetContributesParameters()
     {
+        // The derived Initialize calls base.Initialize(bars) unconditionally, so the base
+        // class's Initialize runs and its parameter registers.
         var scan = WorkspaceParameters.Scan(Sources(
             ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
                               "namespace WorkspaceStrategies\n" +
@@ -415,6 +417,7 @@ public class WorkspaceParametersTests
                               "    {\n" +
                               "        protected override void Initialize(BarHistory bars)\n" +
                               "        {\n" +
+                              "            base.Initialize(bars);\n" +
                               "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
                               "        }\n" +
                               "    }\n" +
@@ -553,13 +556,13 @@ public class WorkspaceParametersTests
     }
 
     [Test]
-    public void NoStrategyClassYieldsEmptyParametersAndSeveralYieldAReason()
+    public void NoStrategyClassAndSeveralStrategiesEachYieldAReason()
     {
         var none = WorkspaceParameters.Scan(Sources(
             ("Plain.cs", "public class Plain { }\n")), "Plain.cs", StubEngine.References);
         Assert.That(none.StrategyTypeName, Is.Null);
         Assert.That(none.Parameters, Is.Empty);
-        Assert.That(none.Reason, Is.Null);
+        Assert.That(none.Reason, Is.EqualTo(StrategySemantics.NoStrategyReason));
 
         var several = WorkspaceParameters.Scan(Sources(
             ("Two.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
@@ -574,8 +577,11 @@ public class WorkspaceParametersTests
     }
 
     [Test]
-    public void AnAbstractBaseBesideTheStrategyIsFine()
+    public void AnAbstractBaseBesideTheStrategyIsFineButItsInitializeOnlyRunsThroughBaseCalls()
     {
+        // The abstract base beside the strategy is fine for finding the strategy — but only the
+        // most derived Initialize runs: MyStrategy.Initialize does not call base.Initialize, so
+        // the base's parameter never registers and is listed "set in code".
         var scan = WorkspaceParameters.Scan(Sources(
             ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
                               "namespace WorkspaceStrategies\n" +
@@ -598,7 +604,10 @@ public class WorkspaceParametersTests
 
         Assert.That(scan.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
         Assert.That(scan.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Inherited", "Own" }));
-        Assert.That(scan.Parameters.All(p => p.Editable), Is.True);
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(byName["Own"].Editable, Is.True);
+        Assert.That(byName["Inherited"].Editable, Is.False);
+        Assert.That(byName["Inherited"].Reason, Is.EqualTo(WorkspaceParameters.SetInCodeReason));
     }
 
     [Test]
@@ -635,6 +644,7 @@ public class WorkspaceParametersTests
                               "    {\n" +
                               "        protected override void Initialize(BarHistory bars)\n" +
                               "        {\n" +
+                              "            base.Initialize(bars);\n" +
                               "            var a = AddParameter(\"A\", 10, 5, 15, 1);\n" +
                               "        }\n" +
                               "    }\n" +
@@ -754,6 +764,7 @@ public class WorkspaceParametersTests
                               "    {\n" +
                               "        protected override void Initialize(BarHistory bars)\n" +
                               "        {\n" +
+                              "            base.Initialize(bars);\n" +
                               "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
                               "        }\n" +
                               "    }\n" +
@@ -786,6 +797,7 @@ public class WorkspaceParametersTests
                               "        {\n" +
                               "            protected override void Initialize(BarHistory bars)\n" +
                               "            {\n" +
+                              "                base.Initialize(bars);\n" +
                               "                var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
                               "            }\n" +
                               "        }\n" +
@@ -811,7 +823,8 @@ public class WorkspaceParametersTests
     public void NestedNamespacesWithTheSameBaseNameResolveInnermostFirst()
     {
         // C# stops at the first enclosing namespace that declares the type: Outer.Inner.Base
-        // hides Outer.Base, exactly as the engine's compile binds it.
+        // hides Outer.Base, exactly as the engine's compile binds it. The derived Initialize
+        // calls base.Initialize(bars), so the innermost base's parameter registers too.
         var scan = WorkspaceParameters.Scan(Sources(
             ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
                               "namespace Outer\n" +
@@ -836,6 +849,7 @@ public class WorkspaceParametersTests
                               "        {\n" +
                               "            protected override void Initialize(BarHistory bars)\n" +
                               "            {\n" +
+                              "                base.Initialize(bars);\n" +
                               "                var own = AddParameter(\"Own\", 3, 0, 10, 1);\n" +
                               "            }\n" +
                               "        }\n" +
@@ -853,7 +867,8 @@ public class WorkspaceParametersTests
     {
         // Replaces the round-2 "ambiguous" expectation, which contradicted C#: the namespace
         // declaration is searched before using imports, so WorkspaceStrategies.Base wins over
-        // using Library and the engine registers Decoy2 + Own, both editable.
+        // using Library and the engine registers Decoy2 + Own, both editable (the derived
+        // Initialize calls base.Initialize(bars), so the base's Initialize runs).
         var scan = WorkspaceParameters.Scan(Sources(
             ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
                               "using Library;\n" +
@@ -863,6 +878,7 @@ public class WorkspaceParametersTests
                               "    {\n" +
                               "        protected override void Initialize(BarHistory bars)\n" +
                               "        {\n" +
+                              "            base.Initialize(bars);\n" +
                               "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
                               "        }\n" +
                               "    }\n" +
@@ -917,6 +933,7 @@ public class WorkspaceParametersTests
                               "    {\n" +
                               "        protected override void Initialize(BarHistory bars)\n" +
                               "        {\n" +
+                              "            base.Initialize(bars);\n" +
                               "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
                               "        }\n" +
                               "    }\n" +
@@ -956,5 +973,276 @@ public class WorkspaceParametersTests
         Assert.That(scan.StrategyTypeName, Is.Null);
         Assert.That(scan.Parameters, Is.Empty);
         Assert.That(scan.Reason, Is.EqualTo(StrategySemantics.ReferencesMissingReason));
+    }
+
+    [Test]
+    public void TwoPartsOfOnePartialClassInTheSameFileAreOneStrategy()
+    {
+        // Both parts declare MyStrategy in the selected file: one symbol, one strategy — the
+        // scan and the clone finder must not report "several strategies".
+        var sources = Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public interface IMarker { }\n" +
+                              "    public sealed partial class MyStrategy : WLStrategyBase\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var a = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "    public sealed partial class MyStrategy : IMarker\n" +
+                              "    {\n" +
+                              "    }\n" +
+                              "}\n"));
+        var scan = WorkspaceParameters.Scan(sources, "MyStrategy.cs", StubEngine.References);
+
+        Assert.That(scan.Reason, Is.Null);
+        Assert.That(scan.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(scan.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Fast" }));
+        Assert.That(scan.Parameters[0].Editable, Is.True);
+        Assert.That(WorkspaceParameters.RunnableStrategyTypeNames(sources, "MyStrategy.cs",
+            StubEngine.References), Is.EqualTo(new[] { "WorkspaceStrategies.MyStrategy" }));
+
+        // The clone path uses the same finder: one file, one strategy, rename allowed.
+        var renamed = StrategySourceEditor.RenameStrategyClass(sources, "MyStrategy.cs", "Renamed",
+            StubEngine.References, out var reason);
+        Assert.That(renamed, Is.Not.Null, reason);
+        Assert.That(renamed!, Does.Contain("class Renamed"));
+    }
+
+    [Test]
+    public void AnUnresolvedBaseBesideAProvenStrategyDoesNotDisableIt()
+    {
+        // An unrelated class whose base cannot be resolved only matters when no class in the
+        // file is proven to be the strategy; next to a proven strategy it changes nothing.
+        var scan = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public sealed class MyStrategy : WLStrategyBase\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "    public class Helper : MissingBase\n" +
+                              "    {\n" +
+                              "    }\n" +
+                              "}\n")), "MyStrategy.cs", StubEngine.References);
+
+        Assert.That(scan.Reason, Is.Null);
+        Assert.That(scan.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(scan.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Own" }));
+        Assert.That(scan.Parameters[0].Editable, Is.True);
+    }
+
+    [Test]
+    public void ASyntaxErrorWithNoStrategyFoundSaysTheFileCouldNotBeFullyAnalysed()
+    {
+        var scan = WorkspaceParameters.Scan(Sources(
+            ("Plain.cs", "public class Plain\n" +
+                         "{\n" +
+                         "    public int M( {\n" +
+                         "}\n")), "Plain.cs", StubEngine.References);
+
+        Assert.That(scan.StrategyTypeName, Is.Null);
+        Assert.That(scan.Parameters, Is.Empty);
+        Assert.That(scan.Reason, Is.EqualTo(StrategySemantics.NotFullyAnalysedReason));
+    }
+
+    [Test]
+    public void ParametersInsideNet10AndReleaseIfBlocksAreListed()
+    {
+        // The analysis parses with the SDK's net10.0 configuration symbols, so an #if block the
+        // real build compiles is visible to the scan.
+        const string text = "using QuantConnect.Algorithm.WLStyle;\n" +
+                            "namespace WorkspaceStrategies\n" +
+                            "{\n" +
+                            "    public sealed class MyStrategy : WLStrategyBase\n" +
+                            "    {\n" +
+                            "        protected override void Initialize(BarHistory bars)\n" +
+                            "        {\n" +
+                            "#if NET10_0\n" +
+                            "            var a = AddParameter(\"Net10\", 10, 5, 15, 1);\n" +
+                            "#endif\n" +
+                            "#if RELEASE\n" +
+                            "            var b = AddParameter(\"Rel\", 10, 5, 15, 1);\n" +
+                            "#endif\n" +
+                            "#if DEBUG\n" +
+                            "            var c = AddParameter(\"Dbg\", 10, 5, 15, 1);\n" +
+                            "#endif\n" +
+                            "        }\n" +
+                            "    }\n" +
+                            "}\n";
+
+        var release = WorkspaceParameters.Scan(Sources(("MyStrategy.cs", text)), "MyStrategy.cs",
+            StubEngine.References);
+        Assert.That(release.Reason, Is.Null);
+        Assert.That(release.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Net10", "Rel" }));
+        Assert.That(release.Parameters.All(p => p.Editable), Is.True);
+
+        // A Debug configuration defines DEBUG instead of RELEASE; the target-framework symbols
+        // stay.
+        var debug = WorkspaceParameters.Scan(Sources(("MyStrategy.cs", text)), "MyStrategy.cs",
+            StubEngine.References, "Debug");
+        Assert.That(debug.Reason, Is.Null);
+        Assert.That(debug.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Dbg", "Net10" }));
+        Assert.That(debug.Parameters.All(p => p.Editable), Is.True);
+    }
+
+    [Test]
+    public void BaseInitializeParametersAreEditableOnlyWhenEveryOverrideBelowCallsBase()
+    {
+        const string fileTemplate = "using QuantConnect.Algorithm.WLStyle;\n" +
+                                    "namespace WorkspaceStrategies\n" +
+                                    "{\n" +
+                                    "    public abstract class Base : WLStrategyBase\n" +
+                                    "    {\n" +
+                                    "        protected override void Initialize(BarHistory bars)\n" +
+                                    "        {\n" +
+                                    "            var inherited = AddParameter(\"Inherited\", 30, 20, 50, 1);\n" +
+                                    "        }\n" +
+                                    "    }\n" +
+                                    "    public sealed class MyStrategy : Base\n" +
+                                    "    {\n" +
+                                    "        protected override void Initialize(BarHistory bars)\n" +
+                                    "        {\n" +
+                                    "            DERIVED\n" +
+                                    "        }\n" +
+                                    "    }\n" +
+                                    "}\n";
+
+        WorkspaceParameterScan ScanDerived(string derivedBody) => WorkspaceParameters.Scan(
+            Sources(("MyStrategy.cs", fileTemplate.Replace("DERIVED", derivedBody))),
+            "MyStrategy.cs", StubEngine.References);
+
+        // An unconditional base call first: the base's Initialize runs, its parameter registers.
+        var calling = ScanDerived("base.Initialize(bars);\n            var own = AddParameter(\"Own\", 10, 5, 15, 1);");
+        var callingByName = calling.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(callingByName["Inherited"].Editable, Is.True);
+        Assert.That(callingByName["Own"].Editable, Is.True);
+
+        // A base call inside a condition does not always run.
+        var conditional = ScanDerived("if (bars.Close > 0) { base.Initialize(bars); }\n            var own = AddParameter(\"Own\", 10, 5, 15, 1);");
+        Assert.That(conditional.Parameters.Single(p => p.Name == "Inherited").Editable, Is.False);
+        Assert.That(conditional.Parameters.Single(p => p.Name == "Inherited").Reason,
+            Is.EqualTo(WorkspaceParameters.SetInCodeReason));
+
+        // A base call after a statement that can return early does not always run.
+        var afterReturn = ScanDerived("if (bars.Close > 0) { return; }\n            base.Initialize(bars);\n            var own = AddParameter(\"Own\", 10, 5, 15, 1);");
+        Assert.That(afterReturn.Parameters.Single(p => p.Name == "Inherited").Editable, Is.False);
+
+        // Three levels: MyStrategy calls base, Mid does not. Mid's own parameter is editable
+        // (MyStrategy passes through), Base's is not (Mid swallows the dispatch).
+        var threeLevels = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public abstract class Base : WLStrategyBase\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var fromBase = AddParameter(\"FromBase\", 1, 0, 10, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "    public abstract class Mid : Base\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var fromMid = AddParameter(\"FromMid\", 2, 0, 10, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "    public sealed class MyStrategy : Mid\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            base.Initialize(bars);\n" +
+                              "            var own = AddParameter(\"Own\", 3, 0, 10, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n")), "MyStrategy.cs", StubEngine.References);
+        var byName = threeLevels.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(byName["Own"].Editable, Is.True);
+        Assert.That(byName["FromMid"].Editable, Is.True,
+            "MyStrategy calls base.Initialize, so Mid's Initialize runs");
+        Assert.That(byName["FromBase"].Editable, Is.False,
+            "Mid overrides Initialize without calling base, so Base's Initialize never runs");
+        Assert.That(byName["FromBase"].Reason, Is.EqualTo(WorkspaceParameters.SetInCodeReason));
+    }
+
+    [Test]
+    public void AThrowExpressionInAnEarlierStatementIsAnEarlyExit()
+    {
+        var afterThrow = ScanBody(
+            "var flag = bars.Close > 0;\n" +
+            "var x = flag ? 1 : throw new System.Exception();\n" +
+            "var a = AddParameter(\"AfterThrow\", 10, 5, 15, 1);");
+
+        Assert.That(afterThrow.Parameters.Count, Is.EqualTo(1));
+        Assert.That(afterThrow.Parameters[0].Editable, Is.False,
+            "a throw expression in an earlier statement can exit before the call");
+        Assert.That(afterThrow.Parameters[0].Reason, Is.EqualTo(WorkspaceParameters.SetInCodeReason));
+
+        var afterLambdaThrow = ScanBody(
+            "System.Func<int> f = () => throw new System.Exception();\n" +
+            "var b = AddParameter(\"AfterLambdaThrow\", 10, 5, 15, 1);");
+
+        Assert.That(afterLambdaThrow.Parameters.Count, Is.EqualTo(1));
+        Assert.That(afterLambdaThrow.Parameters[0].Editable, Is.True,
+            "a throw inside a lambda does not exit the outer method");
+    }
+
+    [Test]
+    public void RowsTheEngineWouldRejectAreNotEditableWithAReason()
+    {
+        var scan = ScanBody(
+            "var a = AddParameter(\"MinMax\", 10, 15, 5, 1);\n" +
+            "var b = AddParameter(\"Default\", 20, 5, 15, 1);\n" +
+            "var c = AddParameter(\"Step\", 10, 5, 15, 0);\n" +
+            "var d = AddParameter(\"NegStep\", 10, 5, 15, -1);\n" +
+            "var e = AddParameter(\"Both\", 20, 15, 5, 0);\n" +
+            "var f = AddParameter(\"Ok\", 10, 5, 15, 1);");
+
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(byName["MinMax"].Editable, Is.False);
+        Assert.That(byName["MinMax"].Reason, Is.EqualTo(WorkspaceParameters.MinAboveMaxReason));
+        Assert.That(byName["MinMax"].Min, Is.EqualTo(15m));
+        Assert.That(byName["MinMax"].Max, Is.EqualTo(5m));
+        Assert.That(byName["Default"].Editable, Is.False);
+        Assert.That(byName["Default"].Reason, Is.EqualTo(WorkspaceParameters.DefaultOutsideRangeReason));
+        Assert.That(byName["Step"].Editable, Is.False);
+        Assert.That(byName["Step"].Reason, Is.EqualTo(WorkspaceParameters.StepNotPositiveReason));
+        Assert.That(byName["NegStep"].Editable, Is.False);
+        Assert.That(byName["NegStep"].Reason, Is.EqualTo(WorkspaceParameters.StepNotPositiveReason));
+        // The engine checks minimum above maximum first.
+        Assert.That(byName["Both"].Reason, Is.EqualTo(WorkspaceParameters.MinAboveMaxReason));
+        Assert.That(byName["Ok"].Editable, Is.True);
+        Assert.That(byName["Ok"].Reason, Is.Null);
+    }
+
+    [Test]
+    public void DuplicatesWithDifferentTypeOrBoundsGetTheEngineRefusalReason()
+    {
+        var scan = ScanBody(
+            "var a = AddParameter(\"P\", 10, 5, 15, 1);\n" +
+            "var b = AddParameter(\"P\", 10, 5, 20, 1);\n" +
+            "var c = AddParameter(\"Q\", 10, 5, 15, 1);\n" +
+            "var d = AddParameter<decimal>(\"Q\", 10, 5, 15, 1);\n" +
+            "var e = AddParameter(\"R\", 10, 5, 15, 1);\n" +
+            "var f = AddParameter(\"R\", 10, 5, 15, 1);");
+
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(scan.Parameters.Count, Is.EqualTo(3), "one row per exact name");
+        Assert.That(byName["P"].Editable, Is.False);
+        Assert.That(byName["P"].Reason, Is.EqualTo(WorkspaceParameters.ConflictingDuplicateReason),
+            "different bounds: the engine refuses the second registration");
+        Assert.That(byName["Q"].Editable, Is.False);
+        Assert.That(byName["Q"].Reason, Is.EqualTo(WorkspaceParameters.ConflictingDuplicateReason),
+            "different type: the engine refuses the second registration");
+        Assert.That(byName["R"].Reason, Is.EqualTo(WorkspaceParameters.DuplicateReason),
+            "exact duplicates keep the plain duplicate reason");
     }
 }

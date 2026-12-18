@@ -1,4 +1,6 @@
 using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using NUnit.Framework;
 using WLStyle.Studio.Editor;
 
@@ -1187,5 +1189,338 @@ public class WorkspaceStrategyFilesTests
 
         Assert.Throws<EditorValidationException>(() => fixture.Files.CloneFromWorkspace("Old.cs", "NewStrategy.cs"));
         Assert.That(File.Exists(fixture.SourcePath("NewStrategy.cs")), Is.False);
+    }
+
+    [Test]
+    public void TheRecordIsDeletedOnlyAfterAllFourDirectoriesAreSynced()
+    {
+        // Success path: the four directories (source and settings, old and new path) are synced
+        // before the record is deleted.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            var synced = new List<string>();
+            var calls = 0;
+            var original = WorkspaceRenameRecord.SyncDirectoryImpl;
+            WorkspaceRenameRecord.SyncDirectoryImpl = directory =>
+            {
+                synced.Add(directory);
+                return ++calls == 4 ? throw new IOException("injected sync failure") : true;
+            };
+            try
+            {
+                // The fourth sync of the first helper run fails: the failure comes from the sync
+                // helper, before any record deletion. The plain-failure undo moves the files back
+                // and its own syncs succeed, so the record is deleted only after them.
+                Assert.Throws<IOException>(() => fixture.Files.Rename("A.cs", "sub/B.cs", hash));
+            }
+            finally
+            {
+                WorkspaceRenameRecord.SyncDirectoryImpl = original;
+            }
+
+            var expectedDirectories = new[]
+            {
+                fixture.Root,
+                Path.Combine(fixture.Root, "sub"),
+                Path.Combine(fixture.Root, ".studio", "strategies"),
+                Path.Combine(fixture.Root, ".studio", "strategies", "sub")
+            };
+            Assert.That(synced.Take(4), Is.EqualTo(expectedDirectories),
+                "the success path syncs source and settings, old and new path");
+            Assert.That(File.Exists(fixture.RecordFile), Is.False,
+                "the record is deleted only after a full four-directory sync completed");
+            Assert.That(File.Exists(fixture.SourcePath("A.cs")), Is.True, "the undo moved the source back");
+            Assert.That(File.Exists(fixture.SourcePath("sub/B.cs")), Is.False);
+            Assert.That(File.ReadAllText(fixture.SettingsFile("A.cs")), Does.Contain(id));
+            Assert.That(File.Exists(fixture.SettingsFile("sub/B.cs")), Is.False);
+        }
+
+        // Undo path: a plain failure after the moves is undone, and the record is deleted only
+        // after the four directories are synced — a sync failure in the undo keeps the record.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            fixture.Files.FaultSeam = point => point == "after-settings";
+            var original = WorkspaceRenameRecord.SyncDirectoryImpl;
+            WorkspaceRenameRecord.SyncDirectoryImpl = _ => throw new IOException("injected sync failure");
+            try
+            {
+                Assert.Throws<IOException>(() => fixture.Files.Rename("A.cs", "B.cs", hash));
+            }
+            finally
+            {
+                WorkspaceRenameRecord.SyncDirectoryImpl = original;
+                fixture.Files.FaultSeam = null;
+            }
+
+            // Direct file checks only: any lock-taking operation would finish the rename first.
+            Assert.That(File.Exists(fixture.RecordFile), Is.True,
+                "the undo's sync failure kept the record (syncs precede the deletion)");
+            Assert.That(File.Exists(fixture.SourcePath("A.cs")), Is.True, "the undo moved the source back");
+            Assert.That(File.Exists(fixture.SourcePath("B.cs")), Is.False);
+            Assert.That(File.Exists(fixture.SettingsFile("A.cs")), Is.True);
+            Assert.That(File.Exists(fixture.SettingsFile("B.cs")), Is.False);
+
+            // The next operation finishes the rename from the kept record.
+            _ = fixture.Workspace.ListFiles();
+            Assert.That(File.Exists(fixture.RecordFile), Is.False);
+            Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
+        }
+
+        // FinishPendingCore: an interrupted rename is finished only after the four directories
+        // are synced; a sync failure keeps the record and the operation itself proceeds.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            fixture.Files.FaultSeam = point =>
+                point == "after-source" ? throw new WorkspaceStrategyFiles.SimulatedCrashException(point) : false;
+            Assert.Throws<WorkspaceStrategyFiles.SimulatedCrashException>(
+                () => fixture.Files.Rename("A.cs", "B.cs", hash));
+            fixture.Files.FaultSeam = null;
+
+            var original = WorkspaceRenameRecord.SyncDirectoryImpl;
+            WorkspaceRenameRecord.SyncDirectoryImpl = _ => throw new IOException("injected sync failure");
+            try
+            {
+                _ = fixture.Workspace.ListFiles();
+            }
+            finally
+            {
+                WorkspaceRenameRecord.SyncDirectoryImpl = original;
+            }
+
+            Assert.That(File.Exists(fixture.RecordFile), Is.True, "the sync failure kept the record");
+            Assert.That(fixture.Log, Has.Some.Contains("kept"));
+            Assert.That(File.Exists(fixture.SettingsFile("B.cs")), Is.True,
+                "the settings move completed before the syncs");
+            Assert.That(File.Exists(fixture.SettingsFile("A.cs")), Is.False);
+
+            _ = fixture.Workspace.ListFiles();
+            Assert.That(File.Exists(fixture.RecordFile), Is.False);
+            Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
+        }
+    }
+
+    [Test]
+    public void AnEqualBytesLeftoverAtTheNewPathIsMovedAsideAndTheRenameCompletes()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        // A leftover at the target whose bytes are EQUAL to the source's settings: a crash
+        // before the first move, with a byte-identical file already at the target path.
+        Directory.CreateDirectory(Path.GetDirectoryName(fixture.SettingsFile("B.cs"))!);
+        File.Copy(fixture.SettingsFile("A.cs"), fixture.SettingsFile("B.cs"));
+        var leftoverBytes = File.ReadAllBytes(fixture.SettingsFile("B.cs"));
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        fixture.Files.FaultSeam = point =>
+            point == "after-record" ? throw new WorkspaceStrategyFiles.SimulatedCrashException(point) : false;
+        Assert.Throws<WorkspaceStrategyFiles.SimulatedCrashException>(
+            () => fixture.Files.Rename("A.cs", "B.cs", hash));
+        fixture.Files.FaultSeam = null;
+
+        // The next operation finishes the rename: with the source and the settings both still at
+        // the old path, the equal-bytes file at the new path is a leftover — moved aside without
+        // loss — and the record is NOT called broken.
+        _ = fixture.Workspace.ListFiles();
+
+        Assert.That(File.Exists(fixture.RecordFile), Is.False);
+        Assert.That(fixture.BrokenRecords, Is.Empty,
+            "an equal-bytes leftover does not break the record");
+        Assert.That(File.ReadAllText(fixture.SourcePath("B.cs")), Is.EqualTo(StrategyText));
+        Assert.That(File.Exists(fixture.SourcePath("A.cs")), Is.False);
+        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id), "the rename keeps its own id");
+        var aside = fixture.AsideFiles();
+        Assert.That(aside, Has.Length.EqualTo(1));
+        Assert.That(File.ReadAllBytes(Path.Combine(fixture.Root, ".studio", "strategies", aside[0])),
+            Is.EqualTo(leftoverBytes), "the equal-bytes leftover is preserved without loss");
+    }
+
+    [Test]
+    public void ARecordThatCannotBeFinishedRefusesOperationsNamingEitherPath()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        fixture.AddSource("Other.cs", StrategyText.Replace("OldStrategy", "OtherStrategy"));
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var settingsBytes = File.ReadAllBytes(fixture.SettingsFile("A.cs"));
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        fixture.Files.FaultSeam = point =>
+            point == "after-source" ? throw new WorkspaceStrategyFiles.SimulatedCrashException(point) : false;
+        Assert.Throws<WorkspaceStrategyFiles.SimulatedCrashException>(
+            () => fixture.Files.Rename("A.cs", "B.cs", hash));
+        fixture.Files.FaultSeam = null;
+        // Source at B, settings still at A, record pending.
+
+        // Make finishing fail: a link at the old settings path (the finish refuses links).
+        var settingsFile = fixture.SettingsFile("A.cs");
+        var backup = Path.Combine(Path.GetDirectoryName(settingsFile)!, ".backup-A.json");
+        File.Move(settingsFile, backup);
+        File.CreateSymbolicLink(settingsFile, backup);
+
+        // Every operation naming the record's old or new path is refused with rename-pending.
+        var refusal = Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("A.cs"));
+        Assert.That(refusal!.Message, Does.Contain("rename-pending"));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("B.cs"));
+        Assert.Throws<EditorRenamePendingException>(() =>
+            fixture.Workspace.Write("A.cs", new SaveFileRequest(StrategyText, hash)));
+        Assert.Throws<EditorRenamePendingException>(() =>
+            fixture.Workspace.Write("B.cs", new SaveFileRequest(StrategyText, "")));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Settings.Read("A.cs"));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Settings.Read("B.cs"));
+        Assert.Throws<EditorRenamePendingException>(() =>
+            fixture.Settings.Write("A.cs", "", new StrategySettingsData()));
+        Assert.Throws<EditorRenamePendingException>(() =>
+            fixture.Settings.Write("B.cs", "", new StrategySettingsData()));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.CreateNew("A.cs", StrategyText));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.CreateNew("B.cs", StrategyText));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.CloneFromWorkspace("B.cs", "C.cs"));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.CloneFromWorkspace("Other.cs", "B.cs"));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Clone("B.cs", "C.cs", StrategyText));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Clone("Other.cs", "B.cs", StrategyText));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Rename("B.cs", "C.cs", hash));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Rename("Other.cs", "B.cs", hash));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Delete("B.cs", hash));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.Delete("A.cs", hash));
+
+        // GetOrCreateId returns null for both paths and creates no settings file or id there.
+        Assert.That(fixture.Settings.GetOrCreateId("A.cs"), Is.Null);
+        Assert.That(fixture.Settings.GetOrCreateId("B.cs"), Is.Null);
+        Assert.That(File.Exists(fixture.SettingsFile("B.cs")), Is.False,
+            "no new settings file at the new path while the record is pending");
+        Assert.That(File.ReadAllBytes(backup), Is.EqualTo(settingsBytes),
+            "the stranded settings are untouched");
+
+        // Other paths, listing and snapshots continue to work.
+        var otherHash = fixture.Workspace.Read("Other.cs").SourceHash;
+        Assert.That(fixture.Workspace.ListFiles(), Does.Contain("B.cs").And.Contain("Other.cs"));
+        Assert.That(fixture.Workspace.SnapshotScoped("Other.cs"), Does.ContainKey("Other.cs"));
+        Assert.That(fixture.Settings.Read("Other.cs").Exists, Is.False);
+        Assert.That(fixture.Settings.GetOrCreateId("Other.cs"), Is.Not.Null,
+            "an unrelated path still gets its id");
+        Assert.That(fixture.Files.ListTrash(), Is.Empty);
+
+        // Restore naming either path is refused; any other target works.
+        var entry = fixture.Files.Delete("Other.cs", otherHash);
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.RestoreTrash(entry, "A.cs"));
+        Assert.Throws<EditorRenamePendingException>(() => fixture.Files.RestoreTrash(entry, "B.cs"));
+        Assert.That(fixture.Files.RestoreTrash(entry, "Restored.cs"), Is.EqualTo("Restored.cs"));
+        Assert.That(File.Exists(fixture.SourcePath("Restored.cs")), Is.True);
+
+        // Recovery: once the link is gone the next operation finishes the rename.
+        File.Delete(settingsFile);
+        File.Move(backup, settingsFile);
+        _ = fixture.Workspace.ListFiles();
+        Assert.That(File.Exists(fixture.RecordFile), Is.False);
+        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id), "the finish keeps the id");
+        Assert.That(fixture.Settings.GetOrCreateId("B.cs"), Is.EqualTo(id));
+    }
+
+    [Test]
+    public void SymbolKeysDistinguishNamespacesArityRefKindsAndConstructorParameters()
+    {
+        const string text = "namespace N1 { public class Item { } }\n" +
+                            "namespace N2 { public class Item { } }\n" +
+                            "namespace App\n" +
+                            "{\n" +
+                            "    public class Target\n" +
+                            "    {\n" +
+                            "        public Target() { }\n" +
+                            "        public Target(int x) { }\n" +
+                            "        public void M(N1.Item a) { }\n" +
+                            "        public void M(N2.Item a) { }\n" +
+                            "        public void G<T>(T a) { }\n" +
+                            "        public void G<T, U>(T a, U b) { }\n" +
+                            "        public void R(ref int a) { }\n" +
+                            "        public void S(int a) { }\n" +
+                            "    }\n" +
+                            "}\n";
+
+        var original = CompileTarget(text);
+        var mMethods = original.Methods.Where(m => m.Name == "M").ToArray();
+        var keyN1 = StrategySemantics.SymbolKey(
+            mMethods.Single(m => m.Parameters[0].Type.ContainingNamespace.ToDisplayString() == "N1"),
+            original.Class);
+        var keyN2 = StrategySemantics.SymbolKey(
+            mMethods.Single(m => m.Parameters[0].Type.ContainingNamespace.ToDisplayString() == "N2"),
+            original.Class);
+        Assert.That(keyN1, Is.Not.EqualTo(keyN2),
+            "parameter types are keyed with their full namespace: N1.Item is not N2.Item");
+
+        Assert.That(StrategySemantics.SymbolKey(original.Constructors[0], original.Class),
+            Is.Not.EqualTo(StrategySemantics.SymbolKey(original.Constructors[1], original.Class)),
+            "constructors keep their parameter types: Target() is not Target(int)");
+
+        var gMethods = original.Methods.Where(m => m.Name == "G").ToArray();
+        Assert.That(StrategySemantics.SymbolKey(gMethods[0], original.Class),
+            Is.Not.EqualTo(StrategySemantics.SymbolKey(gMethods[1], original.Class)),
+            "method arity is part of the key: G<T> is not G<T, U>");
+
+        var refKey = StrategySemantics.SymbolKey(
+            original.Methods.Single(m => m.Name == "R"), original.Class);
+        var plainKey = StrategySemantics.SymbolKey(
+            original.Methods.Single(m => m.Name == "S"), original.Class);
+        Assert.That(refKey, Does.Contain("Ref "), "parameter ref kinds are part of the key");
+        Assert.That(refKey, Is.Not.EqualTo(plainKey));
+
+        // Only the renamed class itself is normalized: the same bindings compare equal across
+        // the original and the renamed compilation, constructors included.
+        var renamed = CompileTarget(text.Replace("Target", "Renamed"));
+        Assert.That(renamed.Methods.Count, Is.EqualTo(original.Methods.Count));
+        for (var i = 0; i < original.Methods.Count; i++)
+        {
+            Assert.That(StrategySemantics.SymbolKey(renamed.Methods[i], renamed.Class),
+                Is.EqualTo(StrategySemantics.SymbolKey(original.Methods[i], original.Class)),
+                "method " + original.Methods[i].Name + " keeps its key across the rename");
+        }
+        for (var i = 0; i < original.Constructors.Count; i++)
+        {
+            Assert.That(StrategySemantics.SymbolKey(renamed.Constructors[i], renamed.Class),
+                Is.EqualTo(StrategySemantics.SymbolKey(original.Constructors[i], original.Class)),
+                "constructor " + i + " keeps its key across the rename");
+        }
+        Assert.That(StrategySemantics.SymbolKey(original.Class, original.Class), Does.Contain("§"),
+            "the renamed class itself is normalized");
+
+        static (INamedTypeSymbol Class, List<IMethodSymbol> Methods, List<IMethodSymbol> Constructors)
+            CompileTarget(string sourceText)
+        {
+            var compilation = StrategySemantics.Compile(
+                new List<KeyValuePair<string, string>> { new("Target.cs", sourceText) },
+                StubEngine.References);
+            var tree = compilation.SyntaxTrees.First(candidate => candidate.FilePath == "Target.cs");
+            var model = compilation.GetSemanticModel(tree);
+            var root = tree.GetRoot();
+            var classSymbol = (INamedTypeSymbol)model.GetDeclaredSymbol(root.DescendantNodes()
+                .OfType<ClassDeclarationSyntax>()
+                .First(declaration => declaration.Identifier.ValueText is "Target" or "Renamed"))!;
+            var methods = root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .Select(declaration => (IMethodSymbol)model.GetDeclaredSymbol(declaration)!)
+                .ToList();
+            var constructors = root.DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+                .Select(declaration => (IMethodSymbol)model.GetDeclaredSymbol(declaration)!)
+                .ToList();
+            return (classSymbol, methods, constructors);
+        }
+    }
+
+    [Test]
+    public void AnUnexpectedAnalysisFailureRefusesTheCloneWithAReasonNotAnException()
+    {
+        // A reference list the analysis cannot use at all makes the compilation throw inside;
+        // the rename fails closed with a reason instead of propagating (the strategies list
+        // shows cloneable: false with the same reason, never a 500).
+        var renamed = StrategySourceEditor.RenameStrategyClass(
+            Sources(("Old.cs", StrategyText)), "Old.cs", "NewStrategy", null!, out var reason);
+
+        Assert.That(renamed, Is.Null);
+        Assert.That(reason, Is.EqualTo(WorkspaceParameters.ScanFailedReason));
     }
 }
