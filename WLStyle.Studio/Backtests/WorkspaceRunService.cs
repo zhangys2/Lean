@@ -139,7 +139,8 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
         descriptor = descriptor with
         {
             Parameters = parameterDescriptors,
-            ParametersApplicable = parameterDescriptors.Any(parameter => parameter.Applicable)
+            ParametersApplicable = parameterDescriptors.Any(parameter => parameter.Applicable),
+            ParametersFromSourceScan = true
         };
 
         // The compiled file defines the strategy; a request-carried strategy name is not

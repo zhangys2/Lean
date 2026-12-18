@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http.Features;
 using QuantConnect.WLStyle.Studio.Backtests;
-using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.Security;
 using WLStyle.Studio.Editor;
 
@@ -69,11 +68,11 @@ public sealed class RestoreRunRequest
 public static class WorkspaceStrategiesEndpoints
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private const long MaxBuiltInSourceBytes = 1_048_576;
 
     public static IEndpointRouteBuilder MapWorkspaceStrategiesEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/workspace/strategies", (StrategyWorkspace workspace, RunCoordinator coordinator) =>
+        endpoints.MapGet("/api/workspace/strategies", (StrategyWorkspace workspace, RunCoordinator coordinator,
+            RootedPathResolver resolver) =>
         {
             try
             {
@@ -89,11 +88,22 @@ public static class WorkspaceStrategiesEndpoints
                         shared = normalized.StartsWith("shared/", StringComparison.Ordinal)
                     };
                 }).ToArray();
-                var builtIns = coordinator.Catalog.List().Select(descriptor => new
+                // cloneable/reason come from the same code the clone endpoint uses.
+                var builtInSources = WorkspaceBuiltInSources.FindAll(coordinator, resolver);
+                var builtIns = coordinator.Catalog.List().Select(descriptor =>
                 {
-                    typeName = descriptor.TypeName,
-                    displayName = descriptor.DisplayName,
-                    readOnly = true
+                    var match = builtInSources.TryGetValue(descriptor.TypeName, out var found)
+                        ? found
+                        : new WorkspaceBuiltInSources.Match(null, null, false,
+                            $"'{descriptor.TypeName}' is not a built-in strategy in the catalog.", NotFound: true);
+                    return new
+                    {
+                        typeName = descriptor.TypeName,
+                        displayName = descriptor.DisplayName,
+                        readOnly = true,
+                        cloneable = match.Cloneable,
+                        reason = match.Reason
+                    };
                 }).ToArray();
                 return Results.Json(new { workspace = workspaceStrategies, builtIns }, Json);
             }
@@ -314,57 +324,31 @@ public static class WorkspaceStrategiesEndpoints
     /// <summary>
     /// Clones a catalog built-in from its source in Algorithm.CSharp/WLStyle of the configured
     /// Lean checkout, matched by parsed type name (never by a client-supplied path), renamed to
-    /// the target file's class name through syntax tokens.
+    /// the target file's class name through syntax tokens. Cloneability is decided by the same
+    /// code that feeds the strategies list: no source file, several declaring files, a file
+    /// declaring several runnable strategies, or an unsafe class rename are refused.
     /// </summary>
     private static SourceFileDto CloneBuiltIn(string typeName, string targetPath, string className,
         WorkspaceStrategyFiles files, RunCoordinator coordinator, RootedPathResolver resolver)
     {
-        if (coordinator.Catalog.Find(typeName) == null)
+        var sources = WorkspaceBuiltInSources.FindAll(coordinator, resolver);
+        if (!sources.TryGetValue(typeName, out var match))
         {
             throw new EditorNotFoundException($"'{typeName}' is not a built-in strategy in the catalog.");
         }
-        string directory;
-        try
+        if (match.NotFound)
         {
-            directory = resolver.Resolve(StudioRootPaths.NameOfLeanCheckout, "Algorithm.CSharp/WLStyle");
+            throw new EditorNotFoundException(match.Reason
+                ?? $"No built-in source file declares '{typeName}'.");
         }
-        catch (Exception exception) when (exception is UnauthorizedAccessException or ArgumentException or IOException)
+        if (!match.Cloneable)
         {
-            throw new EditorNotFoundException("The built-in source directory is not available.");
+            throw new EditorValidationException(match.Reason
+                ?? $"'{typeName}' cannot be cloned.");
         }
-        if (!Directory.Exists(directory))
-        {
-            throw new EditorNotFoundException("The built-in source directory is not available.");
-        }
-        string? match = null;
-        foreach (var file in Directory.EnumerateFiles(directory, "*.cs", SearchOption.TopDirectoryOnly)
-                     .OrderBy(path => path, StringComparer.Ordinal))
-        {
-            var full = resolver.Resolve(StudioRootPaths.NameOfLeanCheckout,
-                "Algorithm.CSharp/WLStyle/" + Path.GetFileName(file));
-            if (new FileInfo(full).Length > MaxBuiltInSourceBytes)
-            {
-                continue;
-            }
-            var text = File.ReadAllText(full);
-            if (StrategySourceEditor.DeclaresType(text, typeName))
-            {
-                if (match != null)
-                {
-                    throw new EditorValidationException(
-                        $"Several built-in source files declare '{typeName}'; refusing to guess.");
-                }
-                match = text;
-            }
-        }
-        if (match == null)
-        {
-            throw new EditorNotFoundException($"No built-in source file declares '{typeName}'.");
-        }
-        var oldName = StrategySourceEditor.FindClassSimpleName(match, typeName)
-            ?? throw new EditorValidationException($"'{typeName}' could not be located in its source.");
-        var renamed = StrategySourceEditor.RenameClass(match, oldName, className)
-            ?? throw new EditorValidationException($"The class '{oldName}' could not be renamed.");
+        var renamed = StrategySourceEditor.RenameClass(match.Text!, match.OldName!, className, out var reason)
+            ?? throw new EditorValidationException(
+                $"The class '{match.OldName}' could not be renamed: {reason}.");
         // Built-ins carry no workspace settings; only the source is copied.
         return files.CreateNew(targetPath, renamed);
     }
