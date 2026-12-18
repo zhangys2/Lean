@@ -535,6 +535,46 @@ public class WorkspaceRunCompileTests
     }
 
     [Test]
+    public async Task PartialStrategyWhoseSelectedPartOnlyHasANestedTypeWithAMethodRuns()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-real-partial-nested");
+        // The selected file's only contribution is a nested type with a method: its sequence
+        // points are stored under the nested type, and Roslyn's TypeDefinitionDocuments blob
+        // omits the file for the outer type because the nested method covers it. The nested
+        // type's documents must still count for the enclosing strategy, or the run is refused.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Partial.cs"),
+            "using QuantConnect.Algorithm.WLStyle;\nnamespace WorkspaceStrategies\n{\n" +
+            "    public sealed partial class PartialStrategy : WLStrategyBase\n    {\n" +
+            "        private sealed class Marker\n        {\n" +
+            "            public int Value() => 1;\n        }\n    }\n}\n");
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "PartialMethod.cs"),
+            "using QuantConnect;\nusing QuantConnect.Algorithm.WLStyle;\n" +
+            "namespace WorkspaceStrategies\n{\n" +
+            "    public sealed partial class PartialStrategy\n    {\n" +
+            "        public override void Initialize()\n        {\n" +
+            "            SetStartDate(2013, 10, 7);\n            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n            AddEquity(\"SPY\", Resolution.Minute);\n        }\n" +
+            "        protected override void Initialize(BarHistory bars) { }\n" +
+            "        protected override void Execute(BarHistory bars, int idx) { }\n    }\n}\n");
+        await using var host = await StartRealCompileHost(roots);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Partial.cs");
+
+        var response = await WorkspaceRunApiTests.PostRun(host, "Partial.cs", hash);
+
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = document.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status);
+        var view = await host.Client.GetAsync($"/api/runs/{id}");
+        using var viewDocument = JsonDocument.Parse(await view.Content.ReadAsStringAsync());
+        Assert.AreEqual("WorkspaceStrategies.PartialStrategy",
+            viewDocument.RootElement.GetProperty("strategy").GetString());
+    }
+
+    [Test]
     public async Task SourcePathPastTheDeleteBudgetIsRefusedBeforeAnyRunFolder()
     {
         var roots = BacktestTestSupport.NewScratch("ws-real-too-deep");
@@ -696,7 +736,7 @@ public class WorkspaceRunCompileTests
         File.WriteAllBytes(stored, new byte[1_048_576 + 1]);
         var oversized = await host.Client.GetAsync($"/api/runs/{id}/source");
         Assert.AreEqual(HttpStatusCode.Conflict, oversized.StatusCode,
-            "an oversized stored file is refused without being read whole");
+            "an oversized stored file is refused");
         using var oversizedDocument = JsonDocument.Parse(await oversized.Content.ReadAsStringAsync());
         Assert.AreEqual("source-changed", oversizedDocument.RootElement.GetProperty("error").GetString());
     }

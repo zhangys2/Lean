@@ -174,7 +174,10 @@ namespace QuantConnect.Optimizer.Launcher
                 var windows = PlanWalkForward(options);
                 var leanLocation = Config.Get("lean-binaries-location",
                     Path.Combine(Directory.GetCurrentDirectory(), "../../../Launcher/bin/Debug/QuantConnect.Lean.Launcher.dll"));
-                var feasibility = WLWalkForward.TryFeasibilityGate(leanLocation, BuildLeanAlgorithmArguments(), options);
+                // The gate child appends --close-automatically true itself (WLWalkForward.
+                // BuildGateChildArguments); callers must not pass the option, so it is left out here.
+                var feasibility = WLWalkForward.TryFeasibilityGate(leanLocation,
+                    BuildLeanAlgorithmArguments(includeCloseAutomatically: false), options);
                 if (!feasibility.Passed)
                 {
                     throw new InvalidOperationException($"WL walk-forward blocked: {feasibility.Reason}");
@@ -524,7 +527,13 @@ namespace QuantConnect.Optimizer.Launcher
             }
         }
 
-        private static string BuildLeanAlgorithmArguments()
+        /// <summary>
+        /// The algorithm arguments shared by the walk-forward children. The gate child is built
+        /// without the close option (<paramref name="includeCloseAutomatically"/> false): it
+        /// appends <c>--close-automatically true</c> itself and callers must not pass the option.
+        /// The out-of-sample child keeps the option from optimizer-close-automatically.
+        /// </summary>
+        internal static string BuildLeanAlgorithmArguments(bool includeCloseAutomatically = true)
         {
             var arguments = string.Empty;
             var algorithmTypeName = Config.Get("algorithm-type-name");
@@ -545,8 +554,11 @@ namespace QuantConnect.Optimizer.Launcher
                 arguments += $" --algorithm-location \"{algorithmLocation}\"";
             }
 
-            var closeLeanAutomatically = Config.GetBool("optimizer-close-automatically", true);
-            arguments += $" --close-automatically {closeLeanAutomatically}";
+            if (includeCloseAutomatically)
+            {
+                var closeLeanAutomatically = Config.GetBool("optimizer-close-automatically", true);
+                arguments += $" --close-automatically {closeLeanAutomatically}";
+            }
             return arguments;
         }
 

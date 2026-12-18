@@ -90,10 +90,9 @@ replacement characters, but saves are rejected and leave the original bytes inta
   also carries the type-to-declaring-file map read from the portable pdb (method
   sequence-point documents plus Roslyn's TypeDefinitionDocuments custom debug
   information), which the run admission uses to require the one runnable strategy
-  to be declared in the selected file. The result
-  carries an explicit outcome: success, source-changed (the selected file or a
-  compiled shared file changed before or during the build), failed, or cancelled
-  (client disconnect — no run may start).
+  to be declared in the selected file, and an explicit outcome: success,
+  source-changed (the selected file or a compiled shared file changed before or
+  during the build), failed, or cancelled (client disconnect — no run may start).
 - On Linux the child starts in a new process group; timeout/cancellation kills
   that group and uses bounded waits. Captured stdout/stderr are synchronized and
   capped by UTF-8 bytes, including line separators. Diagnostic messages scrub

@@ -9,8 +9,12 @@ namespace WLStyle.Studio.Editor;
 /// sequence-point documents plus Roslyn's TypeDefinitionDocuments custom debug information, which
 /// lists the declaring documents that contribute no sequence points for the type (an empty class
 /// body, an empty partial part). The union is the type's full declaration set, so a partial class
-/// counts as declared in every file that has a part. Metadata reads only; no assembly is loaded.
-/// Returns null when the symbols are not a readable portable pdb for the assembly (fail closed).
+/// counts as declared in every file that has a part. A nested type's documents also count for
+/// every enclosing type: Roslyn treats a nested type's methods as covering the outer type, so the
+/// blob omits a file whose only contribution is a nested type with a method, and without this
+/// copy such a partial part would not count as declaring the strategy. Metadata reads only; no
+/// assembly is loaded. Returns null when the symbols are not a readable portable pdb for the
+/// assembly (fail closed).
 /// </summary>
 public static class TypeDeclarationReader
 {
@@ -45,18 +49,24 @@ public static class TypeDeclarationReader
             var documents = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             void Add(TypeDefinitionHandle type, string document)
             {
-                var name = FullName(metadata, metadata.GetTypeDefinition(type));
-                if (name.Length == 0)
+                // A nested type's documents declare every enclosing type too (see the class
+                // comment), so walk the declaring-type chain, not just the type itself.
+                for (var current = type; !current.IsNil;
+                     current = metadata.GetTypeDefinition(current).GetDeclaringType())
                 {
-                    return;
-                }
-                if (!documents.TryGetValue(name, out var list))
-                {
-                    documents[name] = list = new List<string>();
-                }
-                if (!list.Contains(document, StringComparer.Ordinal))
-                {
-                    list.Add(document);
+                    var name = FullName(metadata, metadata.GetTypeDefinition(current));
+                    if (name.Length == 0)
+                    {
+                        continue;
+                    }
+                    if (!documents.TryGetValue(name, out var list))
+                    {
+                        documents[name] = list = new List<string>();
+                    }
+                    if (!list.Contains(document, StringComparer.Ordinal))
+                    {
+                        list.Add(document);
+                    }
                 }
             }
 

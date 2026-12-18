@@ -205,11 +205,23 @@ namespace QuantConnect.Optimizer.Launcher
             return windows;
         }
 
+        /// <summary>
+        /// Runs the walk-forward feasibility gate. <paramref name="algorithmArguments"/> must not
+        /// contain <c>--close-automatically</c> (any form): the gate child is always started with
+        /// that option appended once, with value true, and a caller-passed occurrence would reach
+        /// the child twice. Program builds the gate's arguments without the option.
+        /// </summary>
         public static WLWalkForwardFeasibilityResult TryFeasibilityGate(string leanLocation, string algorithmArguments)
         {
             return TryFeasibilityGate(leanLocation, algorithmArguments, ParseFromConfig());
         }
 
+        /// <summary>
+        /// Runs the walk-forward feasibility gate. <paramref name="algorithmArguments"/> must not
+        /// contain <c>--close-automatically</c> (any form): the gate child is always started with
+        /// that option appended once, with value true, and a caller-passed occurrence would reach
+        /// the child twice. Program builds the gate's arguments without the option.
+        /// </summary>
         public static WLWalkForwardFeasibilityResult TryFeasibilityGate(
             string leanLocation,
             string algorithmArguments,
@@ -218,6 +230,10 @@ namespace QuantConnect.Optimizer.Launcher
             return TryFeasibilityGateCore(leanLocation, algorithmArguments, options, null);
         }
 
+        /// <summary>
+        /// Gate core. <paramref name="algorithmArguments"/> must not contain
+        /// <c>--close-automatically</c>; the gate child appends the option itself, once, with true.
+        /// </summary>
         internal static WLWalkForwardFeasibilityResult TryFeasibilityGateCore(
             string leanLocation,
             string algorithmArguments,
@@ -342,41 +358,17 @@ namespace QuantConnect.Optimizer.Launcher
         internal static readonly TimeSpan GateChildTimeout = TimeSpan.FromMinutes(5);
 
         /// <summary>
-        /// The gate child's Lean arguments with <c>--close-automatically true</c> guaranteed exactly
-        /// once. Lean waits at "Press any key to continue" (Queues/JobQueue.cs) when the option is
-        /// false and stdin is open, which hangs the check until the timeout although the backtest
-        /// finished. The caller's arguments may already carry the option
-        /// (Program.BuildLeanAlgorithmArguments appends it from optimizer-close-automatically), so
-        /// any existing occurrence is dropped and the option is appended once, with value true.
+        /// The exact argument string the gate child is started with: the caller's algorithm
+        /// arguments untouched, with <c>--close-automatically true</c> appended once. Lean waits
+        /// at "Press any key to continue" (Queues/JobQueue.cs) when the option is false and stdin
+        /// is open, which hangs the check until the timeout although the backtest finished. The
+        /// caller's text is never rewritten — a quote-unaware rewrite drops quoted words and
+        /// misses the '--close-automatically:false' form — so callers must not pass the option
+        /// themselves (see TryFeasibilityGate); it is appended here, exactly once, with value true.
         /// </summary>
-        internal static string EnsureGateChildClosesAutomatically(string algorithmArguments)
-        {
-            const string option = "--close-automatically";
-            var tokens = (algorithmArguments ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var kept = new List<string>(tokens.Length + 2);
-            for (var i = 0; i < tokens.Length; i++)
-            {
-                if (string.Equals(tokens[i], option, StringComparison.OrdinalIgnoreCase))
-                {
-                    // Drop the option and its value; the gate child always gets it once, with true.
-                    i++;
-                    continue;
-                }
-                if (tokens[i].StartsWith(option + "=", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                kept.Add(tokens[i]);
-            }
-            kept.Add(option);
-            kept.Add("true");
-            return string.Join(' ', kept);
-        }
-
-        /// <summary>The exact argument string the gate child is started with.</summary>
         internal static string BuildGateChildArguments(string root, string parameters, string algorithmArguments) =>
             $"--results-destination-folder \"{root}\" --algorithm-id \"gate\" --parameters {parameters} "
-            + EnsureGateChildClosesAutomatically(algorithmArguments);
+            + algorithmArguments + " --close-automatically true";
 
         private static WLWalkForwardGateChildResult FailedChild(string reason)
         {

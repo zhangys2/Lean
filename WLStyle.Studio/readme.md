@@ -84,7 +84,9 @@ hash (`workspaceSource`; `sourceRevision` carries the aggregate hash).
 without a record, `409 source-changed` if a stored file no longer matches its
 recorded hash). History shows the recorded source hash instead of
 "unavailable", and the run view describes a workspace run from its own manifest
-record — never from a built-in catalog entry of the same name. Run deletion and
+record — never from a built-in catalog entry of the same name. A run whose source
+record is present but invalid still shows its recorded dates, resolution, capital,
+sizer and costs, but not its strategy, symbols or parameters. Run deletion and
 its fingerprint cover `source/` automatically (the fingerprint walks the whole
 run tree). Manifests written before these fields existed still load and show as
 before.
