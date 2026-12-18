@@ -6,6 +6,7 @@ import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
 import { loadTrades, tradesLimit } from '../trade-data.js';
 import { isCurrentResult, resultGeneration } from '../result-generation.js';
+import { filterBySymbol } from '../symbolfilter.js';
 
 // MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
 // same move, or the source's own reason when the run recorded neither. The row is the normalized
@@ -50,9 +51,12 @@ function columns(currency) {
  * @param {HTMLElement} panel the tab panel
  * @param {object} doc the imported result document
  * @param {string} id result id
- * @param {{onOpen?: (trade: object) => void}} [options] `onOpen` runs after the trade is selected
+ * @param {{onOpen?: (trade: object) => void, symbolFilter?: boolean|object}} [options] `onOpen` runs
+ *   after the trade is selected; `symbolFilter` adds the ticker filter box (case-insensitive,
+ *   "n of N") — the shared selection then holds the filtered list, so selection and paging stay
+ *   correct. Without it the tab behaves exactly as before.
  */
-export async function renderTrades(panel, doc, id, { onOpen } = {}) {
+export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = false } = {}) {
   // The read below belongs to this result: an answer that lands after the reader moved on describes
   // another run's trades and must not enter the shared store or paint into a replaced panel.
   const atRender = resultGeneration();
@@ -109,21 +113,58 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
   hint.className = 'chart-label';
   hint.textContent = 'Select a trade to open it on the chart.';
   const host = document.createElement('div');
-  host.append(table(trades, columns(currency), {
-    pageSize: 25,
-    rowSelect: {
-      keyOf: (trade) => trade.key,
-      isSelected: (trade) => {
-        const current = selection.get();
-        return Boolean(current) && current.trade.key === trade.key;
-      },
-      onSelect: (trade) => {
-        selection.selectKey(trade.key);
-        if (typeof onOpen === 'function') onOpen(selection.get()?.trade || trade);
+
+  /** (Re)builds the table for the given rows; the paint subscription below reads the live DOM. */
+  function mountTable(rows) {
+    host.replaceChildren(table(rows, columns(currency), {
+      pageSize: 25,
+      rowSelect: {
+        keyOf: (trade) => trade.key,
+        isSelected: (trade) => {
+          const current = selection.get();
+          return Boolean(current) && current.trade.key === trade.key;
+        },
+        onSelect: (trade) => {
+          selection.selectKey(trade.key);
+          if (typeof onOpen === 'function') onOpen(selection.get()?.trade || trade);
+        }
       }
+    }));
+    paint(selection.get());
+  }
+
+  if (symbolFilter) {
+    // The ticker filter: case-insensitive substring, "n of N", and the shared selection holds
+    // the filtered list so selection and paging stay correct under the filter.
+    const filterRow = document.createElement('div');
+    filterRow.className = 'symbol-filter';
+    const label = document.createElement('label');
+    label.textContent = 'Symbol filter ';
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.setAttribute('aria-label', 'Symbol filter');
+    input.placeholder = 'ticker';
+    const count = document.createElement('span');
+    count.className = 'symbol-filter-count';
+    label.append(input);
+    filterRow.append(label, count);
+    card.append(hint, filterRow, host);
+    const applyFilter = () => {
+      const result = filterBySymbol(trades, input.value);
+      count.textContent = `${result.matched} of ${result.total}`;
+      selection.setTrades(result.trades);
+      mountTable(result.trades);
+    };
+    input.addEventListener('input', applyFilter);
+    applyFilter();
+    if (typeof symbolFilter === 'object' && typeof symbolFilter.query === 'string') {
+      input.value = symbolFilter.query;
+      applyFilter();
     }
-  }));
-  card.append(hint, host);
+  } else {
+    card.append(hint, host);
+    mountTable(trades);
+  }
 
   // A selection can also arrive from the equity chart or the trade inspector. The pager replaces the
   // tbody's rows, so the paint re-reads the live rows instead of the ones captured at first paint, and

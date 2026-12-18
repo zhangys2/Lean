@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio — workspace</title>
+  <link rel="stylesheet" href="../css/studio.css">
+  <link rel="stylesheet" href="../editor/editor.css">
+  <link rel="stylesheet" href="workspace.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Studio</div>
+    <nav class="view-tabs" aria-label="Studio views">
+      <a class="view-tab-link" href="../index.html" id="nav-results">Results</a>
+      <a class="view-tab-link" href="../index.html?view=editor" id="nav-editor">Editor</a>
+      <a class="view-tab-link" href="./" id="nav-workspace" aria-current="page">Workspace</a>
+      <a class="view-tab-link" href="../backtest/" id="nav-backtest">Backtest</a>
+      <a class="view-tab-link" href="../history/" id="nav-history">History</a>
+    </nav>
+  </header>
+
+  <main class="workspace-shell">
+    <aside class="workspace-tree" aria-label="Strategies">
+      <div class="workspace-tree-head">
+        <h2>Strategies</h2>
+        <div class="workspace-tree-actions">
+          <button type="button" id="tree-new" title="New strategy from the template">New</button>
+          <button type="button" id="tree-clone" title="Clone the open strategy">Clone</button>
+          <button type="button" id="tree-rename" title="Rename or move the open strategy">Rename</button>
+          <button type="button" id="tree-delete" title="Move the open strategy to the trash">Delete</button>
+        </div>
+        <label class="workspace-tree-filter">
+          <span>Name filter</span>
+          <input type="search" id="tree-filter" aria-label="Name filter" placeholder="filter strategies">
+        </label>
+      </div>
+      <div id="tree-groups" class="workspace-tree-groups"></div>
+      <section class="workspace-trash" aria-label="Trash">
+        <h3>Trash</h3>
+        <ul id="trash-list" class="workspace-trash-list"></ul>
+      </section>
+      <p id="tree-status" class="status" role="status"></p>
+    </aside>
+
+    <section class="workspace-main">
+      <div class="workspace-topbar">
+        <h1 id="strategy-name" class="workspace-strategy-name">No strategy open</h1>
+        <span id="outdated-badge" class="workspace-outdated" hidden></span>
+        <div class="workspace-topbar-actions">
+          <label class="field-inline" for="run-select">Run</label>
+          <select id="run-select" aria-label="Shown run"></select>
+          <button type="button" id="run-view-source" title="View the shown run's recorded source">View source</button>
+          <button type="button" id="run-restore" title="Restore the shown run's source as a new copy">Restore as new copy</button>
+          <button type="button" id="strategy-save">Save</button>
+          <button type="button" id="strategy-clone">Clone</button>
+          <button type="button" id="strategy-run" class="workspace-run">Run</button>
+          <button type="button" id="run-cancel" hidden>Cancel</button>
+        </div>
+      </div>
+      <p id="run-active" class="workspace-run-active" role="status" hidden></p>
+      <div id="workspace-error" class="error" role="alert" hidden></div>
+
+      <div class="tabs" role="tablist" aria-label="Workspace tabs">
+        <button role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="true" data-tab="settings">Settings</button>
+        <button role="tab" id="tab-code" aria-controls="panel-code" aria-selected="false" data-tab="code">Code</button>
+        <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false" data-tab="results">Results</button>
+        <button role="tab" id="tab-chart" aria-controls="panel-chart" aria-selected="false" data-tab="chart">Chart</button>
+      </div>
+
+      <div class="panels workspace-panels">
+        <section role="tabpanel" id="panel-settings" aria-labelledby="tab-settings"></section>
+        <section role="tabpanel" id="panel-code" aria-labelledby="tab-code" hidden>
+          <p id="code-notice" class="workspace-distribution-note" hidden></p>
+          <div id="code-editor-root"></div>
+        </section>
+        <section role="tabpanel" id="panel-results" aria-labelledby="tab-results" hidden>
+          <div class="tabs workspace-subtabs" role="tablist" aria-label="Result sections">
+            <button role="tab" id="subtab-metrics" aria-controls="subpanel-metrics" aria-selected="true" data-subtab="metrics">Metrics</button>
+            <button role="tab" id="subtab-equity" aria-controls="subpanel-equity" aria-selected="false" data-subtab="equity">Equity &amp; Drawdown</button>
+            <button role="tab" id="subtab-positions" aria-controls="subpanel-positions" aria-selected="false" data-subtab="positions">Positions</button>
+            <button role="tab" id="subtab-returns" aria-controls="subpanel-returns" aria-selected="false" data-subtab="returns">Monthly/Annual</button>
+            <button role="tab" id="subtab-bysymbol" aria-controls="subpanel-bysymbol" aria-selected="false" data-subtab="bysymbol">By Symbol</button>
+            <button role="tab" id="subtab-distributions" aria-controls="subpanel-distributions" aria-selected="false" data-subtab="distributions">Distributions</button>
+          </div>
+          <div class="panels">
+            <section role="tabpanel" id="subpanel-metrics" aria-labelledby="subtab-metrics"></section>
+            <section role="tabpanel" id="subpanel-equity" aria-labelledby="subtab-equity" hidden></section>
+            <section role="tabpanel" id="subpanel-positions" aria-labelledby="subtab-positions" hidden></section>
+            <section role="tabpanel" id="subpanel-returns" aria-labelledby="subtab-returns" hidden></section>
+            <section role="tabpanel" id="subpanel-bysymbol" aria-labelledby="subtab-bysymbol" hidden></section>
+            <section role="tabpanel" id="subpanel-distributions" aria-labelledby="subtab-distributions" hidden></section>
+          </div>
+        </section>
+        <section role="tabpanel" id="panel-chart" aria-labelledby="tab-chart" hidden>
+          <div class="workspace-chart-nav" role="group" aria-label="Trade navigation">
+            <button type="button" id="trade-first" title="First trade">|&lt;</button>
+            <button type="button" id="trade-prev" title="Previous trade">&lt;</button>
+            <span id="trade-position" class="workspace-trade-position">no trade selected</span>
+            <button type="button" id="trade-next" title="Next trade">&gt;</button>
+            <button type="button" id="trade-last" title="Last trade">&gt;|</button>
+          </div>
+          <div id="chart-root"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="workspace-bottombar" aria-label="Run summary">
+    <span id="bottom-status" class="workspace-bottom-item">no run shown</span>
+    <span id="bottom-profit" class="workspace-bottom-item"></span>
+    <span id="bottom-drawdown" class="workspace-bottom-item"></span>
+    <span id="bottom-sharpe" class="workspace-bottom-item"></span>
+    <span id="bottom-trades" class="workspace-bottom-item"></span>
+  </footer>
+
+  <div id="login-overlay" class="login-overlay" hidden>
+    <form id="login-form" class="login-card">
+      <h2>Sign in to this Studio instance</h2>
+      <p id="login-message" class="login-message"></p>
+      <label for="login-credential">Credential</label>
+      <input id="login-credential" name="credential" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <div id="source-dialog" class="workspace-dialog" hidden>
+    <div class="workspace-dialog-card" role="dialog" aria-modal="true" aria-labelledby="source-dialog-title">
+      <h2 id="source-dialog-title">Recorded source</h2>
+      <pre id="source-dialog-body" class="workspace-source-body"></pre>
+      <button type="button" id="source-dialog-close">Close</button>
+    </div>
+  </div>
+
+  <script src="../vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="workspace.js"></script>
+</body>
+</html>

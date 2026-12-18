@@ -222,7 +222,14 @@ function makeShell() {
 
 /**
  * Mount the editor into a host element. Returns a controller with destroy().
- * Options: { apiBase, api, fixture, readOnly }.
+ * Options: { apiBase, api, fixture, readOnly, hideFiles, initialPath, onDirtyChange }.
+ * - hideFiles hides the file sidebar and the new-file button (a host page that owns its own
+ *   file tree, like the workspace page, passes its open file through open()).
+ * - initialPath loads that file at mount instead of the first listed file.
+ * - onDirtyChange(path, dirty) runs whenever a file's dirty state may have changed.
+ * The controller also exposes open(path), getText(path), savedText(path), isDirty(path),
+ * dirtyPaths(), saveActive(), saveFile(path), sourceHashOf(path), showDiagnostics(diagnostics)
+ * and revealFirstError() so a host page can drive the editor without copying it.
  */
 export async function mountEditor(host, options = {}) {
   if (!host) throw new Error('mountEditor needs a host element.');
@@ -242,6 +249,12 @@ export async function mountEditor(host, options = {}) {
   const editingToggle = part('editing');
   const monacoHost = part('monaco');
   const newFileButton = part('new-file');
+
+  if (options.hideFiles === true) {
+    const sidebar = shell.querySelector('.studio-editor__files');
+    if (sidebar) sidebar.hidden = true;
+    newFileButton.hidden = true;
+  }
 
   const smallScreen = globalThis.matchMedia?.('(max-width: 700px)').matches ?? false;
   if (smallScreen) editingToggle.checked = false;
@@ -292,11 +305,12 @@ export async function mountEditor(host, options = {}) {
   }
 
   function updateFileButton(path) {
+    const dirty = isDirty(path);
+    if (typeof options.onDirtyChange === 'function') options.onDirtyChange(path, dirty);
     const button = fileButtons.get(path);
     if (!button) return;
     const file = state.files.find((item) => item.path === path);
     if (!file) return;
-    const dirty = isDirty(path);
     button.textContent = `${file.label || file.path}${dirty ? ' *' : ''}`;
     button.dataset.dirty = dirty ? 'true' : 'false';
     button.setAttribute('aria-label', `${file.label || file.path}${dirty ? ', unsaved changes' : ''}`);
@@ -405,11 +419,16 @@ export async function mountEditor(host, options = {}) {
     }
   }
 
-  async function save() {
-    const savePath = state.activePath;
-    if (!savePath) return say('Open a file first.');
+  /**
+   * Saves one file (the active one by default). Resolves with { ok: true, sourceHash } on
+   * success, { ok: false, conflict: true } on a save conflict (the local edits are kept and
+   * the conflict banner shows), or { ok: false, conflict: false, message } on any other failure.
+   */
+  async function save(path = state.activePath) {
+    const savePath = path;
+    if (!savePath) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
     const model = models.get(savePath);
-    if (!model) return say('Open a file first.');
+    if (!model) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
     const submittedText = model.getValue();
     try {
       say('Saving…');
@@ -422,6 +441,7 @@ export async function mountEditor(host, options = {}) {
         setConflict('');
         say('Saved.');
       }
+      return { ok: true, sourceHash: result.sourceHash };
     } catch (error) {
       if (error.status === 409) {
         const server = error.currentSourceHash
@@ -433,10 +453,38 @@ export async function mountEditor(host, options = {}) {
           setConflict(message);
           say('Save blocked: conflict.');
         }
-      } else if (state.activePath === savePath) {
+        return { ok: false, conflict: true, message };
+      }
+      if (state.activePath === savePath) {
         say(`Save failed: ${error.message}`);
       }
+      return { ok: false, conflict: false, message: error.message };
     }
+  }
+
+  /** Sets the compile markers and the diagnostics list from a diagnostics array. */
+  function applyDiagnostics(diagnostics) {
+    markersByPath.clear();
+    for (const diagnostic of diagnostics) {
+      const path = diagnostic.file;
+      if (!path) continue;
+      const line = Math.max(1, Number(diagnostic.line) || 1);
+      const column = Math.max(1, Number(diagnostic.column) || 1);
+      const endLine = Math.max(line, Number(diagnostic.endLine) || line);
+      const endColumn = Math.max(column, Number(diagnostic.endColumn) || column + 1);
+      const marker = {
+        severity: markerSeverity(monaco, diagnostic.severity),
+        message: `${diagnostic.code || ''} ${diagnostic.message || ''}`.trim(),
+        startLineNumber: line,
+        startColumn: column,
+        endLineNumber: endLine,
+        endColumn,
+      };
+      if (!markersByPath.has(path)) markersByPath.set(path, []);
+      markersByPath.get(path).push(marker);
+    }
+    applyMarkers();
+    renderDiagnostics(diagnostics);
   }
 
   async function compile() {
@@ -448,27 +496,7 @@ export async function mountEditor(host, options = {}) {
       say('Compiling…');
       const result = await api.compile();
       const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
-      markersByPath.clear();
-      for (const diagnostic of diagnostics) {
-        const path = diagnostic.file;
-        if (!path) continue;
-        const line = Math.max(1, Number(diagnostic.line) || 1);
-        const column = Math.max(1, Number(diagnostic.column) || 1);
-        const endLine = Math.max(line, Number(diagnostic.endLine) || line);
-        const endColumn = Math.max(column, Number(diagnostic.endColumn) || column + 1);
-        const marker = {
-          severity: markerSeverity(monaco, diagnostic.severity),
-          message: `${diagnostic.code || ''} ${diagnostic.message || ''}`.trim(),
-          startLineNumber: line,
-          startColumn: column,
-          endLineNumber: endLine,
-          endColumn,
-        };
-        if (!markersByPath.has(path)) markersByPath.set(path, []);
-        markersByPath.get(path).push(marker);
-      }
-      applyMarkers();
-      renderDiagnostics(diagnostics);
+      applyDiagnostics(diagnostics);
       say(
         result.success
           ? `Compile OK in ${Number(result.durationMs) || 0} ms (source ${result.sourceHash || 'unknown'}).`
@@ -516,11 +544,38 @@ export async function mountEditor(host, options = {}) {
   });
 
   const files = await refreshFiles();
-  if (files.length) await loadFile(files[0].path);
+  const initialPath = typeof options.initialPath === 'string' && options.initialPath !== ''
+    ? options.initialPath
+    : (files.length ? files[0].path : null);
+  if (initialPath) await loadFile(initialPath);
 
   return {
     editor,
     api,
+    /** Opens a file in the editor (its model and any unsaved text are kept per path). */
+    open: (path) => loadFile(path),
+    /** The current editor text of a file, or undefined when it has no model. */
+    getText: (path) => models.get(path)?.getValue(),
+    /** The text the file was last loaded or saved with. */
+    savedText: (path) => savedTexts.get(path),
+    isDirty: (path) => isDirty(path),
+    dirtyPaths: () => [...models.keys()].filter((path) => isDirty(path)),
+    /** Saves the active file; resolves with the save result (see save()). */
+    saveActive: () => save(),
+    /** Saves one file by path without switching the active file; same result shape. */
+    saveFile: (path) => save(path),
+    /** Shows a diagnostics array (markers plus the clickable list) without compiling. */
+    showDiagnostics: (diagnostics) => applyDiagnostics(Array.isArray(diagnostics) ? diagnostics : []),
+    /** Opens the file of the first error diagnostic and jumps to its line. */
+    revealFirstError: () => {
+      const first = [...markersByPath.entries()]
+        .flatMap(([path, markers]) => markers.map((marker) => ({ file: path, ...marker })))
+        .sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.startLineNumber - b.startLineNumber))[0];
+      if (first) {
+        jumpTo({ file: first.file, line: first.startLineNumber, column: first.startColumn });
+      }
+      return Boolean(first);
+    },
     refresh: async () => {
       await refreshFiles();
       if (state.activePath) await loadFile(state.activePath);
@@ -533,6 +588,8 @@ export async function mountEditor(host, options = {}) {
       host.replaceChildren();
     },
     getSourceHash: () => baseSourceHashes.get(state.activePath) || null,
+    /** The base source hash of one file, or null when it was never loaded. */
+    sourceHashOf: (path) => baseSourceHashes.get(path) || null,
   };
 }
 

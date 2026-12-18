@@ -1,0 +1,359 @@
+// The Settings tab of the workspace page: Data (symbols, resolution, start, end) beside
+// Position Sizing (capital, size type, amount, margin factor), then Costs (commission per
+// order, slippage), then Parameters (value, with default and range shown; "set in code" ones
+// read-only with the reason). Field errors from the server appear beside the field. All text
+// reaches the DOM as textContent.
+//
+// The tab keeps the form values (which include unsaved edits) and the saved values, so the
+// page can mark the strategy dirty and compare against the shown run for "Outdated".
+
+import { deepEqual } from '../js/unsaved.js';
+
+const Resolutions = ['', 'Tick', 'Second', 'Minute', 'Hour', 'Daily'];
+const Sizers = ['', 'Quantity', 'FixedValue', 'PercentEquity', 'MaxRiskPercent'];
+
+function numberOrNull(text) {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed === '') return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function fieldRow(labelText, input, note) {
+  const label = document.createElement('label');
+  const span = document.createElement('span');
+  span.textContent = labelText;
+  label.append(span, input);
+  const row = { label, input, error: null, note: null };
+  if (note) {
+    const noteEl = document.createElement('span');
+    noteEl.className = 'workspace-field-note';
+    noteEl.textContent = note;
+    row.note = noteEl;
+  }
+  return row;
+}
+
+function card(title) {
+  const section = document.createElement('section');
+  section.className = 'card';
+  const heading = document.createElement('h2');
+  heading.textContent = title;
+  const form = document.createElement('div');
+  form.className = 'workspace-settings-form';
+  section.append(heading, form);
+  return { section, form };
+}
+
+/**
+ * Creates the Settings tab controller.
+ *
+ * @param {HTMLElement} panel the tab panel
+ * @param {{onChange?: (values: object) => void}} options onChange runs whenever the form
+ *   values change (the page marks the strategy dirty and re-evaluates "Outdated")
+ */
+export function createSettingsTab(panel, options = {}) {
+  panel.replaceChildren();
+  const grid = document.createElement('div');
+  grid.className = 'workspace-settings-grid';
+  panel.append(grid);
+  const data = card('Data');
+  const sizing = card('Position Sizing');
+  const costs = card('Costs');
+  const params = card('Parameters');
+  grid.append(data.section, sizing.section, costs.section, params.section);
+
+  const fields = {};
+  const addField = (cardRef, key, labelText, input, note) => {
+    const row = fieldRow(labelText, input, note);
+    fields[key] = row;
+    cardRef.form.append(row.label);
+    if (row.note) cardRef.form.append(row.note);
+    return row;
+  };
+
+  const symbolsInput = document.createElement('input');
+  symbolsInput.type = 'text';
+  symbolsInput.placeholder = 'SPY, QQQ (comma separated)';
+  addField(data, 'symbols', 'Symbols', symbolsInput, 'Empty means the strategy default universe.');
+
+  const resolutionInput = document.createElement('select');
+  for (const resolution of Resolutions) {
+    const option = document.createElement('option');
+    option.value = resolution;
+    option.textContent = resolution === '' ? '(strategy default)' : resolution;
+    resolutionInput.append(option);
+  }
+  addField(data, 'resolution', 'Resolution', resolutionInput);
+
+  const startInput = document.createElement('input');
+  startInput.type = 'date';
+  addField(data, 'startDate', 'Start', startInput, 'Empty means the strategy default; overrides shorten only.');
+
+  const endInput = document.createElement('input');
+  endInput.type = 'date';
+  addField(data, 'endDate', 'End', endInput);
+
+  const capitalInput = document.createElement('input');
+  capitalInput.type = 'number';
+  capitalInput.step = 'any';
+  addField(sizing, 'startingCapital', 'Starting capital', capitalInput, 'Empty means no override.');
+
+  const sizerInput = document.createElement('select');
+  for (const sizer of Sizers) {
+    const option = document.createElement('option');
+    option.value = sizer;
+    option.textContent = sizer === '' ? '(strategy default)' : sizer;
+    sizerInput.append(option);
+  }
+  addField(sizing, 'sizer', 'Position size type', sizerInput,
+    'Opt-in: the strategy must declare the sizer capability, or the run is refused with the reason.');
+
+  const sizerAmountInput = document.createElement('input');
+  sizerAmountInput.type = 'number';
+  sizerAmountInput.step = 'any';
+  addField(sizing, 'sizerAmount', 'Amount', sizerAmountInput);
+
+  const marginInput = document.createElement('input');
+  marginInput.type = 'number';
+  marginInput.step = 'any';
+  addField(sizing, 'marginFactor', 'Margin factor', marginInput, 'Empty means no override.');
+
+  const commissionInput = document.createElement('input');
+  commissionInput.type = 'number';
+  commissionInput.step = 'any';
+  addField(costs, 'commissionPerShare', 'Commission per order', commissionInput,
+    'Flat fee per order in account currency. Empty means no override.');
+
+  const slippageInput = document.createElement('input');
+  slippageInput.type = 'number';
+  slippageInput.step = 'any';
+  addField(costs, 'slippagePercent', 'Slippage %', slippageInput, 'Empty means no override.');
+
+  // Parameters are rendered per strategy load; the container persists.
+  const paramRows = new Map();
+  const paramsEmpty = document.createElement('p');
+  paramsEmpty.className = 'workspace-field-note';
+  params.form.append(paramsEmpty);
+
+  const actions = document.createElement('div');
+  actions.className = 'workspace-settings-actions';
+  const savedNote = document.createElement('span');
+  savedNote.className = 'workspace-field-note';
+  actions.append(savedNote);
+
+  // The read-only notice (built-in open, nothing open) replaces the form visually without
+  // destroying it: the grid and the actions stay mounted and load() brings them back.
+  const noticeBox = document.createElement('div');
+  noticeBox.className = 'card';
+  noticeBox.hidden = true;
+  panel.append(noticeBox, actions);
+
+  // Field errors for fields this form does not know are shown at the top of the panel; they
+  // are tracked so clearFieldErrors can remove them again.
+  const panelNotes = [];
+
+  let values = emptyValues();
+  let savedValues = emptyValues();
+  let enabled = true;
+
+  function emptyValues() {
+    return {
+      symbols: [], resolution: '', startDate: '', endDate: '',
+      startingCapital: null, marginFactor: null, sizer: '', sizerAmount: null,
+      commissionPerShare: null, slippagePercent: null, parameters: {}
+    };
+  }
+
+  function emitChange() {
+    if (typeof options.onChange === 'function') options.onChange(getValues());
+  }
+
+  function getValues() {
+    return {
+      symbols: symbolsInput.value.split(',').map((s) => s.trim()).filter((s) => s !== ''),
+      resolution: resolutionInput.value,
+      startDate: startInput.value,
+      endDate: endInput.value,
+      startingCapital: numberOrNull(capitalInput.value),
+      marginFactor: numberOrNull(marginInput.value),
+      sizer: sizerInput.value,
+      sizerAmount: numberOrNull(sizerAmountInput.value),
+      commissionPerShare: numberOrNull(commissionInput.value),
+      slippagePercent: numberOrNull(slippageInput.value),
+      parameters: Object.fromEntries([...paramRows.entries()]
+        .filter(([, row]) => row.editable)
+        .map(([name, row]) => [name, row.input.value.trim()])
+        .filter(([, value]) => value !== ''))
+    };
+  }
+
+  function setFormValues(next) {
+    const v = next && typeof next === 'object' ? next : emptyValues();
+    symbolsInput.value = Array.isArray(v.symbols) ? v.symbols.join(', ') : '';
+    resolutionInput.value = Resolutions.includes(v.resolution) ? v.resolution : '';
+    startInput.value = v.startDate ?? '';
+    endInput.value = v.endDate ?? '';
+    capitalInput.value = v.startingCapital ?? '';
+    sizerInput.value = Sizers.includes(v.sizer) ? v.sizer : '';
+    sizerAmountInput.value = v.sizerAmount ?? '';
+    marginInput.value = v.marginFactor ?? '';
+    commissionInput.value = v.commissionPerShare ?? '';
+    slippageInput.value = v.slippagePercent ?? '';
+    for (const [name, row] of paramRows) {
+      const supplied = v.parameters && typeof v.parameters === 'object' ? v.parameters[name] : undefined;
+      row.input.value = supplied !== undefined && supplied !== null ? String(supplied) : (row.defaultValue ?? '');
+    }
+    values = getValues();
+  }
+
+  function setEnabled(next) {
+    enabled = Boolean(next);
+    for (const input of [symbolsInput, resolutionInput, startInput, endInput, capitalInput,
+      sizerInput, sizerAmountInput, marginInput, commissionInput, slippageInput]) {
+      input.disabled = !enabled;
+    }
+    for (const row of paramRows.values()) {
+      row.input.disabled = !enabled || !row.editable;
+    }
+  }
+
+  function clearFieldErrors() {
+    for (const row of Object.values(fields)) {
+      if (row.error) { row.error.remove(); row.error = null; }
+    }
+    for (const row of paramRows.values()) {
+      if (row.error) { row.error.remove(); row.error = null; }
+    }
+    for (const note of panelNotes.splice(0)) note.remove();
+  }
+
+  /** Shows server field errors beside their fields. errors: [{field, message}]. */
+  function setFieldErrors(errors) {
+    clearFieldErrors();
+    const list = Array.isArray(errors) ? errors : [];
+    for (const error of list) {
+      const field = String(error.field ?? '');
+      const message = String(error.message ?? '');
+      let row = fields[field] ?? null;
+      if (!row && field === 'parameters') {
+        // Parameter errors name the parameter set; show them under the Parameters card.
+        row = { error: null };
+        const note = document.createElement('span');
+        note.className = 'workspace-field-error';
+        note.textContent = message;
+        params.form.append(note);
+        row.error = note;
+        fields.__parametersError = row;
+        continue;
+      }
+      if (!row) {
+        // Unknown field (dataset, strategy, request, dateRange, captureCharts...): show at top.
+        const note = document.createElement('span');
+        note.className = 'workspace-field-error';
+        note.textContent = `${field}: ${message}`;
+        panel.prepend(note);
+        panelNotes.push(note);
+        continue;
+      }
+      const note = document.createElement('span');
+      note.className = 'workspace-field-error';
+      note.textContent = message;
+      row.label.append(note);
+      row.error = note;
+    }
+  }
+
+  function renderParameters(parametersResponse) {
+    for (const row of paramRows.values()) row.label.remove();
+    paramRows.clear();
+    paramsEmpty.textContent = '';
+    const list = Array.isArray(parametersResponse?.parameters) ? parametersResponse.parameters : [];
+    if (list.length === 0) {
+      paramsEmpty.textContent = parametersResponse?.reason
+        ? `No editable parameters: ${parametersResponse.reason}`
+        : 'This strategy declares no parameters.';
+      return;
+    }
+    paramsEmpty.textContent = 'Win, loss and flat are defined by net profit; parameter values are validated at run time.';
+    for (const parameter of list) {
+      const name = String(parameter.name ?? '');
+      const editable = parameter.editable === true;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.disabled = !editable || !enabled;
+      const range = [parameter.min, parameter.max].map((v) => (v === null || v === undefined ? '' : String(v)));
+      const note = editable
+        ? `default ${parameter.default ?? ''} · range ${range[0]}..${range[1]}${parameter.step !== null && parameter.step !== undefined ? ` · step ${parameter.step}` : ''} · ${parameter.type}`
+        : (parameter.reason ?? 'not editable');
+      const row = fieldRow(`${name} (${parameter.type ?? ''})`, input, note);
+      row.editable = editable;
+      row.defaultValue = parameter.default !== null && parameter.default !== undefined ? String(parameter.default) : '';
+      if (!editable) {
+        input.value = row.defaultValue;
+        input.readOnly = true;
+        input.title = parameter.reason ?? 'set in code';
+      } else {
+        input.value = row.defaultValue;
+      }
+      input.addEventListener('input', () => { values = getValues(); emitChange(); });
+      paramRows.set(name, row);
+      params.form.append(row.label);
+      if (row.note) params.form.append(row.note);
+    }
+  }
+
+  for (const input of [symbolsInput, resolutionInput, startInput, endInput, capitalInput,
+    sizerInput, sizerAmountInput, marginInput, commissionInput, slippageInput]) {
+    input.addEventListener('input', () => { values = getValues(); emitChange(); });
+    input.addEventListener('change', () => { values = getValues(); emitChange(); });
+  }
+
+  return {
+    /** Loads a strategy's settings and parameters into the form. */
+    load(settingsResponse, parametersResponse) {
+      noticeBox.hidden = true;
+      grid.hidden = false;
+      actions.hidden = false;
+      clearFieldErrors();
+      renderParameters(parametersResponse);
+      const settings = settingsResponse?.settings ?? emptyValues();
+      setFormValues(settings);
+      savedValues = getValues();
+      values = getValues();
+      savedNote.textContent = settingsResponse?.revision
+        ? `Saved on the server (revision ${String(settingsResponse.revision).slice(0, 12)}).`
+        : '';
+      setEnabled(true);
+    },
+    /** Renders the read-only notice for a built-in or a non-strategy file. */
+    showNotice(title, reason) {
+      clearFieldErrors();
+      noticeBox.replaceChildren();
+      const heading = document.createElement('h2');
+      heading.textContent = title;
+      const body = document.createElement('p');
+      body.textContent = reason;
+      noticeBox.append(heading, body);
+      noticeBox.hidden = false;
+      grid.hidden = true;
+      actions.hidden = true;
+    },
+    getValues,
+    getSavedValues: () => savedValues,
+    isDirty: () => !deepEqual(getValues(), savedValues),
+    /** Marks the current form values as saved (after a successful PUT). */
+    markSaved(settingsResponse) {
+      savedValues = getValues();
+      values = getValues();
+      if (settingsResponse?.revision) {
+        savedNote.textContent = `Saved on the server (revision ${String(settingsResponse.revision).slice(0, 12)}).`;
+      }
+      emitChange();
+    },
+    setFieldErrors,
+    clearFieldErrors,
+    setEnabled,
+    setSavedNote: (text) => { savedNote.textContent = text; }
+  };
+}
