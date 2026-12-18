@@ -1,0 +1,547 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Backtests;
+using WLStyle.Studio.Editor;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>
+/// Strategy file endpoints: list, template create (class name from the file name, no-replace),
+/// clone (workspace file with settings copied under a new id; catalog built-in matched by parsed
+/// type), rename keeping the id (and past runs), delete to the recoverable trash with list and
+/// restore, restore-from-run with differing shared files, refusal while a compile runs, and
+/// interrupted operations losing neither file.
+/// </summary>
+[TestFixture]
+public class WorkspaceStrategiesApiTests
+{
+    private const string StrategyText =
+        "using QuantConnect;\n" +
+        "using QuantConnect.Algorithm.WLStyle;\n" +
+        "namespace WorkspaceStrategies\n" +
+        "{\n" +
+        "    public sealed class OldStrategy : WLStrategyBase\n" +
+        "    {\n" +
+        "        public override void Initialize()\n" +
+        "        {\n" +
+        "            SetStartDate(2013, 10, 7);\n" +
+        "            SetEndDate(2013, 10, 11);\n" +
+        "            SetCash(100000);\n" +
+        "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+        "        }\n" +
+        "        protected override void Initialize(BarHistory bars)\n" +
+        "        {\n" +
+        "            var fast = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+        "        }\n" +
+        "        protected override void Execute(BarHistory bars, int idx)\n" +
+        "        {\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+
+    private static string RealDotnet()
+    {
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet");
+        return Path.Combine(dotnetRoot, "dotnet");
+    }
+
+    private static async Task<BacktestHostFixture> StartFakeHost(BacktestRoots roots, string dotnetBody = "exit 0")
+    {
+        WorkspaceRunApiTests.AddRunReferences(roots, real: false);
+        var dotnet = WorkspaceRunApiTests.WriteFakeDotnet(roots, dotnetBody);
+        return await BacktestHostFixture.StartAsync(roots, WorkspaceRunApiTests.EditorOverrides(roots, dotnet));
+    }
+
+    private static async Task<BacktestHostFixture> StartRealCompileHost(BacktestRoots roots)
+    {
+        var dotnet = RealDotnet();
+        if (!File.Exists(dotnet))
+        {
+            Assert.Inconclusive("real dotnet not found: " + dotnet);
+        }
+        WorkspaceRunApiTests.AddRunReferences(roots, real: true);
+        var overrides = WorkspaceRunApiTests.EditorOverrides(roots, dotnet);
+        overrides["Studio:Editor:TimeoutSeconds"] = "300";
+        return await BacktestHostFixture.StartAsync(roots, overrides);
+    }
+
+    /// <summary>A host whose Lean checkout is the repo, so built-in sources and Release references exist.</summary>
+    private static async Task<BacktestHostFixture> StartRepoLeanHost(BacktestRoots scratch)
+    {
+        var checkout = BacktestTestSupport.RepoRoot;
+        var dotnet = RealDotnet();
+        if (!File.Exists(dotnet) || !File.Exists(Path.Combine(checkout, "Launcher", "bin", "Release",
+                "QuantConnect.Lean.Launcher.dll")))
+        {
+            Assert.Inconclusive("Release solution not built");
+        }
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "180",
+            ["Studio:Editor:DotnetPath"] = dotnet,
+            ["Studio:Editor:Configuration"] = "Release",
+            ["Studio:Editor:BuildRoot"] = Path.Combine(WorkspaceRunApiTests.ScratchParent(scratch), "build"),
+            ["Studio:Editor:TimeoutSeconds"] = "300"
+        };
+        return await BacktestHostFixture.StartAsync(roots, overrides);
+    }
+
+    private static Task<HttpResponseMessage> Post(BacktestHostFixture host, string path, object body) =>
+        host.PostAsync(path, body);
+
+    [Test]
+    public async Task ListShowsWorkspaceFilesAndReadOnlyBuiltIns()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-list");
+        WorkspaceRunApiTests.AddRunReferences(roots, real: true);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), StrategyText);
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"), "public class Helper { }\n");
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "sub"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "sub", "Beta.cs"), StrategyText);
+        await using var host = await BacktestHostFixture.StartAsync(roots,
+            WorkspaceRunApiTests.EditorOverrides(roots, WorkspaceRunApiTests.WriteFakeDotnet(roots, "exit 0")));
+
+        var response = await host.Client.GetAsync("/api/workspace/strategies");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var workspace = document.RootElement.GetProperty("workspace").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("path").GetString()!, StringComparer.Ordinal);
+        Assert.That(workspace.Keys, Is.EqualTo(new[] { "Alpha.cs", "shared/Helper.cs", "sub/Beta.cs" }));
+        Assert.IsTrue(workspace["shared/Helper.cs"].GetProperty("shared").GetBoolean());
+        Assert.IsFalse(workspace["Alpha.cs"].GetProperty("shared").GetBoolean());
+        Assert.AreEqual("sub", workspace["sub/Beta.cs"].GetProperty("folder").GetString());
+        Assert.AreEqual("Beta", workspace["sub/Beta.cs"].GetProperty("name").GetString());
+        Assert.AreEqual(JsonValueKind.Null, workspace["Alpha.cs"].GetProperty("folder").ValueKind);
+
+        var builtIns = document.RootElement.GetProperty("builtIns").EnumerateArray().ToArray();
+        Assert.IsNotEmpty(builtIns, "the real fixture assembly lists built-in strategies");
+        Assert.IsTrue(builtIns.All(item => item.GetProperty("readOnly").GetBoolean()));
+        Assert.IsTrue(builtIns.Any(item =>
+            item.GetProperty("typeName").GetString() == "QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle"));
+    }
+
+    [Test]
+    public async Task CreateFromTemplateValidatesNamesAndNeverOverwrites()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-create");
+        await using var host = await StartFakeHost(roots);
+
+        var created = await Post(host, "/api/workspace/strategies/create", new { path = "MyStrategy.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var text = File.ReadAllText(Path.Combine(roots.Strategy, "MyStrategy.cs"));
+        Assert.That(text, Does.Contain("class MyStrategy : WLStrategyBase"));
+        Assert.That(text, Does.Contain("AddParameter(\"Fast\", 10, 5, 15, 1)"));
+        using var createdDocument = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
+        Assert.AreEqual(SourceHash.Compute(File.ReadAllBytes(Path.Combine(roots.Strategy, "MyStrategy.cs"))),
+            createdDocument.RootElement.GetProperty("sourceHash").GetString());
+
+        foreach (var path in new[] { "class.cs", "1Bad.cs", "My-Strategy.cs" })
+        {
+            var bad = await Post(host, "/api/workspace/strategies/create", new { path });
+            Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode, path);
+        }
+        var existing = await Post(host, "/api/workspace/strategies/create", new { path = "MyStrategy.cs" });
+        Assert.AreEqual(HttpStatusCode.Conflict, existing.StatusCode);
+        var traversal = await Post(host, "/api/workspace/strategies/create", new { path = "../escape.cs" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, traversal.StatusCode);
+        var dotSegment = await Post(host, "/api/workspace/strategies/create", new { path = ".studio/x.cs" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, dotSegment.StatusCode);
+
+        // Two simultaneous creates: exactly one wins.
+        var first = Post(host, "/api/workspace/strategies/create", new { path = "Race.cs" });
+        var second = Post(host, "/api/workspace/strategies/create", new { path = "Race.cs" });
+        var statuses = new[] { (await first).StatusCode, (await second).StatusCode };
+        Assert.AreEqual(1, statuses.Count(s => s == HttpStatusCode.Created));
+        Assert.AreEqual(1, statuses.Count(s => s == HttpStatusCode.Conflict));
+    }
+
+    [Test]
+    public async Task CloneWorkspaceFileRenamesClassAndCopiesSettingsWithNewId()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-clone");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Old.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots);
+
+        using var empty = await GetSettings(host, "Old.cs");
+        var put = await host.PutAsync("/api/workspace/settings?path=Old.cs", new
+        {
+            baseRevision = empty.RootElement.GetProperty("revision").GetString(),
+            settings = new { symbols = new[] { "SPY" }, resolution = "Minute" }
+        });
+        Assert.AreEqual(HttpStatusCode.OK, put.StatusCode);
+        using var putDocument = JsonDocument.Parse(await put.Content.ReadAsStringAsync());
+        var sourceId = putDocument.RootElement.GetProperty("id").GetString();
+
+        var cloned = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "NewStrategy.cs", sourcePath = "Old.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, cloned.StatusCode, await cloned.Content.ReadAsStringAsync());
+
+        var text = File.ReadAllText(Path.Combine(roots.Strategy, "NewStrategy.cs"));
+        Assert.That(text, Does.Contain("class NewStrategy"));
+        Assert.That(text, Does.Not.Contain("OldStrategy"));
+
+        using var source = await GetSettings(host, "Old.cs");
+        using var copy = await GetSettings(host, "NewStrategy.cs");
+        Assert.AreEqual(sourceId, source.RootElement.GetProperty("id").GetString());
+        Assert.AreNotEqual(sourceId, copy.RootElement.GetProperty("id").GetString(), "the copy gets a new id");
+        Assert.AreEqual("SPY", copy.RootElement.GetProperty("settings").GetProperty("symbols")[0].GetString());
+
+        var existing = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "NewStrategy.cs", sourcePath = "Old.cs" });
+        Assert.AreEqual(HttpStatusCode.Conflict, existing.StatusCode);
+        var missing = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "Other.cs", sourcePath = "Nope.cs" });
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        var both = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "Other.cs", sourcePath = "Old.cs", builtIn = "X" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, both.StatusCode);
+    }
+
+    [Test]
+    public async Task CloneBuiltInMatchesByParsedTypeAndRenames()
+    {
+        var scratch = BacktestTestSupport.NewScratch("ws-str-clone-builtin");
+        await using var host = await StartRepoLeanHost(scratch);
+
+        var cloned = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "MySma.cs", builtIn = "QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle" });
+        Assert.AreEqual(HttpStatusCode.Created, cloned.StatusCode, await cloned.Content.ReadAsStringAsync());
+        var text = File.ReadAllText(Path.Combine(scratch.Strategy, "MySma.cs"));
+        Assert.That(text, Does.Contain("class MySma"));
+        Assert.That(text, Does.Not.Contain("class SmaCrossWLStyle"));
+
+        var unknown = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "Other.cs", builtIn = "QuantConnect.Algorithm.CSharp.WLStyle.DoesNotExist" });
+        Assert.AreEqual(HttpStatusCode.NotFound, unknown.StatusCode);
+    }
+
+    [Test]
+    public async Task CloneOfEachCatalogBuiltInWithASourceFileCompiles()
+    {
+        var scratch = BacktestTestSupport.NewScratch("ws-str-clone-all");
+        await using var host = await StartRepoLeanHost(scratch);
+        var checkout = BacktestTestSupport.RepoRoot;
+        var sourceDirectory = Path.Combine(checkout, "Algorithm.CSharp", "WLStyle");
+
+        var list = await host.Client.GetAsync("/api/workspace/strategies");
+        using var listDocument = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var builtIns = listDocument.RootElement.GetProperty("builtIns").EnumerateArray()
+            .Select(item => item.GetProperty("typeName").GetString()!).ToArray();
+        Assert.IsNotEmpty(builtIns);
+
+        var cloned = 0;
+        var failures = new List<string>();
+        foreach (var typeName in builtIns)
+        {
+            // Only built-ins with a source file in Algorithm.CSharp/WLStyle can be cloned.
+            var hasSource = Directory.EnumerateFiles(sourceDirectory, "*.cs")
+                .Any(file => StrategySourceEditor.DeclaresType(File.ReadAllText(file), typeName));
+            if (!hasSource)
+            {
+                continue;
+            }
+            var path = "Clone" + cloned + ".cs";
+            var response = await Post(host, "/api/workspace/strategies/clone",
+                new { path, builtIn = typeName });
+            if (response.StatusCode != HttpStatusCode.Created)
+            {
+                failures.Add(typeName + " clone refused: " + await response.Content.ReadAsStringAsync());
+                continue;
+            }
+            cloned++;
+
+            var hash = await WorkspaceRunApiTests.SourceHashOf(host, path);
+            var compileService = host.Services.GetRequiredService<CompileService>();
+            var result = await compileService.CompileWorkspaceAsync(
+                new CompileRequestDto(hash, path), CancellationToken.None);
+            if (result.Outcome != WorkspaceCompileOutcome.Success)
+            {
+                failures.Add(typeName + ": " + string.Join("; ", result.Diagnostics
+                    .Where(d => d.Severity == "error")
+                    .Select(d => d.Code + " " + d.Message)));
+            }
+        }
+        Assert.Greater(cloned, 0, "at least one catalog built-in has a source file");
+        Assert.IsEmpty(failures, "every catalog built-in with a source file must compile as a clone: " +
+            string.Join(" | ", failures));
+    }
+
+    [Test]
+    public async Task RenameKeepsTheIdAndPastRunsAreUntouched()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-rename");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Orig.cs"), StrategyText);
+        await using var host = await StartRealCompileHost(roots);
+
+        using var empty = await GetSettings(host, "Orig.cs");
+        var put = await host.PutAsync("/api/workspace/settings?path=Orig.cs", new
+        {
+            baseRevision = empty.RootElement.GetProperty("revision").GetString(),
+            settings = new { symbols = new[] { "SPY" } }
+        });
+        using var putDocument = JsonDocument.Parse(await put.Content.ReadAsStringAsync());
+        var id = putDocument.RootElement.GetProperty("id").GetString();
+
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Orig.cs");
+        var run = await WorkspaceRunApiTests.PostRun(host, "Orig.cs", hash);
+        Assert.AreEqual(HttpStatusCode.Accepted, run.StatusCode, await run.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await run.Content.ReadAsStringAsync());
+        var runId = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status);
+        Assert.AreEqual(id, manifest.StrategyId);
+
+        var renamed = await Post(host, "/api/workspace/strategies/rename",
+            new { path = "Orig.cs", newPath = "sub/Renamed.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.OK, renamed.StatusCode, await renamed.Content.ReadAsStringAsync());
+
+        Assert.IsFalse(File.Exists(Path.Combine(roots.Strategy, "Orig.cs")));
+        Assert.IsTrue(File.Exists(Path.Combine(roots.Strategy, "sub", "Renamed.cs")));
+        using var movedSettings = await GetSettings(host, "sub/Renamed.cs");
+        Assert.AreEqual(id, movedSettings.RootElement.GetProperty("id").GetString(), "the id survives rename");
+
+        // Past runs are untouched and still carry the same id and their recorded path.
+        var view = await host.Client.GetAsync($"/api/runs/{runId}");
+        using var viewDocument = JsonDocument.Parse(await view.Content.ReadAsStringAsync());
+        Assert.AreEqual(id, viewDocument.RootElement.GetProperty("strategyId").GetString());
+        using var manifestJson = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(roots.Results, runId, "manifest.json")));
+        Assert.AreEqual("Orig.cs",
+            manifestJson.RootElement.GetProperty("workspaceSource").GetProperty("workspacePath").GetString());
+
+        // Conflicts: existing target and stale hash.
+        var newHash = await WorkspaceRunApiTests.SourceHashOf(host, "sub/Renamed.cs");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"), StrategyText);
+        var existing = await Post(host, "/api/workspace/strategies/rename",
+            new { path = "sub/Renamed.cs", newPath = "Other.cs", sourceHash = newHash });
+        Assert.AreEqual(HttpStatusCode.Conflict, existing.StatusCode);
+        var stale = await Post(host, "/api/workspace/strategies/rename",
+            new { path = "sub/Renamed.cs", newPath = "Third.cs", sourceHash = "deadbeef" });
+        Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
+    }
+
+    [Test]
+    public async Task RenameAndDeleteAreRefusedWhileACompileRuns()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-busy");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots, "sleep 5\nexit 0");
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Alpha.cs");
+
+        // A workspace run compile holds the same gate while the fake dotnet sleeps; the run
+        // itself fails afterwards (no build output) and starts nothing.
+        var compile = WorkspaceRunApiTests.PostRun(host, "Alpha.cs", hash);
+        await Task.Delay(600);
+
+        var rename = await Post(host, "/api/workspace/strategies/rename",
+            new { path = "Alpha.cs", newPath = "Beta.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.Conflict, rename.StatusCode);
+        using var renameDocument = JsonDocument.Parse(await rename.Content.ReadAsStringAsync());
+        Assert.AreEqual("compile-busy", renameDocument.RootElement.GetProperty("error").GetString());
+
+        var delete = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Alpha.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.Conflict, delete.StatusCode);
+
+        await compile; // the sleeping compile finishes on its own
+        Assert.IsTrue(File.Exists(Path.Combine(roots.Strategy, "Alpha.cs")), "nothing moved");
+    }
+
+    [Test]
+    public async Task DeleteListsAndRestoresFromTrash()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-trash");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots);
+        using var empty = await GetSettings(host, "Alpha.cs");
+        var put = await host.PutAsync("/api/workspace/settings?path=Alpha.cs", new
+        {
+            baseRevision = empty.RootElement.GetProperty("revision").GetString(),
+            settings = new { symbols = new[] { "SPY" } }
+        });
+        using var putDocument = JsonDocument.Parse(await put.Content.ReadAsStringAsync());
+        var id = putDocument.RootElement.GetProperty("id").GetString();
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Alpha.cs");
+
+        var stale = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Alpha.cs", sourceHash = "deadbeef" });
+        Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
+
+        var deleted = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Alpha.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.OK, deleted.StatusCode, await deleted.Content.ReadAsStringAsync());
+        using var deletedDocument = JsonDocument.Parse(await deleted.Content.ReadAsStringAsync());
+        var trashId = deletedDocument.RootElement.GetProperty("trashId").GetString();
+
+        Assert.IsFalse(File.Exists(Path.Combine(roots.Strategy, "Alpha.cs")));
+        var gone = await host.Client.GetAsync("/api/editor/files/Alpha.cs");
+        Assert.AreEqual(HttpStatusCode.NotFound, gone.StatusCode);
+
+        var trash = await host.Client.GetAsync("/api/workspace/trash");
+        using var trashDocument = JsonDocument.Parse(await trash.Content.ReadAsStringAsync());
+        var entry = trashDocument.RootElement.GetProperty("entries").EnumerateArray().Single();
+        Assert.AreEqual(trashId, entry.GetProperty("id").GetString());
+        Assert.AreEqual("Alpha.cs", entry.GetProperty("path").GetString());
+        Assert.IsTrue(entry.GetProperty("hasSettings").GetBoolean());
+
+        var restored = await Post(host, "/api/workspace/trash/restore", new { id = trashId });
+        Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        Assert.AreEqual(StrategyText, File.ReadAllText(Path.Combine(roots.Strategy, "Alpha.cs")));
+        using var settings = await GetSettings(host, "Alpha.cs");
+        Assert.AreEqual(id, settings.RootElement.GetProperty("id").GetString(), "the id survives delete+restore");
+        using var emptyTrash = JsonDocument.Parse(
+            await (await host.Client.GetAsync("/api/workspace/trash")).Content.ReadAsStringAsync());
+        Assert.AreEqual(0, emptyTrash.RootElement.GetProperty("entries").GetArrayLength());
+
+        // Deleting again and restoring over an existing different file is refused.
+        var hash2 = await WorkspaceRunApiTests.SourceHashOf(host, "Alpha.cs");
+        var deleted2 = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Alpha.cs", sourceHash = hash2 });
+        using var deleted2Document = JsonDocument.Parse(await deleted2.Content.ReadAsStringAsync());
+        var trashId2 = deleted2Document.RootElement.GetProperty("trashId").GetString();
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), "public class SomeoneElse { }\n");
+        var conflict = await Post(host, "/api/workspace/trash/restore", new { id = trashId2 });
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.AreEqual("public class SomeoneElse { }\n",
+            File.ReadAllText(Path.Combine(roots.Strategy, "Alpha.cs")));
+    }
+
+    [Test]
+    public async Task InterruptedDeleteIsRecoverableThroughTheApi()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-interrupted");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots);
+        var files = host.Services.GetRequiredService<WorkspaceStrategyFiles>();
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Alpha.cs");
+        var calls = 0;
+        files.FaultSeam = _ =>
+        {
+            calls++;
+            return calls == 2;
+        };
+
+        var deleted = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Alpha.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.InternalServerError, deleted.StatusCode,
+            "the injected failure surfaces; no file is lost");
+
+        files.FaultSeam = null;
+        var trash = await host.Client.GetAsync("/api/workspace/trash");
+        using var trashDocument = JsonDocument.Parse(await trash.Content.ReadAsStringAsync());
+        var entry = trashDocument.RootElement.GetProperty("entries").EnumerateArray().Single();
+        var restored = await Post(host, "/api/workspace/trash/restore",
+            new { id = entry.GetProperty("id").GetString() });
+        Assert.AreEqual(HttpStatusCode.OK, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        Assert.AreEqual(StrategyText, File.ReadAllText(Path.Combine(roots.Strategy, "Alpha.cs")));
+    }
+
+    [Test]
+    public async Task RestoreFromRunWritesTheVerifiedSourceAndListsDifferingSharedFiles()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-restore-run");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Orig.cs"), StrategyText);
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"), "public class Helper { }\n");
+        await using var host = await StartRealCompileHost(roots);
+
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Orig.cs");
+        var run = await WorkspaceRunApiTests.PostRun(host, "Orig.cs", hash);
+        Assert.AreEqual(HttpStatusCode.Accepted, run.StatusCode, await run.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await run.Content.ReadAsStringAsync());
+        var runId = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status);
+
+        // The shared file changes after the run.
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"), "public class Helper { public int X = 2; }\n");
+
+        var restored = await Post(host, "/api/workspace/strategies/restore-run",
+            new { runId, path = "Restored.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        Assert.AreEqual(StrategyText, File.ReadAllText(Path.Combine(roots.Strategy, "Restored.cs")));
+        using var restoredDocument = JsonDocument.Parse(await restored.Content.ReadAsStringAsync());
+        var differing = restoredDocument.RootElement.GetProperty("differingShared").EnumerateArray()
+            .Select(item => item.GetString()).ToArray();
+        Assert.That(differing, Is.EqualTo(new[] { "shared/Helper.cs" }));
+        // shared/** itself was not changed by the restore.
+        Assert.AreEqual("public class Helper { public int X = 2; }\n",
+            File.ReadAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs")));
+
+        var existing = await Post(host, "/api/workspace/strategies/restore-run",
+            new { runId, path = "Restored.cs" });
+        Assert.AreEqual(HttpStatusCode.Conflict, existing.StatusCode);
+        var unknown = await Post(host, "/api/workspace/strategies/restore-run",
+            new { runId = "run-00000000-0000-000000000000", path = "Other.cs" });
+        Assert.AreEqual(HttpStatusCode.NotFound, unknown.StatusCode);
+    }
+
+    [Test]
+    public async Task TemplateCreateSetRunAndRestoreFromRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-flow");
+        await using var host = await StartRealCompileHost(roots);
+
+        var created = await Post(host, "/api/workspace/strategies/create", new { path = "Flow.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+
+        using var empty = await GetSettings(host, "Flow.cs");
+        var put = await host.PutAsync("/api/workspace/settings?path=Flow.cs", new
+        {
+            baseRevision = empty.RootElement.GetProperty("revision").GetString(),
+            settings = new
+            {
+                symbols = new[] { "SPY" },
+                resolution = "Minute",
+                startDate = "2013-10-07",
+                endDate = "2013-10-11",
+                startingCapital = 100000,
+                parameters = new Dictionary<string, string> { ["Fast"] = "8" }
+            }
+        });
+        Assert.AreEqual(HttpStatusCode.OK, put.StatusCode, await put.Content.ReadAsStringAsync());
+
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Flow.cs");
+        // The template opts in to wl-symbols and the sizer pair, so the request must carry a
+        // symbol list and a valid sizer (the existing opt-in validation rules).
+        var run = await WorkspaceRunApiTests.PostRun(host, "Flow.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Resolution = "Minute",
+            Sizer = "Quantity",
+            Parameters = new Dictionary<string, string> { ["Fast"] = "8" }
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, run.StatusCode, await run.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await run.Content.ReadAsStringAsync());
+        var runId = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+        Assert.AreEqual("8", manifest.Parameters["Fast"]);
+
+        var restored = await Post(host, "/api/workspace/strategies/restore-run",
+            new { runId, path = "FlowCopy.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, restored.StatusCode, await restored.Content.ReadAsStringAsync());
+        Assert.AreEqual(File.ReadAllText(Path.Combine(roots.Strategy, "Flow.cs")),
+            File.ReadAllText(Path.Combine(roots.Strategy, "FlowCopy.cs")));
+    }
+
+    private static async Task<JsonDocument> GetSettings(BacktestHostFixture host, string path)
+    {
+        var response = await host.Client.GetAsync("/api/workspace/settings?path=" + Uri.EscapeDataString(path));
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+}

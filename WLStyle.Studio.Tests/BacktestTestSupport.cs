@@ -275,6 +275,19 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
         return await Client.SendAsync(request);
     }
 
+    public async Task<HttpResponseMessage> PutAsync(string path, object body)
+    {
+        var csrf = await CsrfAsync();
+        var request = new HttpRequestMessage(HttpMethod.Put, path)
+        {
+            Content = JsonContent.Create(body)
+        };
+        request.Headers.Add("Origin", "http://localhost");
+        request.Headers.Add("Cookie", StudioSecurityMiddleware.CsrfCookie + "=" + csrf);
+        request.Headers.Add(StudioSecurityMiddleware.CsrfHeader, csrf);
+        return await Client.SendAsync(request);
+    }
+
     public async ValueTask DisposeAsync()
     {
         Client.Dispose();
