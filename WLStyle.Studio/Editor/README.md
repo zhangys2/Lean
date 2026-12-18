@@ -137,24 +137,37 @@ target name can still be refused), `POST .../rename` and
 `POST .../delete` (source hash required; rename checks everything before moving
 anything, then writes and syncs a recovery record at `.studio/rename.json`
 before the first move, moves the leftover aside, the source and the settings,
-syncs all four directories of the rename (source and settings, old and new
-path) and only then deletes the record — in the success path, the undo path and
+syncs the directories of the move — each target directory and its ancestors up
+to the workspace root, deduplicated, skipping directories that do not exist —
+and a sync that reports failure throws so the record is kept, and only then
+deletes the record — in the success path, the undo path and
 the finish alike; every lock-taking operation finishes a pending record first,
 so an interrupted rename is completed by the next operation of any kind and no
 run or save can fork the id between the moves; when finishing fails the record
-stays and operations naming its old or new path are refused **409**
-`rename-pending` while other paths, listing and snapshots keep working; a
+stays — `FinishPending` reports it pending whenever the record file is still on
+disk after the failed finish or set-aside, even unreadable, and then refuses
+the two recorded paths, or any path while it cannot be read — and operations
+naming its old or new path are refused **409**
+`rename-pending` (read, write, settings, parameters, runs, create, clone,
+rename, delete, restore; the run id returns null for those paths) while other
+paths, listing and snapshots keep working; a
 missing source is a 404), `POST .../restore-run` (a run's hash-verified source
 as a new file),
 `GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
 `.studio/strategies/<path>.json`, revision-checked PUTs; the run id is not
 created for a source that no longer exists, nor for a path named by a pending
-rename record) and `GET /api/workspace/parameters`
+rename record), `GET /api/workspace/runs?strategyId=` (the runs of one strategy
+id, newest first, with their recorded hashes, settings and chart capture) and
+`GET /api/workspace/source-state?path=` (the current scoped hashes — the
+selected file plus `shared/**` — for the outdated comparison; both refuse
+**409** `rename-pending`), and `GET /api/workspace/parameters`
 (the bound `AddParameter` calls of the strategy class, read from one in-memory
 Roslyn compilation against the run references — the assemblies beside the
 configured launcher, so a **Release build of Lean beside the launcher** is
-needed — parsed with the SDK's net10.0 configuration symbols (`RELEASE`/`DEBUG`,
-`NET10_0`, the `*_OR_GREATER` chains), so an `#if` block the real build
+needed — parsed with the **Release** configuration symbols a workspace run
+build uses (`WorkspaceBuildIdentity.Configuration`: `TRACE`, `RELEASE`,
+`NET10_0`, the `*_OR_GREATER` chains), not the editor's own configuration, so
+an `#if` block the real build
 compiles is visible; the type is the bound `T`
 however spelled, values are the compiler's constant values converted to `T`,
 and a call is editable only when it always runs during an `Initialize`
@@ -188,9 +201,10 @@ already present in the local NuGet cache, so restore stays offline; its
 newest parseable language version (`LanguageVersion.Preview`, **C# 12**) is
 used because it predates the C# version the net10.0 SDK defaults to — C# 13/14
 -only syntax degrades to what still binds, never a wrong answer. The analysis
-parses with the preprocessor symbols the SDK defines for the build
-configuration (`TRACE`, `RELEASE` — `DEBUG` in Debug — `NET`, `NET10_0`,
-`NETCOREAPP`, the `*_OR_GREATER` chains) and needs a **Release build of Lean
+parses with the preprocessor symbols of the **Release** configuration a
+workspace run build uses (`WorkspaceBuildIdentity.Configuration`: `TRACE`,
+`RELEASE`, `NET`, `NET10_0`, `NETCOREAPP`, the `*_OR_GREATER` chains), not the
+editor's own configuration, and needs a **Release build of Lean
 beside the configured launcher** to bind the engine base. Tests use NUnit 4.2.2
 (MIT), NUnit3TestAdapter 4.6.0 (MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT),
 already available in the local NuGet cache.

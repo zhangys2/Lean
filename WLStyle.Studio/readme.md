@@ -77,11 +77,29 @@ the one strategy not declared in the selected file); **400** for bad paths or
 settings, and for a compiled source path that is nested deeper or longer than
 the run delete budget allows (the run would otherwise be undeletable; refused
 before any run folder is created, naming the file); **404** for a missing file;
+**409** `rename-pending` while a rename record names the path;
 **429** when a compile is already running. Same body cap, login and CSRF
 protection as the existing endpoints. If the client disconnects during the
 compile or before admission, the compile is cancelled and no run starts; after
 the run is created a disconnect changes nothing. No failure before admission
 creates a run folder.
+
+`GET /api/workspace/runs?strategyId=<32 hex>` lists the runs of one strategy id,
+newest first, each projected as `id`, `status`, timestamps, `resultId`,
+`workspacePath`, `aggregateHash`, `fileHashes`, `settings` (the
+`StrategySettingsData` shape, with `sizerAmount` parsed from the recorded
+request) and `chartCapture`. `GET /api/workspace/source-state?path=` returns the
+current scoped hashes — the selected file plus `shared/**`, with the same
+per-file and aggregate hash algorithm a run manifest records — so a client can
+compare the shown run against the current code; it answers **409**
+`rename-pending`, **404** for a missing file and **400** for a bad path. Both
+endpoints, like `GET /api/workspace/parameters` and `POST /api/workspace/runs`,
+refuse **409** `rename-pending` while a rename record names the path.
+
+Workspace runs default chart capture **on** for their own symbols when the
+request omits `captureCharts`: the first eight engine-valid symbols of the
+effective universe, deduplicated, and off when there are none; an explicit
+`captureCharts` wins, and the manifest records what was requested.
 
 The run snapshots the compiled bytes into its `build/` folder under the fixed
 name and launches them through the existing digest checks — never the
@@ -124,12 +142,12 @@ workspace run build uses — the assemblies beside the configured launcher, so
 a **Release build of Lean must exist beside the launcher** for the analysis to
 bind the engine base at all (without it the response carries a reason and no
 editable rows) — with the nullable context, implicit usings and preprocessor
-symbols (`TRACE`, `RELEASE` — `DEBUG` in a Debug configuration — `NET`,
-`NET10_0`, `NETCOREAPP` and the `NET5_0_OR_GREATER`…`NET10_0_OR_GREATER` and
-`NETCOREAPP1_0_OR_GREATER`…`NETCOREAPP3_1_OR_GREATER` chains) of the net10.0
-project `CompileService` generates, so an `#if` block the real build compiles
-is visible to the scan and what the analysis binds is what the run compiles
-against; the metadata references are cached. The language version is the
+symbols of the net10.0 project `CompileService` generates, parsed with the
+**Release** configuration symbols a workspace run build uses
+(`WorkspaceBuildIdentity.Configuration`), not the editor's own configuration,
+so a parameter inside `#if RELEASE` / `#if DEBUG` is listed exactly as the run
+gate will see it (`TRACE`, `RELEASE`, `NET`, `NET10_0`, `NETCOREAPP` and the
+`*_OR_GREATER` chains); the metadata references are cached. The language version is the
 newest the installed Roslyn (4.8) can parse — **C# 12**; C# 13/14-only syntax
 degrades to what still binds, never a wrong answer. It
 returns `{ path, sourceHash, strategy, reason, parameters }`, each parameter
@@ -258,8 +276,10 @@ no-replace rename, not check-then-write (**409** on conflict):
   touched), and the target source is absent. Then a recovery record is written
   and synced at `.studio/rename.json` (from, to, source hash, settings hash or
   null) **before the first move**; the leftover settings at the target are
-  moved aside, the source moves, the settings move, all four directories of
-  the rename (source and settings, old and new path) are synced, and only then
+  moved aside, the source moves, the settings move, the directories of the move
+  are synced — each target directory and its ancestors up to the workspace
+  root, deduplicated, skipping directories that do not exist — and a sync that
+  reports failure throws, so the record is kept rather than deleted; only then
   is the record deleted — in the success path, in the undo path of a plain
   failure, and in the finish of an interrupted rename alike. While the source
   and the settings are both still at the old path, any settings file at the
@@ -270,11 +290,16 @@ no-replace rename, not check-then-write (**409** on conflict):
   only the steps whose file is still at the old path with the recorded hash
   and whose target is free, so no run or save can slip between the two moves
   and fork the id. If finishing fails (an I/O error or a link) the record
-  stays: operations that name the record's old or new path are then refused
-  with **409** `rename-pending` (read, write, settings, create, clone, rename,
+  stays — `FinishPending` reports it as pending whenever the record file is
+  still on disk after the failed finish or set-aside, even when it can no
+  longer be read — and operations that name the record's old or new path are
+  then refused
+  with **409** `rename-pending` (read, write, settings, parameters, runs,
+  create, clone, rename,
   delete, restore), the run id returns null for those paths so no new settings
   file or id appears at either path, and other paths, listing and snapshots
-  continue to work. If the state does not match the record, nothing is changed,
+  continue to work. While the record is unreadable the refusal covers any
+  path, not only the two recorded ones. If the state does not match the record, nothing is changed,
   the record is moved to a unique dot-name and the mismatch is reported in the
   log — a broken record never blocks the workspace. A move that fails without
   a crash is undone in the same call where possible; otherwise the record is
@@ -304,6 +329,42 @@ mismatch) and are refused with **409** `compile-busy` while a compile of the
 workspace is running; independently, the compile's post-build aggregate re-check
 discards any build whose sources moved mid-build, so no stale build can be
 admitted even if a move races a compile.
+
+## Workspace page
+
+`/workspace/` is the strategy workspace page: a strategy tree (name filter,
+New/Clone/Rename/Delete, trash with restore, read-only built-ins that open with
+a Clone action), a top bar with the run dropdown, View source, Restore as new
+copy, Save, Clone, Run and Cancel, and four tabs — Settings (Data, Position
+Sizing, Costs, Parameters; parameters the source sets in code are read-only
+with the reason, and server field errors appear beside their fields), Code (the
+shared editor with its file sidebar hidden), Results (Metrics, Equity &
+Drawdown, Positions with a symbol filter, Monthly/Annual, By Symbol with a
+totals row whose rows filter Positions, and Distributions with an SVG
+histogram — loss bins hatched, counts on the bars, the side written as text
+under each bar, a zero edge, and the same numbers as a table) and Chart (the
+captured per-symbol chart with first/prev/next/last trade navigation). A bottom
+bar on every tab shows the shown run's status, net profit, max drawdown, Sharpe
+and trade count, or "not available" with the reason.
+
+The open strategy, tab, shown run and result sub-tab live in the URL
+(`?strategy=&tab=&run=&sub=`). Unsaved code is tracked per file in the editor's
+models and mirrored into a store keyed by strategy path, so switching strategies
+keeps every draft and the tree marks the strategies that carry one; Save and Run
+save every dirty file of the compile set (the selected file plus `shared/**`)
+first, so a run compiles exactly the code shown, and a save conflict keeps the
+edits and refuses the run. The **Outdated** badge compares the shown run's
+recorded source and settings against the current ones — code per file matched by
+role (a rename alone is not outdated; dirty files compare by their editor text,
+clean files by hash) and settings field by field (symbols as a normalized set,
+numbers as numbers), unsaved edits included. Late answers never paint: every
+load checks the result and session generations before touching the DOM.
+
+One deliberate deviation from a pre-run capability display: an opt-in setting
+the strategy does not support (symbols, sizer) is not disabled in the form
+before the run — that would need capability analysis beyond this change's
+server work — but is refused by the run gate, which reads the capabilities from
+the compiled bytes, with a **400** field error shown beside the field.
 
 ## Tests
 
