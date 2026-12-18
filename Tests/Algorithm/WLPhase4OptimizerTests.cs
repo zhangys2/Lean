@@ -443,6 +443,46 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void WalkForwardGateChildAlwaysGetsCloseAutomaticallyTrueExactlyOnce()
+        {
+            // The gate child must exit on its own whatever the test runner's stdin is: Lean waits
+            // at "Press any key to continue" (Queues/JobQueue.cs) when close-automatically is
+            // false and stdin is open, which hangs the check until the 5-minute timeout.
+            var cases = new[]
+            {
+                string.Empty,
+                "--algorithm-type-name Some.Type --algorithm-location \"C:\\lean path\\alg.dll\"",
+                "--close-automatically False",
+                "--close-automatically true --algorithm-language CSharp",
+                "--close-automatically=False",
+                "--algorithm-type-name Some.Type --close-automatically False --algorithm-language CSharp"
+            };
+            foreach (var arguments in cases)
+            {
+                var built = WLWalkForward.BuildGateChildArguments("/tmp/gate-root", "wl-wf-start:20130107,wl-wf-end:20130109", arguments);
+                var tokens = built.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var occurrences = tokens.Count(token =>
+                    string.Equals(token, "--close-automatically", StringComparison.OrdinalIgnoreCase)
+                    || token.StartsWith("--close-automatically=", StringComparison.OrdinalIgnoreCase));
+                Assert.AreEqual(1, occurrences, $"arguments '{arguments}' produced '{built}'");
+                var index = Array.FindIndex(tokens, token =>
+                    string.Equals(token, "--close-automatically", StringComparison.OrdinalIgnoreCase));
+                Assert.AreEqual("true", tokens[index + 1], $"arguments '{arguments}' produced '{built}'");
+                Assert.IsFalse(tokens.Any(token => string.Equals(token, "False", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(token, "false", StringComparison.Ordinal)), $"arguments '{arguments}' produced '{built}'");
+                // The rest of the caller's arguments survive untouched.
+                StringAssert.Contains("--results-destination-folder \"/tmp/gate-root\"", built);
+                StringAssert.Contains("--algorithm-id \"gate\"", built);
+                StringAssert.Contains("--parameters wl-wf-start:20130107,wl-wf-end:20130109", built);
+            }
+
+            var withTypeName = WLWalkForward.BuildGateChildArguments("/tmp/gate-root", "p",
+                "--algorithm-type-name Some.Type --algorithm-location \"C:\\lean path\\alg.dll\"");
+            StringAssert.Contains("--algorithm-type-name Some.Type", withTypeName);
+            StringAssert.Contains("--algorithm-location \"C:\\lean path\\alg.dll\"", withTypeName);
+        }
+
+        [Test]
         public void FeasibilityGateUsesConfiguredWindowsAndValidatesChildDates()
         {
             var options = new WLWalkForwardOptions

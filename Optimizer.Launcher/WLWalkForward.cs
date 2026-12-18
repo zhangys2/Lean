@@ -341,6 +341,43 @@ namespace QuantConnect.Optimizer.Launcher
 
         internal static readonly TimeSpan GateChildTimeout = TimeSpan.FromMinutes(5);
 
+        /// <summary>
+        /// The gate child's Lean arguments with <c>--close-automatically true</c> guaranteed exactly
+        /// once. Lean waits at "Press any key to continue" (Queues/JobQueue.cs) when the option is
+        /// false and stdin is open, which hangs the check until the timeout although the backtest
+        /// finished. The caller's arguments may already carry the option
+        /// (Program.BuildLeanAlgorithmArguments appends it from optimizer-close-automatically), so
+        /// any existing occurrence is dropped and the option is appended once, with value true.
+        /// </summary>
+        internal static string EnsureGateChildClosesAutomatically(string algorithmArguments)
+        {
+            const string option = "--close-automatically";
+            var tokens = (algorithmArguments ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var kept = new List<string>(tokens.Length + 2);
+            for (var i = 0; i < tokens.Length; i++)
+            {
+                if (string.Equals(tokens[i], option, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Drop the option and its value; the gate child always gets it once, with true.
+                    i++;
+                    continue;
+                }
+                if (tokens[i].StartsWith(option + "=", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                kept.Add(tokens[i]);
+            }
+            kept.Add(option);
+            kept.Add("true");
+            return string.Join(' ', kept);
+        }
+
+        /// <summary>The exact argument string the gate child is started with.</summary>
+        internal static string BuildGateChildArguments(string root, string parameters, string algorithmArguments) =>
+            $"--results-destination-folder \"{root}\" --algorithm-id \"gate\" --parameters {parameters} "
+            + EnsureGateChildClosesAutomatically(algorithmArguments);
+
         private static WLWalkForwardGateChildResult FailedChild(string reason)
         {
             return new WLWalkForwardGateChildResult { FailureReason = reason };
@@ -365,7 +402,7 @@ namespace QuantConnect.Optimizer.Launcher
 
                 var startInfo = ConsoleLeanOptimizer.CreateLeanStartInfo(
                     leanLocation,
-                    $"--results-destination-folder \"{root}\" --algorithm-id \"gate\" --parameters {parameters} {algorithmArguments}");
+                    BuildGateChildArguments(root, parameters, algorithmArguments));
 
                 using var process = Process.Start(startInfo);
                 if (process == null)
