@@ -163,7 +163,38 @@ public sealed class StrategyWorkspace
         }
     }
 
-    public IReadOnlyDictionary<string, byte[]> Snapshot()
+    /// <summary>Validates a workspace-relative source path without reading the file.</summary>
+    public void ValidateSourcePath(string relativePath)
+    {
+        lock (_gate)
+        {
+            var fullPath = Resolve(relativePath);
+            if (!File.Exists(fullPath))
+            {
+                throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
+            }
+        }
+    }
+
+    public IReadOnlyDictionary<string, byte[]> Snapshot() => Snapshot(null);
+
+    /// <summary>
+    /// The scoped compile set: the selected file plus every file under shared/ (shared/**/*.cs),
+    /// nothing else. An unrelated broken file cannot block a scoped compile; a broken shared file
+    /// can. Throws <see cref="EditorPathException"/> for bad paths and
+    /// <see cref="EditorNotFoundException"/> when the selected file does not exist.
+    /// </summary>
+    public IReadOnlyDictionary<string, byte[]> SnapshotScoped(string selectedPath)
+    {
+        lock (_gate)
+        {
+            ValidateSourcePath(selectedPath);
+            return Snapshot(path => string.Equals(path, selectedPath, StringComparison.Ordinal)
+                                   || path.StartsWith("shared/", StringComparison.Ordinal));
+        }
+    }
+
+    private IReadOnlyDictionary<string, byte[]> Snapshot(Func<string, bool>? include)
     {
         lock (_gate)
         {
@@ -172,6 +203,10 @@ public sealed class StrategyWorkspace
             long totalBytes = 0;
             foreach (var relative in files)
             {
+                if (include != null && !include(relative))
+                {
+                    continue;
+                }
                 var fullPath = Resolve(relative);
                 var remainingBytes = _options.MaxTotalBytes - totalBytes;
                 EnsureNoLinksAbsolute(fullPath, allowMissing: false);

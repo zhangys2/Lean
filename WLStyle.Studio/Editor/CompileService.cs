@@ -15,6 +15,11 @@ public sealed class CompileOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(90);
     public int MaxCpuCount { get; set; } = 2;
     public IReadOnlyList<string> AssemblyReferences { get; set; } = [];
+    /// <summary>
+    /// References for a workspace run build: the assemblies beside the configured launcher, so the
+    /// build compiles against the exact engine identities that will run it.
+    /// </summary>
+    public IReadOnlyList<string> RunAssemblyReferences { get; set; } = [];
     public int MaxOutputBytes { get; set; } = 262_144;
     public bool KeepBuildDirectory { get; set; }
 }
@@ -51,7 +56,110 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         }
     }
 
+    /// <summary>
+    /// Compiles one workspace file plus shared/** as a run build: references beside the configured
+    /// launcher, the fixed <see cref="WorkspaceBuildIdentity"/> assembly name, a portable pdb, and
+    /// the built bytes returned to the caller. The output is never loaded or executed here. When
+    /// the selected file (or any compiled shared file) changes before or during the build, the
+    /// outcome is <see cref="WorkspaceCompileOutcome.SourceChanged"/> and no bytes are kept.
+    /// </summary>
+    public async Task<WorkspaceCompileResult> CompileWorkspaceAsync(CompileRequestDto request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.Path))
+        {
+            throw new EditorValidationException("A workspace path is required for a run build.");
+        }
+        if (string.IsNullOrWhiteSpace(request.SourceHash))
+        {
+            throw new EditorValidationException("A source hash is required for a run build.");
+        }
+        // Path errors are client errors and surface before any server-configuration check.
+        workspace.ValidateSourcePath(request.Path);
+        if (options.RunAssemblyReferences.Count == 0)
+        {
+            throw new EditorValidationException("No run assembly references are configured.");
+        }
+        if (!await _compileGate.WaitAsync(0, cancellationToken))
+        {
+            throw new EditorCompileBusyException("Another editor compile is already running.");
+        }
+
+        try
+        {
+            return await CompileWorkspaceExclusiveAsync(request, cancellationToken);
+        }
+        finally
+        {
+            _compileGate.Release();
+        }
+    }
+
+    private async Task<WorkspaceCompileResult> CompileWorkspaceExclusiveAsync(CompileRequestDto request,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var snapshot = workspace.SnapshotScoped(request.Path);
+        var scope = new CoreScope(snapshot, request.Path, request.SourceHash,
+            options.RunAssemblyReferences, WorkspaceBuildIdentity.Configuration,
+            WorkspaceBuildIdentity.AssemblyName, true);
+        var core = await RunCoreAsync(scope, stopwatch, cancellationToken);
+        var outcome = core.Stale ? WorkspaceCompileOutcome.SourceChanged
+            : core.Cancelled ? WorkspaceCompileOutcome.Cancelled
+            : core.Success ? WorkspaceCompileOutcome.Success
+            : WorkspaceCompileOutcome.Failed;
+        return new WorkspaceCompileResult(outcome, core.CurrentHash, core.ScopeAggregate,
+            stopwatch.ElapsedMilliseconds, core.Diagnostics,
+            outcome == WorkspaceCompileOutcome.Success ? core.Snapshot : null,
+            core.Assembly, core.Symbols);
+    }
+
+    /// <summary>One compile's scope: what is compiled, checked against, and referenced.</summary>
+    private sealed record CoreScope(
+        IReadOnlyDictionary<string, byte[]> Snapshot,
+        string SelectedPath,            // null: whole-workspace compile (aggregate hash semantics)
+        string RequestHash,             // null: no pre-compile hash check
+        IReadOnlyList<string> References,
+        string Configuration,
+        string AssemblyName,            // null: generated project default
+        bool CaptureOutput);
+
+    /// <summary>The shared core outcome; mapping to wire shapes happens in the callers.</summary>
+    private sealed record CoreResult(
+        bool Stale, string StaleMessage,
+        bool Cancelled, bool TimedOut, bool Success,
+        string CurrentHash,             // aggregate (whole workspace) or selected-file hash
+        string ScopeAggregate,          // aggregate over exactly the compiled snapshot
+        IReadOnlyList<CompileDiagnosticDto> Diagnostics,
+        IReadOnlyDictionary<string, byte[]> Snapshot,
+        byte[] Assembly, byte[] Symbols);
+
     private async Task<CompileResultDto> CompileExclusiveAsync(CompileRequestDto request, CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        CoreScope scope;
+        if (!string.IsNullOrWhiteSpace(request.Path))
+        {
+            var snapshot = workspace.SnapshotScoped(request.Path);
+            scope = new CoreScope(snapshot, request.Path, request.SourceHash,
+                options.AssemblyReferences, options.Configuration, null, false);
+        }
+        else
+        {
+            var snapshot = workspace.Snapshot();
+            scope = new CoreScope(snapshot, null, request.SourceHash,
+                options.AssemblyReferences, options.Configuration, null, false);
+        }
+        var core = await RunCoreAsync(scope, stopwatch, cancellationToken);
+        if (core.Stale)
+        {
+            return StaleResult(core.CurrentHash, stopwatch, core.StaleMessage);
+        }
+        return new CompileResultDto(core.CurrentHash, core.Success, stopwatch.ElapsedMilliseconds, core.Diagnostics);
+    }
+
+    private async Task<CoreResult> RunCoreAsync(CoreScope scope, Stopwatch stopwatch, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(options.BuildRoot))
         {
@@ -64,21 +172,32 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         EnsureNoReparsePoints(buildRoot, allowMissing: false);
         RemoveStaleBuildDirectories(buildRoot);
 
-        var stopwatch = Stopwatch.StartNew();
-        var snapshot = workspace.Snapshot();
-        var preHash = workspace.AggregateHash(snapshot);
-        if (!string.IsNullOrWhiteSpace(request.SourceHash) && !SourceHash.Matches(request.SourceHash, preHash))
+        var snapshot = scope.Snapshot;
+        var preAggregate = workspace.AggregateHash(snapshot);
+        var preFileHash = scope.SelectedPath != null && snapshot.TryGetValue(scope.SelectedPath, out var selectedBytes)
+            ? SourceHash.Compute(selectedBytes)
+            : null;
+        var preHash = scope.SelectedPath != null ? preFileHash : preAggregate;
+        if (!string.IsNullOrWhiteSpace(scope.RequestHash) && !SourceHash.Matches(scope.RequestHash, preHash))
         {
-            return StaleResult(preHash, stopwatch,
-                "Requested source hash does not match the current workspace; nothing was built.");
+            return new CoreResult(Stale: true,
+                "Requested source hash does not match the current workspace; nothing was built.",
+                Cancelled: false, TimedOut: false, Success: false,
+                CurrentHash: preHash, ScopeAggregate: preAggregate,
+                Diagnostics: new[] { ServiceDiagnostic("STUDIO001",
+                    "Requested source hash does not match the current workspace; nothing was built.") },
+                Snapshot: snapshot, Assembly: null, Symbols: null);
         }
 
-        var missingReference = options.AssemblyReferences.FirstOrDefault(reference => !File.Exists(reference));
+        var missingReference = scope.References.FirstOrDefault(reference => !File.Exists(reference));
         if (missingReference is not null)
         {
-            return new CompileResultDto(preHash, false, stopwatch.ElapsedMilliseconds,
-                [ServiceDiagnostic("STUDIO004",
-                    $"Lean {options.Configuration} configuration is missing reference {Path.GetFileName(missingReference)}.")]);
+            return new CoreResult(Stale: false, StaleMessage: null,
+                Cancelled: false, TimedOut: false, Success: false,
+                CurrentHash: preHash, ScopeAggregate: preAggregate,
+                Diagnostics: new[] { ServiceDiagnostic("STUDIO004",
+                    $"Lean {scope.Configuration} configuration is missing reference {Path.GetFileName(missingReference)}.") },
+                Snapshot: snapshot, Assembly: null, Symbols: null);
         }
 
         var buildDirectory = Path.Combine(buildRoot, $"studio-compile-{Guid.NewGuid():N}");
@@ -100,20 +219,45 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 stream.Write(bytes);
             }
 
-            var projectPath = WriteProject(buildDirectory);
+            var projectPath = WriteProject(buildDirectory, scope.References, scope.AssemblyName, scope.CaptureOutput);
             var nugetConfig = WriteNuGetConfig(buildDirectory);
             var (exitCode, output, timedOut, cancelled) =
-                await RunBuildAsync(projectPath, nugetConfig, BuildRootGuard.Validate(buildDirectory), cancellationToken);
+                await RunBuildAsync(projectPath, nugetConfig, BuildRootGuard.Validate(buildDirectory),
+                    scope.Configuration, cancellationToken);
 
-            var postHash = workspace.AggregateHash(workspace.Snapshot());
-            if (!SourceHash.Matches(preHash, postHash))
+            string postAggregate;
+            string postHash;
+            if (scope.SelectedPath == null)
             {
-                return StaleResult(postHash, stopwatch,
+                postAggregate = workspace.AggregateHash(workspace.Snapshot());
+                postHash = postAggregate;
+            }
+            else
+            {
+                IReadOnlyDictionary<string, byte[]> postSnapshot;
+                try
+                {
+                    postSnapshot = workspace.SnapshotScoped(scope.SelectedPath);
+                }
+                catch (Exception exception) when (exception is EditorNotFoundException or EditorPathException)
+                {
+                    // The selected file vanished or became invalid mid-build: the source changed.
+                    return StaleCore(preHash, preAggregate, snapshot, stopwatch,
+                        "Source changed during compile; stale output discarded.");
+                }
+                postAggregate = workspace.AggregateHash(postSnapshot);
+                postHash = postSnapshot.TryGetValue(scope.SelectedPath, out var postBytes)
+                    ? SourceHash.Compute(postBytes)
+                    : preFileHash;
+            }
+            if (!SourceHash.Matches(preAggregate, postAggregate))
+            {
+                return StaleCore(postHash, preAggregate, snapshot, stopwatch,
                     "Source changed during compile; stale output discarded.");
             }
 
             var diagnostics = MsbuildDiagnosticParser.Parse(output)
-                .Select(d => MapDiagnostic(d, srcDirectory, buildDirectory, options.AssemblyReferences))
+                .Select(d => MapDiagnostic(d, srcDirectory, buildDirectory, scope.References))
                 .ToList();
             if (cancelled)
             {
@@ -133,7 +277,29 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
 
             var success = exitCode == 0 && !timedOut && !cancelled &&
                           diagnostics.All(d => d.Severity != "error");
-            return new CompileResultDto(postHash, success, stopwatch.ElapsedMilliseconds, diagnostics);
+            byte[] assembly = null;
+            byte[] symbols = null;
+            if (success && scope.CaptureOutput)
+            {
+                var outputDirectory = Path.Combine(buildDirectory, "bin", scope.Configuration);
+                var assemblyPath = Path.Combine(outputDirectory, scope.AssemblyName + ".dll");
+                var symbolsPath = Path.Combine(outputDirectory, scope.AssemblyName + ".pdb");
+                if (!File.Exists(assemblyPath) || !File.Exists(symbolsPath))
+                {
+                    diagnostics.Add(ServiceDiagnostic("STUDIO007",
+                        "The compile produced no loadable assembly and portable symbols."));
+                    success = false;
+                }
+                else
+                {
+                    assembly = File.ReadAllBytes(assemblyPath);
+                    symbols = File.ReadAllBytes(symbolsPath);
+                }
+            }
+            return new CoreResult(Stale: false, StaleMessage: null,
+                Cancelled: cancelled, TimedOut: timedOut, Success: success,
+                CurrentHash: postHash, ScopeAggregate: preAggregate,
+                Diagnostics: diagnostics, Snapshot: snapshot, Assembly: assembly, Symbols: symbols);
         }
         finally
         {
@@ -144,7 +310,16 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         }
     }
 
-    private string WriteProject(string buildDirectory)
+    private static CoreResult StaleCore(string currentHash, string scopeAggregate,
+        IReadOnlyDictionary<string, byte[]> snapshot, Stopwatch stopwatch, string message) =>
+        new(Stale: true, StaleMessage: message,
+            Cancelled: false, TimedOut: false, Success: false,
+            CurrentHash: currentHash, ScopeAggregate: scopeAggregate,
+            Diagnostics: new[] { ServiceDiagnostic("STUDIO001", message) },
+            Snapshot: snapshot, Assembly: null, Symbols: null);
+
+    private string WriteProject(string buildDirectory, IReadOnlyList<string> references,
+        string assemblyName, bool portableSymbols)
     {
         var project = new StringBuilder();
         project.AppendLine("<Project Sdk=\"Microsoft.NET.Sdk\">");
@@ -159,10 +334,18 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         project.AppendLine("    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>");
         project.AppendLine("    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>");
         project.AppendLine("    <NuGetAudit>false</NuGetAudit>");
+        if (assemblyName != null)
+        {
+            project.AppendLine($"    <AssemblyName>{SecurityElement.Escape(assemblyName)}</AssemblyName>");
+        }
+        if (portableSymbols)
+        {
+            project.AppendLine("    <DebugType>portable</DebugType>");
+        }
         project.AppendLine("  </PropertyGroup>");
         project.AppendLine("  <ItemGroup>");
         project.AppendLine("    <Compile Include=\"src/**/*.cs\" />");
-        foreach (var reference in options.AssemblyReferences)
+        foreach (var reference in references)
         {
             project.AppendLine($"    <Reference Include=\"{SecurityElement.Escape(Path.GetFileNameWithoutExtension(reference))}\">");
             project.AppendLine($"      <HintPath>{SecurityElement.Escape(Path.GetFullPath(reference))}</HintPath>");
@@ -193,7 +376,8 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     }
 
     private async Task<(int ExitCode, string Output, bool TimedOut, bool Cancelled)> RunBuildAsync(
-        string projectPath, string nugetConfig, string workingDirectory, CancellationToken cancellationToken)
+        string projectPath, string nugetConfig, string workingDirectory, string configuration,
+        CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo
         {
@@ -226,7 +410,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         start.ArgumentList.Add("build");
         start.ArgumentList.Add(projectPath);
         start.ArgumentList.Add("-c");
-        start.ArgumentList.Add(options.Configuration);
+        start.ArgumentList.Add(configuration);
         start.ArgumentList.Add("--nologo");
         start.ArgumentList.Add("-v:q");
         start.ArgumentList.Add($"--maxcpucount:{Math.Max(1, options.MaxCpuCount)}");
