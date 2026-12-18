@@ -12,8 +12,9 @@ public sealed record WorkspaceParameterInfo(
 /// <summary>
 /// Result of scanning one compiled set for parameters. <see cref="StrategyTypeName"/> is the
 /// full name of the one strategy class declared in the selected file whose base chain reaches
-/// WLStrategyBase inside the set; null when there is no such class or several, in which case
-/// <see cref="Parameters"/> is empty.
+/// WLStrategyBase with certainty inside the set — or whose chain cannot be resolved with
+/// certainty, in which case its own parameters are listed not editable with a reason. Null when
+/// there is no such class or several, in which case <see cref="Parameters"/> is empty.
 /// </summary>
 public sealed record WorkspaceParameterScan(
     string? StrategyTypeName, IReadOnlyList<WorkspaceParameterInfo> Parameters,
@@ -23,13 +24,22 @@ public sealed record WorkspaceParameterScan(
 /// Reads AddParameter(...) calls from Roslyn syntax trees only; no strategy code is run or
 /// loaded. The real overload is
 /// <c>AddParameter&lt;T&gt;(string name, T defaultValue, T minValue, T maxValue, T step)</c>
-/// on WLStrategyBase (Algorithm.WLStyle/WLStrategyBase.cs); T is inferred from the arguments,
-/// so every numeric argument must be the same literal type and the type is derived the way the
-/// engine derives it (int / double / decimal; anything else is not editable). Literals,
-/// negative numbers, numeric suffixes, named arguments and omitted arguments are understood;
-/// a call with any non-literal argument, or inside a loop, condition, lambda or local function,
-/// is listed as "set in code" and is not editable. Duplicate names are not editable. Broken
-/// syntax never throws: what cannot be read is simply not listed.
+/// on WLStrategyBase (Algorithm.WLStyle/WLStrategyBase.cs). An explicit type argument
+/// (<c>AddParameter&lt;decimal&gt;(...)</c>) sets the type — int, decimal or double; anything
+/// else is not editable. Without one, T is inferred the way C# infers it: int with double is
+/// double, int with decimal is decimal, double with decimal does not compile and is not
+/// editable; any other literal type (float, long, uint, ...) is not editable. Only bare
+/// <c>AddParameter(...)</c>, <c>this.AddParameter(...)</c> and <c>base.AddParameter(...)</c>
+/// calls count. Literals, negative numbers, numeric suffixes, named arguments and omitted
+/// arguments are understood; a call with any non-literal argument, inside a loop, condition,
+/// lambda, local function or catch, or on the right of &amp;&amp;, || or ??, is listed as
+/// "set in code" and is not editable. One row per exact name: duplicates collapse into a single
+/// not-editable row, and names differing only by case are listed separately, not editable, with
+/// a reason — the engine treats them as distinct parameters, so they never block a run. Base
+/// classes are resolved by full type name across all partial parts, respecting namespaces and
+/// the file's using lines; a chain that cannot be resolved with certainty lists the strategy's
+/// own parameters as not editable with a reason instead of guessing from a same-named class.
+/// Broken syntax never throws: what cannot be read is simply not listed.
 /// </summary>
 public static class WorkspaceParameters
 {
@@ -40,6 +50,8 @@ public static class WorkspaceParameters
     public const string MissingArgumentReason = "not all arguments are supplied";
     public const string UnknownArgumentReason = "unrecognized argument name";
     public const string BoundRangeReason = "bound is outside the supported range";
+    public const string CaseCollisionReason = "differs only by letter case from another parameter name";
+    public const string BaseChainReason = "a base class could not be resolved with certainty";
 
     private const string BaseTypeName = "WLStrategyBase";
     private const int MaxBaseDepth = 12;
@@ -66,8 +78,33 @@ public static class WorkspaceParameters
         }
     }
 
-    private static WorkspaceParameterScan ScanCore(
+    /// <summary>
+    /// The full names of the classes declared in <paramref name="selectedPath"/> whose base chain
+    /// reaches WLStrategyBase with certainty (namespace-aware lookup inside the set; the engine
+    /// base itself lives outside the set). Never throws for bad source. Used by the scan and by
+    /// the built-in clone checks, so both count runnable strategies the same way.
+    /// </summary>
+    public static IReadOnlyList<string> RunnableStrategyTypeNames(
         IReadOnlyDictionary<string, byte[]> sources, string selectedPath)
+    {
+        try
+        {
+            var index = new ClassIndex(ParseTrees(sources));
+            return index.ClassesInFile(selectedPath)
+                .Where(declaration => WalkChain(index, declaration).State == ChainState.Reaches)
+                .Select(declaration => index.FullName(declaration))
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(name => name, StringComparer.Ordinal)
+                .ToArray();
+        }
+        catch (Exception)
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private static List<(string Path, CompilationUnitSyntax Root)> ParseTrees(
+        IReadOnlyDictionary<string, byte[]> sources)
     {
         var trees = new List<(string Path, CompilationUnitSyntax Root)>();
         foreach (var (path, bytes) in sources.OrderBy(pair => pair.Key, StringComparer.Ordinal))
@@ -76,22 +113,55 @@ public static class WorkspaceParameters
             var tree = CSharpSyntaxTree.ParseText(text, path: path);
             trees.Add((path, tree.GetCompilationUnitRoot()));
         }
+        return trees;
+    }
 
-        var index = new ClassIndex(trees);
-        var candidates = index.ClassesInFile(selectedPath)
-            .Where(declaration => ReachesBase(index, declaration))
-            .Select(declaration => index.FullName(declaration))
+    private static WorkspaceParameterScan ScanCore(
+        IReadOnlyDictionary<string, byte[]> sources, string selectedPath)
+    {
+        var index = new ClassIndex(ParseTrees(sources));
+        var walks = index.ClassesInFile(selectedPath)
+            .Select(declaration => (Declaration: declaration, FullName: index.FullName(declaration),
+                Walk: WalkChain(index, declaration)))
+            .ToArray();
+
+        string? strategyTypeName;
+        List<ClassDeclarationSyntax> declarations;
+        string? forcedReason = null;
+        var reaching = walks.Where(walk => walk.Walk.State == ChainState.Reaches)
+            .Select(walk => walk.FullName)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
-        if (candidates.Length != 1)
+        if (reaching.Length == 1)
+        {
+            strategyTypeName = reaching[0];
+            var chain = walks.First(walk => walk.FullName == strategyTypeName
+                    && walk.Walk.State == ChainState.Reaches)
+                .Walk.Chain;
+            declarations = chain.SelectMany(fullName => index.PartsOf(fullName)).ToList();
+        }
+        else if (reaching.Length == 0)
+        {
+            var unknown = walks.Where(walk => walk.Walk.State == ChainState.Unknown)
+                .Select(walk => walk.FullName)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (unknown.Length != 1)
+            {
+                return new WorkspaceParameterScan(null, Array.Empty<WorkspaceParameterInfo>(),
+                    Array.Empty<string>());
+            }
+            // The chain cannot be resolved with certainty: the class is listed as the strategy,
+            // but its own parameters are not editable rather than guessed from a same-named class.
+            strategyTypeName = unknown[0];
+            declarations = index.PartsOf(strategyTypeName).ToList();
+            forcedReason = BaseChainReason;
+        }
+        else
         {
             return new WorkspaceParameterScan(null, Array.Empty<WorkspaceParameterInfo>(),
                 Array.Empty<string>());
         }
-
-        var strategyTypeName = candidates[0];
-        var declarations = new List<ClassDeclarationSyntax>();
-        CollectWithBases(index, strategyTypeName, declarations);
 
         var calls = new List<(ClassDeclarationSyntax Owner, InvocationExpressionSyntax Invocation)>();
         foreach (var declaration in declarations)
@@ -121,75 +191,112 @@ public static class WorkspaceParameters
             }
         }
 
-        // Duplicate names are never editable, whatever the declarations say.
-        var duplicates = parameters.GroupBy(info => info.Name, StringComparer.Ordinal)
-            .Where(group => group.Count() > 1)
-            .Select(group => group.Key)
-            .ToHashSet(StringComparer.Ordinal);
-        if (duplicates.Count != 0)
+        // One row per exact name: exact duplicates collapse into a single not-editable row.
+        var rows = parameters.GroupBy(info => info.Name, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                var list = group.ToList();
+                return list.Count > 1
+                    ? list[0] with { Editable = false, Reason = DuplicateReason }
+                    : list[0];
+            })
+            .ToList();
+
+        // Names differing only by letter case are separate parameters in the engine: list both,
+        // not editable, with a reason. They never block a run.
+        var caseColliding = rows.GroupBy(info => info.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Select(info => info.Name).Distinct(StringComparer.Ordinal).Count() > 1)
+            .SelectMany(group => group)
+            .ToHashSet();
+        for (var i = 0; i < rows.Count; i++)
         {
-            parameters = parameters.Select(info => duplicates.Contains(info.Name)
-                    ? info with { Editable = false, Reason = DuplicateReason }
-                    : info)
-                .ToList();
+            if (rows[i].Editable && caseColliding.Contains(rows[i]))
+            {
+                rows[i] = rows[i] with { Editable = false, Reason = CaseCollisionReason };
+            }
         }
 
-        parameters.Sort((left, right) => string.CompareOrdinal(left.Name, right.Name));
+        if (forcedReason != null)
+        {
+            for (var i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Editable)
+                {
+                    rows[i] = rows[i] with { Editable = false, Reason = forcedReason };
+                }
+            }
+        }
+
+        rows.Sort((left, right) => string.CompareOrdinal(left.Name, right.Name));
         var partPaths = index.PartPathsOf(strategyTypeName);
-        return new WorkspaceParameterScan(strategyTypeName, parameters, partPaths);
+        return new WorkspaceParameterScan(strategyTypeName, rows, partPaths);
     }
 
-    /// <summary>The strategy class parts plus every base class found inside the same set.</summary>
-    private static void CollectWithBases(ClassIndex index, string typeName,
-        List<ClassDeclarationSyntax> collected)
-    {
-        string? currentFullName = typeName;
-        for (var depth = 0; depth < MaxBaseDepth && currentFullName != null; depth++)
-        {
-            if (!index.TryGetParts(currentFullName, out var parts) || parts == null)
-            {
-                return;
-            }
-            collected.AddRange(parts);
-            var baseName = index.BaseName(parts[0]);
-            if (baseName == null || baseName == BaseTypeName)
-            {
-                return;
-            }
-            var baseDeclaration = index.ResolveUnique(baseName);
-            currentFullName = baseDeclaration == null ? null : index.FullName(baseDeclaration);
-        }
-    }
+    private enum ChainState { Reaches, DeadEnd, Unknown }
 
-    private static bool ReachesBase(ClassIndex index, ClassDeclarationSyntax declaration)
+    private sealed record ChainWalk(ChainState State, IReadOnlyList<string> Chain);
+
+    /// <summary>
+    /// Walks the base chain of one class by full type name across all partial parts. Reaches:
+    /// every link resolved inside the set and the chain ends at WLStrategyBase (which lives
+    /// outside the set). DeadEnd: proven not to reach it. Unknown: a link could not be resolved
+    /// with certainty.
+    /// </summary>
+    private static ChainWalk WalkChain(ClassIndex index, ClassDeclarationSyntax start)
     {
-        ClassDeclarationSyntax? current = declaration;
-        for (var depth = 0; depth < MaxBaseDepth && current != null; depth++)
+        var chain = new List<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        string? currentFullName = index.FullName(start);
+        for (var depth = 0; depth < MaxBaseDepth; depth++)
         {
-            var baseName = index.BaseName(current);
-            if (baseName == null)
+            if (currentFullName == null || !visited.Add(currentFullName))
             {
-                return false;
+                return new ChainWalk(ChainState.DeadEnd, chain); // a cycle provably never reaches the base
             }
-            if (baseName == BaseTypeName)
+            chain.Add(currentFullName);
+            var (baseType, basePart, conflicting) = index.BaseTypeOf(currentFullName);
+            if (conflicting)
             {
-                return true;
+                return new ChainWalk(ChainState.Unknown, chain);
             }
-            current = index.ResolveUnique(baseName);
+            if (baseType == null || basePart == null)
+            {
+                return new ChainWalk(ChainState.DeadEnd, chain); // no base list on any part
+            }
+            var resolved = index.ResolveBase(baseType, basePart);
+            if (resolved == null)
+            {
+                // The engine base lives outside the compiled set; any other unresolvable base
+                // leaves the chain uncertain.
+                return new ChainWalk(
+                    RightmostName(baseType) == BaseTypeName ? ChainState.Reaches : ChainState.Unknown,
+                    chain);
+            }
+            if (!index.TryGetParts(resolved, out var parts) || parts == null || parts.Count == 0)
+            {
+                return new ChainWalk(ChainState.Unknown, chain);
+            }
+            currentFullName = resolved;
         }
-        return false;
+        return new ChainWalk(ChainState.Unknown, chain); // depth exceeded: uncertain
     }
 
     private static bool IsAddParameterCall(InvocationExpressionSyntax invocation)
     {
-        return invocation.Expression switch
+        switch (invocation.Expression)
         {
-            IdentifierNameSyntax identifier => identifier.Identifier.ValueText == "AddParameter",
-            GenericNameSyntax generic => generic.Identifier.ValueText == "AddParameter",
-            MemberAccessExpressionSyntax member => member.Name is IdentifierNameSyntax or GenericNameSyntax
-                && member.Name.Identifier.ValueText == "AddParameter",
-            _ => false
-        };
+            case IdentifierNameSyntax identifier:
+                return identifier.Identifier.ValueText == "AddParameter";
+            case GenericNameSyntax generic:
+                return generic.Identifier.ValueText == "AddParameter";
+            case MemberAccessExpressionSyntax member:
+                // Only this.AddParameter(...) and base.AddParameter(...) count; a call on
+                // another object (other.AddParameter(...)) is not the strategy's own registration.
+                return member.Expression is ThisExpressionSyntax or BaseExpressionSyntax
+                    && member.Name.Identifier.ValueText == "AddParameter";
+            default:
+                return false;
+        }
     }
 
     private static bool ReadCall(InvocationExpressionSyntax invocation, out WorkspaceParameterInfo info)
@@ -273,19 +380,55 @@ public static class WorkspaceParameters
             literals[i] = literal;
         }
 
-        var kinds = literals.Select(literal => literal!.Kind).Distinct().ToArray();
-        if (kinds.Length != 1)
+        // The parameter type: an explicit type argument wins; otherwise C# inference over the
+        // four literals, exactly as the engine's generic overload infers T.
+        LiteralKind kind;
+        if (TryGetExplicitTypeArgument(invocation, out var explicitType))
         {
-            info = new WorkspaceParameterInfo(name, "?", "?", null, null, null, false,
-                setInCode ? SetInCodeReason : MixedTypesReason);
-            return true;
+            switch (explicitType)
+            {
+                case "int": kind = LiteralKind.Int; break;
+                case "decimal": kind = LiteralKind.Decimal; break;
+                case "double": kind = LiteralKind.Double; break;
+                default:
+                    info = new WorkspaceParameterInfo(name, "?", "?", null, null, null, false,
+                        setInCode ? SetInCodeReason : UnsupportedTypeReason);
+                    return true;
+            }
+            foreach (var literal in literals)
+            {
+                if (!ConvertsTo(literal!.Kind, kind))
+                {
+                    // The call would not compile: no implicit conversion to the explicit type.
+                    info = new WorkspaceParameterInfo(name, TypeText(kind), "?", null, null, null, false,
+                        setInCode ? SetInCodeReason : MixedTypesReason);
+                    return true;
+                }
+            }
         }
-        var kind = kinds[0];
-        if (kind is not (LiteralKind.Int or LiteralKind.Double or LiteralKind.Decimal))
+        else
         {
-            info = new WorkspaceParameterInfo(name, TypeText(kind), "?", null, null, null, false,
-                setInCode ? SetInCodeReason : UnsupportedTypeReason);
-            return true;
+            var kinds = literals.Select(literal => literal!.Kind).ToArray();
+            if (kinds.Any(k => k == LiteralKind.Other))
+            {
+                var allSame = kinds.Distinct().Count() == 1;
+                info = new WorkspaceParameterInfo(name, "?", "?", null, null, null, false,
+                    setInCode ? SetInCodeReason
+                        : allSame ? UnsupportedTypeReason : MixedTypesReason);
+                return true;
+            }
+            var hasDouble = kinds.Any(k => k == LiteralKind.Double);
+            var hasDecimal = kinds.Any(k => k == LiteralKind.Decimal);
+            if (hasDouble && hasDecimal)
+            {
+                // double and decimal do not convert to each other: inference fails to compile.
+                info = new WorkspaceParameterInfo(name, "?", "?", null, null, null, false,
+                    setInCode ? SetInCodeReason : MixedTypesReason);
+                return true;
+            }
+            kind = hasDouble ? LiteralKind.Double
+                : hasDecimal ? LiteralKind.Decimal
+                : LiteralKind.Int;
         }
 
         if (!TryBound(literals[1]!, out var min) || !TryBound(literals[2]!, out var max)
@@ -301,7 +444,34 @@ public static class WorkspaceParameters
         return true;
     }
 
-    /// <summary>Loops, conditions, lambdas and local functions between the call and its class.</summary>
+    /// <summary>The explicit type argument of AddParameter&lt;T&gt;(...), when present.</summary>
+    private static bool TryGetExplicitTypeArgument(InvocationExpressionSyntax invocation, out string? typeText)
+    {
+        typeText = null;
+        GenericNameSyntax? generic = invocation.Expression switch
+        {
+            GenericNameSyntax direct => direct,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax member } => member,
+            _ => null
+        };
+        if (generic == null || generic.TypeArgumentList.Arguments.Count != 1)
+        {
+            return false;
+        }
+        // "?" marks an argument this reader cannot name (nullable, aliased, ...): explicit but
+        // unsupported, so the call is listed not editable instead of being inferred.
+        typeText = DotText(generic.TypeArgumentList.Arguments[0]) ?? "?";
+        return true;
+    }
+
+    /// <summary>C# implicit numeric conversions among the supported literal kinds.</summary>
+    private static bool ConvertsTo(LiteralKind from, LiteralKind to) =>
+        from == to || (from == LiteralKind.Int && to is LiteralKind.Decimal or LiteralKind.Double);
+
+    /// <summary>
+    /// Loops, conditions, lambdas, local functions, catch clauses, and the right side of &amp;&amp;,
+    /// || or ?? between the call and its class: the call may not run, so it is "set in code".
+    /// </summary>
     private static bool IsSetInCode(InvocationExpressionSyntax invocation)
     {
         foreach (var ancestor in invocation.Ancestors())
@@ -313,7 +483,16 @@ public static class WorkspaceParameters
             if (ancestor is ForStatementSyntax or CommonForEachStatementSyntax or WhileStatementSyntax
                 or DoStatementSyntax or IfStatementSyntax or SwitchStatementSyntax
                 or ConditionalExpressionSyntax or SwitchExpressionSyntax
-                or AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)
+                or AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax
+                or CatchClauseSyntax)
+            {
+                return true;
+            }
+            if (ancestor is BinaryExpressionSyntax binary
+                && (binary.IsKind(SyntaxKind.LogicalAndExpression)
+                    || binary.IsKind(SyntaxKind.LogicalOrExpression)
+                    || binary.IsKind(SyntaxKind.CoalesceExpression))
+                && binary.Right.Span.Contains(invocation.Span))
             {
                 return true;
             }
@@ -536,20 +715,44 @@ public static class WorkspaceParameters
         _ => "?"
     };
 
+    /// <summary>The dotted text of a type syntax, dropping generic type arguments; null when unnameable.</summary>
+    private static string? DotText(TypeSyntax type) => type switch
+    {
+        IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+        GenericNameSyntax generic => generic.Identifier.ValueText,
+        PredefinedTypeSyntax predefined => predefined.Keyword.ValueText,
+        QualifiedNameSyntax qualified => DotText(qualified.Left) is { } left
+            && DotText(qualified.Right) is { } right
+            ? left + "." + right
+            : null,
+        AliasQualifiedNameSyntax alias => DotText(alias.Name),
+        _ => null
+    };
+
+    private static string? RightmostName(TypeSyntax type) => type switch
+    {
+        IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+        GenericNameSyntax generic => generic.Identifier.ValueText,
+        QualifiedNameSyntax qualified => RightmostName(qualified.Right),
+        AliasQualifiedNameSyntax alias => RightmostName(alias.Name),
+        _ => null
+    };
+
     /// <summary>Classes of the compiled set, indexed for partial parts and base-chain walks.</summary>
     private sealed class ClassIndex
     {
         private readonly Dictionary<string, List<ClassDeclarationSyntax>> _partsByFullName = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, List<ClassDeclarationSyntax>> _bySimpleName = new(StringComparer.Ordinal);
         private readonly Dictionary<ClassDeclarationSyntax, string> _fullNames = new();
-        private readonly Dictionary<ClassDeclarationSyntax, string?> _baseNames = new();
-        private readonly Dictionary<string, List<ClassDeclarationSyntax>> _byFile = new(StringComparer.Ordinal);
         private readonly Dictionary<ClassDeclarationSyntax, string> _fileByDecl = new();
+        private readonly Dictionary<string, List<ClassDeclarationSyntax>> _byFile = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, CompilationUnitSyntax> _rootsByFile = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, FileUsings> _usingsByFile = new(StringComparer.Ordinal);
 
         public ClassIndex(List<(string Path, CompilationUnitSyntax Root)> trees)
         {
             foreach (var (path, root) in trees)
             {
+                _rootsByFile[path] = root;
                 foreach (var declaration in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
                 {
                     var fullName = ComputeFullName(declaration);
@@ -559,24 +762,22 @@ public static class WorkspaceParameters
                         _partsByFullName[fullName] = parts = new List<ClassDeclarationSyntax>();
                     }
                     parts.Add(declaration);
-                    var simple = declaration.Identifier.ValueText;
-                    if (!_bySimpleName.TryGetValue(simple, out var simpleParts))
-                    {
-                        _bySimpleName[simple] = simpleParts = new List<ClassDeclarationSyntax>();
-                    }
-                    simpleParts.Add(declaration);
                     if (!_byFile.TryGetValue(path, out var fileParts))
                     {
                         _byFile[path] = fileParts = new List<ClassDeclarationSyntax>();
                     }
                     fileParts.Add(declaration);
                     _fileByDecl[declaration] = path;
-                    _baseNames[declaration] = BaseNameOf(declaration);
                 }
             }
         }
 
         public string FullName(ClassDeclarationSyntax declaration) => _fullNames[declaration];
+
+        public IReadOnlyList<ClassDeclarationSyntax> PartsOf(string fullName) =>
+            _partsByFullName.TryGetValue(fullName, out var parts) && parts != null
+                ? parts
+                : Array.Empty<ClassDeclarationSyntax>();
 
         /// <summary>The files that declare this full type name (partial parts), sorted.</summary>
         public IReadOnlyList<string> PartPathsOf(string fullName) =>
@@ -591,11 +792,178 @@ public static class WorkspaceParameters
         public bool TryGetParts(string fullName, out List<ClassDeclarationSyntax>? parts) =>
             _partsByFullName.TryGetValue(fullName, out parts);
 
-        public string? BaseName(ClassDeclarationSyntax declaration) => _baseNames[declaration];
+        /// <summary>
+        /// The base type of a full type name, taken across all partial parts (the base list may
+        /// sit on any part), with the part that declares it. Conflicting base lists across parts
+        /// are flagged so the walk treats the chain as uncertain.
+        /// </summary>
+        public (TypeSyntax? BaseType, ClassDeclarationSyntax? Part, bool Conflicting) BaseTypeOf(string fullName)
+        {
+            if (!_partsByFullName.TryGetValue(fullName, out var parts) || parts == null)
+            {
+                return (null, null, false);
+            }
+            TypeSyntax? found = null;
+            ClassDeclarationSyntax? foundPart = null;
+            var conflicting = false;
+            foreach (var part in parts)
+            {
+                var baseType = part.BaseList is { Types.Count: > 0 } baseList
+                    ? baseList.Types[0].Type
+                    : null;
+                if (baseType == null)
+                {
+                    continue;
+                }
+                if (found == null)
+                {
+                    found = baseType;
+                    foundPart = part;
+                }
+                else if (!string.Equals(found.ToString(), baseType.ToString(), StringComparison.Ordinal))
+                {
+                    conflicting = true;
+                }
+            }
+            return (found, foundPart, conflicting);
+        }
 
-        /// <summary>The one class with this simple name, or null when absent or ambiguous.</summary>
-        public ClassDeclarationSyntax? ResolveUnique(string simpleName) =>
-            _bySimpleName.TryGetValue(simpleName, out var parts) && parts.Count == 1 ? parts[0] : null;
+        /// <summary>
+        /// Resolves a base type syntax to a full name inside the set. A qualified name must match
+        /// exactly; an unqualified one is looked up through the referencing part's own and
+        /// enclosing namespaces and the file's using lines. Null when absent or ambiguous.
+        /// </summary>
+        public string? ResolveBase(TypeSyntax baseType, ClassDeclarationSyntax referencing)
+        {
+            switch (baseType)
+            {
+                case QualifiedNameSyntax qualified:
+                    return MatchFullName(DotText(qualified));
+                case AliasQualifiedNameSyntax alias:
+                    // global::X matches like a qualified name; any other alias is not resolved.
+                    return alias.Alias.Identifier.ValueText == "global"
+                        ? MatchFullName(DotText(alias.Name))
+                        : null;
+                case IdentifierNameSyntax identifier:
+                    return ResolveUnqualified(identifier.Identifier.ValueText, referencing);
+                case GenericNameSyntax generic:
+                    return ResolveUnqualified(generic.Identifier.ValueText, referencing);
+                default:
+                    return null;
+            }
+        }
+
+        private string? ResolveUnqualified(string name, ClassDeclarationSyntax referencing)
+        {
+            var candidates = new HashSet<string>(StringComparer.Ordinal);
+            // The referencing part's own and enclosing namespaces, innermost full name first,
+            // then each outer prefix, then the global namespace.
+            var levels = referencing.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+                .Select(ns => DotText(ns.Name))
+                .Where(text => text != null)
+                .ToList(); // innermost first
+            var full = string.Join(".", levels.AsEnumerable().Reverse());
+            var prefix = full;
+            while (prefix.Length > 0)
+            {
+                candidates.Add(prefix + "." + name);
+                var dot = prefix.LastIndexOf('.');
+                prefix = dot < 0 ? string.Empty : prefix[..dot];
+            }
+            candidates.Add(name);
+            // The file's using lines: plain namespace imports and aliases.
+            var usings = UsingsOf(referencing);
+            foreach (var imported in usings.Namespaces)
+            {
+                candidates.Add(imported + "." + name);
+            }
+            if (usings.Aliases.TryGetValue(name, out var aliasTarget))
+            {
+                candidates.Add(aliasTarget);
+            }
+
+            var matches = candidates
+                .Select(MatchFullName)
+                .Where(match => match != null)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            return matches.Count == 1 ? matches[0] : null;
+        }
+
+        /// <summary>Exact full-name match; nested types also match their dotted form.</summary>
+        private string? MatchFullName(string? dotted)
+        {
+            if (dotted == null)
+            {
+                return null;
+            }
+            string? match = null;
+            foreach (var fullName in _partsByFullName.Keys)
+            {
+                if (string.Equals(fullName, dotted, StringComparison.Ordinal)
+                    || string.Equals(fullName.Replace('+', '.'), dotted, StringComparison.Ordinal))
+                {
+                    if (match != null && !string.Equals(match, fullName, StringComparison.Ordinal))
+                    {
+                        return null; // ambiguous
+                    }
+                    match = fullName;
+                }
+            }
+            return match;
+        }
+
+        private FileUsings UsingsOf(ClassDeclarationSyntax referencing)
+        {
+            var path = _fileByDecl[referencing];
+            if (_usingsByFile.TryGetValue(path, out var cached))
+            {
+                return cached;
+            }
+            var usings = new FileUsings();
+            void Collect(SyntaxList<UsingDirectiveSyntax> directives)
+            {
+                foreach (var directive in directives)
+                {
+                    if (directive.Name == null)
+                    {
+                        continue;
+                    }
+                    if (directive.Alias != null)
+                    {
+                        var target = DotText(directive.Name);
+                        if (target != null)
+                        {
+                            usings.Aliases[directive.Alias.Name.Identifier.ValueText] = target;
+                        }
+                    }
+                    else if (directive.StaticKeyword.IsKind(SyntaxKind.None))
+                    {
+                        var imported = DotText(directive.Name);
+                        if (imported != null)
+                        {
+                            usings.Namespaces.Add(imported);
+                        }
+                    }
+                }
+            }
+            if (_rootsByFile.TryGetValue(path, out var root))
+            {
+                Collect(root.Usings);
+            }
+            foreach (var ns in referencing.Ancestors().OfType<BaseNamespaceDeclarationSyntax>())
+            {
+                Collect(ns.Usings);
+            }
+            _usingsByFile[path] = usings;
+            return usings;
+        }
+
+        private sealed class FileUsings
+        {
+            public List<string> Namespaces { get; } = new();
+            public Dictionary<string, string> Aliases { get; } = new(StringComparer.Ordinal);
+        }
 
         private static string ComputeFullName(ClassDeclarationSyntax declaration)
         {
@@ -612,24 +980,5 @@ public static class WorkspaceParameters
                 .Reverse());
             return ns.Length == 0 ? name : ns + "." + name;
         }
-
-        private static string? BaseNameOf(ClassDeclarationSyntax declaration)
-        {
-            var baseList = declaration.BaseList;
-            if (baseList == null || baseList.Types.Count == 0)
-            {
-                return null;
-            }
-            return RightmostName(baseList.Types[0].Type);
-        }
-
-        private static string? RightmostName(TypeSyntax type) => type switch
-        {
-            IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-            GenericNameSyntax generic => generic.Identifier.ValueText,
-            QualifiedNameSyntax qualified => RightmostName(qualified.Right),
-            AliasQualifiedNameSyntax alias => RightmostName(alias.Name),
-            _ => null
-        };
     }
 }
