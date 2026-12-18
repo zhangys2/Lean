@@ -90,6 +90,22 @@ public class WorkspaceParametersApiTests
         return await BacktestHostFixture.StartAsync(roots, overrides);
     }
 
+    /// <summary>
+    /// A host with the real engine references (the semantic parameter analysis binds against
+    /// them) but a fake dotnet: no compile is needed for the parameters endpoint.
+    /// </summary>
+    private static async Task<BacktestHostFixture> StartHostWithRealReferences(BacktestRoots roots)
+    {
+        var launcherDir = Path.Combine(BacktestTestSupport.RepoRoot, "Launcher", "bin", "Release");
+        if (!File.Exists(Path.Combine(launcherDir, "QuantConnect.Algorithm.WLStyle.dll")))
+        {
+            Assert.Inconclusive("Release solution not built");
+        }
+        WorkspaceRunApiTests.AddRunReferences(roots, real: true);
+        var dotnet = WorkspaceRunApiTests.WriteFakeDotnet(roots, "exit 0");
+        return await BacktestHostFixture.StartAsync(roots, WorkspaceRunApiTests.EditorOverrides(roots, dotnet));
+    }
+
     private static async Task<JsonDocument> GetParameters(BacktestHostFixture host, string path)
     {
         var response = await host.Client.GetAsync("/api/workspace/parameters?path=" + Uri.EscapeDataString(path));
@@ -102,7 +118,7 @@ public class WorkspaceParametersApiTests
     {
         var roots = BacktestTestSupport.NewScratch("ws-params-get");
         File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
-        await using var host = await StartHost(roots, realCompile: false);
+        await using var host = await StartHostWithRealReferences(roots);
 
         using var document = await GetParameters(host, "Param.cs");
         var root = document.RootElement;
@@ -131,7 +147,7 @@ public class WorkspaceParametersApiTests
         File.WriteAllText(Path.Combine(roots.Strategy, "Broken.cs"),
             "namespace WorkspaceStrategies { public sealed class Broken : WLStrategyBase {\n" +
             "    public override void Initialize() { var x = (( ; } }\n");
-        await using var host = await StartHost(roots, realCompile: false);
+        await using var host = await StartHostWithRealReferences(roots);
 
         foreach (var path in new[] { "../escape.cs", "/absolute.cs", ".studio/secret.cs", "sub/.git/x.cs", "Param.txt" })
         {
@@ -147,6 +163,28 @@ public class WorkspaceParametersApiTests
         var broken = await host.Client.GetAsync("/api/workspace/parameters?path=Broken.cs");
         Assert.AreEqual(HttpStatusCode.OK, broken.StatusCode,
             "broken syntax must not cause a 500: " + await broken.Content.ReadAsStringAsync());
+    }
+
+    [Test]
+    public async Task GetReturnsAClearReasonWhenThereAreSeveralStrategies()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-reason");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Two.cs"),
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class One : WLStrategyBase { }\n" +
+            "    public sealed class Two : WLStrategyBase { }\n" +
+            "}\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Two.cs");
+        var root = document.RootElement;
+        Assert.AreEqual(JsonValueKind.Null, root.GetProperty("strategy").ValueKind);
+        Assert.IsFalse(string.IsNullOrEmpty(root.GetProperty("reason").GetString()),
+            "several strategies carry a clear reason");
+        Assert.AreEqual(0, root.GetProperty("parameters").GetArrayLength(),
+            "no editable rows are returned");
     }
 
     [Test]

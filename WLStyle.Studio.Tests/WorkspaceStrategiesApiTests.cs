@@ -68,6 +68,22 @@ public class WorkspaceStrategiesApiTests
         return await BacktestHostFixture.StartAsync(roots, overrides);
     }
 
+    /// <summary>
+    /// A host with the real engine references (the semantic clone analysis binds against them)
+    /// but a fake dotnet: cloning itself starts no compile.
+    /// </summary>
+    private static async Task<BacktestHostFixture> StartRealReferenceHost(BacktestRoots roots)
+    {
+        var launcherDir = Path.Combine(BacktestTestSupport.RepoRoot, "Launcher", "bin", "Release");
+        if (!File.Exists(Path.Combine(launcherDir, "QuantConnect.Algorithm.WLStyle.dll")))
+        {
+            Assert.Inconclusive("Release solution not built");
+        }
+        WorkspaceRunApiTests.AddRunReferences(roots, real: true);
+        var dotnet = WorkspaceRunApiTests.WriteFakeDotnet(roots, "exit 0");
+        return await BacktestHostFixture.StartAsync(roots, WorkspaceRunApiTests.EditorOverrides(roots, dotnet));
+    }
+
     /// <summary>A host whose Lean checkout is the repo, so built-in sources and Release references exist.</summary>
     private static async Task<BacktestHostFixture> StartRepoLeanHost(BacktestRoots scratch)
     {
@@ -176,7 +192,7 @@ public class WorkspaceStrategiesApiTests
     {
         var roots = BacktestTestSupport.NewScratch("ws-str-clone");
         File.WriteAllText(Path.Combine(roots.Strategy, "Old.cs"), StrategyText);
-        await using var host = await StartFakeHost(roots);
+        await using var host = await StartRealReferenceHost(roots);
 
         using var empty = await GetSettings(host, "Old.cs");
         var put = await host.PutAsync("/api/workspace/settings?path=Old.cs", new
@@ -211,6 +227,73 @@ public class WorkspaceStrategiesApiTests
         var both = await Post(host, "/api/workspace/strategies/clone",
             new { path = "Other.cs", sourcePath = "Old.cs", builtIn = "X" });
         Assert.AreEqual(HttpStatusCode.BadRequest, both.StatusCode);
+    }
+
+    [Test]
+    public async Task NewFileThroughTheEditorApiDoesNotInheritALeftOver()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-newfile-leftover");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Sma.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots);
+
+        // Settings exist for Sma.cs (a run or a save created them).
+        using var empty = await GetSettings(host, "Sma.cs");
+        var put = await host.PutAsync("/api/workspace/settings?path=Sma.cs", new
+        {
+            baseRevision = empty.RootElement.GetProperty("revision").GetString(),
+            settings = new { symbols = new[] { "SPY" } }
+        });
+        Assert.AreEqual(HttpStatusCode.OK, put.StatusCode, await put.Content.ReadAsStringAsync());
+        using var putDocument = JsonDocument.Parse(await put.Content.ReadAsStringAsync());
+        var oldId = putDocument.RootElement.GetProperty("id").GetString();
+
+        // The source disappears outside Studio (the workspace may be a git checkout): the
+        // settings file is now a leftover.
+        File.Delete(Path.Combine(roots.Strategy, "Sma.cs"));
+
+        // The editor's New File action creates the file again through PUT with an empty base hash.
+        var created = await host.PutAsync("/api/editor/files/Sma.cs", new { text = "", baseSourceHash = "" });
+        Assert.AreEqual(HttpStatusCode.OK, created.StatusCode, await created.Content.ReadAsStringAsync());
+
+        // The new file inherits nothing: no id, no symbols.
+        using var settings = await GetSettings(host, "Sma.cs");
+        Assert.AreEqual(JsonValueKind.Null, settings.RootElement.GetProperty("id").ValueKind,
+            "the new file does not inherit the leftover id");
+        Assert.AreEqual(0, settings.RootElement.GetProperty("settings").GetProperty("symbols").GetArrayLength());
+
+        // The leftover bytes are preserved under a dot-name the settings API never reads.
+        var strategiesDir = Path.Combine(roots.Strategy, ".studio", "strategies");
+        var aside = Directory.GetFiles(strategiesDir, ".leftover-*");
+        Assert.AreEqual(1, aside.Length, "the leftover is moved aside without loss");
+        StringAssert.Contains(oldId, File.ReadAllText(aside[0]));
+    }
+
+    [Test]
+    public async Task RestoreRefusesAnIdenticalTargetFileWhileTheEntryHoldsItsSource()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-restore-equal");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Sma.cs"), StrategyText);
+        await using var host = await StartFakeHost(roots);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Sma.cs");
+
+        var deleted = await Post(host, "/api/workspace/strategies/delete",
+            new { path = "Sma.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.OK, deleted.StatusCode, await deleted.Content.ReadAsStringAsync());
+        using var deletedDocument = JsonDocument.Parse(await deleted.Content.ReadAsStringAsync());
+        var trashId = deletedDocument.RootElement.GetProperty("trashId").GetString();
+
+        // The exact same bytes back at the target: equal bytes do not prove identity, so the
+        // restore is a 409 while the entry still holds its own source.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Sma.cs"), StrategyText);
+        var restore = await Post(host, "/api/workspace/trash/restore", new { id = trashId });
+        Assert.AreEqual(HttpStatusCode.Conflict, restore.StatusCode,
+            await restore.Content.ReadAsStringAsync());
+        Assert.AreEqual(StrategyText, File.ReadAllText(Path.Combine(roots.Strategy, "Sma.cs")),
+            "the existing file is untouched");
+        var trash = await host.Client.GetAsync("/api/workspace/trash");
+        using var trashDocument = JsonDocument.Parse(await trash.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, trashDocument.RootElement.GetProperty("entries").GetArrayLength(),
+            "the entry is kept complete");
     }
 
     [Test]
@@ -318,6 +401,14 @@ public class WorkspaceStrategiesApiTests
         Assert.AreEqual(HttpStatusCode.BadRequest, multi.StatusCode,
             await multi.Content.ReadAsStringAsync());
         Assert.IsFalse(File.Exists(Path.Combine(scratch.Strategy, "Multi.cs")));
+
+        // A particular target name can still be refused: BollingerSqueezeWLStyle's source already
+        // declares BollingerSqueezeSignal, so cloning to that class name would not recompile.
+        var collision = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "BollingerSqueezeSignal.cs", builtIn = "QuantConnect.Algorithm.CSharp.WLStyle.BollingerSqueezeWLStyle" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, collision.StatusCode,
+            await collision.Content.ReadAsStringAsync());
+        Assert.IsFalse(File.Exists(Path.Combine(scratch.Strategy, "BollingerSqueezeSignal.cs")));
 
         // A built-in with no source file in Algorithm.CSharp/WLStyle is a 404.
         var noSource = await Post(host, "/api/workspace/strategies/clone",

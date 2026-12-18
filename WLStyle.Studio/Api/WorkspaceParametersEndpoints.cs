@@ -4,11 +4,14 @@ using WLStyle.Studio.Editor;
 namespace QuantConnect.WLStyle.Studio.Api;
 
 /// <summary>
-/// GET /api/workspace/parameters?path= reads the literal AddParameter(...) calls of the strategy
-/// class declared in that file (all partial parts plus base classes in the same compiled set:
-/// the file plus shared/**) from Roslyn syntax trees only. No strategy code is run or loaded.
-/// Broken syntax never produces a 500; what cannot be read is simply not listed. Same login and
-/// CSRF protection as the other /api routes (the security middleware covers every /api route).
+/// GET /api/workspace/parameters?path= reads the AddParameter(...) calls of the strategy class
+/// declared in that file (all partial parts plus base classes in the same compiled set: the file
+/// plus shared/**) from one in-memory Roslyn compilation — the semantic model binds the calls
+/// against the same references a run compiles with; no strategy code is run or loaded and the
+/// compilation is never emitted. Broken syntax never produces a 500; what cannot be read is simply
+/// not listed, and an unresolvable base chain, several strategies or a missing reference set
+/// return a clear `reason` with no editable rows. Same login and CSRF protection as the other
+/// /api routes (the security middleware covers every /api route).
 /// </summary>
 public static class WorkspaceParametersEndpoints
 {
@@ -16,7 +19,8 @@ public static class WorkspaceParametersEndpoints
 
     public static IEndpointRouteBuilder MapWorkspaceParametersEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/workspace/parameters", (HttpContext context, StrategyWorkspace workspace) =>
+        endpoints.MapGet("/api/workspace/parameters", (HttpContext context, StrategyWorkspace workspace,
+            CompileService compile) =>
         {
             var path = context.Request.Query["path"].ToString();
             try
@@ -28,12 +32,14 @@ public static class WorkspaceParametersEndpoints
                 }
                 workspace.ValidateSourcePath(path);
                 var snapshot = workspace.SnapshotScoped(path);
-                var scan = WorkspaceParameters.Scan(snapshot, path);
+                var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
+                var scan = WorkspaceParameters.Scan(snapshot, path, references);
                 return Results.Json(new
                 {
                     path,
                     sourceHash = SourceHash.Compute(snapshot[path]),
                     strategy = scan.StrategyTypeName,
+                    reason = scan.Reason,
                     parameters = scan.Parameters
                 }, Json);
             }

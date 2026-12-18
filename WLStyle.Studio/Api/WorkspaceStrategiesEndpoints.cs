@@ -72,7 +72,7 @@ public static class WorkspaceStrategiesEndpoints
     public static IEndpointRouteBuilder MapWorkspaceStrategiesEndpoints(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/api/workspace/strategies", (StrategyWorkspace workspace, RunCoordinator coordinator,
-            RootedPathResolver resolver) =>
+            RootedPathResolver resolver, CompileService compile) =>
         {
             try
             {
@@ -89,12 +89,13 @@ public static class WorkspaceStrategiesEndpoints
                     };
                 }).ToArray();
                 // cloneable/reason come from the same code the clone endpoint uses.
-                var builtInSources = WorkspaceBuiltInSources.FindAll(coordinator, resolver);
+                var builtInSources = WorkspaceBuiltInSources.FindAll(coordinator, resolver,
+                    compile.RunAssemblyReferences);
                 var builtIns = coordinator.Catalog.List().Select(descriptor =>
                 {
                     var match = builtInSources.TryGetValue(descriptor.TypeName, out var found)
                         ? found
-                        : new WorkspaceBuiltInSources.Match(null, null, false,
+                        : new WorkspaceBuiltInSources.Match(null, null, null, false,
                             $"'{descriptor.TypeName}' is not a built-in strategy in the catalog.", NotFound: true);
                     return new
                     {
@@ -140,7 +141,7 @@ public static class WorkspaceStrategiesEndpoints
 
         endpoints.MapPost("/api/workspace/strategies/clone", async (HttpContext context,
             WorkspaceStrategyFiles files, RunCoordinator coordinator,
-            RootedPathResolver resolver) =>
+            RootedPathResolver resolver, CompileService compile) =>
         {
             try
             {
@@ -162,7 +163,8 @@ public static class WorkspaceStrategiesEndpoints
                     return Results.Json(new { path = created.Path, sourceHash = created.SourceHash }, Json,
                         statusCode: StatusCodes.Status201Created);
                 }
-                var builtIn = CloneBuiltIn(request.BuiltIn!, request.Path, className, files, coordinator, resolver);
+                var builtIn = CloneBuiltIn(request.BuiltIn!, request.Path, className, files, coordinator,
+                    resolver, compile.RunAssemblyReferences);
                 return Results.Json(new { path = builtIn.Path, sourceHash = builtIn.SourceHash }, Json,
                     statusCode: StatusCodes.Status201Created);
             }
@@ -324,14 +326,17 @@ public static class WorkspaceStrategiesEndpoints
     /// <summary>
     /// Clones a catalog built-in from its source in Algorithm.CSharp/WLStyle of the configured
     /// Lean checkout, matched by parsed type name (never by a client-supplied path), renamed to
-    /// the target file's class name through syntax tokens. Cloneability is decided by the same
-    /// code that feeds the strategies list: no source file, several declaring files, a file
-    /// declaring several runnable strategies, or an unsafe class rename are refused.
+    /// the target file's class name by the semantic routine — exactly the tokens whose symbol is
+    /// the strategy class, verified by recompiling the renamed text in memory. Cloneability is
+    /// decided by the same code that feeds the strategies list: no source file, several declaring
+    /// files, a file declaring several runnable strategies, or a rename that would introduce
+    /// errors or change bindings are refused; a particular target name can still be refused.
     /// </summary>
     private static SourceFileDto CloneBuiltIn(string typeName, string targetPath, string className,
-        WorkspaceStrategyFiles files, RunCoordinator coordinator, RootedPathResolver resolver)
+        WorkspaceStrategyFiles files, RunCoordinator coordinator, RootedPathResolver resolver,
+        IReadOnlyList<string> referencePaths)
     {
-        var sources = WorkspaceBuiltInSources.FindAll(coordinator, resolver);
+        var sources = WorkspaceBuiltInSources.FindAll(coordinator, resolver, referencePaths);
         if (!sources.TryGetValue(typeName, out var match))
         {
             throw new EditorNotFoundException($"'{typeName}' is not a built-in strategy in the catalog.");
@@ -346,9 +351,15 @@ public static class WorkspaceStrategiesEndpoints
             throw new EditorValidationException(match.Reason
                 ?? $"'{typeName}' cannot be cloned.");
         }
-        var renamed = StrategySourceEditor.RenameClass(match.Text!, match.OldName!, className, out var reason)
+        var references = StrategySemantics.AnalysisReferences(referencePaths);
+        var builtInSources = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            [match.FileName!] = System.Text.Encoding.UTF8.GetBytes(match.Text!)
+        };
+        var renamed = StrategySourceEditor.RenameStrategyClass(builtInSources, match.FileName!,
+                className, references, out var reason)
             ?? throw new EditorValidationException(
-                $"The class '{match.OldName}' could not be renamed: {reason}.");
+                $"The class '{match.OldName}' could not be renamed to '{className}': {reason}.");
         // Built-ins carry no workspace settings; only the source is copied.
         return files.CreateNew(targetPath, renamed);
     }

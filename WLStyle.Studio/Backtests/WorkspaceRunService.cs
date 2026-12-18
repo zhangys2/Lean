@@ -124,12 +124,14 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             throw new WorkspaceCompileFailedException(compiled);
         }
 
-        // Parameters come from the exact compiled snapshot (never the live file): the literal
-        // AddParameter calls of the strategy class and its in-set base classes. They are validated
+        // Parameters come from the exact compiled snapshot (never the live file): the bound
+        // AddParameter calls of the strategy class and its in-set base classes, read from one
+        // in-memory compilation against the same references the run build used. They are validated
         // with the existing checks — unknown, non-editable ("set in code", duplicates) or
         // out-of-range values are rejected with 400 before any run is admitted — and only supplied
         // values reach Lean through the existing manifest.Parameters path.
-        var scan = WorkspaceParameters.Scan(compiled.Sources, request.Path);
+        var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
+        var scan = WorkspaceParameters.Scan(compiled.Sources, request.Path, references);
         var parameterDescriptors = scan.Parameters.Select(parameter => new ParameterDescriptor(
                 parameter.Name, parameter.Type, parameter.Default, parameter.Min, parameter.Max,
                 parameter.Step,
