@@ -28,6 +28,8 @@ public static class EditorServiceCollectionExtensions
             return new StrategyWorkspace(workspaceOptions);
         });
         services.AddSingleton<CompileService>();
+        services.AddSingleton<StudioSettingsStore>();
+        services.AddSingleton<WorkspaceStrategyFiles>();
         return services;
     }
 }

@@ -21,6 +21,10 @@ public sealed class StrategyWorkspace
     private readonly string _root;
     private readonly object _gate = new();
 
+    /// <summary>The workspace lock; Studio-owned file operations (settings, trash, strategy
+    /// moves) take the same lock so they cannot interleave with reads, writes or snapshots.</summary>
+    internal object Gate => _gate;
+
     public StrategyWorkspace(EditorWorkspaceOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -163,6 +167,71 @@ public sealed class StrategyWorkspace
         }
     }
 
+    /// <summary>
+    /// Creates a brand-new source file with an atomic no-replace rename (never check-then-write):
+    /// an existing target is refused with <see cref="EditorConflictException"/>. Enforces the same
+    /// file-count, per-file and aggregate limits as <see cref="Write"/>.
+    /// </summary>
+    public SourceFileDto CreateNew(string relativePath, string text)
+    {
+        lock (_gate)
+        {
+            var fullPath = Resolve(relativePath);
+            if (File.Exists(fullPath))
+            {
+                var existingHash = SourceHash.Compute(ReadBounded(fullPath, _options.MaxFileBytes));
+                throw new EditorConflictException(
+                    $"Source file '{relativePath}' already exists.", existingHash);
+            }
+            var files = ListFiles();
+            if (files.Count >= _options.MaxFiles)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
+            }
+
+            var normalized = SourceTextFormat.NormalizeToLf(text ?? string.Empty);
+            if (Encoding.UTF8.GetByteCount(normalized) > _options.MaxFileBytes)
+            {
+                throw new EditorValidationException($"Source file exceeds the {_options.MaxFileBytes}-byte limit.");
+            }
+
+            var newBytes = SourceTextFormat.Default().Encode(normalized);
+            var currentTotal = files.Sum(path => new FileInfo(Resolve(path)).Length);
+            if (newBytes.LongLength > _options.MaxTotalBytes - currentTotal)
+            {
+                throw new EditorValidationException(
+                    $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+            }
+
+            var directory = Path.GetDirectoryName(fullPath)!;
+            EnsureNoLinksAbsolute(directory, allowMissing: true);
+            WorkspaceFileSystem.CreateDirectory(directory);
+            EnsureNoLinksAbsolute(directory, allowMissing: false);
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                EnsureNoLinksAbsolute(tempPath, allowMissing: true);
+                using (var stream = WorkspaceFileSystem.CreateNewWrite(tempPath))
+                {
+                    EnsureNoLinksAbsolute(directory, allowMissing: false);
+                    stream.Write(newBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                EnsureNoLinksAbsolute(directory, allowMissing: false);
+                EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+                WorkspaceFileSystem.MoveNoReplace(tempPath, fullPath);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+
+            return new SourceFileDto(relativePath, normalized, SourceHash.Compute(newBytes));
+        }
+    }
+
     /// <summary>Validates a workspace-relative source path without reading the file.</summary>
     public void ValidateSourcePath(string relativePath)
     {
@@ -258,6 +327,14 @@ public sealed class StrategyWorkspace
                 var attributes = File.GetAttributes(entry);
                 if ((attributes & FileAttributes.Directory) != 0)
                 {
+                    // Dot-directories (".git", ".studio", ...) are skipped without descending:
+                    // the workspace may be a git repo whose .git would otherwise hit the
+                    // traversal-entry limit, and Studio's own files never count as sources.
+                    if (Path.GetFileName(entry).StartsWith('.'))
+                    {
+                        continue;
+                    }
+
                     var depth = current.Depth + 1;
                     if (depth > MaxTraversalDepth)
                     {
@@ -310,6 +387,13 @@ public sealed class StrategyWorkspace
         if (segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
         {
             throw new EditorPathException($"Source path must stay inside the workspace: '{relativePath}'.");
+        }
+
+        // Dot-segments are refused: ".studio" (Studio's own settings/trash) and ".git" are
+        // never reachable through the source API, at any depth.
+        if (segments.Any(segment => segment.StartsWith('.')))
+        {
+            throw new EditorPathException($"Source paths may not contain dot-segments: '{relativePath}'.");
         }
 
         if (!IsAllowedExtension(relativePath))
@@ -372,7 +456,7 @@ public sealed class StrategyWorkspace
         return buffer.ToArray();
     }
 
-    private static void EnsureNoLinksAbsolute(string path, bool allowMissing)
+    internal static void EnsureNoLinksAbsolute(string path, bool allowMissing)
     {
         var fullPath = Path.GetFullPath(path);
         var root = Path.GetPathRoot(fullPath)!;
@@ -413,7 +497,7 @@ public sealed class StrategyWorkspace
         }
     }
 
-    private static void TryDelete(string path)
+    internal static void TryDelete(string path)
     {
         try
         {

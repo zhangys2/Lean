@@ -38,6 +38,9 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly SemaphoreSlim _compileGate = new(1, 1);
 
+    /// <summary>True while a compile holds the gate; strategy file moves and deletes are refused then.</summary>
+    public bool IsBusy => _compileGate.CurrentCount == 0;
+
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);

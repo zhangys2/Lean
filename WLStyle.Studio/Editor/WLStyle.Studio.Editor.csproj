@@ -9,6 +9,9 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <!-- Syntax-tree-only source reading (parameters, class rename). 4.8.0 is the version already
+         in the local NuGet cache; restore stays offline. No strategy code is ever loaded. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
     <Compile Include="../Api/Editor*.cs" Link="Api/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>
