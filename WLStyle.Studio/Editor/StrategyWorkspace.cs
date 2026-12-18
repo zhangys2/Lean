@@ -20,12 +20,13 @@ public sealed class StrategyWorkspace
     private readonly EditorWorkspaceOptions _options;
     private readonly string _root;
     private readonly object _gate = new();
+    private readonly Action<string>? _log;
 
     /// <summary>The workspace lock; Studio-owned file operations (settings, trash, strategy
     /// moves) take the same lock so they cannot interleave with reads, writes or snapshots.</summary>
     internal object Gate => _gate;
 
-    public StrategyWorkspace(EditorWorkspaceOptions options)
+    public StrategyWorkspace(EditorWorkspaceOptions options, Action<string>? log = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.RootPath))
@@ -39,6 +40,7 @@ public sealed class StrategyWorkspace
         }
 
         _options = options;
+        _log = log;
         _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RootPath));
         EnsureNoLinksAbsolute(_root, allowMissing: true);
         WorkspaceFileSystem.CreateDirectory(_root);
@@ -47,10 +49,32 @@ public sealed class StrategyWorkspace
 
     public string RootPath => _root;
 
+    /// <summary>Reports a recovery note (a broken rename record set aside, a failed finish) to
+    /// the configured log sink, or to standard error when none is configured.</summary>
+    internal void ReportLog(string message)
+    {
+        if (_log != null)
+        {
+            _log(message);
+        }
+        else
+        {
+            Console.Error.WriteLine(message);
+        }
+    }
+
+    /// <summary>
+    /// Finishes a pending rename recorded at .studio/rename.json, if any. Every operation that
+    /// takes the workspace lock calls this first, so no operation can slip between the two moves
+    /// of a rename; the call is a cheap no-op when no record exists and safe against re-entry.
+    /// </summary>
+    internal void FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
+
     public IReadOnlyList<string> ListFiles()
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var files = new List<string>();
             foreach (var (path, length) in EnumerateFilesWithSizes())
             {
@@ -72,6 +96,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             _ = ListFiles();
             var fullPath = Resolve(relativePath);
             if (!File.Exists(fullPath))
@@ -89,6 +114,7 @@ public sealed class StrategyWorkspace
         ArgumentNullException.ThrowIfNull(request);
         lock (_gate)
         {
+            FinishPendingRename();
             var fullPath = Resolve(relativePath);
             var fileExists = File.Exists(fullPath);
             var files = fileExists ? null : ListFiles();
@@ -139,6 +165,13 @@ public sealed class StrategyWorkspace
             }
 
             var directory = Path.GetDirectoryName(fullPath)!;
+            if (!fileExists)
+            {
+                // A leftover settings file at this path (settings exist, source does not) must
+                // not be inherited by the new file: move it aside, without loss, now that the
+                // create has passed every check.
+                StudioSettingsStore.MoveLeftoverAsideCore(this, relativePath);
+            }
             EnsureNoLinksAbsolute(directory, allowMissing: true);
             WorkspaceFileSystem.CreateDirectory(directory);
             EnsureNoLinksAbsolute(directory, allowMissing: false);
@@ -176,6 +209,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var fullPath = Resolve(relativePath);
             if (File.Exists(fullPath))
             {
@@ -204,6 +238,10 @@ public sealed class StrategyWorkspace
             }
 
             var directory = Path.GetDirectoryName(fullPath)!;
+            // A leftover settings file at this path (settings exist, source does not) must not
+            // be inherited by the new file: move it aside, without loss, now that the create
+            // has passed every check.
+            StudioSettingsStore.MoveLeftoverAsideCore(this, relativePath);
             EnsureNoLinksAbsolute(directory, allowMissing: true);
             WorkspaceFileSystem.CreateDirectory(directory);
             EnsureNoLinksAbsolute(directory, allowMissing: false);
@@ -237,6 +275,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var fullPath = Resolve(relativePath);
             if (!File.Exists(fullPath))
             {
@@ -257,6 +296,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             ValidateSourcePath(selectedPath);
             return Snapshot(path => string.Equals(path, selectedPath, StringComparison.Ordinal)
                                    || path.StartsWith("shared/", StringComparison.Ordinal));
@@ -267,6 +307,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var files = ListFiles();
             long totalBytes = 0;

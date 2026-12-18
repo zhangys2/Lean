@@ -82,7 +82,10 @@ public sealed class StudioSettingsStore
     }
 
     /// <summary>The workspace-relative settings path of one strategy source path.</summary>
-    public string SettingsRelativePath(string strategyPath)
+    public string SettingsRelativePath(string strategyPath) => SettingsRelativePathFor(strategyPath);
+
+    /// <summary>The workspace-relative settings path of one strategy source path (static core).</summary>
+    public static string SettingsRelativePathFor(string strategyPath)
     {
         ValidateStrategyPath(strategyPath);
         return StudioDirectory + "/" + StrategiesDirectory + "/" + strategyPath + ".json";
@@ -97,6 +100,7 @@ public sealed class StudioSettingsStore
     {
         lock (_workspace.Gate)
         {
+            _workspace.FinishPendingRename();
             var fullPath = FullPath(SettingsRelativePath(strategyPath));
             // Link violations are path errors (400), like the source API; a dangling link is
             // caught by the allowMissing pass because LinkTarget is still set.
@@ -144,6 +148,7 @@ public sealed class StudioSettingsStore
         ValidateStructure(data);
         lock (_workspace.Gate)
         {
+            _workspace.FinishPendingRename();
             var relative = SettingsRelativePath(strategyPath);
             var fullPath = FullPath(relative);
             var current = Read(strategyPath);
@@ -177,6 +182,7 @@ public sealed class StudioSettingsStore
     {
         lock (_workspace.Gate)
         {
+            _workspace.FinishPendingRename();
             try
             {
                 _workspace.ValidateSourcePath(strategyPath);
@@ -211,29 +217,57 @@ public sealed class StudioSettingsStore
     {
         lock (_workspace.Gate)
         {
-            var fullPath = FullPath(SettingsRelativePath(strategyPath));
-            StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: true);
-            if (!File.Exists(fullPath))
-            {
-                return false;
-            }
-            StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: false);
-            try
-            {
-                _workspace.ValidateSourcePath(strategyPath);
-                return false; // the source exists: these are live settings, not a leftover
-            }
-            catch (EditorNotFoundException)
-            {
-            }
-            var directory = Path.GetDirectoryName(fullPath)!;
-            var asidePath = Path.Combine(directory,
-                ".leftover-" + Guid.NewGuid().ToString("N") + "-" + Path.GetFileName(fullPath));
-            StrategyWorkspace.EnsureNoLinksAbsolute(asidePath, allowMissing: true);
-            WorkspaceFileSystem.MoveNoReplace(fullPath, asidePath);
-            SyncDirectory(directory);
-            return true;
+            _workspace.FinishPendingRename();
+            return MoveLeftoverAsideCore(_workspace, strategyPath) != null;
         }
+    }
+
+    /// <summary>The static core of <see cref="MoveLeftoverAside(string)"/>; the caller holds the
+    /// workspace lock. Returns the aside path when a file was moved, else null.</summary>
+    internal static string? MoveLeftoverAsideCore(StrategyWorkspace workspace, string strategyPath)
+    {
+        var fullPath = FullPath(workspace, SettingsRelativePathFor(strategyPath));
+        StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+        if (!File.Exists(fullPath))
+        {
+            return null;
+        }
+        StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: false);
+        try
+        {
+            workspace.ValidateSourcePath(strategyPath);
+            return null; // the source exists: these are live settings, not a leftover
+        }
+        catch (EditorNotFoundException)
+        {
+        }
+        return MoveAsideFile(fullPath);
+    }
+
+    /// <summary>
+    /// Moves one file to a unique dot-name next to it (".leftover-&lt;guid&gt;-&lt;name&gt;"),
+    /// without loss, and syncs the directory. Returns the aside path.
+    /// </summary>
+    internal static string MoveAsideFile(string fullPath)
+    {
+        var directory = Path.GetDirectoryName(fullPath)!;
+        var asidePath = Path.Combine(directory,
+            ".leftover-" + Guid.NewGuid().ToString("N") + "-" + Path.GetFileName(fullPath));
+        StrategyWorkspace.EnsureNoLinksAbsolute(asidePath, allowMissing: true);
+        WorkspaceFileSystem.MoveNoReplace(fullPath, asidePath);
+        SyncDirectory(directory);
+        return asidePath;
+    }
+
+    private static string FullPath(StrategyWorkspace workspace, string relative)
+    {
+        var fullPath = Path.GetFullPath(Path.Combine(workspace.RootPath, Path.Combine(relative.Split('/'))));
+        var relativeCheck = Path.GetRelativePath(workspace.RootPath, fullPath);
+        if (relativeCheck.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relativeCheck))
+        {
+            throw new EditorPathException($"Studio state path escapes the workspace: '{relative}'.");
+        }
+        return fullPath;
     }
 
     public static string NewId() => Guid.NewGuid().ToString("N");

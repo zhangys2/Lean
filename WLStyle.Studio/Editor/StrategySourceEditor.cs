@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -5,9 +7,12 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace WLStyle.Studio.Editor;
 
 /// <summary>
-/// Syntax-tree-only source editing for strategy files: class-name validation, renaming a class
-/// (declaration, constructors and self-references) through syntax tokens, and matching a parsed
-/// type name to a source file. No code is compiled, loaded or run here.
+/// Source editing for strategy files: class-name validation, renaming a strategy class through
+/// the semantic model (exactly the tokens whose symbol is the strategy class — declaration,
+/// constructors, destructor and every reference, including <c>global::</c> and <c>nameof</c>),
+/// verified by recompiling the renamed text in memory, and matching a parsed type name to a
+/// source file. No code is compiled to disk, loaded or run; the in-memory compilations are
+/// analysis only (see <see cref="StrategySemantics"/>).
 /// </summary>
 public static class StrategySourceEditor
 {
@@ -50,224 +55,219 @@ public static class StrategySourceEditor
         Path.GetFileNameWithoutExtension(path.Replace('\\', '/'));
 
     /// <summary>
-    /// Renames one class to <paramref name="newName"/> through syntax tokens: the declaration,
-    /// its constructors and every reference to the old name in the file — except references
-    /// after a dot whose left side is not the class's own namespace or enclosing type (those
-    /// bind to something else and are left untouched, so the rename cannot change meaning).
-    /// Returns null, with <paramref name="reason"/>, when the rename is refused: the file does
-    /// not declare exactly one class with that simple name, the old name is also declared in
-    /// the file as anything else (member, local, parameter, other type), or the new name is
-    /// already used as an identifier in the file.
+    /// Renames the strategy class declared in <paramref name="selectedPath"/> to
+    /// <paramref name="newName"/>: exactly the tokens whose symbol is the strategy class are
+    /// renamed — the declaration, its constructors, its destructor and every reference,
+    /// including <c>global::</c>-qualified and <c>nameof</c> references. Nothing else changes:
+    /// an identifier that binds to something else (a member of another type, a pattern variable,
+    /// an object-initializer name, a foreign dot reference) keeps its meaning.
+    ///
+    /// The renamed text is then recompiled in memory with the same sources and references, and
+    /// the rename is refused (null, with <paramref name="reason"/>) when the renamed compilation
+    /// has errors the original did not have, or when any remaining identifier binds to a different
+    /// symbol than before, apart from the class itself. This one check replaces lists of forbidden
+    /// declarations: a particular target name can still be refused (for example when it collides
+    /// with an identifier already used in the file). A strategy whose partial parts span several
+    /// files is refused rather than copied broken.
     /// </summary>
-    public static string? RenameClass(string text, string oldName, string newName) =>
-        RenameClass(text, oldName, newName, out _);
+    public static string? RenameStrategyClass(
+        IReadOnlyDictionary<string, byte[]> sources, string selectedPath, string newName,
+        IReadOnlyList<MetadataReference> references, out string? reason)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        var texts = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (path, bytes) in sources)
+        {
+            texts[path] = SourceTextFormat.Detect(bytes).Decode(bytes);
+        }
+        return RenameStrategyClassTexts(texts, selectedPath, newName, references, out reason);
+    }
 
-    /// <inheritdoc cref="RenameClass(string, string, string)"/>
-    public static string? RenameClass(string text, string oldName, string newName, out string? reason)
+    /// <summary>The text-based core of <see cref="RenameStrategyClass"/>.</summary>
+    internal static string? RenameStrategyClassTexts(
+        IReadOnlyDictionary<string, string> texts, string selectedPath, string newName,
+        IReadOnlyList<MetadataReference> references, out string? reason)
     {
         reason = null;
-        var root = CSharpSyntaxTree.ParseText(text).GetCompilationUnitRoot();
-        var declarations = root.DescendantNodes().OfType<ClassDeclarationSyntax>()
-            .Where(declaration => declaration.Identifier.ValueText == oldName)
+        var sources = texts.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value))
+            .ToList();
+        var compilation = StrategySemantics.Compile(sources, references);
+        var find = StrategySemantics.FindStrategyClass(compilation, selectedPath);
+        if (find.Reason != null)
+        {
+            reason = find.Reason;
+            return null;
+        }
+        var strategy = find.Strategy;
+        if (strategy == null)
+        {
+            reason = $"'{selectedPath}' does not declare exactly one strategy class reachable from WLStrategyBase";
+            return null;
+        }
+        var partPaths = strategy.DeclaringSyntaxReferences
+            .Select(reference => reference.SyntaxTree.FilePath)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
-        if (declarations.Length != 1)
+        if (partPaths.Length > 1)
         {
-            reason = $"the file does not declare exactly one class named '{oldName}'";
+            reason = $"'{selectedPath}' is one part of a partial strategy class spanning several files; " +
+                     "clone the file that declares the whole class";
             return null;
         }
-        var declaration = declarations[0];
-        var refusal = ClassRenameRefusalReason(root, declaration, oldName);
-        if (refusal != null)
+        var oldName = strategy.Name;
+        if (string.Equals(oldName, newName, StringComparison.Ordinal))
         {
-            reason = refusal;
-            return null;
-        }
-        if (root.DescendantTokens().Any(token => token.IsKind(SyntaxKind.IdentifierToken)
-                                                && token.ValueText == newName))
-        {
-            reason = $"'{newName}' is already used as an identifier in the file";
-            return null;
+            return texts[selectedPath]; // nothing to rename
         }
 
-        // References after a dot are renamed only when the left side is the class's own
-        // namespace or enclosing type; anything else binds to a different declaration.
-        var selfPrefixes = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var ns in declaration.Ancestors().OfType<BaseNamespaceDeclarationSyntax>())
+        var tree = compilation.SyntaxTrees.First(candidate =>
+            string.Equals(candidate.FilePath, selectedPath, StringComparison.Ordinal));
+        var model = compilation.GetSemanticModel(tree);
+        var tokens = new HashSet<SyntaxToken>();
+        foreach (var node in tree.GetRoot().DescendantNodes())
         {
-            var text2 = DotText(ns.Name);
-            if (text2 != null)
-            {
-                selfPrefixes.Add(text2);
-                var dot = text2.LastIndexOf('.');
-                selfPrefixes.Add(dot < 0 ? text2 : text2[(dot + 1)..]);
-            }
-        }
-        foreach (var type in declaration.Ancestors().OfType<TypeDeclarationSyntax>())
-        {
-            selfPrefixes.Add(type.Identifier.ValueText);
-        }
-
-        var tokens = new HashSet<SyntaxToken> { declaration.Identifier };
-        foreach (var constructor in declaration.DescendantNodes().OfType<ConstructorDeclarationSyntax>())
-        {
-            if (constructor.Identifier.ValueText == oldName)
-            {
-                tokens.Add(constructor.Identifier);
-            }
-        }
-        foreach (var node in root.DescendantNodes())
-        {
-            SyntaxToken token;
             switch (node)
             {
-                case IdentifierNameSyntax identifier when identifier.Identifier.ValueText == oldName:
-                    token = identifier.Identifier;
+                case ClassDeclarationSyntax declaration
+                    when SymbolEqualityComparer.Default.Equals(model.GetDeclaredSymbol(declaration), strategy):
+                    tokens.Add(declaration.Identifier);
                     break;
-                case GenericNameSyntax generic when generic.Identifier.ValueText == oldName:
-                    token = generic.Identifier;
+                case ConstructorDeclarationSyntax constructor
+                    when IsClassMember(model.GetDeclaredSymbol(constructor), strategy):
+                    tokens.Add(constructor.Identifier);
                     break;
-                default:
-                    continue;
-            }
-            if (TryGetDotLeft(node, out var leftText))
-            {
-                if (leftText != null && selfPrefixes.Contains(leftText))
-                {
-                    tokens.Add(token);
-                }
-                // Otherwise the reference binds to something else: leave it untouched.
-            }
-            else
-            {
-                tokens.Add(token);
+                case DestructorDeclarationSyntax destructor
+                    when IsClassMember(model.GetDeclaredSymbol(destructor), strategy):
+                    tokens.Add(destructor.Identifier);
+                    break;
+                case IdentifierNameSyntax identifier
+                    when SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(identifier).Symbol, strategy):
+                    tokens.Add(identifier.Identifier);
+                    break;
+                case GenericNameSyntax generic
+                    when SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(generic).Symbol, strategy):
+                    tokens.Add(generic.Identifier);
+                    break;
             }
         }
-        var renamed = root.ReplaceTokens(tokens,
+        if (tokens.Count == 0)
+        {
+            reason = $"the strategy class '{oldName}' could not be located in '{selectedPath}'";
+            return null;
+        }
+        var renamedRoot = tree.GetRoot().ReplaceTokens(tokens,
             (original, _) => SyntaxFactory.Identifier(original.LeadingTrivia, newName, original.TrailingTrivia));
-        return renamed.ToFullString();
+        var renamedText = renamedRoot.ToFullString();
+
+        // Recompile the renamed text in memory with the same sources and references and verify.
+        var renamedSources = sources
+            .Select(pair => new KeyValuePair<string, string>(pair.Key,
+                string.Equals(pair.Key, selectedPath, StringComparison.Ordinal) ? renamedText : pair.Value))
+            .ToList();
+        var renamedCompilation = StrategySemantics.Compile(renamedSources, references);
+        if (!VerifyRename(compilation, renamedCompilation, selectedPath, strategy, oldName, newName, out reason))
+        {
+            return null;
+        }
+        return renamedText;
     }
+
+    private static bool IsClassMember(ISymbol? symbol, INamedTypeSymbol strategy) =>
+        symbol is IMethodSymbol method
+        && (method.MethodKind == MethodKind.Constructor || method.MethodKind == MethodKind.Destructor)
+        && SymbolEqualityComparer.Default.Equals(method.ContainingType, strategy);
 
     /// <summary>
-    /// Why the old name cannot be safely renamed in this file, or null when it can: the old name
-    /// is also declared in the file as anything else — another type, a member, a local, a
-    /// parameter — so renaming its references would change what they bind to.
+    /// The rename check: the renamed compilation must have no errors the original did not have,
+    /// and every remaining identifier must bind to the same symbol as before, apart from the
+    /// class itself (compared through <see cref="StrategySemantics.SymbolKey"/>, which is
+    /// compilation-independent and normalizes the renamed class segment).
     /// </summary>
-    public static string? ClassRenameRefusalReason(string text, string oldName)
+    private static bool VerifyRename(CSharpCompilation original, CSharpCompilation renamed,
+        string selectedPath, INamedTypeSymbol strategy, string oldName, string newName, out string? reason)
     {
-        var root = CSharpSyntaxTree.ParseText(text).GetCompilationUnitRoot();
-        var declarations = root.DescendantNodes().OfType<ClassDeclarationSyntax>()
-            .Where(declaration => declaration.Identifier.ValueText == oldName)
-            .ToArray();
-        if (declarations.Length != 1)
+        reason = null;
+        var originalErrors = ErrorKeys(original, oldName, newName);
+        foreach (var (id, message) in ErrorKeys(renamed, oldName, newName))
         {
-            return $"the file does not declare exactly one class named '{oldName}'";
-        }
-        return ClassRenameRefusalReason(root, declarations[0], oldName);
-    }
-
-    private static string? ClassRenameRefusalReason(CompilationUnitSyntax root,
-        ClassDeclarationSyntax declaration, string oldName)
-    {
-        foreach (var node in root.DescendantNodes())
-        {
-            switch (node)
+            if (!originalErrors.Remove((id, message)))
             {
-                // Other types with the same name (the one class declaration is the rename target).
-                case TypeDeclarationSyntax type when !ReferenceEquals(type, declaration)
-                    && type.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a type in the file";
-                case EnumDeclarationSyntax enumDeclaration
-                    when enumDeclaration.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a type in the file";
-                case DelegateDeclarationSyntax delegateDeclaration
-                    when delegateDeclaration.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a type in the file";
-                // Members.
-                case MethodDeclarationSyntax method when method.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a method in the file";
-                case PropertyDeclarationSyntax property when property.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a property in the file";
-                case EventDeclarationSyntax eventDeclaration
-                    when eventDeclaration.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as an event in the file";
-                case EnumMemberDeclarationSyntax enumMember
-                    when enumMember.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as an enum member in the file";
-                // Fields, locals, using/fixed/for variables all declare through a variable.
-                case VariableDeclaratorSyntax variable when variable.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a variable in the file";
-                // Local functions declare a name too.
-                case LocalFunctionStatementSyntax localFunction
-                    when localFunction.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a local function in the file";
-                // Parameters (methods, constructors, lambdas, indexers, catch clauses).
-                case ParameterSyntax parameter when parameter.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a parameter in the file";
-                case CatchDeclarationSyntax catchDeclaration
-                    when catchDeclaration.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a catch variable in the file";
-                case ForEachStatementSyntax forEach when forEach.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a loop variable in the file";
-                case TypeParameterSyntax typeParameter
-                    when typeParameter.Identifier.ValueText == oldName:
-                    return $"'{oldName}' is also declared as a type parameter in the file";
-            }
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// True when the node is the name after a dot (member access, qualified name or alias
-    /// qualified name); the left side's rightmost identifier text is returned.
-    /// </summary>
-    private static bool TryGetDotLeft(SyntaxNode node, out string? leftText)
-    {
-        leftText = null;
-        switch (node.Parent)
-        {
-            case MemberAccessExpressionSyntax member when ReferenceEquals(member.Name, node):
-                leftText = RightmostIdentifierText(member.Expression);
-                return true;
-            case QualifiedNameSyntax qualified when ReferenceEquals(qualified.Right, node):
-                leftText = RightmostIdentifierText(qualified.Left);
-                return true;
-            case AliasQualifiedNameSyntax alias when ReferenceEquals(alias.Name, node):
-                leftText = alias.Alias.Identifier.ValueText;
-                return true;
-            default:
+                reason = $"the rename introduces a compile error ({id}): {message}";
                 return false;
             }
+        }
+
+        var renamedFind = StrategySemantics.FindStrategyClass(renamed, selectedPath);
+        if (renamedFind.Strategy == null)
+        {
+            reason = "the renamed file no longer declares exactly one strategy class";
+            return false;
+        }
+        var renamedStrategy = renamedFind.Strategy;
+
+        var originalTree = original.SyntaxTrees.First(candidate =>
+            string.Equals(candidate.FilePath, selectedPath, StringComparison.Ordinal));
+        var renamedTree = renamed.SyntaxTrees.First(candidate =>
+            string.Equals(candidate.FilePath, selectedPath, StringComparison.Ordinal));
+        var originalModel = original.GetSemanticModel(originalTree);
+        var renamedModel = renamed.GetSemanticModel(renamedTree);
+        var originalNodes = originalTree.GetRoot().DescendantNodes().ToArray();
+        var renamedNodes = renamedTree.GetRoot().DescendantNodes().ToArray();
+        if (originalNodes.Length != renamedNodes.Length)
+        {
+            reason = "the rename changed the structure of the file";
+            return false;
+        }
+        for (var i = 0; i < originalNodes.Length; i++)
+        {
+            if (originalNodes[i].RawKind != renamedNodes[i].RawKind)
+            {
+                reason = "the rename changed the structure of the file";
+                return false;
+            }
+            if (originalNodes[i] is not IdentifierNameSyntax and not GenericNameSyntax)
+            {
+                continue;
+            }
+            var originalSymbol = originalModel.GetSymbolInfo(originalNodes[i]).Symbol;
+            var renamedSymbol = renamedModel.GetSymbolInfo(renamedNodes[i]).Symbol;
+            if (originalSymbol == null && renamedSymbol == null)
+            {
+                continue;
+            }
+            if (originalSymbol == null || renamedSymbol == null)
+            {
+                reason = $"'{originalNodes[i]}' binds to a different symbol after the rename";
+                return false;
+            }
+            if (!string.Equals(StrategySemantics.SymbolKey(originalSymbol, strategy),
+                    StrategySemantics.SymbolKey(renamedSymbol, renamedStrategy), StringComparison.Ordinal))
+            {
+                reason = $"'{originalNodes[i]}' binds to a different symbol after the rename";
+                return false;
+            }
+        }
+        return true;
     }
 
-    private static string? RightmostIdentifierText(ExpressionSyntax expression) => expression switch
+    /// <summary>The multiset of error keys (id, message with both class names normalized away)
+    /// of one compilation, so errors that merely mention the renamed class — in either spelling,
+    /// including references deliberately left untouched — cancel out between the two
+    /// compilations.</summary>
+    private static List<(string Id, string Message)> ErrorKeys(CSharpCompilation compilation,
+        string oldName, string newName)
     {
-        IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-        GenericNameSyntax generic => generic.Identifier.ValueText,
-        MemberAccessExpressionSyntax member => RightmostIdentifierText(member.Name),
-        _ => null
-    };
-
-    private static string? RightmostIdentifierText(TypeSyntax type) => type switch
-    {
-        IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-        GenericNameSyntax generic => generic.Identifier.ValueText,
-        QualifiedNameSyntax qualified => RightmostIdentifierText(qualified.Right),
-        AliasQualifiedNameSyntax alias => RightmostIdentifierText(alias.Name),
-        _ => null
-    };
-
-    private static string? DotText(TypeSyntax type) => type switch
-    {
-        IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-        GenericNameSyntax generic => generic.Identifier.ValueText,
-        PredefinedTypeSyntax predefined => predefined.Keyword.ValueText,
-        QualifiedNameSyntax qualified => DotText(qualified.Left) is { } left
-            && DotText(qualified.Right) is { } right
-            ? left + "." + right
-            : null,
-        AliasQualifiedNameSyntax alias => DotText(alias.Name),
-        _ => null
-    };
+        var pattern = new Regex(
+            $@"(?<![A-Za-z0-9_])(?:{Regex.Escape(oldName)}|{Regex.Escape(newName)})(?![A-Za-z0-9_])",
+            RegexOptions.CultureInvariant);
+        return compilation.GetDiagnostics()
+            .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
+            .Select(diagnostic => (diagnostic.Id,
+                pattern.Replace(diagnostic.GetMessage(CultureInfo.InvariantCulture), "§")))
+            .ToList();
+    }
 
     /// <summary>True when the source declares a type with exactly this full name.</summary>
     public static bool DeclaresType(string text, string fullTypeName) =>

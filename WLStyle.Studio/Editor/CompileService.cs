@@ -41,6 +41,13 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     /// <summary>True while a compile holds the gate; strategy file moves and deletes are refused then.</summary>
     public bool IsBusy => _compileGate.CurrentCount == 0;
 
+    /// <summary>
+    /// The assembly paths a workspace run build references (beside the configured launcher). The
+    /// semantic source analysis (<see cref="StrategySemantics"/>) binds against the same set plus
+    /// the .NET reference set, so what the analysis reads is what the run compiles against.
+    /// </summary>
+    public IReadOnlyList<string> RunAssemblyReferences => options.RunAssemblyReferences;
+
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
