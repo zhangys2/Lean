@@ -97,6 +97,7 @@ public static class EditorEndpoints
         {
             EditorRequestTooLargeException => StatusCodes.Status413PayloadTooLarge,
             EditorCompileBusyException => StatusCodes.Status429TooManyRequests,
+            EditorRenamePendingException => StatusCodes.Status409Conflict,
             EditorNotFoundException => StatusCodes.Status404NotFound,
             EditorPathException or EditorValidationException => StatusCodes.Status400BadRequest,
             _ => 0

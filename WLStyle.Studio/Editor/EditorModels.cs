@@ -83,6 +83,13 @@ public sealed class EditorRequestTooLargeException(string message) : Exception(m
 
 public sealed class EditorCompileBusyException(string message) : Exception(message);
 
+/// <summary>
+/// A strategy path is mid-rename: the recovery record could not be finished (an I/O error or a
+/// link), so no operation may name the record's old or new path until the rename completes.
+/// Mapped to 409 with the error "rename-pending".
+/// </summary>
+public sealed class EditorRenamePendingException(string message) : Exception(message);
+
 public sealed class EditorConflictException(string message, string currentSourceHash) : Exception(message)
 {
     public string CurrentSourceHash { get; } = currentSourceHash;

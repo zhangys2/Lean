@@ -1,0 +1,350 @@
+using System.Net;
+using System.Text.Json;
+using NUnit.Framework;
+using QuantConnect.WLStyle.Studio.Backtests;
+
+namespace QuantConnect.WLStyle.Studio.Tests;
+
+/// <summary>
+/// GET /api/workspace/parameters (literal AddParameter reading, path refusal, broken syntax never
+/// 500) and the run-time parameter gate: a workspace run validates settings.parameters against the
+/// parameters derived from the exact compiled snapshot — unknown, non-editable, wrong-type and
+/// out-of-range values are 400 with no run, a valid value is admitted.
+/// </summary>
+[TestFixture]
+public class WorkspaceParametersApiTests
+{
+    private const string StrategySource = "using System.Collections.Generic;\n" +
+        "using QuantConnect;\n" +
+        "using QuantConnect.Algorithm.WLStyle;\n" +
+        "using QuantConnect.Data;\n" +
+        "using QuantConnect.Orders;\n" +
+        "\n" +
+        "namespace WorkspaceStrategies\n" +
+        "{\n" +
+        "    public sealed class ParamStrategy : WLStrategyBase\n" +
+        "    {\n" +
+        "        private readonly Dictionary<Symbol, TimeSeries> _fast = new();\n" +
+        "        private readonly Dictionary<Symbol, TimeSeries> _slow = new();\n" +
+        "\n" +
+        "        public override void Initialize()\n" +
+        "        {\n" +
+        "            SetStartDate(2013, 10, 7);\n" +
+        "            SetEndDate(2013, 10, 11);\n" +
+        "            SetCash(100000);\n" +
+        "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Initialize(BarHistory bars)\n" +
+        "        {\n" +
+        "            var fastPeriod = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+        "            var slowPeriod = AddParameter(\"Slow\", 30, 20, 50, 1);\n" +
+        "            var computed = bars.Symbol.Value.Length;\n" +
+        "            var setInCode = AddParameter(\"Computed\", computed, 0, 10, 1);\n" +
+        "            _fast.Add(bars.Symbol, WLSeries.SMA(bars.Close, fastPeriod));\n" +
+        "            _slow.Add(bars.Symbol, WLSeries.SMA(bars.Close, slowPeriod));\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Execute(BarHistory bars, int idx)\n" +
+        "        {\n" +
+        "            if (idx == 0)\n" +
+        "            {\n" +
+        "                return;\n" +
+        "            }\n" +
+        "            if (_fast[bars.Symbol].CrossesOver(_slow[bars.Symbol], idx)\n" +
+        "                && !HasOpenPosition(bars, PositionType.Long))\n" +
+        "            {\n" +
+        "                PlaceTrade(bars, TransactionType.Buy, OrderType.Market, 1m, signalName: \"SMA crossover\");\n" +
+        "            }\n" +
+        "            else if (_fast[bars.Symbol].CrossesUnder(_slow[bars.Symbol], idx)\n" +
+        "                && HasOpenPosition(bars, PositionType.Long))\n" +
+        "            {\n" +
+        "                ClosePosition(bars, \"SMA crossunder\");\n" +
+        "            }\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+
+    private static string RealDotnet()
+    {
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet");
+        return Path.Combine(dotnetRoot, "dotnet");
+    }
+
+    private static async Task<BacktestHostFixture> StartHost(BacktestRoots roots, bool realCompile)
+    {
+        WorkspaceRunApiTests.AddRunReferences(roots, real: realCompile);
+        var dotnet = realCompile
+            ? RealDotnet()
+            : WorkspaceRunApiTests.WriteFakeDotnet(roots, "exit 0");
+        if (realCompile && !File.Exists(dotnet))
+        {
+            Assert.Inconclusive("real dotnet not found: " + dotnet);
+        }
+        var overrides = WorkspaceRunApiTests.EditorOverrides(roots, dotnet);
+        if (realCompile)
+        {
+            overrides["Studio:Editor:TimeoutSeconds"] = "300";
+        }
+        return await BacktestHostFixture.StartAsync(roots, overrides);
+    }
+
+    /// <summary>
+    /// A host with the real engine references (the semantic parameter analysis binds against
+    /// them) but a fake dotnet: no compile is needed for the parameters endpoint.
+    /// </summary>
+    private static async Task<BacktestHostFixture> StartHostWithRealReferences(BacktestRoots roots)
+    {
+        var launcherDir = Path.Combine(BacktestTestSupport.RepoRoot, "Launcher", "bin", "Release");
+        if (!File.Exists(Path.Combine(launcherDir, "QuantConnect.Algorithm.WLStyle.dll")))
+        {
+            Assert.Inconclusive("Release solution not built");
+        }
+        WorkspaceRunApiTests.AddRunReferences(roots, real: true);
+        var dotnet = WorkspaceRunApiTests.WriteFakeDotnet(roots, "exit 0");
+        return await BacktestHostFixture.StartAsync(roots, WorkspaceRunApiTests.EditorOverrides(roots, dotnet));
+    }
+
+    private static async Task<JsonDocument> GetParameters(BacktestHostFixture host, string path)
+    {
+        var response = await host.Client.GetAsync("/api/workspace/parameters?path=" + Uri.EscapeDataString(path));
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    [Test]
+    public async Task GetListsLiteralParametersWithSourceHash()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-get");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Param.cs");
+        var root = document.RootElement;
+        Assert.AreEqual("Param.cs", root.GetProperty("path").GetString());
+        Assert.AreEqual("WorkspaceStrategies.ParamStrategy", root.GetProperty("strategy").GetString());
+        Assert.AreEqual(await WorkspaceRunApiTests.SourceHashOf(host, "Param.cs"),
+            root.GetProperty("sourceHash").GetString());
+        var parameters = root.GetProperty("parameters").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("name").GetString()!, StringComparer.Ordinal);
+        Assert.That(parameters.Keys, Is.EqualTo(new[] { "Computed", "Fast", "Slow" }));
+        Assert.AreEqual("int", parameters["Fast"].GetProperty("type").GetString());
+        Assert.AreEqual("10", parameters["Fast"].GetProperty("default").GetString());
+        Assert.AreEqual(5m, parameters["Fast"].GetProperty("min").GetDecimal());
+        Assert.AreEqual(15m, parameters["Fast"].GetProperty("max").GetDecimal());
+        Assert.AreEqual(1m, parameters["Fast"].GetProperty("step").GetDecimal());
+        Assert.IsTrue(parameters["Fast"].GetProperty("editable").GetBoolean());
+        Assert.IsFalse(parameters["Computed"].GetProperty("editable").GetBoolean());
+        Assert.AreEqual("set in code", parameters["Computed"].GetProperty("reason").GetString());
+    }
+
+    [Test]
+    public async Task GetRefusesBadPathsAndBrokenSyntaxNever500s()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-paths");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Broken.cs"),
+            "namespace WorkspaceStrategies { public sealed class Broken : WLStrategyBase {\n" +
+            "    public override void Initialize() { var x = (( ; } }\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        foreach (var path in new[] { "../escape.cs", "/absolute.cs", ".studio/secret.cs", "sub/.git/x.cs", "Param.txt" })
+        {
+            var response = await host.Client.GetAsync(
+                "/api/workspace/parameters?path=" + Uri.EscapeDataString(path));
+            Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, path);
+        }
+        var missing = await host.Client.GetAsync("/api/workspace/parameters?path=nope.cs");
+        Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
+        var noPath = await host.Client.GetAsync("/api/workspace/parameters");
+        Assert.AreEqual(HttpStatusCode.BadRequest, noPath.StatusCode);
+
+        var broken = await host.Client.GetAsync("/api/workspace/parameters?path=Broken.cs");
+        Assert.AreEqual(HttpStatusCode.OK, broken.StatusCode,
+            "broken syntax must not cause a 500: " + await broken.Content.ReadAsStringAsync());
+    }
+
+    [Test]
+    public async Task GetReturnsAClearReasonWhenThereAreSeveralStrategies()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-reason");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Two.cs"),
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class One : WLStrategyBase { }\n" +
+            "    public sealed class Two : WLStrategyBase { }\n" +
+            "}\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Two.cs");
+        var root = document.RootElement;
+        Assert.AreEqual(JsonValueKind.Null, root.GetProperty("strategy").ValueKind);
+        Assert.IsFalse(string.IsNullOrEmpty(root.GetProperty("reason").GetString()),
+            "several strategies carry a clear reason");
+        Assert.AreEqual(0, root.GetProperty("parameters").GetArrayLength(),
+            "no editable rows are returned");
+    }
+
+    [Test]
+    public async Task UnknownParameterIs400AndNoRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-unknown");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        await using var host = await StartHost(roots, realCompile: true);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Param.cs");
+
+        var response = await WorkspaceRunApiTests.PostRun(host, "Param.cs", hash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Nope"] = "1" }
+            });
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.IsTrue(document.RootElement.GetProperty("errors").EnumerateArray().Any(item =>
+            item.GetProperty("field").GetString() == "parameters"));
+        await AssertNoRuns(host);
+    }
+
+    [Test]
+    public async Task NonEditableParameterIs400AndNoRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-setincode");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        await using var host = await StartHost(roots, realCompile: true);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Param.cs");
+
+        var response = await WorkspaceRunApiTests.PostRun(host, "Param.cs", hash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Computed"] = "3" }
+            });
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        await AssertNoRuns(host);
+    }
+
+    [Test]
+    public async Task OutOfRangeAndWrongTypeAre400AndNoRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-range");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        await using var host = await StartHost(roots, realCompile: true);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Param.cs");
+
+        var outOfRange = await WorkspaceRunApiTests.PostRun(host, "Param.cs", hash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Fast"] = "100" }
+            });
+        Assert.AreEqual(HttpStatusCode.BadRequest, outOfRange.StatusCode,
+            await outOfRange.Content.ReadAsStringAsync());
+
+        var wrongType = await WorkspaceRunApiTests.PostRun(host, "Param.cs", hash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Fast"] = "1.5" }
+            });
+        Assert.AreEqual(HttpStatusCode.BadRequest, wrongType.StatusCode,
+            await wrongType.Content.ReadAsStringAsync());
+
+        await AssertNoRuns(host);
+    }
+
+    [Test]
+    public async Task ValidParameterValueIsAdmitted()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-valid");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Param.cs"), StrategySource);
+        await using var host = await StartHost(roots, realCompile: true);
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Param.cs");
+
+        var response = await WorkspaceRunApiTests.PostRun(host, "Param.cs", hash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Fast"] = "8", ["Slow"] = "25" }
+            });
+
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = document.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+        Assert.AreEqual("8", manifest.Parameters["Fast"]);
+        Assert.AreEqual("25", manifest.Parameters["Slow"]);
+    }
+
+    [Test]
+    public async Task DuplicateAndCaseDifferingNamesAreListedButNeverBlockARun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-collide");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Collide.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class CollideStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Initialize(BarHistory bars)\n" +
+            "        {\n" +
+            "            var a = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var b = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var c = AddParameter(\"fast\", 5, 1, 20, 1);\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n");
+        await using var host = await StartHost(roots, realCompile: true);
+
+        // The listing shows one row per exact name; the case-differing name is separate,
+        // both not editable with a reason.
+        using var document = await GetParameters(host, "Collide.cs");
+        var parameters = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("name").GetString()!, StringComparer.Ordinal);
+        Assert.That(parameters.Keys, Is.EqualTo(new[] { "Fast", "fast" }));
+        Assert.IsFalse(parameters["Fast"].GetProperty("editable").GetBoolean());
+        Assert.AreEqual("duplicate parameter name", parameters["Fast"].GetProperty("reason").GetString());
+        Assert.IsFalse(parameters["fast"].GetProperty("editable").GetBoolean());
+        Assert.IsTrue(parameters["fast"].GetProperty("reason").GetString()!.Contains("case"),
+            "the case-differing row carries a reason");
+
+        // A run with no supplied parameters is not blocked by any of them.
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Collide.cs");
+        var response = await WorkspaceRunApiTests.PostRun(host, "Collide.cs", hash,
+            new BacktestSettings { Dataset = "local-lean" });
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+    }
+
+    private static async Task AssertNoRuns(BacktestHostFixture host)
+    {
+        var runs = await host.Client.GetAsync("/api/runs");
+        using var runsDocument = JsonDocument.Parse(await runs.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, runsDocument.RootElement.GetArrayLength(), "no run folder may be created");
+    }
+}

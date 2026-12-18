@@ -387,7 +387,7 @@ public sealed class RunCoordinator
     /// earlier build. Admission re-checks the active-run slot and the caller's cancellation.
     /// </summary>
     public async Task<RunView> StartWorkspaceAsync(BacktestSettings settings, StrategyDescriptor descriptor,
-        WorkspaceBuild build, CancellationToken cancellationToken)
+        WorkspaceBuild build, CancellationToken cancellationToken, string strategyId = null)
     {
         ArgumentNullException.ThrowIfNull(build);
         RefuseUndeletableSourcePaths(build);
@@ -396,7 +396,7 @@ public sealed class RunCoordinator
         {
             throw new SettingsRejectedException(errors);
         }
-        return await StartValidatedAsync(settings, descriptor, build, cancellationToken).ConfigureAwait(false);
+        return await StartValidatedAsync(settings, descriptor, build, cancellationToken, strategyId).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -426,7 +426,7 @@ public sealed class RunCoordinator
     }
 
     private async Task<RunView> StartValidatedAsync(BacktestSettings settings, StrategyDescriptor descriptor,
-        WorkspaceBuild build, CancellationToken cancellationToken)
+        WorkspaceBuild build, CancellationToken cancellationToken, string strategyId = null)
     {
         await SeamAsync("admit").ConfigureAwait(false);
 
@@ -468,7 +468,7 @@ public sealed class RunCoordinator
             // created a disconnect changes nothing. Checked inside the admission lock, immediately
             // before the run folder is created.
             cancellationToken.ThrowIfCancellationRequested();
-            var manifest = NewManifest(settings, descriptor, build);
+            var manifest = NewManifest(settings, descriptor, build, strategyId);
             _store.Create(manifest);
             state = new RunState(manifest);
             // Retain the candidate before any fallible durable transition so a refused/unsynced
@@ -1025,7 +1025,8 @@ public sealed class RunCoordinator
         return result;
     }
 
-    private RunManifest NewManifest(BacktestSettings settings, StrategyDescriptor descriptor, WorkspaceBuild build = null)
+    private RunManifest NewManifest(BacktestSettings settings, StrategyDescriptor descriptor,
+        WorkspaceBuild build = null, string strategyId = null)
     {
         var now = DateTimeOffset.UtcNow;
         var parameters = new Dictionary<string, string>(settings.Parameters ?? new Dictionary<string, string>(),
@@ -1069,6 +1070,7 @@ public sealed class RunCoordinator
             WorkspaceSource = build == null
                 ? null
                 : new WorkspaceSourceRecord(build.WorkspacePath, build.AggregateHash, build.FileHashes),
+            StrategyId = build == null ? null : strategyId,
             CreatedUtc = now,
             UpdatedUtc = now,
             Events = new List<RunEvent>()

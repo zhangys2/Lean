@@ -38,6 +38,22 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly SemaphoreSlim _compileGate = new(1, 1);
 
+    /// <summary>True while a compile holds the gate; strategy file moves and deletes are refused then.</summary>
+    public bool IsBusy => _compileGate.CurrentCount == 0;
+
+    /// <summary>
+    /// The assembly paths a workspace run build references (beside the configured launcher). The
+    /// semantic source analysis (<see cref="StrategySemantics"/>) binds against the same set plus
+    /// the .NET reference set, so what the analysis reads is what the run compiles against.
+    /// </summary>
+    public IReadOnlyList<string> RunAssemblyReferences => options.RunAssemblyReferences;
+
+    /// <summary>
+    /// The build configuration the editor compiles with; the semantic source analysis parses with
+    /// the preprocessor symbols the SDK defines for it (see <see cref="StrategySemantics.ParseOptionsFor"/>).
+    /// </summary>
+    public string Configuration => options.Configuration;
+
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);

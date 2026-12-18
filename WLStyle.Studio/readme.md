@@ -46,7 +46,14 @@ capture is off unless explicitly checked and remains subject to the engine's bou
 workspace file plus `shared/**/*.cs` and backtests exactly that build; built-in
 strategies keep running through `POST /api/backtests` unchanged. `sourceHash` is
 the saved file's hash from the editor API. The build references the five Lean
-assemblies beside the configured launcher, uses the fixed assembly name
+assemblies beside the configured launcher — plus `Python.Runtime.dll`,
+`QuantConnect.Configuration.dll` and `NodaTime.dll` when they sit beside the
+launcher, engine identities that catalog built-in sources require
+(`QCAlgorithm.Log` has a `PyObject` overload, so any strategy calling `Log`
+fails CS0012 without Python.Runtime; `WLParityDemo` reads `Config.Get`; the
+WLPhase4Transactions* algorithms bind market-hours APIs whose signatures
+expose NodaTime's `DateTimeZone`) — uses the
+fixed assembly name
 `WLStyle.Workspace.Strategy` with a portable pdb, and must yield exactly one
 runnable `WLStrategyBase` type (metadata reads only; the assembly is never
 loaded into Studio), and that type must be declared in the selected file — a
@@ -55,9 +62,11 @@ portable pdb, so a partial class with a part in the selected file counts).
 `settings.strategy` is not authoritative — the compiled file defines the
 strategy. A workspace descriptor uses only facts from its own bytes plus the
 engine contract: a workspace type that shares a built-in's name does not
-inherit the built-in's pinned settings. Workspace strategies do not accept
-`settings.parameters` yet (parameter parsing is a later PR); supplying them is
-refused with **400**.
+inherit the built-in's pinned settings. `settings.parameters` are validated
+against the parameters read from the exact compiled snapshot (see below);
+unknown, non-editable or out-of-range values are refused with **400** and no
+run starts, and only supplied values reach Lean through the existing
+parameter path.
 
 Responses: **202** `{ id, status, resultUrl }` as `/api/backtests`;
 **409** `source-changed` when the file no longer matches, also if it (or a
@@ -90,6 +99,211 @@ sizer and costs, but not its strategy, symbols or parameters. Run deletion and
 its fingerprint cover `source/` automatically (the fingerprint walks the whole
 run tree). Manifests written before these fields existed still load and show as
 before.
+
+## Workspace folder rules
+
+Every directory whose name starts with `.` is skipped — without descending —
+when listing, snapshotting or compiling, so a workspace that is a git repo
+(`.git` with its many entries) never hits the 10,000-entry traversal limit and
+Studio's own files never count as sources. Files whose names start with `.`
+(`.hidden.cs`, AppleDouble `._Foo.cs`, Studio's own temporary files) are
+skipped the same way, so a stray dot-file breaks no listing, snapshot, compile,
+run or create. API paths with a segment starting with `.` are refused with
+**400** at any depth, which keeps `.studio/` (below) and `.git/` unreachable
+through the source API. Studio never runs git and works without a repo.
+
+## Parameters from source
+
+`GET /api/workspace/parameters?path=` reads the strategy class declared in that
+file — all its partial parts plus base classes found in the same compiled set
+(the file plus `shared/**`) — from one in-memory Roslyn compilation
+(`Microsoft.CodeAnalysis.CSharp`; analysis only: the compilation is never
+emitted, loaded or run, and no strategy code executes). The compilation
+references the .NET reference set plus the same run assembly references a
+workspace run build uses — the assemblies beside the configured launcher, so
+a **Release build of Lean must exist beside the launcher** for the analysis to
+bind the engine base at all (without it the response carries a reason and no
+editable rows) — with the nullable context, implicit usings and preprocessor
+symbols (`TRACE`, `RELEASE` — `DEBUG` in a Debug configuration — `NET`,
+`NET10_0`, `NETCOREAPP` and the `NET5_0_OR_GREATER`…`NET10_0_OR_GREATER` and
+`NETCOREAPP1_0_OR_GREATER`…`NETCOREAPP3_1_OR_GREATER` chains) of the net10.0
+project `CompileService` generates, so an `#if` block the real build compiles
+is visible to the scan and what the analysis binds is what the run compiles
+against; the metadata references are cached. The language version is the
+newest the installed Roslyn (4.8) can parse — **C# 12**; C# 13/14-only syntax
+degrades to what still binds, never a wrong answer. It
+returns `{ path, sourceHash, strategy, reason, parameters }`, each parameter
+with `name`, `type`, `default`, `min`, `max`, `step`, `editable` and `reason`.
+The real overload is `AddParameter<T>(name, defaultValue, minValue, maxValue,
+step)`. The strategy is the one non-abstract, non-generic class declared in the
+selected file whose type symbol's base chain really reaches
+`QuantConnect.Algorithm.WLStyle.WLStrategyBase` — partial classes, namespaces,
+usings, aliases and interfaces need no rules of their own, two parts of one
+partial class in the same file are one strategy (symbols are compared, not
+declarations), an abstract base beside it in the same file is fine, and a
+class whose base cannot be resolved only matters when no class in the file is
+proven to be the strategy. A call counts only when its symbol is the
+engine's `AddParameter<T>` called on the current instance (bare, `this.`,
+`base.`, `this?.`); a call on another object, or one that does not bind (wrong
+argument types, missing arguments), is not listed. The type is the bound `T`
+however it was spelled (`decimal`, `Decimal`, `System.Decimal`, an alias), and
+the values are the compiler's constant values converted to `T`, so `10L` for
+decimal and a `const` field work. A call is editable only when it always runs
+during `Initialize`: directly in the body of an `Initialize` override in the
+base chain, not inside a condition, loop, lambda, local function, `catch`,
+query, a short-circuit right side (`&&`, `||`, `??`, `??=`, `?:`, `?.`), or
+after a statement that can return early (a `throw` expression counts too);
+everywhere else (constructors, helper methods, `Execute`) it is listed as
+**set in code** and is not editable. Only the most derived `Initialize` runs:
+a call in a base class `Initialize` is editable only when every override below
+it calls `base.Initialize(...)` at a position that always runs by the same
+rule, otherwise it is listed set in code. Rows the engine would reject are not
+editable, with that reason — minimum above maximum, default outside its range,
+step not above zero — and duplicates with a different type or bounds carry the
+reason the engine refuses them with; this does not block a run in Studio. There
+is one row per exact name: duplicate names collapse into a single not-editable
+row, and names differing only by letter case are listed as separate rows, not
+editable, with a reason — the engine treats them as distinct parameters, so
+neither duplicates nor case-differing names ever block a run (the
+case-collision error stays for built-in catalog metadata). A non-constant name
+is not listed at all. When the source has compile errors, what still binds is
+listed; when no strategy class is declared in the file, several strategies are
+declared, a base chain contains an error type and no class is proven, parsing
+found syntax errors and no strategy was found (the file could not be fully
+analysed), or the reference set is missing, the response carries a clear
+`reason` and no editable rows — never a guess from a same-named class and
+never a 500. A workspace run derives the same parameters from the exact
+compiled snapshot (not the live file) and validates `settings.parameters` with
+the existing checks: unknown, non-editable or out-of-range values are **400**
+with no run, and only supplied values are passed to Lean. Built-in strategies
+are unchanged.
+
+## Remembered settings
+
+Per strategy, Studio remembers symbols, dates, capital, margin, sizer and
+amount, costs, parameters and resolution at
+`<workspace>/.studio/strategies/<path>.json` with a stable random `id`.
+`GET`/`PUT /api/workspace/settings?path=` read and write them; PUT carries the
+`baseRevision` it was based on (**409** with the current revision on mismatch,
+as for source files). Writes are atomic and flushed, bounded (64 KiB), and
+unknown fields are refused. Only structure is checked at write time (correct
+JSON types, bounded lengths) — a user mid-edit can store incomplete or currently
+invalid values; full validation stays at run time. A missing file gives empty
+settings; a corrupt file is a clear **422** `settings-corrupt` (with its
+revision, so an explicit PUT can replace it), is never overwritten silently, and
+does not block reading or running the source. The strategy `id` is created on
+first need (first settings write or first run), is recorded in a workspace
+run's manifest as `strategyId` and exposed in the run view, so runs can be
+found after a rename; old manifests still load and show no id. The id is not
+created for a source that no longer exists (renamed or deleted while the
+compile ran) — without the source, the run has no id and no settings file is
+created. A settings file whose source does not exist is a **leftover**: New
+(including the editor's New File action), Clone, Rename and Restore to that
+path never inherit it — it is moved aside, without loss (bytes and id intact),
+to a unique dot-name next to it that the settings API never reads. The one
+exception: restoring the trash entry those settings belong to uses them, but
+only when the entry records settings, its own settings file is already gone,
+and the hash matches; otherwise the leftover is moved aside too.
+
+## Strategy files
+
+`GET /api/workspace/strategies` lists workspace strategies (`path`, `folder`,
+`name`; `shared/**` marked `shared`) and built-ins (`typeName`, `displayName`,
+read-only, plus `cloneable` and a `reason` computed by the same code the clone
+uses). All mutations hold the workspace lock, refuse links, respect the
+file and size limits, and never overwrite an existing target — an atomic
+no-replace rename, not check-then-write (**409** on conflict):
+
+- `POST /api/workspace/strategies/create` `{ path }` creates from a template
+  that compiles, runs on the local SPY data, opts in to symbols and sizer
+  overrides the way `StudioSmaCrossWLStyle` does, and declares two literal
+  parameters. The class name comes from the file name, which must be a valid
+  C# identifier and not a keyword — reserved or contextual (`record`, `file`,
+  `required`, `scoped`, `partial`, `var`, `dynamic`, `nint`, ...) — and not
+  `WLStrategyBase` (**400** otherwise).
+- `POST /api/workspace/strategies/clone` `{ path, sourcePath }` clones a
+  workspace file, renaming the strategy class to match the target file name and
+  copying the settings under a new `id`. The rename is semantic: exactly the
+  tokens whose symbol is the strategy class are renamed — the declaration, its
+  constructors, its destructor and every reference, including `global::`-qualified
+  and `nameof` references — and nothing else changes, so a member of another
+  type, an object-initializer name, a pattern variable or a foreign dot
+  reference keeps its meaning. The renamed text is then recompiled in memory
+  with the same sources and references, and the clone is refused (**400**, with
+  the reason) when the renamed compilation has errors the original did not have
+  or any remaining identifier binds to a different symbol than before, apart
+  from the class itself — compared through a compilation-independent symbol key
+  that uses full names with namespace, method arity, parameter ref kinds and
+  constructor parameter types, and normalizes only the renamed class itself.
+  An unexpected analysis failure refuses the clone with a reason (**400**), never
+  a 500; the strategies list shows `cloneable: false` with the same reason.
+  Like the parameter scan, the clone analysis binds against the assemblies
+  beside the configured launcher, so it needs a **Release build of Lean beside
+  the launcher** and parses at most **C# 12** (the installed Roslyn 4.8).
+  `{ path, builtIn }` clones a catalog built-in from its
+  source in `Algorithm.CSharp/WLStyle` of the configured Lean checkout, matched
+  by parsed type name — never by a client-supplied path — with the same rename
+  routine. A built-in whose source file declares several runnable strategies is
+  refused (**400**), because the single-file copy could never run; one with no
+  source file there is a **404**. A strategy whose partial parts span several
+  files is refused rather than copied broken. The strategies list computes
+  `cloneable` with the same routine (a probe rename), cached per file content
+  hash so the list stays fast; a particular target name can still be refused
+  (for example when it collides with an identifier already used in the source).
+- `POST /api/workspace/strategies/rename` `{ path, newPath, sourceHash }` moves
+  the source and its settings file and keeps the `id`; the class name stays and
+  past runs are untouched. Everything is checked before anything moves: no
+  compile running, the source exists and matches the hash (a missing source is
+  a **404**), the target differs from the source (same path: **400**, nothing
+  touched), and the target source is absent. Then a recovery record is written
+  and synced at `.studio/rename.json` (from, to, source hash, settings hash or
+  null) **before the first move**; the leftover settings at the target are
+  moved aside, the source moves, the settings move, all four directories of
+  the rename (source and settings, old and new path) are synced, and only then
+  is the record deleted — in the success path, in the undo path of a plain
+  failure, and in the finish of an interrupted rename alike. While the source
+  and the settings are both still at the old path, any settings file at the
+  new path is a leftover — even with equal bytes — and is moved aside instead
+  of breaking the record. Every operation that takes the workspace lock — list,
+  read, write, snapshot, settings read and write, run id, create, clone,
+  rename, delete, trash, restore — first finishes a pending record, completing
+  only the steps whose file is still at the old path with the recorded hash
+  and whose target is free, so no run or save can slip between the two moves
+  and fork the id. If finishing fails (an I/O error or a link) the record
+  stays: operations that name the record's old or new path are then refused
+  with **409** `rename-pending` (read, write, settings, create, clone, rename,
+  delete, restore), the run id returns null for those paths so no new settings
+  file or id appears at either path, and other paths, listing and snapshots
+  continue to work. If the state does not match the record, nothing is changed,
+  the record is moved to a unique dot-name and the mismatch is reported in the
+  log — a broken record never blocks the workspace. A move that fails without
+  a crash is undone in the same call where possible; otherwise the record is
+  left for the next operation. Equal bytes never prove that two files are the
+  same strategy.
+- `POST /api/workspace/strategies/delete` `{ path, sourceHash }` moves source
+  and settings to `.studio/trash/<timestamp>-<random>/` with the original path
+  and content hashes recorded in `origin.json` (written before any move).
+  Nothing is deleted permanently. `GET /api/workspace/trash` lists entries;
+  `POST /api/workspace/trash/restore` `{ id, path? }` checks both targets and
+  compares hashes before moving either file, so a refusal leaves the trash
+  entry complete. While the entry's own source is still in the entry, **any**
+  file at the target is a **409** — even with equal bytes; only an entry whose
+  own source is already gone may accept an identical file at the target.
+  Target settings are a leftover whenever the target source is absent (also
+  when the entry had no settings): they are used only when the entry records
+  settings, its own settings file is gone and the hash matches, and are
+  otherwise moved aside without loss. The entry is removed only when everything
+  is restored. Past runs are kept.
+- `POST /api/workspace/strategies/restore-run` `{ runId, path }` writes that
+  run's selected source — verified against its recorded hash — as a new file.
+  `shared/**` is not changed; the response lists the shared files that now
+  differ from the run's.
+
+Rename and delete require the source hash (**409** `source-changed` semantics on
+mismatch) and are refused with **409** `compile-busy` while a compile of the
+workspace is running; independently, the compile's post-build aggregate re-check
+discards any build whose sources moved mid-build, so no stale build can be
+admitted even if a move races a compile.
 
 ## Tests
 

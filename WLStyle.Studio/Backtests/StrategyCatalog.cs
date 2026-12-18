@@ -31,7 +31,8 @@ public sealed record StrategyDescriptor(
     string BuildDigest,
     int ContractVersion,
     decimal? StandaloneMarginFactor,
-    string EngineDigest);
+    string EngineDigest,
+    bool ParametersFromSourceScan = false);
 
 /// <summary>
 /// Read-only catalog of WLStyle strategies in the configured build. Type names come from assembly

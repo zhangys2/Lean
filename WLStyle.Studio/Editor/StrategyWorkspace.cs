@@ -20,8 +20,13 @@ public sealed class StrategyWorkspace
     private readonly EditorWorkspaceOptions _options;
     private readonly string _root;
     private readonly object _gate = new();
+    private readonly Action<string>? _log;
 
-    public StrategyWorkspace(EditorWorkspaceOptions options)
+    /// <summary>The workspace lock; Studio-owned file operations (settings, trash, strategy
+    /// moves) take the same lock so they cannot interleave with reads, writes or snapshots.</summary>
+    internal object Gate => _gate;
+
+    public StrategyWorkspace(EditorWorkspaceOptions options, Action<string>? log = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.RootPath))
@@ -35,6 +40,7 @@ public sealed class StrategyWorkspace
         }
 
         _options = options;
+        _log = log;
         _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RootPath));
         EnsureNoLinksAbsolute(_root, allowMissing: true);
         WorkspaceFileSystem.CreateDirectory(_root);
@@ -43,10 +49,68 @@ public sealed class StrategyWorkspace
 
     public string RootPath => _root;
 
+    /// <summary>Reports a recovery note (a broken rename record set aside, a failed finish) to
+    /// the configured log sink, or to standard error when none is configured.</summary>
+    internal void ReportLog(string message)
+    {
+        if (_log != null)
+        {
+            _log(message);
+        }
+        else
+        {
+            Console.Error.WriteLine(message);
+        }
+    }
+
+    /// <summary>
+    /// Finishes a pending rename recorded at .studio/rename.json, if any. Every operation that
+    /// takes the workspace lock calls this first, so no operation can slip between the two moves
+    /// of a rename; the call is a cheap no-op when no record exists and safe against re-entry.
+    /// Returns the still-pending record when finishing failed, so the caller can refuse
+    /// operations that name the record's old or new path (<see cref="RefuseIfRenamePending"/>).
+    /// </summary>
+    internal WorkspaceRenameRecord.Record? FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
+
+    /// <summary>
+    /// Refuses an operation that names the old or new path of a rename whose record could not be
+    /// finished: a half-moved strategy must not be read, written or given new settings. Other
+    /// paths, listing and snapshots are unaffected.
+    /// </summary>
+    internal void RefuseIfRenamePending(WorkspaceRenameRecord.Record? pending, string path)
+    {
+        if (pending == null)
+        {
+            return;
+        }
+        if (string.Equals(path, pending.From, StringComparison.Ordinal)
+            || string.Equals(path, pending.To, StringComparison.Ordinal))
+        {
+            throw new EditorRenamePendingException(
+                $"rename-pending: the rename from '{pending.From}' to '{pending.To}' could not be" +
+                " finished; no operation may name either path until the rename completes.");
+        }
+    }
+
+    /// <summary>
+    /// Finishes a pending rename, then refuses the path when it is the record's old or new path
+    /// (<see cref="RefuseIfRenamePending"/>). Endpoints that check the source's existence before
+    /// calling into the workspace use this first, so a half-moved path is a 409 "rename-pending"
+    /// rather than a 404.
+    /// </summary>
+    public void RefuseIfRenamePendingPath(string path)
+    {
+        lock (_gate)
+        {
+            RefuseIfRenamePending(FinishPendingRename(), path);
+        }
+    }
+
     public IReadOnlyList<string> ListFiles()
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var files = new List<string>();
             foreach (var (path, length) in EnumerateFilesWithSizes())
             {
@@ -68,8 +132,10 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
-            _ = ListFiles();
+            _ = ListFiles(); // finishes a pending rename first (and enforces the limits)
+            var pending = FinishPendingRename();
             var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
             if (!File.Exists(fullPath))
             {
                 throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
@@ -85,7 +151,9 @@ public sealed class StrategyWorkspace
         ArgumentNullException.ThrowIfNull(request);
         lock (_gate)
         {
+            var pending = FinishPendingRename();
             var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
             var fileExists = File.Exists(fullPath);
             var files = fileExists ? null : ListFiles();
             byte[] currentBytes = [];
@@ -135,6 +203,13 @@ public sealed class StrategyWorkspace
             }
 
             var directory = Path.GetDirectoryName(fullPath)!;
+            if (!fileExists)
+            {
+                // A leftover settings file at this path (settings exist, source does not) must
+                // not be inherited by the new file: move it aside, without loss, now that the
+                // create has passed every check.
+                StudioSettingsStore.MoveLeftoverAsideCore(this, relativePath);
+            }
             EnsureNoLinksAbsolute(directory, allowMissing: true);
             WorkspaceFileSystem.CreateDirectory(directory);
             EnsureNoLinksAbsolute(directory, allowMissing: false);
@@ -163,11 +238,83 @@ public sealed class StrategyWorkspace
         }
     }
 
+    /// <summary>
+    /// Creates a brand-new source file with an atomic no-replace rename (never check-then-write):
+    /// an existing target is refused with <see cref="EditorConflictException"/>. Enforces the same
+    /// file-count, per-file and aggregate limits as <see cref="Write"/>.
+    /// </summary>
+    public SourceFileDto CreateNew(string relativePath, string text)
+    {
+        lock (_gate)
+        {
+            var pending = FinishPendingRename();
+            var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
+            if (File.Exists(fullPath))
+            {
+                var existingHash = SourceHash.Compute(ReadBounded(fullPath, _options.MaxFileBytes));
+                throw new EditorConflictException(
+                    $"Source file '{relativePath}' already exists.", existingHash);
+            }
+            var files = ListFiles();
+            if (files.Count >= _options.MaxFiles)
+            {
+                throw new EditorValidationException($"Workspace exceeds the {_options.MaxFiles}-file limit.");
+            }
+
+            var normalized = SourceTextFormat.NormalizeToLf(text ?? string.Empty);
+            if (Encoding.UTF8.GetByteCount(normalized) > _options.MaxFileBytes)
+            {
+                throw new EditorValidationException($"Source file exceeds the {_options.MaxFileBytes}-byte limit.");
+            }
+
+            var newBytes = SourceTextFormat.Default().Encode(normalized);
+            var currentTotal = files.Sum(path => new FileInfo(Resolve(path)).Length);
+            if (newBytes.LongLength > _options.MaxTotalBytes - currentTotal)
+            {
+                throw new EditorValidationException(
+                    $"Workspace exceeds the {_options.MaxTotalBytes}-byte aggregate limit.");
+            }
+
+            var directory = Path.GetDirectoryName(fullPath)!;
+            // A leftover settings file at this path (settings exist, source does not) must not
+            // be inherited by the new file: move it aside, without loss, now that the create
+            // has passed every check.
+            StudioSettingsStore.MoveLeftoverAsideCore(this, relativePath);
+            EnsureNoLinksAbsolute(directory, allowMissing: true);
+            WorkspaceFileSystem.CreateDirectory(directory);
+            EnsureNoLinksAbsolute(directory, allowMissing: false);
+            var tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                EnsureNoLinksAbsolute(tempPath, allowMissing: true);
+                using (var stream = WorkspaceFileSystem.CreateNewWrite(tempPath))
+                {
+                    EnsureNoLinksAbsolute(directory, allowMissing: false);
+                    stream.Write(newBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                EnsureNoLinksAbsolute(directory, allowMissing: false);
+                EnsureNoLinksAbsolute(fullPath, allowMissing: true);
+                WorkspaceFileSystem.MoveNoReplace(tempPath, fullPath);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+
+            return new SourceFileDto(relativePath, normalized, SourceHash.Compute(newBytes));
+        }
+    }
+
     /// <summary>Validates a workspace-relative source path without reading the file.</summary>
     public void ValidateSourcePath(string relativePath)
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var fullPath = Resolve(relativePath);
             if (!File.Exists(fullPath))
             {
@@ -188,6 +335,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             ValidateSourcePath(selectedPath);
             return Snapshot(path => string.Equals(path, selectedPath, StringComparison.Ordinal)
                                    || path.StartsWith("shared/", StringComparison.Ordinal));
@@ -198,6 +346,7 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
+            FinishPendingRename();
             var snapshot = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var files = ListFiles();
             long totalBytes = 0;
@@ -258,6 +407,14 @@ public sealed class StrategyWorkspace
                 var attributes = File.GetAttributes(entry);
                 if ((attributes & FileAttributes.Directory) != 0)
                 {
+                    // Dot-directories (".git", ".studio", ...) are skipped without descending:
+                    // the workspace may be a git repo whose .git would otherwise hit the
+                    // traversal-entry limit, and Studio's own files never count as sources.
+                    if (Path.GetFileName(entry).StartsWith('.'))
+                    {
+                        continue;
+                    }
+
                     var depth = current.Depth + 1;
                     if (depth > MaxTraversalDepth)
                     {
@@ -266,6 +423,14 @@ public sealed class StrategyWorkspace
                     }
 
                     pending.Push((entry, depth));
+                    continue;
+                }
+
+                // Dot-files (".hidden.cs", AppleDouble "._Foo.cs", Studio's own temporary
+                // files) are skipped like dot-directories: a stray dot-file must not break
+                // listing, snapshots, compiles, runs or creates.
+                if (Path.GetFileName(entry).StartsWith('.'))
+                {
                     continue;
                 }
 
@@ -310,6 +475,13 @@ public sealed class StrategyWorkspace
         if (segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
         {
             throw new EditorPathException($"Source path must stay inside the workspace: '{relativePath}'.");
+        }
+
+        // Dot-segments are refused: ".studio" (Studio's own settings/trash) and ".git" are
+        // never reachable through the source API, at any depth.
+        if (segments.Any(segment => segment.StartsWith('.')))
+        {
+            throw new EditorPathException($"Source paths may not contain dot-segments: '{relativePath}'.");
         }
 
         if (!IsAllowedExtension(relativePath))
@@ -372,7 +544,7 @@ public sealed class StrategyWorkspace
         return buffer.ToArray();
     }
 
-    private static void EnsureNoLinksAbsolute(string path, bool allowMissing)
+    internal static void EnsureNoLinksAbsolute(string path, bool allowMissing)
     {
         var fullPath = Path.GetFullPath(path);
         var root = Path.GetPathRoot(fullPath)!;
@@ -413,7 +585,7 @@ public sealed class StrategyWorkspace
         }
     }
 
-    private static void TryDelete(string path)
+    internal static void TryDelete(string path)
     {
         try
         {

@@ -25,9 +25,13 @@ public static class EditorServiceCollectionExtensions
                     "Editor workspace filesystem fallback is best effort; race protection is Linux only.");
             }
 
-            return new StrategyWorkspace(workspaceOptions);
+            var logger = provider.GetService<ILogger<StrategyWorkspace>>();
+            return new StrategyWorkspace(workspaceOptions,
+                logger == null ? null : message => logger.LogWarning(message));
         });
         services.AddSingleton<CompileService>();
+        services.AddSingleton<StudioSettingsStore>();
+        services.AddSingleton<WorkspaceStrategyFiles>();
         return services;
     }
 }

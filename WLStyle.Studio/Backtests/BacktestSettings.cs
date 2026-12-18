@@ -551,7 +551,12 @@ public static class BacktestValidation
     private static void CheckParameters(StrategyDescriptor descriptor, BacktestSettings settings,
         List<ValidationError> errors)
     {
-        if (descriptor.Parameters.Select(parameter => parameter.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()
+        // Case-colliding declarations block a built-in run (its metadata cannot tell them
+        // apart). Workspace parameters come from the source scan, which already lists
+        // case-differing names as separate not-editable rows — the engine treats them as
+        // distinct parameters, so they never block a run.
+        if (!descriptor.ParametersFromSourceScan
+            && descriptor.Parameters.Select(parameter => parameter.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()
             != descriptor.Parameters.Count)
         {
             errors.Add(new ValidationError("strategy", "Parameter declarations have case-colliding names."));

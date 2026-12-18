@@ -10,7 +10,7 @@ namespace QuantConnect.WLStyle.Studio.Backtests;
 /// bytes and their sources. Built-in strategies keep running through POST /api/backtests.
 /// </summary>
 public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileService compile,
-    RunCoordinator coordinator)
+    RunCoordinator coordinator, StudioSettingsStore settingsStore)
 {
     private static readonly Regex SafeFieldPattern = new("^[A-Za-z][A-Za-z0-9_-]{0,39}$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -124,6 +124,29 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             throw new WorkspaceCompileFailedException(compiled);
         }
 
+        // Parameters come from the exact compiled snapshot (never the live file): the bound
+        // AddParameter calls of the strategy class and its in-set base classes, read from one
+        // in-memory compilation against the same references the run build used. They are validated
+        // with the existing checks — unknown, non-editable ("set in code", duplicates) or
+        // out-of-range values are rejected with 400 before any run is admitted — and only supplied
+        // values reach Lean through the existing manifest.Parameters path.
+        var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
+        // The scan parses with the symbols of the configuration the run build itself uses.
+        var scan = WorkspaceParameters.Scan(compiled.Sources, request.Path, references,
+            WorkspaceBuildIdentity.Configuration);
+        var parameterDescriptors = scan.Parameters.Select(parameter => new ParameterDescriptor(
+                parameter.Name, parameter.Type, parameter.Default, parameter.Min, parameter.Max,
+                parameter.Step,
+                parameter.Editable ? StrategyCatalog.MetadataAvailable : StrategyCatalog.MetadataUnavailable,
+                parameter.Reason, parameter.Editable))
+            .ToArray();
+        descriptor = descriptor with
+        {
+            Parameters = parameterDescriptors,
+            ParametersApplicable = parameterDescriptors.Any(parameter => parameter.Applicable),
+            ParametersFromSourceScan = true
+        };
+
         // The compiled file defines the strategy; a request-carried strategy name is not
         // authoritative and is replaced with the type the build actually contains.
         var settings = request.Settings;
@@ -133,7 +156,11 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             compiled.Sources.ToDictionary(pair => pair.Key, pair => SourceHash.Compute(pair.Value),
                 StringComparer.Ordinal),
             compiled.Sources, compiled.Assembly, compiled.Symbols);
-        return await coordinator.StartWorkspaceAsync(settings, descriptor, build, cancellationToken).ConfigureAwait(false);
+        // The remembered-settings id is created on first need so runs can be found after a
+        // rename; a corrupt settings file is left untouched and the run carries no id.
+        var strategyId = settingsStore.GetOrCreateId(request.Path);
+        return await coordinator.StartWorkspaceAsync(settings, descriptor, build, cancellationToken,
+            strategyId).ConfigureAwait(false);
     }
 
     private static string SafeField(string name) =>

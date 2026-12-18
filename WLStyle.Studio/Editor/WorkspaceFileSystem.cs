@@ -87,6 +87,35 @@ internal static class WorkspaceFileSystem
         }
     }
 
+    /// <summary>
+    /// Atomic no-replace move, across directories on one filesystem: renameat2 with
+    /// RENAME_NOREPLACE on Linux, so an existing target is refused by the kernel instead of a
+    /// check-then-write race. The non-Linux fallback is best effort (like the rest of this class).
+    /// </summary>
+    public static void MoveNoReplace(string source, string destination)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            File.Move(source, destination, overwrite: false);
+            return;
+        }
+
+        const uint renameNoReplace = 1;
+        var flags = WorkspaceLinuxOpenFlags.ForArchitecture(RuntimeInformation.ProcessArchitecture);
+        using var sourceDirectory = OpenDirectory(Path.GetDirectoryName(source)!, createMissing: false, flags);
+        using var destinationDirectory = OpenDirectory(Path.GetDirectoryName(destination)!, createMissing: false, flags);
+        if (renameat2(sourceDirectory, Path.GetFileName(source),
+                destinationDirectory, Path.GetFileName(destination), renameNoReplace) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error == EEXIST)
+            {
+                throw new EditorConflictException("The target already exists.", string.Empty);
+            }
+            ThrowPathError(destination, error);
+        }
+    }
+
     public static void DeleteFile(string path)
     {
         if (!OperatingSystem.IsLinux())
@@ -173,6 +202,10 @@ internal static class WorkspaceFileSystem
     [DllImport("libc", SetLastError = true, EntryPoint = "renameat")]
     private static extern int renameat(SafeFileHandle olddirfd, string oldpath,
         SafeFileHandle newdirfd, string newpath);
+
+    [DllImport("libc", SetLastError = true, EntryPoint = "renameat2")]
+    private static extern int renameat2(SafeFileHandle olddirfd, string oldpath,
+        SafeFileHandle newdirfd, string newpath, uint flags);
 
     [DllImport("libc", SetLastError = true, EntryPoint = "unlinkat")]
     private static extern int unlinkat(SafeFileHandle dirfd, string pathname, int flags);

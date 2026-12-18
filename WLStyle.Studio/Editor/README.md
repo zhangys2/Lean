@@ -31,8 +31,12 @@ Mutating editor requests use same-origin credentials and send the `studio-csrf`
 cookie value in `X-CSRF-Token`. Save requires non-null `text`; an empty string is
 valid. Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
 visible. Traversal, absolute paths, links/reparse points, dangling links and
-out-of-root components are rejected. File reads and writes revalidate every
-path component before filesystem access. The non-Linux filesystem fallback is
+out-of-root components are rejected, and so is any path segment starting with
+`.` (`.studio`, `.git`): dot-directories are skipped without descending when
+listing, snapshotting or compiling, and dot-files are skipped like them, so a
+workspace that is a git repo never hits the traversal-entry limit, a stray
+`._Foo.cs` breaks nothing, and Studio's own files never count as sources.
+File reads and writes revalidate every path component before filesystem access. The non-Linux filesystem fallback is
 best effort; race protection is Linux only. The workspace defaults to at most 200
 files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
 at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
@@ -112,9 +116,81 @@ wrapper. The host integration test compiles a small `QCAlgorithm` through the
 real API without external network access; it uses the same `Debug`/`Release`
 configuration as the Lean project outputs built by the test run.
 
+## Workspace strategy, settings and parameter APIs
+
+Beside the editor API, the host exposes the workspace strategy lifecycle under
+`/api/workspace` (see the Studio readme for the full contract):
+`GET /api/workspace/strategies` (workspace files plus read-only built-ins, each
+with `cloneable` and a `reason` from the same code the clone uses, cached per
+built-in file content hash so the list stays fast after the first call),
+`POST .../create` (template; class name from the file name, refused when it is
+a reserved or contextual keyword or `WLStrategyBase`), `POST .../clone`
+(workspace file or catalog built-in; the class rename is semantic — exactly the
+tokens whose symbol is the strategy class, verified by recompiling the renamed
+text in memory with the same sources and references, refused when it would
+introduce errors or change any other binding — compared through a symbol key
+with full names, method arity, ref kinds and constructor parameter types that
+normalizes only the renamed class; an unexpected analysis failure refuses with
+a reason, never a 500 — and a built-in whose source file declares several
+runnable strategies is refused because the copy could never run; a particular
+target name can still be refused), `POST .../rename` and
+`POST .../delete` (source hash required; rename checks everything before moving
+anything, then writes and syncs a recovery record at `.studio/rename.json`
+before the first move, moves the leftover aside, the source and the settings,
+syncs all four directories of the rename (source and settings, old and new
+path) and only then deletes the record — in the success path, the undo path and
+the finish alike; every lock-taking operation finishes a pending record first,
+so an interrupted rename is completed by the next operation of any kind and no
+run or save can fork the id between the moves; when finishing fails the record
+stays and operations naming its old or new path are refused **409**
+`rename-pending` while other paths, listing and snapshots keep working; a
+missing source is a 404), `POST .../restore-run` (a run's hash-verified source
+as a new file),
+`GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
+`.studio/strategies/<path>.json`, revision-checked PUTs; the run id is not
+created for a source that no longer exists, nor for a path named by a pending
+rename record) and `GET /api/workspace/parameters`
+(the bound `AddParameter` calls of the strategy class, read from one in-memory
+Roslyn compilation against the run references — the assemblies beside the
+configured launcher, so a **Release build of Lean beside the launcher** is
+needed — parsed with the SDK's net10.0 configuration symbols (`RELEASE`/`DEBUG`,
+`NET10_0`, the `*_OR_GREATER` chains), so an `#if` block the real build
+compiles is visible; the type is the bound `T`
+however spelled, values are the compiler's constant values converted to `T`,
+and a call is editable only when it always runs during an `Initialize`
+override — only the most derived `Initialize` runs, so a base class call needs
+every override below it to call `base.Initialize(...)` always — and rows the
+engine would reject (minimum above maximum, default outside its range, step not
+above zero, duplicates with different type or bounds) are not editable with
+that reason; one row per exact name, with case-differing names listed
+separately as not editable and never blocking a run; no strategy class in the
+file, an unresolvable base chain with no proven strategy, several strategies,
+syntax errors with no strategy found, or a missing reference set return a clear
+`reason` with no editable rows). A settings file whose source does not exist is
+a leftover: New
+(including the editor's New File PUT), Clone, Rename and Restore to that path
+move it aside, without loss, to a unique dot-name the settings API never reads,
+instead of inheriting it. All of them hold the workspace lock, refuse links and
+dot-segment paths, never overwrite an existing target (atomic no-replace
+renames) and are refused while a compile is running. New files are created with
+an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE` on Linux), so
+two concurrent creates cannot both win.
+
 ## Licences
 
-No third-party libraries. System.* / Microsoft.AspNetCore.* are part of the
-.NET 10 SDK (MIT licence). Tests use NUnit 4.2.2 (MIT), NUnit3TestAdapter 4.6.0
-(MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT), already available in the local
-NuGet cache.
+System.* / Microsoft.AspNetCore.* are part of the .NET 10 SDK (MIT licence).
+Microsoft.CodeAnalysis.CSharp 4.8.0 (MIT licence, with Microsoft.CodeAnalysis.Common
+4.8.0) is used for the semantic source analysis (parameters, class renaming):
+one in-memory compilation per analysis, bound against the .NET reference set
+plus the run assembly references, never emitted, loaded or run — no strategy
+code is compiled to disk or executed by these readers. 4.8.0 is the version
+already present in the local NuGet cache, so restore stays offline; its
+newest parseable language version (`LanguageVersion.Preview`, **C# 12**) is
+used because it predates the C# version the net10.0 SDK defaults to — C# 13/14
+-only syntax degrades to what still binds, never a wrong answer. The analysis
+parses with the preprocessor symbols the SDK defines for the build
+configuration (`TRACE`, `RELEASE` — `DEBUG` in Debug — `NET`, `NET10_0`,
+`NETCOREAPP`, the `*_OR_GREATER` chains) and needs a **Release build of Lean
+beside the configured launcher** to bind the engine base. Tests use NUnit 4.2.2
+(MIT), NUnit3TestAdapter 4.6.0 (MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT),
+already available in the local NuGet cache.

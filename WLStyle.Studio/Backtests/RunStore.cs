@@ -163,6 +163,12 @@ public sealed record RunManifest
     public string SourceRevision { get; set; } = "unavailable";
     /// <summary>Recorded workspace source of this run's build; null for built-in catalog runs.</summary>
     public WorkspaceSourceRecord WorkspaceSource { get; set; }
+    /// <summary>
+    /// The remembered-settings id of the strategy this workspace run belongs to, so runs can be
+    /// found after a rename. Null for built-in runs, old manifests and runs whose settings file
+    /// was corrupt (never overwritten silently).
+    /// </summary>
+    public string StrategyId { get; set; }
     public string BuiltType { get; set; } = string.Empty;
     public string ConfigPath { get; set; } = string.Empty;
     public string StdoutPath { get; set; } = string.Empty;

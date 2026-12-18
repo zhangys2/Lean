@@ -77,6 +77,8 @@ public sealed record RunView
     public string BuildDigest { get; init; } = Unavailable;
     public string SourceRevision { get; init; } = Unavailable;
     public string BuiltType { get; init; } = Unavailable;
+    /// <summary>The remembered-settings id of a workspace run's strategy; null when absent.</summary>
+    public string StrategyId { get; init; }
     public string ConfigPath { get; init; } = string.Empty;
     public string StdoutPath { get; init; } = string.Empty;
     public string StderrPath { get; init; } = string.Empty;
@@ -245,6 +247,10 @@ public sealed record RunView
                 : workspaceRun
                     ? workspaceSource != null ? TypeName(manifest.BuiltType) : Unavailable
                     : CatalogType(manifest.BuiltType, context),
+            StrategyId = workspaceRun && !legacy && manifest.StrategyId != null
+                    && StudioSettingsStore.IdPattern.IsMatch(manifest.StrategyId)
+                ? manifest.StrategyId
+                : null,
             ConfigPath = legacy ? string.Empty : FixedPath(manifest.ConfigPath, "config/lean.json"),
             StdoutPath = legacy ? string.Empty : FixedPath(manifest.StdoutPath, "stdout.log"),
             StderrPath = legacy ? string.Empty : FixedPath(manifest.StderrPath, "stderr.log"),

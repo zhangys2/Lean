@@ -89,6 +89,18 @@ public class WorkspaceRunRealEngineTests
         return document.RootElement.GetProperty("totalPerformance").GetProperty("closedTrades").GetRawText();
     }
 
+    /// <summary>Closed trades with per-run order ids removed, so two runs with the same
+    /// effective parameters compare equal.</summary>
+    private static string ClosedTradesWithoutIds(string results, string id)
+    {
+        var node = System.Text.Json.Nodes.JsonNode.Parse(ClosedTradesText(results, id))!.AsArray();
+        foreach (var trade in node)
+        {
+            trade!.AsObject().Remove("id");
+        }
+        return node.ToJsonString();
+    }
+
     [Test]
     public async Task WorkspaceSmaStrategyCompletesWithTradesAndAChangedDefaultChangesTheResult()
     {
@@ -160,5 +172,87 @@ public class WorkspaceRunRealEngineTests
             File.ReadAllBytes(Path.Combine(roots.Results, firstId, "build", "WLStyle.Workspace.Strategy.dll")),
             File.ReadAllBytes(Path.Combine(roots.Results, secondId, "build", "WLStyle.Workspace.Strategy.dll")),
             "the two runs launched different builds");
+
+        // A supplied settings.parameters value reaches the engine: the second source defaults
+        // Fast to 6, but an explicit Fast=10 override reproduces the first run's trades exactly.
+        var third = await WorkspaceRunApiTests.PostRun(host, "SmaWorkspace.cs", secondHash,
+            new BacktestSettings
+            {
+                Dataset = "local-lean",
+                Parameters = new Dictionary<string, string> { ["Fast"] = "10" }
+            });
+        Assert.AreEqual(HttpStatusCode.Accepted, third.StatusCode, await third.Content.ReadAsStringAsync());
+        using var thirdDocument = JsonDocument.Parse(await third.Content.ReadAsStringAsync());
+        var thirdId = thirdDocument.RootElement.GetProperty("id").GetString()!;
+        var thirdManifest = await BacktestTestSupport.WaitForTerminal(host, thirdId, 240);
+        Assert.AreEqual(RunStatus.Completed, thirdManifest.Status,
+            "third workspace run failed: " + thirdManifest.FailureCode + " " + thirdManifest.FailureReason);
+        Assert.AreEqual("10", thirdManifest.Parameters["Fast"],
+            "the supplied parameter value is recorded in the run manifest");
+        Assert.AreEqual(ClosedTradesWithoutIds(roots.Results, firstId),
+            ClosedTradesWithoutIds(roots.Results, thirdId),
+            "a supplied parameter value reaches the engine and reproduces the Fast=10 result "
+            + "(order ids are per-run GUIDs and are compared without)");
+    }
+
+    /// <summary>
+    /// The new-strategy template, created through the API, compiles and runs on the local SPY
+    /// sample data with trades.
+    /// </summary>
+    [Test]
+    public async Task TemplateCreatedStrategyRunsOnLocalSpyData()
+    {
+        var checkout = BacktestTestSupport.RepoRoot;
+        var release = Path.Combine(checkout, "Launcher", "bin", "Release");
+        var launcher = Path.Combine(release, "QuantConnect.Lean.Launcher.dll");
+        var engine = Path.Combine(release, "QuantConnect.Algorithm.WLStyle.dll");
+        var spyData = Path.Combine(checkout, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip");
+        if (!File.Exists(launcher) || !File.Exists(engine) || !File.Exists(spyData) || !File.Exists(RealDotnet()))
+        {
+            Assert.Inconclusive("Release solution or SPY sample data not present");
+        }
+
+        var scratch = BacktestTestSupport.NewScratch("ws-template-real");
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        var dotnet = RealDotnet();
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "180",
+            ["Studio:Editor:DotnetPath"] = dotnet,
+            ["Studio:Editor:BuildRoot"] = Path.Combine(WorkspaceRunApiTests.ScratchParent(scratch), "build"),
+            ["Studio:Editor:TimeoutSeconds"] = "300"
+        };
+        await using var host = await BacktestHostFixture.StartAsync(roots, overrides);
+
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "TemplateSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+
+        // The template opts in to wl-symbols and the sizer pair, so the request carries them.
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "TemplateSma.cs");
+        var run = await WorkspaceRunApiTests.PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, run.StatusCode, await run.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await run.Content.ReadAsStringAsync());
+        var runId = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 240);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "template run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+
+        var resultPath = Path.Combine(roots.Results, runId, "WorkspaceStrategies.TemplateSma.json");
+        Assert.IsTrue(File.Exists(resultPath), "result document missing for " + runId);
+        using var resultDocument = JsonDocument.Parse(File.ReadAllText(resultPath));
+        var trades = resultDocument.RootElement.GetProperty("totalPerformance")
+            .GetProperty("closedTrades").GetArrayLength();
+        Assert.Greater(trades, 0, "the template strategy trades on the local SPY data");
     }
 }
