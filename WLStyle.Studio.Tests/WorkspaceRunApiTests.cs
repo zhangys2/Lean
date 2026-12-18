@@ -522,4 +522,144 @@ public class WorkspaceRunApiTests
             Assert.IsEmpty(await RunIds(host), "no run folder may be created");
         }
     }
+
+    /// <summary>A host that really compiles workspace sources (real dotnet, real references) and
+    /// runs them through the fixture launcher, which completes every run.</summary>
+    private static async Task<BacktestHostFixture> StartRealCompileHost(BacktestRoots roots)
+    {
+        AddRunReferences(roots, real: true);
+        var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet");
+        var dotnet = Path.Combine(dotnetRoot, "dotnet");
+        if (!File.Exists(dotnet))
+        {
+            Assert.Inconclusive("real dotnet not found: " + dotnet);
+        }
+        var overrides = EditorOverrides(roots, dotnet);
+        overrides["Studio:Editor:TimeoutSeconds"] = "300";
+        return await BacktestHostFixture.StartAsync(roots, overrides);
+    }
+
+    [Test]
+    public async Task RunsAreListedByStrategyIdWithRecordedHashesAndSettingsAndSurviveARename()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-runs-by-id");
+        await using var host = await StartRealCompileHost(roots);
+
+        // A template strategy (opts in to symbols and the sizer pair) created through the API.
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "TemplateSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var hash = await SourceHashOf(host, "TemplateSma.cs");
+        var started = await PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode, await started.Content.ReadAsStringAsync());
+        using var startedDocument = JsonDocument.Parse(await started.Content.ReadAsStringAsync());
+        var runId = startedDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+
+        // The run created the strategy id on first need.
+        var settingsResponse = await host.Client.GetAsync("/api/workspace/settings?path=TemplateSma.cs");
+        Assert.AreEqual(HttpStatusCode.OK, settingsResponse.StatusCode);
+        using var settingsDocument = JsonDocument.Parse(await settingsResponse.Content.ReadAsStringAsync());
+        var strategyId = settingsDocument.RootElement.GetProperty("id").GetString()!;
+        Assert.IsFalse(string.IsNullOrEmpty(strategyId));
+
+        // The runs of that id are listed with the recorded hashes and settings.
+        var list = await host.Client.GetAsync("/api/workspace/runs?strategyId=" + strategyId);
+        Assert.AreEqual(HttpStatusCode.OK, list.StatusCode, await list.Content.ReadAsStringAsync());
+        using var listDocument = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var runs = listDocument.RootElement.GetProperty("runs");
+        Assert.AreEqual(1, runs.GetArrayLength());
+        var row = runs[0];
+        Assert.AreEqual(runId, row.GetProperty("id").GetString());
+        Assert.AreEqual("completed", row.GetProperty("status").GetString());
+        Assert.AreEqual("TemplateSma.cs", row.GetProperty("workspacePath").GetString());
+        Assert.AreEqual(hash, row.GetProperty("fileHashes").GetProperty("TemplateSma.cs").GetString());
+        Assert.AreEqual(64, row.GetProperty("aggregateHash").GetString()!.Length);
+        var runSettings = row.GetProperty("settings");
+        Assert.AreEqual("SPY", runSettings.GetProperty("symbols")[0].GetString());
+        Assert.AreEqual("Quantity", runSettings.GetProperty("sizer").GetString());
+        // The chart capture the server defaulted for the run's own symbols is recorded.
+        var capture = row.GetProperty("chartCapture");
+        Assert.IsTrue(capture.GetProperty("enabled").GetBoolean());
+        Assert.AreEqual("SPY", capture.GetProperty("symbols")[0].GetString());
+
+        // Bad and unknown ids.
+        var bad = await host.Client.GetAsync("/api/workspace/runs?strategyId=not-an-id");
+        Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
+        var unknown = await host.Client.GetAsync("/api/workspace/runs?strategyId=" + new string('a', 32));
+        Assert.AreEqual(HttpStatusCode.OK, unknown.StatusCode);
+        using var unknownDocument = JsonDocument.Parse(await unknown.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, unknownDocument.RootElement.GetProperty("runs").GetArrayLength());
+
+        // A rename keeps the id, so the runs stay findable under the new path.
+        var renamed = await host.PostAsync("/api/workspace/strategies/rename",
+            new { path = "TemplateSma.cs", newPath = "Moved.cs", sourceHash = hash });
+        Assert.AreEqual(HttpStatusCode.OK, renamed.StatusCode, await renamed.Content.ReadAsStringAsync());
+        var movedSettings = await host.Client.GetAsync("/api/workspace/settings?path=Moved.cs");
+        using var movedDocument = JsonDocument.Parse(await movedSettings.Content.ReadAsStringAsync());
+        Assert.AreEqual(strategyId, movedDocument.RootElement.GetProperty("id").GetString());
+        var afterRename = await host.Client.GetAsync("/api/workspace/runs?strategyId=" + strategyId);
+        using var afterDocument = JsonDocument.Parse(await afterRename.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, afterDocument.RootElement.GetProperty("runs").GetArrayLength(),
+            "the run is still found by the strategy id after the rename");
+        Assert.AreEqual("TemplateSma.cs",
+            afterDocument.RootElement.GetProperty("runs")[0].GetProperty("workspacePath").GetString(),
+            "the run keeps the path it recorded at run time");
+    }
+
+    [Test]
+    public async Task SourceStateReturnsTheCurrentScopedHashesForTheOutdatedComparison()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-source-state");
+        AddRunReferences(roots, real: false);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), "public class Alpha { }\n");
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"), "public class Helper { }\n");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"), "public class Other { }\n");
+        var dotnet = WriteFakeDotnet(roots, "exit 0");
+        await using var host = await BacktestHostFixture.StartAsync(roots, EditorOverrides(roots, dotnet));
+
+        var response = await host.Client.GetAsync("/api/workspace/source-state?path=Alpha.cs");
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, await response.Content.ReadAsStringAsync());
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var root = document.RootElement;
+        Assert.AreEqual("Alpha.cs", root.GetProperty("path").GetString());
+        var files = root.GetProperty("files").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("path").GetString()!,
+                item => item.GetProperty("sourceHash").GetString()!);
+        // The scoped set is the selected file plus shared/**, nothing else.
+        Assert.That(files.Keys, Is.EqualTo(new[] { "Alpha.cs", "shared/Helper.cs" }));
+        Assert.AreEqual(await SourceHashOf(host, "Alpha.cs"), files["Alpha.cs"]);
+        Assert.AreEqual(await SourceHashOf(host, "shared/Helper.cs"), files["shared/Helper.cs"]);
+        var firstAggregate = root.GetProperty("aggregateHash").GetString()!;
+        Assert.AreEqual(64, firstAggregate.Length);
+
+        // An unrelated file is not in the scoped set and changes nothing.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"), "public class Other { }\n// changed\n");
+        using var afterOther = JsonDocument.Parse(await (await host.Client.GetAsync(
+            "/api/workspace/source-state?path=Alpha.cs")).Content.ReadAsStringAsync());
+        Assert.AreEqual(firstAggregate, afterOther.RootElement.GetProperty("aggregateHash").GetString());
+
+        // A shared file is in the set: the aggregate changes.
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"), "public class Helper { }\n// changed\n");
+        using var afterShared = JsonDocument.Parse(await (await host.Client.GetAsync(
+            "/api/workspace/source-state?path=Alpha.cs")).Content.ReadAsStringAsync());
+        Assert.AreNotEqual(firstAggregate, afterShared.RootElement.GetProperty("aggregateHash").GetString(),
+            "a shared file is part of the compiled set");
+
+        // Bad paths and a missing file.
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Client.GetAsync(
+            "/api/workspace/source-state?path=../escape.cs")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, (await host.Client.GetAsync(
+            "/api/workspace/source-state")).StatusCode);
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Client.GetAsync(
+            "/api/workspace/source-state?path=nope.cs")).StatusCode);
+    }
 }

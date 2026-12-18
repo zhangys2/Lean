@@ -255,4 +255,103 @@ public class WorkspaceRunRealEngineTests
             .GetProperty("closedTrades").GetArrayLength();
         Assert.Greater(trades, 0, "the template strategy trades on the local SPY data");
     }
+
+    [Test]
+    public async Task DefaultChartCaptureDoesNotChangeTradingResults()
+    {
+        // Workspace runs capture chart data for their own symbols by default. Capture must not
+        // change trading results: the same strategy runs once with capture explicitly disabled
+        // and once with the server default (no captureCharts in the request), and the closed
+        // trades of the two runs are identical.
+        var checkout = BacktestTestSupport.RepoRoot;
+        var release = Path.Combine(checkout, "Launcher", "bin", "Release");
+        var launcher = Path.Combine(release, "QuantConnect.Lean.Launcher.dll");
+        var engine = Path.Combine(release, "QuantConnect.Algorithm.WLStyle.dll");
+        var spyData = Path.Combine(checkout, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip");
+        if (!File.Exists(launcher) || !File.Exists(engine) || !File.Exists(spyData) || !File.Exists(RealDotnet()))
+        {
+            Assert.Inconclusive("Release solution or SPY sample data not present");
+        }
+
+        var scratch = BacktestTestSupport.NewScratch("ws-capture-real");
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        var dotnet = RealDotnet();
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "180",
+            ["Studio:Editor:DotnetPath"] = dotnet,
+            ["Studio:Editor:BuildRoot"] = Path.Combine(WorkspaceRunApiTests.ScratchParent(scratch), "build"),
+            ["Studio:Editor:TimeoutSeconds"] = "300"
+        };
+        await using var host = await BacktestHostFixture.StartAsync(roots, overrides);
+
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "CaptureSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "CaptureSma.cs");
+
+        // Run A: capture explicitly disabled.
+        var off = await WorkspaceRunApiTests.PostRun(host, "CaptureSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity",
+            CaptureCharts = new ChartCaptureSettings { Enabled = false }
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, off.StatusCode, await off.Content.ReadAsStringAsync());
+        using var offDocument = JsonDocument.Parse(await off.Content.ReadAsStringAsync());
+        var offId = offDocument.RootElement.GetProperty("id").GetString()!;
+        var offManifest = await BacktestTestSupport.WaitForTerminal(host, offId, 240);
+        Assert.AreEqual(RunStatus.Completed, offManifest.Status,
+            "capture-off run failed: " + offManifest.FailureCode + " " + offManifest.FailureReason);
+        Assert.IsFalse(offManifest.Requested.ChartCapture!.Enabled, "capture was explicitly disabled");
+
+        // Run B: no captureCharts in the request — the server defaults capture on for the run's
+        // own symbols and records what it requested.
+        var on = await WorkspaceRunApiTests.PostRun(host, "CaptureSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, on.StatusCode, await on.Content.ReadAsStringAsync());
+        using var onDocument = JsonDocument.Parse(await on.Content.ReadAsStringAsync());
+        var onId = onDocument.RootElement.GetProperty("id").GetString()!;
+        var onManifest = await BacktestTestSupport.WaitForTerminal(host, onId, 240);
+        Assert.AreEqual(RunStatus.Completed, onManifest.Status,
+            "capture-on run failed: " + onManifest.FailureCode + " " + onManifest.FailureReason);
+        Assert.IsTrue(onManifest.Requested.ChartCapture!.Enabled,
+            "the server defaulted capture on for the run's symbols");
+        Assert.That(onManifest.Requested.ChartCapture.Symbols, Is.EqualTo(new[] { "SPY" }));
+
+        // Capture actually happened: chart artifacts were written for the captured symbol.
+        var chartDirectory = Path.Combine(roots.Results, onId, "storage", "wl-studio-chart");
+        Assert.IsTrue(Directory.Exists(chartDirectory) && Directory.GetFiles(chartDirectory).Length > 0,
+            "the defaulted capture wrote chart artifacts");
+
+        // Trading results are identical: capture changed nothing but the artifacts. (The result
+        // document is named after the strategy type, WorkspaceStrategies.CaptureSma.)
+        string CapturedTrades(string id)
+        {
+            var path = Path.Combine(roots.Results, id, "WorkspaceStrategies.CaptureSma.json");
+            Assert.IsTrue(File.Exists(path), "result document missing for " + id);
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            var trades = document.RootElement.GetProperty("totalPerformance").GetProperty("closedTrades");
+            Assert.Greater(trades.GetArrayLength(), 0, "the strategy trades on the local SPY data");
+            var node = System.Text.Json.Nodes.JsonNode.Parse(trades.GetRawText())!.AsArray();
+            foreach (var trade in node)
+            {
+                trade!.AsObject().Remove("id");
+            }
+            return node.ToJsonString();
+        }
+
+        Assert.AreEqual(CapturedTrades(offId), CapturedTrades(onId),
+            "chart capture must not change trading results (order ids are per-run GUIDs and are compared without)");
+    }
 }

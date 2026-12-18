@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using QuantConnect.WLStyle.Studio.Backtests;
@@ -7,9 +8,12 @@ namespace QuantConnect.WLStyle.Studio.Api;
 
 /// <summary>
 /// Workspace run endpoints: POST /api/workspace/runs compiles one workspace file plus shared/**
-/// and backtests exactly that build; GET /api/runs/{id}/source returns the sources a workspace
-/// run recorded. Same body cap, login and CSRF protection as the existing endpoints (the security
-/// middleware covers every /api route).
+/// and backtests exactly that build; GET /api/workspace/runs?strategyId= lists the runs of one
+/// strategy id (so a rename keeps them findable) with the recorded source hashes and settings the
+/// workspace page needs for its "Outdated" badge; GET /api/workspace/source-state?path= returns
+/// the current scoped hashes (selected file plus shared/**) to compare against; GET
+/// /api/runs/{id}/source returns the sources a workspace run recorded. Same body cap, login and
+/// CSRF protection as the existing endpoints (the security middleware covers every /api route).
 /// </summary>
 public static class WorkspaceRunsEndpoints
 {
@@ -17,6 +21,63 @@ public static class WorkspaceRunsEndpoints
 
     public static IEndpointRouteBuilder MapWorkspaceRunsEndpoints(this IEndpointRouteBuilder endpoints)
     {
+        endpoints.MapGet("/api/workspace/runs", (HttpContext context, RunCoordinator coordinator) =>
+        {
+            var strategyId = context.Request.Query["strategyId"].ToString();
+            if (!StudioSettingsStore.IdPattern.IsMatch(strategyId ?? string.Empty))
+            {
+                return Results.Json(new { error = "A valid strategyId is required." }, Json,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+            var runs = coordinator.List()
+                .Where(manifest => string.Equals(manifest.StrategyId, strategyId, StringComparison.Ordinal))
+                .OrderByDescending(manifest => manifest.CreatedUtc)
+                .Select(ProjectWorkspaceRun)
+                .ToArray();
+            return Results.Json(new { strategyId, runs }, Json);
+        });
+
+        endpoints.MapGet("/api/workspace/source-state", (HttpContext context, StrategyWorkspace workspace) =>
+        {
+            var path = context.Request.Query["path"].ToString();
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    return Results.Json(new { error = "A workspace path is required." }, Json,
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+                workspace.RefuseIfRenamePendingPath(path);
+                // The scoped compile set exactly as a run build sees it: the selected file plus
+                // shared/**, with the same per-file and aggregate hashes the run manifest records.
+                var snapshot = workspace.SnapshotScoped(path);
+                var files = snapshot.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => new { path = pair.Key, sourceHash = SourceHash.Compute(pair.Value) })
+                    .ToArray();
+                return Results.Json(new
+                {
+                    path,
+                    aggregateHash = workspace.AggregateHash(snapshot),
+                    files
+                }, Json);
+            }
+            catch (EditorRenamePendingException)
+            {
+                return Results.Json(new { error = "rename-pending" }, Json,
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            catch (EditorNotFoundException exception)
+            {
+                return Results.Json(new { error = exception.Message }, Json,
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+            catch (Exception exception) when (exception is EditorPathException or EditorValidationException)
+            {
+                return Results.Json(new { error = exception.Message }, Json,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+        });
+
         endpoints.MapPost("/api/workspace/runs", async (HttpContext context, WorkspaceRunService service) =>
         {
             if (context.Request.ContentLength is { } bodyLength && bodyLength > BacktestsEndpoints.MaxBodyBytes)
@@ -149,5 +210,79 @@ public static class WorkspaceRunsEndpoints
         });
 
         return endpoints;
+    }
+
+    /// <summary>
+    /// Projects one workspace run manifest for the workspace page's run list: identity, status,
+    /// times, the result link, the recorded source (selected path, per-file hashes, aggregate
+    /// hash) and the run's settings in the same shape the settings API serves, so the page can
+    /// compare them field by field for its "Outdated" badge. Fields that fail their shape checks
+    /// are served as absent, never guessed; a manifest that predates the workspace record projects
+    /// with nulls.
+    /// </summary>
+    private static object ProjectWorkspaceRun(RunManifest manifest)
+    {
+        var legacy = manifest.SchemaVersion < RunStore.CurrentSchema;
+        var source = !legacy && WorkspaceSourceFacts.IsValid(manifest.WorkspaceSource)
+            ? manifest.WorkspaceSource
+            : null;
+        var status = RunStatus.All.Contains(manifest.Status, StringComparer.Ordinal)
+            ? manifest.Status
+            : RunView.Unavailable;
+        var id = RunView.IsValidId(manifest.Id ?? string.Empty) ? manifest.Id : RunView.Unavailable;
+        var resultId = status == RunStatus.Completed
+            && string.Equals(manifest.ResultId, manifest.Id, StringComparison.Ordinal)
+            && RunView.IsValidId(manifest.Id ?? string.Empty)
+                ? manifest.Id
+                : string.Empty;
+        StrategySettingsData settings = null;
+        if (!legacy)
+        {
+            decimal? sizerAmount = null;
+            if (decimal.TryParse(manifest.Requested?.SizerAmount, NumberStyles.Number,
+                    CultureInfo.InvariantCulture, out var parsed))
+            {
+                sizerAmount = parsed;
+            }
+            settings = new StrategySettingsData
+            {
+                Symbols = manifest.Symbols ?? Array.Empty<string>(),
+                Resolution = manifest.Resolution ?? string.Empty,
+                StartDate = manifest.StartDate ?? string.Empty,
+                EndDate = manifest.EndDate ?? string.Empty,
+                StartingCapital = manifest.StartingCapital,
+                MarginFactor = manifest.MarginFactor,
+                Sizer = manifest.Sizer ?? string.Empty,
+                SizerAmount = sizerAmount,
+                CommissionPerShare = manifest.CommissionPerShare,
+                SlippagePercent = manifest.SlippagePercent,
+                Parameters = manifest.Parameters != null
+                    ? new Dictionary<string, string>(manifest.Parameters, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal)
+            };
+        }
+        var capture = manifest.Requested?.ChartCapture;
+        var captureSymbols = capture is { Enabled: true }
+            ? (capture.Symbols ?? Array.Empty<string>())
+                .Where(symbol => symbol is { Length: <= 32 })
+                .Take(ChartCaptureBudget.MaxSymbols)
+                .ToArray()
+            : null;
+        return new
+        {
+            id,
+            status,
+            createdUtc = manifest.CreatedUtc,
+            startedUtc = manifest.StartedUtc,
+            completedUtc = manifest.CompletedUtc,
+            resultId,
+            workspacePath = source?.WorkspacePath,
+            aggregateHash = source?.AggregateHash,
+            fileHashes = source?.FileHashes,
+            settings,
+            chartCapture = captureSymbols is { Length: > 0 }
+                ? new { enabled = true, symbols = captureSymbols }
+                : null
+        };
     }
 }

@@ -155,6 +155,26 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
         var settings = request.Settings;
         settings.Strategy = typeName;
 
+        // Workspace runs capture chart data for their own symbols by default: when the request
+        // does not mention chart capture, capture is enabled for the run's symbols — the first
+        // 8 the engine's ticker grammar accepts, duplicates removed — and stays off when no
+        // symbol is known or capturable. The manifest records the capture actually requested, so
+        // the page can say which symbols were left out. An explicit captureCharts request wins.
+        // Capture only writes chart artifacts; it never changes trading results (proved by the
+        // real-engine test that runs the same strategy with and without it).
+        if (settings.CaptureCharts == null)
+        {
+            var capturable = (settings.Symbols ?? Array.Empty<string>())
+                .Where(BacktestValidation.IsEngineSymbol)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(ChartCaptureBudget.MaxSymbols)
+                .ToArray();
+            if (capturable.Length > 0)
+            {
+                settings.CaptureCharts = new ChartCaptureSettings { Enabled = true, Symbols = capturable };
+            }
+        }
+
         var build = new WorkspaceBuild(request.Path, compiled.AggregateHash,
             compiled.Sources.ToDictionary(pair => pair.Key, pair => SourceHash.Compute(pair.Value),
                 StringComparer.Ordinal),
