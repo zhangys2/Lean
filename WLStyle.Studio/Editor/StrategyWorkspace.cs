@@ -67,8 +67,44 @@ public sealed class StrategyWorkspace
     /// Finishes a pending rename recorded at .studio/rename.json, if any. Every operation that
     /// takes the workspace lock calls this first, so no operation can slip between the two moves
     /// of a rename; the call is a cheap no-op when no record exists and safe against re-entry.
+    /// Returns the still-pending record when finishing failed, so the caller can refuse
+    /// operations that name the record's old or new path (<see cref="RefuseIfRenamePending"/>).
     /// </summary>
-    internal void FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
+    internal WorkspaceRenameRecord.Record? FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
+
+    /// <summary>
+    /// Refuses an operation that names the old or new path of a rename whose record could not be
+    /// finished: a half-moved strategy must not be read, written or given new settings. Other
+    /// paths, listing and snapshots are unaffected.
+    /// </summary>
+    internal void RefuseIfRenamePending(WorkspaceRenameRecord.Record? pending, string path)
+    {
+        if (pending == null)
+        {
+            return;
+        }
+        if (string.Equals(path, pending.From, StringComparison.Ordinal)
+            || string.Equals(path, pending.To, StringComparison.Ordinal))
+        {
+            throw new EditorRenamePendingException(
+                $"rename-pending: the rename from '{pending.From}' to '{pending.To}' could not be" +
+                " finished; no operation may name either path until the rename completes.");
+        }
+    }
+
+    /// <summary>
+    /// Finishes a pending rename, then refuses the path when it is the record's old or new path
+    /// (<see cref="RefuseIfRenamePending"/>). Endpoints that check the source's existence before
+    /// calling into the workspace use this first, so a half-moved path is a 409 "rename-pending"
+    /// rather than a 404.
+    /// </summary>
+    public void RefuseIfRenamePendingPath(string path)
+    {
+        lock (_gate)
+        {
+            RefuseIfRenamePending(FinishPendingRename(), path);
+        }
+    }
 
     public IReadOnlyList<string> ListFiles()
     {
@@ -96,9 +132,10 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
-            FinishPendingRename();
-            _ = ListFiles();
+            _ = ListFiles(); // finishes a pending rename first (and enforces the limits)
+            var pending = FinishPendingRename();
             var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
             if (!File.Exists(fullPath))
             {
                 throw new EditorNotFoundException($"Source file '{relativePath}' does not exist.");
@@ -114,8 +151,9 @@ public sealed class StrategyWorkspace
         ArgumentNullException.ThrowIfNull(request);
         lock (_gate)
         {
-            FinishPendingRename();
+            var pending = FinishPendingRename();
             var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
             var fileExists = File.Exists(fullPath);
             var files = fileExists ? null : ListFiles();
             byte[] currentBytes = [];
@@ -209,8 +247,9 @@ public sealed class StrategyWorkspace
     {
         lock (_gate)
         {
-            FinishPendingRename();
+            var pending = FinishPendingRename();
             var fullPath = Resolve(relativePath);
+            RefuseIfRenamePending(pending, relativePath);
             if (File.Exists(fullPath))
             {
                 var existingHash = SourceHash.Compute(ReadBounded(fullPath, _options.MaxFileBytes));

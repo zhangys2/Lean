@@ -72,7 +72,8 @@ public static class StrategySourceEditor
     /// </summary>
     public static string? RenameStrategyClass(
         IReadOnlyDictionary<string, byte[]> sources, string selectedPath, string newName,
-        IReadOnlyList<MetadataReference> references, out string? reason)
+        IReadOnlyList<MetadataReference> references, out string? reason,
+        string configuration = "Release")
     {
         ArgumentNullException.ThrowIfNull(sources);
         var texts = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -80,19 +81,37 @@ public static class StrategySourceEditor
         {
             texts[path] = SourceTextFormat.Detect(bytes).Decode(bytes);
         }
-        return RenameStrategyClassTexts(texts, selectedPath, newName, references, out reason);
+        return RenameStrategyClassTexts(texts, selectedPath, newName, references, out reason, configuration);
     }
 
     /// <summary>The text-based core of <see cref="RenameStrategyClass"/>.</summary>
     internal static string? RenameStrategyClassTexts(
         IReadOnlyDictionary<string, string> texts, string selectedPath, string newName,
-        IReadOnlyList<MetadataReference> references, out string? reason)
+        IReadOnlyList<MetadataReference> references, out string? reason,
+        string configuration = "Release")
+    {
+        try
+        {
+            return RenameStrategyClassCore(texts, selectedPath, newName, references, out reason, configuration);
+        }
+        catch (Exception)
+        {
+            // Fail closed: an unexpected analysis failure refuses the rename with a reason,
+            // never a 500 (the strategies list shows cloneable: false with the same reason).
+            reason = WorkspaceParameters.ScanFailedReason;
+            return null;
+        }
+    }
+
+    private static string? RenameStrategyClassCore(
+        IReadOnlyDictionary<string, string> texts, string selectedPath, string newName,
+        IReadOnlyList<MetadataReference> references, out string? reason, string configuration)
     {
         reason = null;
         var sources = texts.OrderBy(pair => pair.Key, StringComparer.Ordinal)
             .Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value))
             .ToList();
-        var compilation = StrategySemantics.Compile(sources, references);
+        var compilation = StrategySemantics.Compile(sources, references, configuration);
         var find = StrategySemantics.FindStrategyClass(compilation, selectedPath);
         if (find.Reason != null)
         {
@@ -102,7 +121,7 @@ public static class StrategySourceEditor
         var strategy = find.Strategy;
         if (strategy == null)
         {
-            reason = $"'{selectedPath}' does not declare exactly one strategy class reachable from WLStrategyBase";
+            reason = StrategySemantics.NoStrategyReason;
             return null;
         }
         var partPaths = strategy.DeclaringSyntaxReferences
@@ -166,7 +185,7 @@ public static class StrategySourceEditor
             .Select(pair => new KeyValuePair<string, string>(pair.Key,
                 string.Equals(pair.Key, selectedPath, StringComparison.Ordinal) ? renamedText : pair.Value))
             .ToList();
-        var renamedCompilation = StrategySemantics.Compile(renamedSources, references);
+        var renamedCompilation = StrategySemantics.Compile(renamedSources, references, configuration);
         if (!VerifyRename(compilation, renamedCompilation, selectedPath, strategy, oldName, newName, out reason))
         {
             return null;

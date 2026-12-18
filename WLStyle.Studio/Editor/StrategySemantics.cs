@@ -13,11 +13,12 @@ public sealed record StrategyClassFind(INamedTypeSymbol? Strategy, string? Reaso
 /// One semantic model for strategy source analysis: an in-memory <see cref="CSharpCompilation"/>
 /// built from the given sources, used for binding only — never emitted, loaded or run. References
 /// are the .NET reference set plus the run assembly references (<see cref="CompileOptions.RunAssemblyReferences"/>);
-/// the metadata references are cached, not the sources. Language version, nullable context and
-/// implicit usings match the project <see cref="CompileService"/> generates (net10.0,
-/// <c>ImplicitUsings</c> enable, <c>Nullable</c> enable); the language version is the newest this
-/// Roslyn version can parse (<see cref="LanguageVersion.Preview"/>), because the cached Roslyn
-/// 4.8.0 predates the C# version the net10.0 SDK defaults to.
+/// the metadata references are cached, not the sources. Nullable context, implicit usings and the
+/// preprocessor symbols match the project <see cref="CompileService"/> generates (net10.0,
+/// <c>ImplicitUsings</c> enable, <c>Nullable</c> enable, the SDK's configuration symbols — see
+/// <see cref="ParseOptionsFor"/>); the language version is the newest this Roslyn version can
+/// parse (<see cref="LanguageVersion.Preview"/>, C# 12), because the cached Roslyn 4.8.0 predates
+/// the C# version the net10.0 SDK defaults to.
 /// </summary>
 public static class StrategySemantics
 {
@@ -36,6 +37,13 @@ public static class StrategySemantics
     public const string UnresolvedBaseChainReason =
         "a base class could not be resolved with certainty";
 
+    /// <summary>Reason returned when the selected file declares no strategy class at all.</summary>
+    public const string NoStrategyReason = "no strategy class found in this file";
+
+    /// <summary>Reason returned when parsing found syntax errors and no strategy was found.</summary>
+    public const string NotFullyAnalysedReason =
+        "the file could not be fully analysed because it has syntax errors";
+
     private const string ImplicitUsingsPath = ".studio/__implicit_usings__.cs";
 
     // The implicit usings of the Microsoft.NET.Sdk project CompileService generates.
@@ -48,7 +56,38 @@ public static class StrategySemantics
         "global using System.Threading;\n" +
         "global using System.Threading.Tasks;\n";
 
-    private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Preview);
+    private static readonly ConcurrentDictionary<string, CSharpParseOptions> ParseOptionsByConfiguration =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The parse options for one build configuration: the preprocessor symbols the .NET SDK
+    /// defines for a net10.0 build of that configuration — TRACE, RELEASE (DEBUG when the
+    /// configuration is Debug), NET, NET10_0, NETCOREAPP, NET5_0_OR_GREATER through
+    /// NET10_0_OR_GREATER and NETCOREAPP1_0_OR_GREATER through NETCOREAPP3_1_OR_GREATER — so an
+    /// #if block the real build compiles is also visible to the analysis. The language version
+    /// stays the newest this Roslyn version can parse (C# 12; see the class remark).
+    /// </summary>
+    public static CSharpParseOptions ParseOptionsFor(string configuration) =>
+        ParseOptionsByConfiguration.GetOrAdd(
+            string.IsNullOrEmpty(configuration) ? "Release" : configuration, BuildParseOptions);
+
+    private static CSharpParseOptions BuildParseOptions(string configuration)
+    {
+        var debug = string.Equals(configuration, "Debug", StringComparison.OrdinalIgnoreCase);
+        var symbols = new List<string>
+        {
+            "TRACE", debug ? "DEBUG" : "RELEASE", "NET", "NET10_0", "NETCOREAPP"
+        };
+        for (var version = 5; version <= 10; version++)
+        {
+            symbols.Add("NET" + version.ToString(CultureInfo.InvariantCulture) + "_0_OR_GREATER");
+        }
+        foreach (var suffix in new[] { "1_0", "1_1", "2_0", "2_1", "2_2", "3_0", "3_1" })
+        {
+            symbols.Add("NETCOREAPP" + suffix + "_OR_GREATER");
+        }
+        return new CSharpParseOptions(LanguageVersion.Preview, preprocessorSymbols: symbols);
+    }
 
     private static readonly Lazy<IReadOnlyList<MetadataReference>> DotNet =
         new(LoadDotNetReferences, LazyThreadSafetyMode.ExecutionAndPublication);
@@ -163,10 +202,12 @@ public static class StrategySemantics
 
     /// <summary>
     /// Builds one in-memory compilation from the given sources (path to exact bytes), for
-    /// analysis only. The compilation is never emitted, loaded or run.
+    /// analysis only. The compilation is never emitted, loaded or run. The parse symbols are
+    /// those of the given build configuration (see <see cref="ParseOptionsFor"/>).
     /// </summary>
     public static CSharpCompilation Compile(
-        IReadOnlyDictionary<string, byte[]> sources, IReadOnlyList<MetadataReference> references)
+        IReadOnlyDictionary<string, byte[]> sources, IReadOnlyList<MetadataReference> references,
+        string configuration = "Release")
     {
         ArgumentNullException.ThrowIfNull(sources);
         var texts = new List<KeyValuePair<string, string>>(sources.Count);
@@ -174,7 +215,7 @@ public static class StrategySemantics
         {
             texts.Add(new KeyValuePair<string, string>(path, SourceTextFormat.Detect(bytes).Decode(bytes)));
         }
-        return Compile(texts, references);
+        return Compile(texts, references, configuration);
     }
 
     /// <summary>
@@ -182,16 +223,18 @@ public static class StrategySemantics
     /// The compilation is never emitted, loaded or run.
     /// </summary>
     public static CSharpCompilation Compile(
-        IReadOnlyList<KeyValuePair<string, string>> sources, IReadOnlyList<MetadataReference> references)
+        IReadOnlyList<KeyValuePair<string, string>> sources, IReadOnlyList<MetadataReference> references,
+        string configuration = "Release")
     {
         ArgumentNullException.ThrowIfNull(sources);
         ArgumentNullException.ThrowIfNull(references);
+        var parseOptions = ParseOptionsFor(configuration);
         var trees = new List<SyntaxTree>(sources.Count + 1);
         foreach (var (path, text) in sources)
         {
-            trees.Add(CSharpSyntaxTree.ParseText(text, ParseOptions, path: path));
+            trees.Add(CSharpSyntaxTree.ParseText(text, parseOptions, path: path));
         }
-        trees.Add(CSharpSyntaxTree.ParseText(ImplicitUsingsText, ParseOptions, path: ImplicitUsingsPath));
+        trees.Add(CSharpSyntaxTree.ParseText(ImplicitUsingsText, parseOptions, path: ImplicitUsingsPath));
         return CSharpCompilation.Create(
             "WLStyle.Studio.Analysis",
             trees,
@@ -204,9 +247,12 @@ public static class StrategySemantics
     /// Finds the strategy class declared in <paramref name="selectedPath"/>: the one
     /// non-abstract, non-generic class whose base chain really reaches the engine base. Partial
     /// classes, namespaces, usings, aliases and interfaces need no rules of their own — the type
-    /// symbol's base chain decides. Returns a clear <see cref="StrategyClassFind.Reason"/> (and no
-    /// strategy) when the reference set is missing, the file declares several strategies, or a base
-    /// chain contains an error type.
+    /// symbol's base chain decides, and two parts of one partial class are one strategy (symbols
+    /// are compared, not declarations). A class whose base chain cannot be resolved only matters
+    /// when no class in the file is proven to be the strategy. Returns a clear
+    /// <see cref="StrategyClassFind.Reason"/> (and no strategy) when the reference set is missing,
+    /// the file declares several strategies, no class is proven and a base chain is unresolvable,
+    /// parsing found syntax errors, or the file declares no strategy class at all.
     /// </summary>
     public static StrategyClassFind FindStrategyClass(CSharpCompilation compilation, string selectedPath)
     {
@@ -223,12 +269,15 @@ public static class StrategySemantics
         }
         var model = compilation.GetSemanticModel(tree);
         var reaching = new List<INamedTypeSymbol>();
+        var seen = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
         var errored = 0;
         foreach (var declaration in tree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>())
         {
             if (model.GetDeclaredSymbol(declaration) is not INamedTypeSymbol symbol
-                || symbol.TypeKind != TypeKind.Class || symbol.IsAbstract || symbol.Arity != 0)
+                || symbol.TypeKind != TypeKind.Class || symbol.IsAbstract || symbol.Arity != 0
+                || !seen.Add(symbol))
             {
+                // Partial parts of one class share one symbol: count the class once.
                 continue;
             }
             switch (BaseChainState(symbol, engineBase))
@@ -245,14 +294,23 @@ public static class StrategySemantics
         {
             return new StrategyClassFind(null, SeveralStrategiesReason);
         }
+        if (reaching.Count == 1)
+        {
+            // One proven strategy wins: an unrelated class whose base cannot be resolved does
+            // not disable it.
+            return new StrategyClassFind(reaching[0], null);
+        }
+        if (tree.GetDiagnostics().Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+        {
+            return new StrategyClassFind(null, NotFullyAnalysedReason);
+        }
         if (errored > 0)
         {
-            // An errored chain might also reach the engine base: uncertain, never guessed.
+            // No class is proven and an errored chain might also reach the engine base:
+            // uncertain, never guessed.
             return new StrategyClassFind(null, UnresolvedBaseChainReason);
         }
-        return reaching.Count == 1
-            ? new StrategyClassFind(reaching[0], null)
-            : new StrategyClassFind(null, null);
+        return new StrategyClassFind(null, NoStrategyReason);
     }
 
     private enum BaseChain { Reaches, DeadEnd, Error }
@@ -296,10 +354,13 @@ public static class StrategySemantics
 
     /// <summary>
     /// A compilation-independent key of a symbol for rename verification: the containing chain
-    /// from the outermost symbol down, with the segment that is the renamed class (and its
-    /// constructors/destructor) replaced by a placeholder, so the same symbol compares equal
-    /// across the original and the renamed compilation while every other binding must match
-    /// exactly.
+    /// from the outermost symbol down, with the segment that is the renamed class replaced by a
+    /// placeholder, so the same symbol compares equal across the original and the renamed
+    /// compilation while every other binding must match exactly. Only the renamed class itself is
+    /// normalized: methods keep their full name with arity, parameter ref kinds and parameter
+    /// types (constructors keep their parameter types too), and type keys are full names with
+    /// namespace, so two different methods or two different constructors never collapse into one
+    /// key.
     /// </summary>
     public static string SymbolKey(ISymbol symbol, ISymbol classSymbol)
     {
@@ -310,16 +371,15 @@ public static class StrategySemantics
             {
                 segments.Push("§");
             }
-            else if (current is IMethodSymbol method
-                     && (method.MethodKind == MethodKind.Constructor || method.MethodKind == MethodKind.Destructor)
-                     && SymbolEqualityComparer.Default.Equals(method.ContainingType, classSymbol))
-            {
-                segments.Push("§");
-            }
             else if (current is IMethodSymbol methodSymbol)
             {
-                segments.Push("method " + methodSymbol.Name + "(" + string.Join(",",
-                    methodSymbol.Parameters.Select(parameter => TypeKey(parameter.Type, classSymbol))) + ")");
+                var arity = methodSymbol.Arity > 0
+                    ? "`" + methodSymbol.Arity.ToString(CultureInfo.InvariantCulture)
+                    : string.Empty;
+                segments.Push("method " + methodSymbol.Name + arity + "(" + string.Join(",",
+                    methodSymbol.Parameters.Select(parameter =>
+                        (parameter.RefKind == RefKind.None ? string.Empty : parameter.RefKind + " ")
+                        + TypeKey(parameter.Type, classSymbol))) + ")");
             }
             else
             {
@@ -335,13 +395,24 @@ public static class StrategySemantics
         {
             return "§";
         }
-        if (type is INamedTypeSymbol named)
+        switch (type)
         {
-            var arguments = named.TypeArguments.Length == 0
-                ? string.Empty
-                : "(" + string.Join(",", named.TypeArguments.Select(argument => TypeKey(argument, classSymbol))) + ")";
-            return named.Name + "<" + named.Arity.ToString(CultureInfo.InvariantCulture) + ">" + arguments;
+            case INamedTypeSymbol named:
+                var arguments = named.TypeArguments.Length == 0
+                    ? string.Empty
+                    : "(" + string.Join(",", named.TypeArguments.Select(argument => TypeKey(argument, classSymbol))) + ")";
+                // Full name with namespace; a nested type is keyed through its containing type so
+                // a type nested in the renamed class normalizes like the class itself.
+                var containing = named.ContainingType != null
+                    ? TypeKey(named.ContainingType, classSymbol) + "+" + named.Name
+                    : FullName(named);
+                return containing + "`" + named.Arity.ToString(CultureInfo.InvariantCulture) + arguments;
+            case IArrayTypeSymbol array:
+                return TypeKey(array.ElementType, classSymbol) + "[" + new string(',', array.Rank - 1) + "]";
+            case IPointerTypeSymbol pointer:
+                return TypeKey(pointer.PointedAtType, classSymbol) + "*";
+            default:
+                return type.Kind + " " + type.Name;
         }
-        return type.Kind + " " + type.Name;
     }
 }

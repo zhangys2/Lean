@@ -48,6 +48,12 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
     /// </summary>
     public IReadOnlyList<string> RunAssemblyReferences => options.RunAssemblyReferences;
 
+    /// <summary>
+    /// The build configuration the editor compiles with; the semantic source analysis parses with
+    /// the preprocessor symbols the SDK defines for it (see <see cref="StrategySemantics.ParseOptionsFor"/>).
+    /// </summary>
+    public string Configuration => options.Configuration;
+
     public async Task<CompileResultDto> CompileAsync(CompileRequestDto request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);

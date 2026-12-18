@@ -100,8 +100,9 @@ public sealed class StudioSettingsStore
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
             var fullPath = FullPath(SettingsRelativePath(strategyPath));
+            _workspace.RefuseIfRenamePending(pending, strategyPath);
             // Link violations are path errors (400), like the source API; a dangling link is
             // caught by the allowMissing pass because LinkTarget is still set.
             StrategyWorkspace.EnsureNoLinksAbsolute(fullPath, allowMissing: true);
@@ -148,8 +149,9 @@ public sealed class StudioSettingsStore
         ValidateStructure(data);
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
             var relative = SettingsRelativePath(strategyPath);
+            _workspace.RefuseIfRenamePending(pending, strategyPath);
             var fullPath = FullPath(relative);
             var current = Read(strategyPath);
             if (!string.Equals(current.Revision, baseRevision, StringComparison.OrdinalIgnoreCase))
@@ -177,12 +179,19 @@ public sealed class StudioSettingsStore
     /// null (the run proceeds without an id rather than overwriting the file silently). A source
     /// that no longer exists (renamed or deleted while the compile ran) yields null too: no
     /// settings file is created for a path that is not a strategy anymore, and the run has no id.
+    /// A path named by a rename record that could not be finished yields null as well: no new
+    /// settings file or id may appear at either path while the rename is pending.
     /// </summary>
     public string? GetOrCreateId(string strategyPath)
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
+            if (pending != null && (string.Equals(strategyPath, pending.From, StringComparison.Ordinal)
+                                    || string.Equals(strategyPath, pending.To, StringComparison.Ordinal)))
+            {
+                return null; // mid-rename: no new settings file or id at either path
+            }
             try
             {
                 _workspace.ValidateSourcePath(strategyPath);

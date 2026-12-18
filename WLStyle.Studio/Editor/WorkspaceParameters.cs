@@ -49,9 +49,13 @@ public static class WorkspaceParameters
 {
     public const string SetInCodeReason = "set in code";
     public const string DuplicateReason = "duplicate parameter name";
+    public const string ConflictingDuplicateReason = "registered with different type or bounds";
     public const string UnsupportedTypeReason = "unsupported parameter type";
     public const string MixedTypesReason = "arguments have different types";
     public const string BoundRangeReason = "bound is outside the supported range";
+    public const string MinAboveMaxReason = "minimum above maximum";
+    public const string DefaultOutsideRangeReason = "default outside its range";
+    public const string StepNotPositiveReason = "step not above zero";
     public const string CaseCollisionReason = "differs only by letter case from another parameter name";
     public const string BaseChainReason = StrategySemantics.UnresolvedBaseChainReason;
     public const string ScanFailedReason = "the source could not be analyzed";
@@ -59,15 +63,17 @@ public static class WorkspaceParameters
     /// <summary>
     /// Scans the compiled set (selected file plus shared/**) for the strategy class declared in
     /// <paramref name="selectedPath"/> and its parameters, binding against
-    /// <paramref name="references"/>. Never throws for bad source.
+    /// <paramref name="references"/>. Never throws for bad source. The parse symbols are those of
+    /// <paramref name="configuration"/> (see <see cref="StrategySemantics.ParseOptionsFor"/>), so
+    /// an #if block the real build compiles is visible to the scan.
     /// </summary>
     public static WorkspaceParameterScan Scan(
         IReadOnlyDictionary<string, byte[]> sources, string selectedPath,
-        IReadOnlyList<MetadataReference> references)
+        IReadOnlyList<MetadataReference> references, string configuration = "Release")
     {
         try
         {
-            return ScanCore(sources, selectedPath, references);
+            return ScanCore(sources, selectedPath, references, configuration);
         }
         catch (Exception)
         {
@@ -85,11 +91,11 @@ public static class WorkspaceParameters
     /// </summary>
     public static IReadOnlyList<string> RunnableStrategyTypeNames(
         IReadOnlyDictionary<string, byte[]> sources, string selectedPath,
-        IReadOnlyList<MetadataReference> references)
+        IReadOnlyList<MetadataReference> references, string configuration = "Release")
     {
         try
         {
-            var compilation = StrategySemantics.Compile(sources, references);
+            var compilation = StrategySemantics.Compile(sources, references, configuration);
             var engineBase = StrategySemantics.EngineBase(compilation);
             if (engineBase == null)
             {
@@ -103,10 +109,12 @@ public static class WorkspaceParameters
             }
             var model = compilation.GetSemanticModel(tree);
             var names = new List<string>();
+            var seen = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
             foreach (var declaration in tree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>())
             {
                 if (model.GetDeclaredSymbol(declaration) is not INamedTypeSymbol symbol
-                    || symbol.TypeKind != TypeKind.Class || symbol.IsAbstract || symbol.Arity != 0)
+                    || symbol.TypeKind != TypeKind.Class || symbol.IsAbstract || symbol.Arity != 0
+                    || !seen.Add(symbol))
                 {
                     continue;
                 }
@@ -115,7 +123,7 @@ public static class WorkspaceParameters
                     names.Add(StrategySemantics.FullName(symbol));
                 }
             }
-            return names.Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+            return names.OrderBy(name => name, StringComparer.Ordinal).ToArray();
         }
         catch (Exception)
         {
@@ -146,9 +154,9 @@ public static class WorkspaceParameters
 
     private static WorkspaceParameterScan ScanCore(
         IReadOnlyDictionary<string, byte[]> sources, string selectedPath,
-        IReadOnlyList<MetadataReference> references)
+        IReadOnlyList<MetadataReference> references, string configuration)
     {
-        var compilation = StrategySemantics.Compile(sources, references);
+        var compilation = StrategySemantics.Compile(sources, references, configuration);
         var find = StrategySemantics.FindStrategyClass(compilation, selectedPath);
         if (find.Reason != null)
         {
@@ -159,7 +167,7 @@ public static class WorkspaceParameters
         if (strategy == null)
         {
             return new WorkspaceParameterScan(null, Array.Empty<WorkspaceParameterInfo>(),
-                Array.Empty<string>(), null);
+                Array.Empty<string>(), StrategySemantics.NoStrategyReason);
         }
         var engineBase = StrategySemantics.EngineBase(compilation)!;
 
@@ -201,14 +209,27 @@ public static class WorkspaceParameters
             }
         }
 
-        // One row per exact name: exact duplicates collapse into a single not-editable row.
+        // One row per exact name: exact duplicates collapse into a single not-editable row;
+        // duplicates with a different type, default or bounds carry the reason the engine
+        // refuses them with (WLStrategyBase.AddParameter throws InvalidOperationException).
         var grouped = rows.GroupBy(info => info.Name, StringComparer.Ordinal)
             .Select(group =>
             {
                 var list = group.ToList();
-                return list.Count > 1
-                    ? list[0] with { Editable = false, Reason = DuplicateReason }
-                    : list[0];
+                if (list.Count == 1)
+                {
+                    return list[0];
+                }
+                var first = list[0];
+                var conflicting = list.Any(info =>
+                    !string.Equals(info.Type, first.Type, StringComparison.Ordinal)
+                    || !string.Equals(info.Default, first.Default, StringComparison.Ordinal)
+                    || info.Min != first.Min || info.Max != first.Max || info.Step != first.Step);
+                return first with
+                {
+                    Editable = false,
+                    Reason = conflicting ? ConflictingDuplicateReason : DuplicateReason
+                };
             })
             .ToList();
 
@@ -358,18 +379,40 @@ public static class WorkspaceParameters
         }
 
         var defaultText = Render(converted[0]!, typeArgument.SpecialType);
+        var defaultBound = TryBound(converted[0]!, typeArgument.SpecialType);
         var min = TryBound(converted[1]!, typeArgument.SpecialType);
         var max = TryBound(converted[2]!, typeArgument.SpecialType);
         var step = TryBound(converted[3]!, typeArgument.SpecialType);
-        if (min == null || max == null || step == null)
+        if (defaultBound == null || min == null || max == null || step == null)
         {
             info = new WorkspaceParameterInfo(name, typeText, defaultText, null, null, null, false,
                 setInCode ? SetInCodeReason : BoundRangeReason);
             return true;
         }
 
+        // Rows the engine would reject are not editable, with the reason — in the engine's own
+        // check order (WLStrategyBase.AddParameter): minimum above maximum, default outside its
+        // range, step not above zero. This does not block a run in Studio.
+        var defaultValue = defaultBound.Value;
+        var minValue = min.Value;
+        var maxValue = max.Value;
+        var stepValue = step.Value;
+        string? engineReason = null;
+        if (minValue > maxValue)
+        {
+            engineReason = MinAboveMaxReason;
+        }
+        else if (defaultValue < minValue || defaultValue > maxValue)
+        {
+            engineReason = DefaultOutsideRangeReason;
+        }
+        else if (stepValue <= 0)
+        {
+            engineReason = StepNotPositiveReason;
+        }
+
         info = new WorkspaceParameterInfo(name, typeText, defaultText, min, max, step,
-            !setInCode, setInCode ? SetInCodeReason : null);
+            !setInCode && engineReason == null, setInCode ? SetInCodeReason : engineReason);
         return true;
     }
 
@@ -447,9 +490,11 @@ public static class WorkspaceParameters
 
     /// <summary>
     /// True when the call always runs during Initialize: it sits directly in the body of an
-    /// Initialize override declared in one of the chain classes, not inside a condition, loop,
-    /// lambda, local function, catch, query, a short-circuit right side (&amp;&amp;, ||, ??, ??=,
-    /// ?:, ?.), and not after a statement that can return early.
+    /// Initialize override declared in one of the chain classes, at a position that always runs
+    /// (see <see cref="AlwaysRunsInMethod"/>), AND every Initialize override below it in the chain
+    /// calls <c>base.Initialize(...)</c> at a position that always runs — only the most derived
+    /// Initialize runs, so a base class's calls register only when every override below passes
+    /// through. Otherwise the call is listed "set in code".
     /// </summary>
     private static bool AlwaysRunsDuringInitialize(SemanticModel model,
         InvocationExpressionSyntax invocation, List<INamedTypeSymbol> chain)
@@ -466,7 +511,81 @@ public static class WorkspaceParameters
         {
             return false; // helper methods and other members are "set in code"
         }
+        if (!AlwaysRunsInMethod(model, invocation, methodDeclaration))
+        {
+            return false;
+        }
 
+        // Only the most derived Initialize runs: a call in a base class Initialize runs only when
+        // every override below it calls base.Initialize(...) at a position that always runs.
+        var containingIndex = chain.FindIndex(type =>
+            SymbolEqualityComparer.Default.Equals(type, methodSymbol.ContainingType));
+        for (var below = 0; below < containingIndex; below++)
+        {
+            foreach (var syntaxReference in chain[below].DeclaringSyntaxReferences)
+            {
+                if (syntaxReference.GetSyntax() is not TypeDeclarationSyntax typeDeclaration)
+                {
+                    continue;
+                }
+                foreach (var overrideDeclaration in typeDeclaration.DescendantNodes()
+                             .OfType<MethodDeclarationSyntax>())
+                {
+                    var overrideModel = model.Compilation.GetSemanticModel(overrideDeclaration.SyntaxTree);
+                    if (overrideModel.GetDeclaredSymbol(overrideDeclaration) is not IMethodSymbol overrideSymbol
+                        || overrideSymbol.Name != "Initialize" || !overrideSymbol.IsOverride
+                        || !SymbolEqualityComparer.Default.Equals(overrideSymbol.ContainingType, chain[below]))
+                    {
+                        continue; // no Initialize override of this class: dispatch passes through
+                    }
+                    if (!CallsBaseInitializeAlways(overrideModel, overrideDeclaration, overrideSymbol))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// True when the override calls <c>base.Initialize(...)</c> — binding to the very method the
+    /// override overrides — at a position that always runs by the same rule as for parameter
+    /// calls.
+    /// </summary>
+    private static bool CallsBaseInitializeAlways(SemanticModel model,
+        MethodDeclarationSyntax methodDeclaration, IMethodSymbol overrideSymbol)
+    {
+        foreach (var invocation in methodDeclaration.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            if (invocation.Expression is not MemberAccessExpressionSyntax member
+                || member.Expression is not BaseExpressionSyntax
+                || member.Name.Identifier.ValueText != "Initialize")
+            {
+                continue;
+            }
+            if (model.GetSymbolInfo(invocation).Symbol is not IMethodSymbol called
+                || !SymbolEqualityComparer.Default.Equals(called, overrideSymbol.OverriddenMethod))
+            {
+                continue; // another overload: dispatch of the overridden slot does not pass through it
+            }
+            if (AlwaysRunsInMethod(model, invocation, methodDeclaration))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the invocation sits at a position that always runs within
+    /// <paramref name="methodDeclaration"/>: not inside a condition, loop, lambda, local function,
+    /// catch, query, a short-circuit right side (&amp;&amp;, ||, ??, ??=, ?:, ?.), and not after a
+    /// statement that can return early.
+    /// </summary>
+    private static bool AlwaysRunsInMethod(SemanticModel model,
+        InvocationExpressionSyntax invocation, MethodDeclarationSyntax methodDeclaration)
+    {
         foreach (var ancestor in invocation.Ancestors())
         {
             if (ReferenceEquals(ancestor, methodDeclaration))
@@ -534,14 +653,15 @@ public static class WorkspaceParameters
     }
 
     /// <summary>True when the statement may leave the enclosing method before completing normally
-    /// (return, throw, yield break, goto) — not counting returns inside lambdas or local
-    /// functions, which do not exit the outer method.</summary>
+    /// (return, throw statement or throw expression, yield break, goto) — not counting returns
+    /// inside lambdas or local functions, which do not exit the outer method.</summary>
     private static bool CanReturnEarly(SyntaxNode node)
     {
         switch (node)
         {
             case ReturnStatementSyntax:
             case ThrowStatementSyntax:
+            case ThrowExpressionSyntax:
             case GotoStatementSyntax:
                 return true;
             case YieldStatementSyntax yieldStatement

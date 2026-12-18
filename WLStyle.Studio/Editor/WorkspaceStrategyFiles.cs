@@ -107,7 +107,9 @@ public sealed class WorkspaceStrategyFiles
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
+            _workspace.RefuseIfRenamePending(pending, fromPath);
+            _workspace.RefuseIfRenamePending(pending, toPath);
             var snapshot = _workspace.SnapshotScoped(fromPath);
             var className = StrategySourceEditor.ClassNameForPath(toPath);
             if (!StrategySourceEditor.IsValidClassName(className))
@@ -117,7 +119,7 @@ public sealed class WorkspaceStrategyFiles
             }
             var references = StrategySemantics.AnalysisReferences(_compile.RunAssemblyReferences);
             var renamed = StrategySourceEditor.RenameStrategyClass(snapshot, fromPath, className,
-                    references, out var reason)
+                    references, out var reason, _compile.Configuration)
                 ?? throw new EditorValidationException(
                     $"The strategy class in '{fromPath}' could not be renamed to '{className}': {reason}.");
             return Clone(fromPath, toPath, renamed);
@@ -150,7 +152,9 @@ public sealed class WorkspaceStrategyFiles
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
+            _workspace.RefuseIfRenamePending(pending, fromPath);
+            _workspace.RefuseIfRenamePending(pending, toPath);
             var snapshot = _settings.Read(fromPath);
             if (snapshot.Corrupt)
             {
@@ -186,17 +190,23 @@ public sealed class WorkspaceStrategyFiles
     /// and the target source is absent. Then a recovery record is written and synced at
     /// .studio/rename.json (from, to, source hash, settings hash or null) BEFORE the first move;
     /// the leftover settings at the target are moved aside, the source moves, the settings move,
-    /// and the record is deleted. Every operation that takes the workspace lock finishes a pending
-    /// record first, so an interrupted rename is completed by the next operation of any kind — a
-    /// retry of this rename itself finds the source gone and is a 404. A move that fails without
-    /// a crash is undone in the same call where possible; otherwise the record is left for the
-    /// next operation.
+    /// all four directories of the rename (source and settings, old and new path) are synced, and
+    /// only then is the record deleted — in the success path, in the undo path of a plain
+    /// failure, and in the finish of an interrupted rename alike. Every operation that takes the
+    /// workspace lock finishes a pending record first, so an interrupted rename is completed by
+    /// the next operation of any kind — a retry of this rename itself finds the source gone and
+    /// is a 404. When finishing fails (an I/O error or a link) the record stays and operations
+    /// that name its old or new path are refused with a 409 "rename-pending". A move that fails
+    /// without a crash is undone in the same call where possible; otherwise the record is left
+    /// for the next operation.
     /// </summary>
     public void Rename(string fromPath, string toPath, string expectedSourceHash)
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
+            _workspace.RefuseIfRenamePending(pending, fromPath);
+            _workspace.RefuseIfRenamePending(pending, toPath);
             EnsureNoCompileRunning();
             var fromFull = ResolveTarget(fromPath); // path shape, containment, extension, links
             var toFull = ResolveTarget(toPath);
@@ -267,9 +277,10 @@ public sealed class WorkspaceStrategyFiles
                 }
                 Fault("after-settings");
 
+                // Every move is durable before the record is deleted: sync all four directories
+                // of the rename (source and settings, old and new path), then clear the record.
+                WorkspaceRenameRecord.SyncMovedDirectories(_workspace, fromPath, toPath);
                 WorkspaceRenameRecord.Clear(_workspace);
-                StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(fromFull)!);
-                StudioSettingsStore.SyncDirectory(Path.GetDirectoryName(toFull)!);
             }
             catch (SimulatedCrashException)
             {
@@ -306,6 +317,9 @@ public sealed class WorkspaceStrategyFiles
                 }
                 if (undone)
                 {
+                    // The moves are back at the old paths: sync all four directories before the
+                    // record is deleted, exactly as the success path does.
+                    WorkspaceRenameRecord.SyncMovedDirectories(_workspace, fromPath, toPath);
                     WorkspaceRenameRecord.Clear(_workspace);
                 }
                 throw;
@@ -321,7 +335,8 @@ public sealed class WorkspaceStrategyFiles
     {
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
+            _workspace.RefuseIfRenamePending(pending, path);
             EnsureNoCompileRunning();
             var source = _workspace.Read(path); // validates the path and the file's existence
             if (!SourceHash.Matches(expectedSourceHash ?? string.Empty, source.SourceHash))
@@ -436,7 +451,7 @@ public sealed class WorkspaceStrategyFiles
         }
         lock (_workspace.Gate)
         {
-            _workspace.FinishPendingRename();
+            var pending = _workspace.FinishPendingRename();
             var entryRelative = StudioSettingsStore.StudioDirectory + "/" + TrashDirectoryName + "/" + entryId;
             var entryFull = FullPath(entryRelative);
             StrategyWorkspace.EnsureNoLinksAbsolute(entryFull, allowMissing: false);
@@ -447,6 +462,7 @@ public sealed class WorkspaceStrategyFiles
             var origin = ReadOrigin(entryFull)
                 ?? throw new EditorValidationException($"Trash entry '{entryId}' has no readable origin record.");
             var target = targetPath ?? origin.Path;
+            _workspace.RefuseIfRenamePending(pending, target);
             var targetFull = ResolveTarget(target);
 
             var entrySource = FullPath(entryRelative + "/source");
