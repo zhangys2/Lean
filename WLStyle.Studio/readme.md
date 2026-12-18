@@ -46,7 +46,14 @@ capture is off unless explicitly checked and remains subject to the engine's bou
 workspace file plus `shared/**/*.cs` and backtests exactly that build; built-in
 strategies keep running through `POST /api/backtests` unchanged. `sourceHash` is
 the saved file's hash from the editor API. The build references the five Lean
-assemblies beside the configured launcher, uses the fixed assembly name
+assemblies beside the configured launcher — plus `Python.Runtime.dll`,
+`QuantConnect.Configuration.dll` and `NodaTime.dll` when they sit beside the
+launcher, engine identities that catalog built-in sources require
+(`QCAlgorithm.Log` has a `PyObject` overload, so any strategy calling `Log`
+fails CS0012 without Python.Runtime; `WLParityDemo` reads `Config.Get`; the
+WLPhase4Transactions* algorithms bind market-hours APIs whose signatures
+expose NodaTime's `DateTimeZone`) — uses the
+fixed assembly name
 `WLStyle.Workspace.Strategy` with a portable pdb, and must yield exactly one
 runnable `WLStrategyBase` type (metadata reads only; the assembly is never
 loaded into Studio), and that type must be declared in the selected file — a
@@ -55,9 +62,11 @@ portable pdb, so a partial class with a part in the selected file counts).
 `settings.strategy` is not authoritative — the compiled file defines the
 strategy. A workspace descriptor uses only facts from its own bytes plus the
 engine contract: a workspace type that shares a built-in's name does not
-inherit the built-in's pinned settings. Workspace strategies do not accept
-`settings.parameters` yet (parameter parsing is a later PR); supplying them is
-refused with **400**.
+inherit the built-in's pinned settings. `settings.parameters` are validated
+against the parameters read from the exact compiled snapshot (see below);
+unknown, non-editable or out-of-range values are refused with **400** and no
+run starts, and only supplied values reach Lean through the existing
+parameter path.
 
 Responses: **202** `{ id, status, resultUrl }` as `/api/backtests`;
 **409** `source-changed` when the file no longer matches, also if it (or a
@@ -90,6 +99,98 @@ sizer and costs, but not its strategy, symbols or parameters. Run deletion and
 its fingerprint cover `source/` automatically (the fingerprint walks the whole
 run tree). Manifests written before these fields existed still load and show as
 before.
+
+## Workspace folder rules
+
+Every directory whose name starts with `.` is skipped — without descending —
+when listing, snapshotting or compiling, so a workspace that is a git repo
+(`.git` with its many entries) never hits the 10,000-entry traversal limit and
+Studio's own files never count as sources. API paths with a segment starting
+with `.` are refused with **400** at any depth, which keeps `.studio/` (below)
+and `.git/` unreachable through the source API. Studio never runs git and works
+without a repo.
+
+## Parameters from source
+
+`GET /api/workspace/parameters?path=` reads the strategy class declared in that
+file — all its partial parts plus base classes found in the same compiled set
+(the file plus `shared/**`) — from Roslyn syntax trees only
+(`Microsoft.CodeAnalysis.CSharp`; no strategy code is run or loaded). It returns
+`{ path, sourceHash, strategy, parameters }`, each parameter with `name`,
+`type`, `default`, `min`, `max`, `step`, `editable` and `reason`. The real
+overload is `AddParameter<T>(name, defaultValue, minValue, maxValue, step)`;
+the type is derived as the engine derives it (int / double / decimal from the
+literal suffixes; anything else is not editable). Literals, negative numbers,
+numeric suffixes, named arguments and omitted arguments are understood. A call
+with any non-literal argument, or inside a loop, condition, lambda or local
+function, is listed as **set in code** and is not editable; duplicate names are
+not editable with a reason; a non-literal name is not listed at all. Broken
+syntax never causes a 500 — what cannot be read is simply not listed. A
+workspace run derives the same parameters from the exact compiled snapshot (not
+the live file) and validates `settings.parameters` with the existing checks:
+unknown, non-editable or out-of-range values are **400** with no run, and only
+supplied values are passed to Lean. Built-in strategies are unchanged.
+
+## Remembered settings
+
+Per strategy, Studio remembers symbols, dates, capital, margin, sizer and
+amount, costs, parameters and resolution at
+`<workspace>/.studio/strategies/<path>.json` with a stable random `id`.
+`GET`/`PUT /api/workspace/settings?path=` read and write them; PUT carries the
+`baseRevision` it was based on (**409** with the current revision on mismatch,
+as for source files). Writes are atomic and flushed, bounded (64 KiB), and
+unknown fields are refused. Only structure is checked at write time (correct
+JSON types, bounded lengths) — a user mid-edit can store incomplete or currently
+invalid values; full validation stays at run time. A missing file gives empty
+settings; a corrupt file is a clear **422** `settings-corrupt` (with its
+revision, so an explicit PUT can replace it), is never overwritten silently, and
+does not block reading or running the source. The strategy `id` is created on
+first need (first settings write or first run), is recorded in a workspace
+run's manifest as `strategyId` and exposed in the run view, so runs can be
+found after a rename; old manifests still load and show no id.
+
+## Strategy files
+
+`GET /api/workspace/strategies` lists workspace strategies (`path`, `folder`,
+`name`; `shared/**` marked `shared`) and built-ins (`typeName`, `displayName`,
+read-only). All mutations hold the workspace lock, refuse links, respect the
+file and size limits, and never overwrite an existing target — an atomic
+no-replace rename, not check-then-write (**409** on conflict):
+
+- `POST /api/workspace/strategies/create` `{ path }` creates from a template
+  that compiles, runs on the local SPY data, opts in to symbols and sizer
+  overrides the way `StudioSmaCrossWLStyle` does, and declares two literal
+  parameters. The class name comes from the file name, which must be a valid
+  C# identifier and not a keyword (**400** otherwise).
+- `POST /api/workspace/strategies/clone` `{ path, sourcePath }` clones a
+  workspace file, renaming the strategy class (declaration, constructors and
+  self-references, through syntax tokens) to match the target file name and
+  copying the settings under a new `id`. `{ path, builtIn }` clones a catalog
+  built-in from its source in `Algorithm.CSharp/WLStyle` of the configured Lean
+  checkout, matched by parsed type name — never by a client-supplied path.
+  A strategy whose partial parts span several files is refused rather than
+  copied broken.
+- `POST /api/workspace/strategies/rename` `{ path, newPath, sourceHash }` moves
+  the source and its settings file and keeps the `id`; the class name stays and
+  past runs are untouched. Settings move first (idempotently), then the source,
+  so a failure between the two moves loses neither file and a retry completes.
+- `POST /api/workspace/strategies/delete` `{ path, sourceHash }` moves source
+  and settings to `.studio/trash/<timestamp>-<random>/` with the original path
+  and content hashes recorded in `origin.json` (written before any move).
+  Nothing is deleted permanently. `GET /api/workspace/trash` lists entries;
+  `POST /api/workspace/trash/restore` `{ id, path? }` hash-verifies and moves
+  them back, skipping files already back in place, and removes the entry only
+  when everything is restored. Past runs are kept.
+- `POST /api/workspace/strategies/restore-run` `{ runId, path }` writes that
+  run's selected source — verified against its recorded hash — as a new file.
+  `shared/**` is not changed; the response lists the shared files that now
+  differ from the run's.
+
+Rename and delete require the source hash (**409** `source-changed` semantics on
+mismatch) and are refused with **409** `compile-busy` while a compile of the
+workspace is running; independently, the compile's post-build aggregate re-check
+discards any build whose sources moved mid-build, so no stale build can be
+admitted even if a move races a compile.
 
 ## Tests
 

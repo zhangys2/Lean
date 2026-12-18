@@ -31,8 +31,11 @@ Mutating editor requests use same-origin credentials and send the `studio-csrf`
 cookie value in `X-CSRF-Token`. Save requires non-null `text`; an empty string is
 valid. Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
 visible. Traversal, absolute paths, links/reparse points, dangling links and
-out-of-root components are rejected. File reads and writes revalidate every
-path component before filesystem access. The non-Linux filesystem fallback is
+out-of-root components are rejected, and so is any path segment starting with
+`.` (`.studio`, `.git`): dot-directories are skipped without descending when
+listing, snapshotting or compiling, so a workspace that is a git repo never
+hits the traversal-entry limit and Studio's own files never count as sources.
+File reads and writes revalidate every path component before filesystem access. The non-Linux filesystem fallback is
 best effort; race protection is Linux only. The workspace defaults to at most 200
 files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
 at 6,300,000 bytes before deserialization. Saves use a flushed same-directory
@@ -112,9 +115,31 @@ wrapper. The host integration test compiles a small `QCAlgorithm` through the
 real API without external network access; it uses the same `Debug`/`Release`
 configuration as the Lean project outputs built by the test run.
 
+## Workspace strategy, settings and parameter APIs
+
+Beside the editor API, the host exposes the workspace strategy lifecycle under
+`/api/workspace` (see the Studio readme for the full contract):
+`GET /api/workspace/strategies` (workspace files plus read-only built-ins),
+`POST .../create` (template; class name from the file name), `POST .../clone`
+(workspace file or catalog built-in, class renamed through syntax tokens),
+`POST .../rename` and `POST .../delete` (source hash required; settings move
+with the source; delete goes to a recoverable `.studio/trash/` with list and
+restore), `POST .../restore-run` (a run's hash-verified source as a new file),
+`GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
+`.studio/strategies/<path>.json`, revision-checked PUTs) and
+`GET /api/workspace/parameters` (literal `AddParameter` calls read from Roslyn
+syntax trees only). All of them hold the workspace lock, refuse links and
+dot-segment paths, never overwrite an existing target (atomic no-replace
+renames) and are refused while a compile is running. New files are created
+with an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE` on
+Linux), so two concurrent creates cannot both win.
+
 ## Licences
 
-No third-party libraries. System.* / Microsoft.AspNetCore.* are part of the
-.NET 10 SDK (MIT licence). Tests use NUnit 4.2.2 (MIT), NUnit3TestAdapter 4.6.0
-(MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT), already available in the local
-NuGet cache.
+System.* / Microsoft.AspNetCore.* are part of the .NET 10 SDK (MIT licence).
+Microsoft.CodeAnalysis.CSharp 4.8.0 (MIT licence, with Microsoft.CodeAnalysis.Common
+4.8.0) is used for syntax-tree-only source reading (parameters, class renaming);
+no strategy code is compiled, loaded or run by these readers. 4.8.0 is the
+version already present in the local NuGet cache, so restore stays offline.
+Tests use NUnit 4.2.2 (MIT), NUnit3TestAdapter 4.6.0 (MIT) and
+Microsoft.NET.Test.Sdk 16.9.4 (MIT), already available in the local NuGet cache.
