@@ -120,17 +120,29 @@ file — all its partial parts plus base classes found in the same compiled set
 (`Microsoft.CodeAnalysis.CSharp`; analysis only: the compilation is never
 emitted, loaded or run, and no strategy code executes). The compilation
 references the .NET reference set plus the same run assembly references a
-workspace run build uses, with the language version, nullable context and
-implicit usings of the project `CompileService` generates, so what the analysis
-binds is what the run compiles against; the metadata references are cached. It
+workspace run build uses — the assemblies beside the configured launcher, so
+a **Release build of Lean must exist beside the launcher** for the analysis to
+bind the engine base at all (without it the response carries a reason and no
+editable rows) — with the nullable context, implicit usings and preprocessor
+symbols (`TRACE`, `RELEASE` — `DEBUG` in a Debug configuration — `NET`,
+`NET10_0`, `NETCOREAPP` and the `NET5_0_OR_GREATER`…`NET10_0_OR_GREATER` and
+`NETCOREAPP1_0_OR_GREATER`…`NETCOREAPP3_1_OR_GREATER` chains) of the net10.0
+project `CompileService` generates, so an `#if` block the real build compiles
+is visible to the scan and what the analysis binds is what the run compiles
+against; the metadata references are cached. The language version is the
+newest the installed Roslyn (4.8) can parse — **C# 12**; C# 13/14-only syntax
+degrades to what still binds, never a wrong answer. It
 returns `{ path, sourceHash, strategy, reason, parameters }`, each parameter
 with `name`, `type`, `default`, `min`, `max`, `step`, `editable` and `reason`.
 The real overload is `AddParameter<T>(name, defaultValue, minValue, maxValue,
 step)`. The strategy is the one non-abstract, non-generic class declared in the
 selected file whose type symbol's base chain really reaches
 `QuantConnect.Algorithm.WLStyle.WLStrategyBase` — partial classes, namespaces,
-usings, aliases and interfaces need no rules of their own, and an abstract base
-beside it in the same file is fine. A call counts only when its symbol is the
+usings, aliases and interfaces need no rules of their own, two parts of one
+partial class in the same file are one strategy (symbols are compared, not
+declarations), an abstract base beside it in the same file is fine, and a
+class whose base cannot be resolved only matters when no class in the file is
+proven to be the strategy. A call counts only when its symbol is the
 engine's `AddParameter<T>` called on the current instance (bare, `this.`,
 `base.`, `this?.`); a call on another object, or one that does not bind (wrong
 argument types, missing arguments), is not listed. The type is the bound `T`
@@ -140,17 +152,26 @@ decimal and a `const` field work. A call is editable only when it always runs
 during `Initialize`: directly in the body of an `Initialize` override in the
 base chain, not inside a condition, loop, lambda, local function, `catch`,
 query, a short-circuit right side (`&&`, `||`, `??`, `??=`, `?:`, `?.`), or
-after a statement that can return early; everywhere else (constructors, helper
-methods, `Execute`) it is listed as **set in code** and is not editable. There
+after a statement that can return early (a `throw` expression counts too);
+everywhere else (constructors, helper methods, `Execute`) it is listed as
+**set in code** and is not editable. Only the most derived `Initialize` runs:
+a call in a base class `Initialize` is editable only when every override below
+it calls `base.Initialize(...)` at a position that always runs by the same
+rule, otherwise it is listed set in code. Rows the engine would reject are not
+editable, with that reason — minimum above maximum, default outside its range,
+step not above zero — and duplicates with a different type or bounds carry the
+reason the engine refuses them with; this does not block a run in Studio. There
 is one row per exact name: duplicate names collapse into a single not-editable
 row, and names differing only by letter case are listed as separate rows, not
 editable, with a reason — the engine treats them as distinct parameters, so
 neither duplicates nor case-differing names ever block a run (the
 case-collision error stays for built-in catalog metadata). A non-constant name
 is not listed at all. When the source has compile errors, what still binds is
-listed; when the base chain contains an error type, several strategies are
-declared in the file, or the reference set is missing, the response carries a
-clear `reason` and no editable rows — never a guess from a same-named class and
+listed; when no strategy class is declared in the file, several strategies are
+declared, a base chain contains an error type and no class is proven, parsing
+found syntax errors and no strategy was found (the file could not be fully
+analysed), or the reference set is missing, the response carries a clear
+`reason` and no editable rows — never a guess from a same-named class and
 never a 500. A workspace run derives the same parameters from the exact
 compiled snapshot (not the live file) and validates `settings.parameters` with
 the existing checks: unknown, non-editable or out-of-range values are **400**
@@ -211,7 +232,15 @@ no-replace rename, not check-then-write (**409** on conflict):
   with the same sources and references, and the clone is refused (**400**, with
   the reason) when the renamed compilation has errors the original did not have
   or any remaining identifier binds to a different symbol than before, apart
-  from the class itself. `{ path, builtIn }` clones a catalog built-in from its
+  from the class itself — compared through a compilation-independent symbol key
+  that uses full names with namespace, method arity, parameter ref kinds and
+  constructor parameter types, and normalizes only the renamed class itself.
+  An unexpected analysis failure refuses the clone with a reason (**400**), never
+  a 500; the strategies list shows `cloneable: false` with the same reason.
+  Like the parameter scan, the clone analysis binds against the assemblies
+  beside the configured launcher, so it needs a **Release build of Lean beside
+  the launcher** and parses at most **C# 12** (the installed Roslyn 4.8).
+  `{ path, builtIn }` clones a catalog built-in from its
   source in `Algorithm.CSharp/WLStyle` of the configured Lean checkout, matched
   by parsed type name — never by a client-supplied path — with the same rename
   routine. A built-in whose source file declares several runnable strategies is
@@ -229,17 +258,28 @@ no-replace rename, not check-then-write (**409** on conflict):
   touched), and the target source is absent. Then a recovery record is written
   and synced at `.studio/rename.json` (from, to, source hash, settings hash or
   null) **before the first move**; the leftover settings at the target are
-  moved aside, the source moves, the settings move, and the record is deleted.
-  Every operation that takes the workspace lock — list, read, write, snapshot,
-  settings read and write, run id, create, clone, rename, delete, trash,
-  restore — first finishes a pending record, completing only the steps whose
-  file is still at the old path with the recorded hash and whose target is
-  free, so no run or save can slip between the two moves and fork the id. If
-  the state does not match the record, nothing is changed, the record is moved
-  to a unique dot-name and the mismatch is reported in the log — a broken
-  record never blocks the workspace. A move that fails without a crash is undone
-  in the same call where possible; otherwise the record is left for the next
-  operation. Equal bytes never prove that two files are the same strategy.
+  moved aside, the source moves, the settings move, all four directories of
+  the rename (source and settings, old and new path) are synced, and only then
+  is the record deleted — in the success path, in the undo path of a plain
+  failure, and in the finish of an interrupted rename alike. While the source
+  and the settings are both still at the old path, any settings file at the
+  new path is a leftover — even with equal bytes — and is moved aside instead
+  of breaking the record. Every operation that takes the workspace lock — list,
+  read, write, snapshot, settings read and write, run id, create, clone,
+  rename, delete, trash, restore — first finishes a pending record, completing
+  only the steps whose file is still at the old path with the recorded hash
+  and whose target is free, so no run or save can slip between the two moves
+  and fork the id. If finishing fails (an I/O error or a link) the record
+  stays: operations that name the record's old or new path are then refused
+  with **409** `rename-pending` (read, write, settings, create, clone, rename,
+  delete, restore), the run id returns null for those paths so no new settings
+  file or id appears at either path, and other paths, listing and snapshots
+  continue to work. If the state does not match the record, nothing is changed,
+  the record is moved to a unique dot-name and the mismatch is reported in the
+  log — a broken record never blocks the workspace. A move that fails without
+  a crash is undone in the same call where possible; otherwise the record is
+  left for the next operation. Equal bytes never prove that two files are the
+  same strategy.
 - `POST /api/workspace/strategies/delete` `{ path, sourceHash }` moves source
   and settings to `.studio/trash/<timestamp>-<random>/` with the original path
   and content hashes recorded in `origin.json` (written before any move).

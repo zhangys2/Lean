@@ -128,27 +128,46 @@ a reserved or contextual keyword or `WLStrategyBase`), `POST .../clone`
 (workspace file or catalog built-in; the class rename is semantic — exactly the
 tokens whose symbol is the strategy class, verified by recompiling the renamed
 text in memory with the same sources and references, refused when it would
-introduce errors or change any other binding — and a built-in whose source file
-declares several runnable strategies is refused because the copy could never
-run; a particular target name can still be refused), `POST .../rename` and
+introduce errors or change any other binding — compared through a symbol key
+with full names, method arity, ref kinds and constructor parameter types that
+normalizes only the renamed class; an unexpected analysis failure refuses with
+a reason, never a 500 — and a built-in whose source file declares several
+runnable strategies is refused because the copy could never run; a particular
+target name can still be refused), `POST .../rename` and
 `POST .../delete` (source hash required; rename checks everything before moving
 anything, then writes and syncs a recovery record at `.studio/rename.json`
 before the first move, moves the leftover aside, the source and the settings,
-and deletes the record — every lock-taking operation finishes a pending record
-first, so an interrupted rename is completed by the next operation of any kind
-and no run or save can fork the id between the moves; a missing source is a
-404), `POST .../restore-run` (a run's hash-verified source as a new file),
+syncs all four directories of the rename (source and settings, old and new
+path) and only then deletes the record — in the success path, the undo path and
+the finish alike; every lock-taking operation finishes a pending record first,
+so an interrupted rename is completed by the next operation of any kind and no
+run or save can fork the id between the moves; when finishing fails the record
+stays and operations naming its old or new path are refused **409**
+`rename-pending` while other paths, listing and snapshots keep working; a
+missing source is a 404), `POST .../restore-run` (a run's hash-verified source
+as a new file),
 `GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
 `.studio/strategies/<path>.json`, revision-checked PUTs; the run id is not
-created for a source that no longer exists) and `GET /api/workspace/parameters`
+created for a source that no longer exists, nor for a path named by a pending
+rename record) and `GET /api/workspace/parameters`
 (the bound `AddParameter` calls of the strategy class, read from one in-memory
-Roslyn compilation against the run references: the type is the bound `T`
+Roslyn compilation against the run references — the assemblies beside the
+configured launcher, so a **Release build of Lean beside the launcher** is
+needed — parsed with the SDK's net10.0 configuration symbols (`RELEASE`/`DEBUG`,
+`NET10_0`, the `*_OR_GREATER` chains), so an `#if` block the real build
+compiles is visible; the type is the bound `T`
 however spelled, values are the compiler's constant values converted to `T`,
 and a call is editable only when it always runs during an `Initialize`
-override; one row per exact name, with case-differing names listed separately
-as not editable and never blocking a run; an unresolvable base chain, several
-strategies or a missing reference set return a clear `reason` with no editable
-rows). A settings file whose source does not exist is a leftover: New
+override — only the most derived `Initialize` runs, so a base class call needs
+every override below it to call `base.Initialize(...)` always — and rows the
+engine would reject (minimum above maximum, default outside its range, step not
+above zero, duplicates with different type or bounds) are not editable with
+that reason; one row per exact name, with case-differing names listed
+separately as not editable and never blocking a run; no strategy class in the
+file, an unresolvable base chain with no proven strategy, several strategies,
+syntax errors with no strategy found, or a missing reference set return a clear
+`reason` with no editable rows). A settings file whose source does not exist is
+a leftover: New
 (including the editor's New File PUT), Clone, Rename and Restore to that path
 move it aside, without loss, to a unique dot-name the settings API never reads,
 instead of inheriting it. All of them hold the workspace lock, refuse links and
@@ -166,7 +185,12 @@ one in-memory compilation per analysis, bound against the .NET reference set
 plus the run assembly references, never emitted, loaded or run — no strategy
 code is compiled to disk or executed by these readers. 4.8.0 is the version
 already present in the local NuGet cache, so restore stays offline; its
-newest parseable language version (`LanguageVersion.Preview`) is used because
-it predates the C# version the net10.0 SDK defaults to. Tests use NUnit 4.2.2
+newest parseable language version (`LanguageVersion.Preview`, **C# 12**) is
+used because it predates the C# version the net10.0 SDK defaults to — C# 13/14
+-only syntax degrades to what still binds, never a wrong answer. The analysis
+parses with the preprocessor symbols the SDK defines for the build
+configuration (`TRACE`, `RELEASE` — `DEBUG` in Debug — `NET`, `NET10_0`,
+`NETCOREAPP`, the `*_OR_GREATER` chains) and needs a **Release build of Lean
+beside the configured launcher** to bind the engine base. Tests use NUnit 4.2.2
 (MIT), NUnit3TestAdapter 4.6.0 (MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT),
 already available in the local NuGet cache.
