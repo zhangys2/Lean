@@ -247,6 +247,62 @@ public class WorkspaceParametersApiTests
         Assert.AreEqual("25", manifest.Parameters["Slow"]);
     }
 
+    [Test]
+    public async Task DuplicateAndCaseDifferingNamesAreListedButNeverBlockARun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-collide");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Collide.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class CollideStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Initialize(BarHistory bars)\n" +
+            "        {\n" +
+            "            var a = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var b = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var c = AddParameter(\"fast\", 5, 1, 20, 1);\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n");
+        await using var host = await StartHost(roots, realCompile: true);
+
+        // The listing shows one row per exact name; the case-differing name is separate,
+        // both not editable with a reason.
+        using var document = await GetParameters(host, "Collide.cs");
+        var parameters = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("name").GetString()!, StringComparer.Ordinal);
+        Assert.That(parameters.Keys, Is.EqualTo(new[] { "Fast", "fast" }));
+        Assert.IsFalse(parameters["Fast"].GetProperty("editable").GetBoolean());
+        Assert.AreEqual("duplicate parameter name", parameters["Fast"].GetProperty("reason").GetString());
+        Assert.IsFalse(parameters["fast"].GetProperty("editable").GetBoolean());
+        Assert.IsTrue(parameters["fast"].GetProperty("reason").GetString()!.Contains("case"),
+            "the case-differing row carries a reason");
+
+        // A run with no supplied parameters is not blocked by any of them.
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "Collide.cs");
+        var response = await WorkspaceRunApiTests.PostRun(host, "Collide.cs", hash,
+            new BacktestSettings { Dataset = "local-lean" });
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode,
+            await response.Content.ReadAsStringAsync());
+        using var runDocument = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = runDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id, 60);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+    }
+
     private static async Task AssertNoRuns(BacktestHostFixture host)
     {
         var runs = await host.Client.GetAsync("/api/runs");

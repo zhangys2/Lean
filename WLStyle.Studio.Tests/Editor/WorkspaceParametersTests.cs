@@ -134,14 +134,130 @@ public class WorkspaceParametersTests
     }
 
     [Test]
-    public void DuplicateNamesAreNotEditable()
+    public void DuplicateNamesCollapseToOneNotEditableRow()
     {
         var scan = ScanBody("var a = AddParameter(\"P\", 10, 5, 15, 1);\n" +
                             "var b = AddParameter(\"P\", 10, 5, 15, 1);");
 
+        Assert.That(scan.Parameters.Count, Is.EqualTo(1), "one row per exact name");
+        Assert.That(scan.Parameters[0].Editable, Is.False);
+        Assert.That(scan.Parameters[0].Reason, Is.EqualTo(WorkspaceParameters.DuplicateReason));
+    }
+
+    [Test]
+    public void CaseDifferingNamesAreListedSeparatelyNotEditableWithAReason()
+    {
+        // The engine treats "Fast" and "fast" as two distinct parameters (ordinal names).
+        var scan = ScanBody("var a = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+                            "var b = AddParameter(\"fast\", 5, 1, 20, 1);");
+
         Assert.That(scan.Parameters.Count, Is.EqualTo(2));
-        Assert.That(scan.Parameters.All(p => !p.Editable), Is.True);
-        Assert.That(scan.Parameters.All(p => p.Reason == WorkspaceParameters.DuplicateReason), Is.True);
+        Assert.That(scan.Parameters.Select(p => p.Name),
+            Is.EqualTo(new[] { "Fast", "fast" }));
+        foreach (var parameter in scan.Parameters)
+        {
+            Assert.That(parameter.Editable, Is.False, parameter.Name);
+            Assert.That(parameter.Reason, Is.EqualTo(WorkspaceParameters.CaseCollisionReason), parameter.Name);
+        }
+    }
+
+    [Test]
+    public void ExplicitTypeArgumentSetsTheParameterType()
+    {
+        var scan = ScanBody(
+            "var a = AddParameter<decimal>(\"Dec\", 2, 0, 10, 1);\n" +
+            "var b = AddParameter<double>(\"Dbl\", 2, 0.5, 10, 1);\n" +
+            "var c = this.AddParameter<int>(\"Int\", 2, 0, 10, 1);\n" +
+            "var d = AddParameter<float>(\"Flt\", 2, 0, 10, 1);\n" +
+            "var e = AddParameter<int>(\"Bad\", 2.5, 0, 10, 1);");
+
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(byName["Dec"].Type, Is.EqualTo("decimal"));
+        Assert.That(byName["Dec"].Editable, Is.True);
+        Assert.That(byName["Dec"].Default, Is.EqualTo("2"));
+        Assert.That(byName["Dbl"].Type, Is.EqualTo("double"));
+        Assert.That(byName["Dbl"].Editable, Is.True);
+        Assert.That(byName["Int"].Type, Is.EqualTo("int"));
+        Assert.That(byName["Int"].Editable, Is.True);
+        // An explicit type the engine does not support is not editable.
+        Assert.That(byName["Flt"].Editable, Is.False);
+        Assert.That(byName["Flt"].Reason, Is.EqualTo(WorkspaceParameters.UnsupportedTypeReason));
+        // A literal that does not convert to the explicit type would not compile.
+        Assert.That(byName["Bad"].Editable, Is.False);
+        Assert.That(byName["Bad"].Reason, Is.EqualTo(WorkspaceParameters.MixedTypesReason));
+    }
+
+    [Test]
+    public void MixedLiteralsFollowCSharpInference()
+    {
+        var scan = ScanBody(
+            "var a = AddParameter(\"IntDouble\", 10, 5, 15, 0.5);\n" +
+            "var b = AddParameter(\"IntDecimal\", 10, 5, 15, 1m);\n" +
+            "var c = AddParameter(\"DoubleDecimal\", 10.5, 5, 15, 1m);\n" +
+            "var d = AddParameter(\"Float\", 1.5f, 0f, 3f, 1f);\n" +
+            "var e = AddParameter(\"Long\", 10L, 5L, 15L, 1L);");
+
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        // int with double infers double; int with decimal infers decimal.
+        Assert.That(byName["IntDouble"].Type, Is.EqualTo("double"));
+        Assert.That(byName["IntDouble"].Editable, Is.True);
+        Assert.That(byName["IntDouble"].Step, Is.EqualTo(0.5m));
+        Assert.That(byName["IntDecimal"].Type, Is.EqualTo("decimal"));
+        Assert.That(byName["IntDecimal"].Editable, Is.True);
+        // double with decimal does not convert either way: inference fails, not editable.
+        Assert.That(byName["DoubleDecimal"].Editable, Is.False);
+        Assert.That(byName["DoubleDecimal"].Reason, Is.EqualTo(WorkspaceParameters.MixedTypesReason));
+        // float and long are not engine parameter types.
+        Assert.That(byName["Float"].Editable, Is.False);
+        Assert.That(byName["Float"].Reason, Is.EqualTo(WorkspaceParameters.UnsupportedTypeReason));
+        Assert.That(byName["Long"].Editable, Is.False);
+        Assert.That(byName["Long"].Reason, Is.EqualTo(WorkspaceParameters.UnsupportedTypeReason));
+    }
+
+    [Test]
+    public void OnlyBareThisAndBaseCallsCount()
+    {
+        var scan = ScanBody(
+            "var a = AddParameter(\"Bare\", 10, 5, 15, 1);\n" +
+            "var b = this.AddParameter(\"This\", 10, 5, 15, 1);\n" +
+            "var c = base.AddParameter(\"Base\", 10, 5, 15, 1);\n" +
+            "var d = other.AddParameter(\"Other\", 10, 5, 15, 1);\n" +
+            "var e = Other.Static.AddParameter(\"Static\", 10, 5, 15, 1);");
+
+        Assert.That(scan.Parameters.Select(p => p.Name),
+            Is.EqualTo(new[] { "Bare", "Base", "This" }),
+            "a call on another object is not the strategy's own registration");
+    }
+
+    [Test]
+    public void CallsOnTheRightOfBooleanOperatorsOrInCatchAreSetInCode()
+    {
+        var scan = ScanBody(
+            "var flag = bars.Close > 0;\n" +
+            "var a = flag && AddParameter(\"AndRight\", 10, 5, 15, 1) == 10;\n" +
+            "var b = AddParameter(\"AndLeft\", 10, 5, 15, 1) == 10 && flag;\n" +
+            "var c = flag || AddParameter(\"OrRight\", 10, 5, 15, 1) == 10;\n" +
+            "int? maybe = null;\n" +
+            "var d = maybe ?? AddParameter(\"CoalesceRight\", 10, 5, 15, 1);\n" +
+            "try\n" +
+            "{\n" +
+            "    var e = AddParameter(\"InTry\", 10, 5, 15, 1);\n" +
+            "}\n" +
+            "catch (System.Exception)\n" +
+            "{\n" +
+            "    var f = AddParameter(\"InCatch\", 10, 5, 15, 1);\n" +
+            "}");
+
+        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Assert.That(byName["AndRight"].Editable, Is.False);
+        Assert.That(byName["AndRight"].Reason, Is.EqualTo(WorkspaceParameters.SetInCodeReason));
+        Assert.That(byName["OrRight"].Editable, Is.False);
+        Assert.That(byName["CoalesceRight"].Editable, Is.False);
+        Assert.That(byName["InCatch"].Editable, Is.False);
+        Assert.That(byName["InCatch"].Reason, Is.EqualTo(WorkspaceParameters.SetInCodeReason));
+        // The left side of && and a plain try block are not excluded by these rules.
+        Assert.That(byName["AndLeft"].Editable, Is.True);
+        Assert.That(byName["InTry"].Editable, Is.True);
     }
 
     [Test]
@@ -207,22 +323,6 @@ public class WorkspaceParametersTests
             "MyStrategy.cs");
 
         Assert.That(scan.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "A", "B" }));
-    }
-
-    [Test]
-    public void MixedArgumentTypesAndFloatAreNotEditable()
-    {
-        var scan = ScanBody("var a = AddParameter(\"Mixed\", 10, 5, 15, 0.5);\n" +
-                            "var b = AddParameter(\"Float\", 1.5f, 0f, 3f, 1f);\n" +
-                            "var c = AddParameter(\"Long\", 10L, 5L, 15L, 1L);");
-
-        var byName = scan.Parameters.ToDictionary(p => p.Name, StringComparer.Ordinal);
-        Assert.That(byName["Mixed"].Editable, Is.False);
-        Assert.That(byName["Mixed"].Reason, Is.EqualTo(WorkspaceParameters.MixedTypesReason));
-        Assert.That(byName["Float"].Editable, Is.False);
-        Assert.That(byName["Float"].Reason, Is.EqualTo(WorkspaceParameters.UnsupportedTypeReason));
-        Assert.That(byName["Long"].Editable, Is.False);
-        Assert.That(byName["Long"].Reason, Is.EqualTo(WorkspaceParameters.UnsupportedTypeReason));
     }
 
     [Test]
@@ -296,5 +396,207 @@ public class WorkspaceParametersTests
                             "var a = AddParameter(name, 10, 5, 15, 1);");
 
         Assert.That(scan.Parameters, Is.Empty);
+    }
+
+    [Test]
+    public void BaseListOnAnyPartialPartAndPartialBaseClassesAreAllRead()
+    {
+        // The base list sits on the second part, and the base class itself has two parts.
+        var scan = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public sealed partial class MyStrategy\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var a = AddParameter(\"A\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n"),
+            ("MyStrategy.Part2.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                                    "namespace WorkspaceStrategies\n" +
+                                    "{\n" +
+                                    "    public sealed partial class MyStrategy : BaseStrategy\n" +
+                                    "    {\n" +
+                                    "        protected override void Execute(BarHistory bars, int idx)\n" +
+                                    "        {\n" +
+                                    "            var b = AddParameter(\"B\", 30, 20, 50, 1);\n" +
+                                    "        }\n" +
+                                    "    }\n" +
+                                    "}\n"),
+            ("shared/BaseStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                                       "namespace WorkspaceStrategies\n" +
+                                       "{\n" +
+                                       "    public abstract partial class BaseStrategy : WLStrategyBase\n" +
+                                       "    {\n" +
+                                       "        protected override void Initialize(BarHistory bars)\n" +
+                                       "        {\n" +
+                                       "            var inherited = AddParameter(\"Inherited\", 30, 20, 50, 1);\n" +
+                                       "        }\n" +
+                                       "    }\n" +
+                                       "}\n"),
+            ("shared/BaseStrategy.Part2.cs", "namespace WorkspaceStrategies\n" +
+                                             "{\n" +
+                                             "    public abstract partial class BaseStrategy\n" +
+                                             "    {\n" +
+                                             "        protected int Helper()\n" +
+                                             "        {\n" +
+                                             "            var more = AddParameter(\"More\", 1, 0, 10, 1);\n" +
+                                             "            return more;\n" +
+                                             "        }\n" +
+                                             "    }\n" +
+                                             "}\n")),
+            "MyStrategy.cs");
+
+        Assert.That(scan.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(scan.Parameters.Select(p => p.Name),
+            Is.EqualTo(new[] { "A", "B", "Inherited", "More" }));
+        Assert.That(scan.Parameters.All(p => p.Editable), Is.True);
+        Assert.That(scan.StrategyPartPaths, Is.EqualTo(new[] { "MyStrategy.Part2.cs", "MyStrategy.cs" }));
+    }
+
+    [Test]
+    public void BaseLookupRespectsNamespacesAndNeverGuessesFromASameNamedClass()
+    {
+        // A qualified base name must match exactly: Library.Base is not in the set, so the
+        // chain is uncertain and the strategy's own parameters are listed not editable — the
+        // decoy Base in shared/** is never guessed.
+        var qualified = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public sealed class MyStrategy : Library.Base\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n"),
+            ("shared/Base.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                               "namespace WorkspaceStrategies\n" +
+                               "{\n" +
+                               "    public abstract class Base : WLStrategyBase\n" +
+                               "    {\n" +
+                               "        protected override void Initialize(BarHistory bars)\n" +
+                               "        {\n" +
+                               "            var decoy = AddParameter(\"Decoy\", 1, 0, 10, 1);\n" +
+                               "        }\n" +
+                               "    }\n" +
+                               "}\n")),
+            "MyStrategy.cs");
+
+        Assert.That(qualified.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(qualified.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Own" }),
+            "the decoy's parameters are not guessed");
+        Assert.That(qualified.Parameters[0].Editable, Is.False);
+        Assert.That(qualified.Parameters[0].Reason, Is.EqualTo(WorkspaceParameters.BaseChainReason));
+
+        // An unqualified name resolves through the file's using lines.
+        var viaUsing = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "using Library;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public sealed class MyStrategy : Base\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n"),
+            ("shared/Base.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                               "namespace Library\n" +
+                               "{\n" +
+                               "    public abstract class Base : WLStrategyBase\n" +
+                               "    {\n" +
+                               "        protected override void Initialize(BarHistory bars)\n" +
+                               "        {\n" +
+                               "            var inherited = AddParameter(\"Inherited\", 30, 20, 50, 1);\n" +
+                               "        }\n" +
+                               "    }\n" +
+                               "}\n")),
+            "MyStrategy.cs");
+
+        Assert.That(viaUsing.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(viaUsing.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Inherited", "Own" }));
+        Assert.That(viaUsing.Parameters.All(p => p.Editable), Is.True);
+
+        // An unqualified name also resolves through enclosing namespaces.
+        var viaEnclosing = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "namespace Outer\n" +
+                              "{\n" +
+                              "    namespace Inner\n" +
+                              "    {\n" +
+                              "        public sealed class MyStrategy : Base\n" +
+                              "        {\n" +
+                              "            protected override void Initialize(BarHistory bars)\n" +
+                              "            {\n" +
+                              "                var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
+                              "            }\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n"),
+            ("shared/Base.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                               "namespace Outer\n" +
+                               "{\n" +
+                               "    public abstract class Base : WLStrategyBase\n" +
+                               "    {\n" +
+                               "        protected override void Initialize(BarHistory bars)\n" +
+                               "        {\n" +
+                               "            var inherited = AddParameter(\"Inherited\", 30, 20, 50, 1);\n" +
+                               "        }\n" +
+                               "    }\n" +
+                               "}\n")),
+            "MyStrategy.cs");
+
+        Assert.That(viaEnclosing.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Inherited", "Own" }));
+
+        // Two in-set classes with the same simple name, both reachable: ambiguous, so the
+        // chain is uncertain rather than guessed.
+        var ambiguous = WorkspaceParameters.Scan(Sources(
+            ("MyStrategy.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                              "using Library;\n" +
+                              "namespace WorkspaceStrategies\n" +
+                              "{\n" +
+                              "    public sealed class MyStrategy : Base\n" +
+                              "    {\n" +
+                              "        protected override void Initialize(BarHistory bars)\n" +
+                              "        {\n" +
+                              "            var own = AddParameter(\"Own\", 10, 5, 15, 1);\n" +
+                              "        }\n" +
+                              "    }\n" +
+                              "}\n"),
+            ("shared/Base.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                               "namespace Library\n" +
+                               "{\n" +
+                               "    public abstract class Base : WLStrategyBase\n" +
+                               "    {\n" +
+                               "        protected override void Initialize(BarHistory bars)\n" +
+                               "        {\n" +
+                               "            var decoy = AddParameter(\"Decoy\", 1, 0, 10, 1);\n" +
+                               "        }\n" +
+                               "    }\n" +
+                               "}\n"),
+            ("shared/Base2.cs", "using QuantConnect.Algorithm.WLStyle;\n" +
+                                "namespace WorkspaceStrategies\n" +
+                                "{\n" +
+                                "    public abstract class Base : WLStrategyBase\n" +
+                                "    {\n" +
+                               "        protected override void Initialize(BarHistory bars)\n" +
+                               "        {\n" +
+                               "            var decoy2 = AddParameter(\"Decoy2\", 1, 0, 10, 1);\n" +
+                               "        }\n" +
+                               "    }\n" +
+                               "}\n")),
+            "MyStrategy.cs");
+
+        Assert.That(ambiguous.StrategyTypeName, Is.EqualTo("WorkspaceStrategies.MyStrategy"));
+        Assert.That(ambiguous.Parameters.Select(p => p.Name), Is.EqualTo(new[] { "Own" }));
+        Assert.That(ambiguous.Parameters[0].Editable, Is.False);
+        Assert.That(ambiguous.Parameters[0].Reason, Is.EqualTo(WorkspaceParameters.BaseChainReason));
     }
 }

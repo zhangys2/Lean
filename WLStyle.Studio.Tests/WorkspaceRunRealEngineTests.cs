@@ -197,8 +197,7 @@ public class WorkspaceRunRealEngineTests
 
     /// <summary>
     /// The new-strategy template, created through the API, compiles and runs on the local SPY
-    /// sample data with trades. (Added here rather than as a new file: the session's write
-    /// approval refused a new real-engine test file.)
+    /// sample data with trades.
     /// </summary>
     [Test]
     public async Task TemplateCreatedStrategyRunsOnLocalSpyData()

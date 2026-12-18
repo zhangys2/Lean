@@ -160,6 +160,49 @@ public class StudioSettingsStoreTests
     }
 
     [Test]
+    public void GetOrCreateIdWithoutASourceCreatesNothing()
+    {
+        using var harness = new WorkspaceHarness();
+        var store = NewStore(harness);
+
+        // The source was renamed or deleted while the compile ran: no id, no settings file.
+        Assert.That(store.GetOrCreateId("Missing.cs"), Is.Null);
+        Assert.That(store.Read("Missing.cs").Exists, Is.False);
+        Assert.That(File.Exists(Path.Combine(harness.WorkspaceRoot, ".studio", "strategies", "Missing.cs.json")),
+            Is.False);
+    }
+
+    [Test]
+    public void MoveLeftoverAsideMovesOnlyOrphanedSettingsWithoutLoss()
+    {
+        using var harness = new WorkspaceHarness();
+        var store = NewStore(harness);
+
+        // No settings at all: nothing to move.
+        Assert.That(store.MoveLeftoverAside("AlphaOne.cs"), Is.False);
+
+        // Live settings (the source exists) are not a leftover.
+        var written = store.Write("AlphaOne.cs", store.Read("AlphaOne.cs").Revision,
+            new StrategySettingsData { Symbols = new[] { "SPY" } });
+        Assert.That(store.MoveLeftoverAside("AlphaOne.cs"), Is.False);
+        Assert.That(store.Read("AlphaOne.cs").Id, Is.EqualTo(written.Id));
+
+        // Orphaned settings (the source is gone) move aside, bytes and id intact.
+        var settingsPath = Path.Combine(harness.WorkspaceRoot, ".studio", "strategies", "AlphaOne.cs.json");
+        var bytes = File.ReadAllBytes(settingsPath);
+        File.Delete(Path.Combine(harness.WorkspaceRoot, "AlphaOne.cs"));
+        Assert.That(store.MoveLeftoverAside("AlphaOne.cs"), Is.True);
+
+        Assert.That(File.Exists(settingsPath), Is.False);
+        Assert.That(store.Read("AlphaOne.cs").Exists, Is.False, "the settings API no longer sees them");
+        var aside = Directory.GetFiles(Path.Combine(harness.WorkspaceRoot, ".studio", "strategies"), ".leftover-*");
+        Assert.That(aside, Has.Length.EqualTo(1));
+        Assert.That(File.ReadAllBytes(aside[0]), Is.EqualTo(bytes), "the leftover is preserved without loss");
+        // A second call finds nothing: the aside name is never read back.
+        Assert.That(store.MoveLeftoverAside("AlphaOne.cs"), Is.False);
+    }
+
+    [Test]
     public void SymlinkedSettingsFileIsRefused()
     {
         using var harness = new WorkspaceHarness();

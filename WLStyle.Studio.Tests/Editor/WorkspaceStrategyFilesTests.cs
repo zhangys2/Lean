@@ -4,9 +4,11 @@ using WLStyle.Studio.Editor;
 namespace WLStyle.Studio.Tests.Editor;
 
 /// <summary>
-/// Strategy source editing and file lifecycle: class renaming through syntax tokens, template
-/// shape, no-replace creates (including concurrent ones), rename keeping the settings id,
-/// delete to a recoverable trash, and interrupted rename/delete losing neither file.
+/// Strategy source editing and file lifecycle: class renaming through syntax tokens (with the
+/// meaning-preserving refusals), template shape, no-replace creates (including concurrent ones),
+/// rename keeping the settings id with every check before any move, delete to a recoverable
+/// trash, restore checking both targets before moving either file, leftover settings never
+/// inherited, and interrupted rename/delete losing neither file.
 /// </summary>
 [TestFixture]
 public class WorkspaceStrategyFilesTests
@@ -46,6 +48,28 @@ public class WorkspaceStrategyFilesTests
         {
             var snapshot = Settings.Read(path);
             return Settings.Write(path, snapshot.Revision, data).Id!;
+        }
+
+        /// <summary>The on-disk settings file of one strategy path.</summary>
+        public string SettingsFile(string path) =>
+            Path.Combine(Root, ".studio", "strategies", Path.Combine(path.Split('/'))) + ".json";
+
+        /// <summary>Creates a leftover: settings written while the source existed, source removed.</summary>
+        public string MakeLeftover(string path, StrategySettingsData data)
+        {
+            AddSource(path, "public class Gone { }\n");
+            var id = WriteSettings(path, data);
+            File.Delete(Path.Combine(Root, Path.Combine(path.Split('/'))));
+            return id;
+        }
+
+        /// <summary>The aside files left next to the settings (dot-names the API never reads).</summary>
+        public string[] AsideFiles(string directory = "")
+        {
+            var full = Path.Combine(Root, ".studio", "strategies", directory);
+            return Directory.Exists(full)
+                ? Directory.GetFiles(full, ".leftover-*").Select(path => Path.GetFileName(path)!).ToArray()
+                : Array.Empty<string>();
         }
 
         public void Dispose()
@@ -93,6 +117,90 @@ public class WorkspaceStrategyFilesTests
     }
 
     [Test]
+    public void RenameClassRenamesNamespaceQualifiedSelfReferencesButNotForeignDotReferences()
+    {
+        var text =
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class OldStrategy\n" +
+            "    {\n" +
+            "        public OldStrategy Make()\n" +
+            "        {\n" +
+            "            var a = new WorkspaceStrategies.OldStrategy();\n" +
+            "            var b = new OtherNs.OldStrategy();\n" +
+            "            return a;\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n";
+        var renamed = StrategySourceEditor.RenameClass(text, "OldStrategy", "NewStrategy", out var reason);
+
+        Assert.That(renamed, Is.Not.Null, reason);
+        // The class's own namespace on the left of the dot: renamed.
+        Assert.That(renamed!, Does.Contain("new WorkspaceStrategies.NewStrategy()"));
+        // A foreign left side binds to another declaration: left untouched, meaning preserved.
+        Assert.That(renamed!, Does.Contain("new OtherNs.OldStrategy()"));
+        Assert.That(renamed!, Does.Contain("class NewStrategy"));
+    }
+
+    [Test]
+    public void RenameClassRefusesWhenTheOldNameIsDeclaredElsewhereOrTheNewNameIsUsed()
+    {
+        // Old name also declared as a member: renaming its uses would change meaning.
+        var member =
+            "public static class Labels\n" +
+            "{\n" +
+            "    public static int OldStrategy() => 1;\n" +
+            "}\n" +
+            "public sealed class OldStrategy\n" +
+            "{\n" +
+            "    public int M()\n" +
+            "    {\n" +
+            "        var n = Labels.OldStrategy();\n" +
+            "        return n;\n" +
+            "    }\n" +
+            "}\n";
+        Assert.That(StrategySourceEditor.RenameClass(member, "OldStrategy", "NewStrategy", out var memberReason),
+            Is.Null);
+        Assert.That(memberReason, Does.Contain("OldStrategy"));
+
+        // Old name also declared as a local.
+        var local =
+            "public sealed class OldStrategy\n" +
+            "{\n" +
+            "    public int M()\n" +
+            "    {\n" +
+            "        var OldStrategy = 1;\n" +
+            "        return OldStrategy;\n" +
+            "    }\n" +
+            "}\n";
+        Assert.That(StrategySourceEditor.RenameClass(local, "OldStrategy", "NewStrategy"), Is.Null);
+
+        // Old name also declared as a parameter.
+        var parameter =
+            "public sealed class OldStrategy\n" +
+            "{\n" +
+            "    public int M(int OldStrategy) => OldStrategy;\n" +
+            "}\n";
+        Assert.That(StrategySourceEditor.RenameClass(parameter, "OldStrategy", "NewStrategy"), Is.Null);
+
+        // Old name also declared as another type.
+        var otherType =
+            "public struct OldStrategy { }\n" +
+            "public sealed class OldStrategy { }\n";
+        Assert.That(StrategySourceEditor.RenameClass(otherType, "OldStrategy", "NewStrategy"), Is.Null);
+
+        // The new name is already used as an identifier in the file.
+        var used =
+            "public sealed class OldStrategy\n" +
+            "{\n" +
+            "    public int NewStrategy = 1;\n" +
+            "}\n";
+        Assert.That(StrategySourceEditor.RenameClass(used, "OldStrategy", "NewStrategy", out var usedReason),
+            Is.Null);
+        Assert.That(usedReason, Does.Contain("NewStrategy"));
+    }
+
+    [Test]
     public void RenameClassRefusesAbsentOrAmbiguousClasses()
     {
         Assert.That(StrategySourceEditor.RenameClass(StrategyText, "Missing", "X"), Is.Null);
@@ -109,6 +217,14 @@ public class WorkspaceStrategyFilesTests
         Assert.That(StrategySourceEditor.IsValidClassName("1Foo"), Is.False);
         Assert.That(StrategySourceEditor.IsValidClassName("Foo-Bar"), Is.False);
         Assert.That(StrategySourceEditor.IsValidClassName(""), Is.False);
+        // Contextual keywords are refused too, through Roslyn's own tables.
+        foreach (var keyword in new[]
+                 { "record", "file", "required", "scoped", "partial", "var", "dynamic", "nint", "nuint" })
+        {
+            Assert.That(StrategySourceEditor.IsValidClassName(keyword), Is.False, keyword);
+        }
+        // The engine base name would shadow WLStrategyBase.
+        Assert.That(StrategySourceEditor.IsValidClassName("WLStrategyBase"), Is.False);
         Assert.That(StrategySourceEditor.ClassNameForPath("sub/MyStrategy.cs"), Is.EqualTo("MyStrategy"));
     }
 
@@ -124,6 +240,7 @@ public class WorkspaceStrategyFilesTests
         Assert.That(text, Does.Contain("AddParameter(\"Fast\", 10, 5, 15, 1)"));
         Assert.That(text, Does.Contain("AddParameter(\"Slow\", 30, 20, 50, 1)"));
         Assert.Throws<EditorValidationException>(() => StrategyTemplate.Create("class"));
+        Assert.Throws<EditorValidationException>(() => StrategyTemplate.Create("record"));
     }
 
     [Test]
@@ -193,17 +310,47 @@ public class WorkspaceStrategyFilesTests
     }
 
     [Test]
-    public void RenameRefusesExistingTargetAndStaleHash()
+    public void RenameRefusalsLeaveTheSettingsBytesAndIdUntouchedAtTheOldPath()
     {
         using var fixture = new Fixture();
         fixture.AddSource("A.cs", StrategyText);
         fixture.AddSource("B.cs", "public class B { }\n");
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
         var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        var settingsBytes = File.ReadAllBytes(fixture.SettingsFile("A.cs"));
 
+        // Same path: 400, nothing touched.
+        Assert.Throws<EditorValidationException>(() => fixture.Files.Rename("A.cs", "A.cs", hash));
+        AssertSettingsUntouched(fixture, id, settingsBytes);
+
+        // Existing target source: 409, nothing touched.
         Assert.Throws<EditorConflictException>(() => fixture.Files.Rename("A.cs", "B.cs", hash));
+        AssertSettingsUntouched(fixture, id, settingsBytes);
+
+        // Stale hash: 409, nothing touched.
         Assert.Throws<EditorConflictException>(() => fixture.Files.Rename("A.cs", "C.cs", "deadbeef"));
-        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.True, "nothing moved");
+        AssertSettingsUntouched(fixture, id, settingsBytes);
+
+        // The source move itself fails: the settings never moved.
+        fixture.Files.FaultSeam = point => point == "source-move";
+        Assert.Throws<IOException>(() => fixture.Files.Rename("A.cs", "C.cs", hash));
+        fixture.Files.FaultSeam = null;
+        AssertSettingsUntouched(fixture, id, settingsBytes);
+        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.True);
         Assert.That(File.Exists(Path.Combine(fixture.Root, "C.cs")), Is.False);
+
+        // A retry after all of that still completes the rename.
+        fixture.Files.Rename("A.cs", "C.cs", hash);
+        Assert.That(fixture.Settings.Read("C.cs").Id, Is.EqualTo(id));
+
+        static void AssertSettingsUntouched(Fixture fixture, string id, byte[] settingsBytes)
+        {
+            Assert.That(File.ReadAllBytes(fixture.SettingsFile("A.cs")), Is.EqualTo(settingsBytes),
+                "the settings bytes are unchanged at the old path");
+            Assert.That(fixture.Settings.Read("A.cs").Id, Is.EqualTo(id), "the id is unchanged");
+            Assert.That(fixture.Settings.Read("B.cs").Exists, Is.False);
+            Assert.That(fixture.Settings.Read("C.cs").Exists, Is.False);
+        }
     }
 
     [Test]
@@ -213,22 +360,114 @@ public class WorkspaceStrategyFilesTests
         fixture.AddSource("A.cs", StrategyText);
         var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
         var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        var settingsBytes = File.ReadAllBytes(fixture.SettingsFile("A.cs"));
         fixture.Files.FaultSeam = point => point == "between-moves";
 
         Assert.Throws<IOException>(() => fixture.Files.Rename("A.cs", "B.cs", hash));
 
-        // Settings moved first; the source is still in place. Neither file is lost.
-        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.True);
-        Assert.That(File.Exists(Path.Combine(fixture.Root, "B.cs")), Is.False);
-        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
-        Assert.That(fixture.Settings.Read("A.cs").Exists, Is.False);
+        // The source moved; the settings did not. Neither file is lost.
+        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.False);
+        Assert.That(File.ReadAllText(Path.Combine(fixture.Root, "B.cs")), Is.EqualTo(StrategyText));
+        Assert.That(File.ReadAllBytes(fixture.SettingsFile("A.cs")), Is.EqualTo(settingsBytes),
+            "the settings are still byte-identical at the old path");
+        Assert.That(fixture.Settings.Read("A.cs").Id, Is.EqualTo(id));
+        Assert.That(fixture.Settings.Read("B.cs").Exists, Is.False);
 
+        // A retry recognizes the source already at the target by its hash and completes the move.
         fixture.Files.FaultSeam = null;
         fixture.Files.Rename("A.cs", "B.cs", hash);
 
-        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.False);
         Assert.That(File.ReadAllText(Path.Combine(fixture.Root, "B.cs")), Is.EqualTo(StrategyText));
+        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id), "the retry completes the rename");
+        Assert.That(fixture.Settings.Read("A.cs").Exists, Is.False);
+
+        // Retrying a finished rename is a no-op success.
+        fixture.Files.Rename("A.cs", "B.cs", hash);
         Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
+    }
+
+    [Test]
+    public void InterruptedRenameBeforeTheSourceMoveLeavesEverythingInPlace()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        fixture.Files.FaultSeam = point => point == "source-move";
+
+        Assert.Throws<IOException>(() => fixture.Files.Rename("A.cs", "B.cs", hash));
+
+        Assert.That(File.Exists(Path.Combine(fixture.Root, "A.cs")), Is.True);
+        Assert.That(File.Exists(Path.Combine(fixture.Root, "B.cs")), Is.False);
+        Assert.That(fixture.Settings.Read("A.cs").Id, Is.EqualTo(id));
+
+        fixture.Files.FaultSeam = null;
+        fixture.Files.Rename("A.cs", "B.cs", hash);
+        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
+    }
+
+    [Test]
+    public void CreateNewMovesALeftOverSettingsFileAsideWithoutLoss()
+    {
+        using var fixture = new Fixture();
+        fixture.MakeLeftover("B.cs", new StrategySettingsData { Symbols = new[] { "QQQ" } });
+        var leftoverBytes = File.ReadAllBytes(fixture.SettingsFile("B.cs"));
+
+        fixture.Files.CreateNew("B.cs", StrategyText);
+
+        // The new file did not inherit the leftover: its settings are empty, and the leftover
+        // bytes survive under a unique dot-name the settings API never reads.
+        Assert.That(fixture.Settings.Read("B.cs").Exists, Is.False);
+        var aside = fixture.AsideFiles();
+        Assert.That(aside, Has.Length.EqualTo(1));
+        Assert.That(File.ReadAllBytes(Path.Combine(fixture.Root, ".studio", "strategies", aside[0])),
+            Is.EqualTo(leftoverBytes), "the leftover is preserved without loss");
+        // The settings API cannot read the aside name (dot segment).
+        Assert.Throws<EditorPathException>(() => fixture.Settings.Read("." + aside[0][1..^5]));
+    }
+
+    [Test]
+    public void CloneDoesNotInheritLeftoverSettingsAtTheTarget()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("Old.cs", StrategyText);
+        var sourceId = fixture.WriteSettings("Old.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var leftoverId = fixture.MakeLeftover("New.cs", new StrategySettingsData { Symbols = new[] { "QQQ" } });
+        var leftoverBytes = File.ReadAllBytes(fixture.SettingsFile("New.cs"));
+
+        fixture.Files.CloneFromWorkspace("Old.cs", "New.cs");
+
+        var copy = fixture.Settings.Read("New.cs");
+        Assert.That(copy.Exists, Is.True);
+        Assert.That(copy.Id, Is.Not.EqualTo(sourceId), "the copy gets a new id");
+        Assert.That(copy.Id, Is.Not.EqualTo(leftoverId), "the leftover id is not inherited");
+        Assert.That(copy.Settings.Symbols, Is.EqualTo(new[] { "SPY" }), "the source's settings are copied");
+        var aside = fixture.AsideFiles();
+        Assert.That(aside, Has.Length.EqualTo(1));
+        Assert.That(File.ReadAllBytes(Path.Combine(fixture.Root, ".studio", "strategies", aside[0])),
+            Is.EqualTo(leftoverBytes), "the leftover is preserved without loss");
+    }
+
+    [Test]
+    public void RenameDoesNotInheritLeftoverSettingsAtTheTarget()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var leftoverId = fixture.MakeLeftover("B.cs", new StrategySettingsData { Symbols = new[] { "QQQ" } });
+        var leftoverBytes = File.ReadAllBytes(fixture.SettingsFile("B.cs"));
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+
+        fixture.Files.Rename("A.cs", "B.cs", hash);
+
+        var moved = fixture.Settings.Read("B.cs");
+        Assert.That(moved.Id, Is.EqualTo(id), "the rename keeps its own id");
+        Assert.That(moved.Id, Is.Not.EqualTo(leftoverId), "the leftover id is not inherited");
+        Assert.That(moved.Settings.Symbols, Is.EqualTo(new[] { "SPY" }));
+        var aside = fixture.AsideFiles();
+        Assert.That(aside, Has.Length.EqualTo(1));
+        Assert.That(File.ReadAllBytes(Path.Combine(fixture.Root, ".studio", "strategies", aside[0])),
+            Is.EqualTo(leftoverBytes), "the leftover is preserved without loss");
     }
 
     [Test]
@@ -258,6 +497,75 @@ public class WorkspaceStrategyFilesTests
         Assert.That(File.ReadAllText(Path.Combine(fixture.Root, "A.cs")), Is.EqualTo(StrategyText));
         Assert.That(fixture.Settings.Read("A.cs").Id, Is.EqualTo(id), "the id survives delete and restore");
         Assert.That(fixture.Files.ListTrash(), Is.Empty, "the entry is removed once everything is back");
+    }
+
+    [Test]
+    public void RestoreRefusalLeavesTheTrashEntryComplete()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        var entryId = fixture.Files.Delete("A.cs", hash);
+        var entryDir = Path.Combine(fixture.Root, ".studio", "trash", entryId);
+
+        // The source is already back with the recorded bytes, but a different settings file sits
+        // at the target: the restore is refused before either entry file moves.
+        fixture.AddSource("A.cs", StrategyText);
+        fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "QQQ" } });
+
+        Assert.Throws<EditorConflictException>(() => fixture.Files.RestoreTrash(entryId, null));
+
+        Assert.That(File.Exists(Path.Combine(entryDir, "source")), Is.True, "the entry source is still there");
+        Assert.That(File.Exists(Path.Combine(entryDir, "settings")), Is.True, "the entry settings are still there");
+        Assert.That(fixture.Files.ListTrash().Single().Id, Is.EqualTo(entryId), "the entry is kept");
+        Assert.That(fixture.Settings.Read("A.cs").Settings.Symbols, Is.EqualTo(new[] { "QQQ" }),
+            "the existing settings are untouched");
+    }
+
+    [Test]
+    public void RestoreUsesLeftoverSettingsWithTheSameHashAndAsidesADifferentOne()
+    {
+        // Same hash: the leftover is the entry's own settings coming back — used, not asided.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            var entryId = fixture.Files.Delete("A.cs", hash);
+            var entryDir = Path.Combine(fixture.Root, ".studio", "trash", entryId);
+            // Put the entry's settings bytes back at the target path by hand (source still absent).
+            File.Copy(Path.Combine(entryDir, "settings"), fixture.SettingsFile("A.cs"));
+
+            fixture.Files.RestoreTrash(entryId, null);
+
+            Assert.That(fixture.Settings.Read("A.cs").Id, Is.EqualTo(id), "the same-hash leftover is used");
+            Assert.That(fixture.AsideFiles(), Is.Empty, "nothing was moved aside");
+            Assert.That(fixture.Files.ListTrash(), Is.Empty);
+        }
+
+        // Different hash: the leftover is moved aside without loss and the entry's settings return.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            var entryId = fixture.Files.Delete("A.cs", hash);
+            var leftoverId = fixture.MakeLeftover("A.cs", new StrategySettingsData { Symbols = new[] { "QQQ" } });
+            var leftoverBytes = File.ReadAllBytes(fixture.SettingsFile("A.cs"));
+
+            fixture.Files.RestoreTrash(entryId, null);
+
+            var restored = fixture.Settings.Read("A.cs");
+            Assert.That(restored.Id, Is.EqualTo(id), "the entry's own settings are restored");
+            Assert.That(restored.Id, Is.Not.EqualTo(leftoverId));
+            Assert.That(restored.Settings.Symbols, Is.EqualTo(new[] { "SPY" }));
+            var aside = fixture.AsideFiles();
+            Assert.That(aside, Has.Length.EqualTo(1));
+            Assert.That(File.ReadAllBytes(Path.Combine(fixture.Root, ".studio", "strategies", aside[0])),
+                Is.EqualTo(leftoverBytes), "the different leftover is preserved without loss");
+            Assert.That(fixture.Files.ListTrash(), Is.Empty);
+        }
     }
 
     [Test]
@@ -377,7 +685,7 @@ public class WorkspaceStrategyFilesTests
     {
         using var fixture = new Fixture();
         fixture.AddSource("Old.cs", StrategyText);
-        var settingsPath = Path.Combine(fixture.Root, ".studio", "strategies", "Old.cs.json");
+        var settingsPath = fixture.SettingsFile("Old.cs");
         Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
         File.WriteAllText(settingsPath, "garbage");
 
@@ -397,5 +705,20 @@ public class WorkspaceStrategyFilesTests
         fixture.AddSource("Plain.cs", "public class Plain { }\n");
 
         Assert.Throws<EditorValidationException>(() => fixture.Files.CloneFromWorkspace("Plain.cs", "New.cs"));
+    }
+
+    [Test]
+    public void CloneRefusesWhenTheClassRenameWouldChangeMeaning()
+    {
+        using var fixture = new Fixture();
+        fixture.AddSource("Old.cs",
+            "public static class Labels\n" +
+            "{\n" +
+            "    public static int OldStrategy() => 1;\n" +
+            "}\n" +
+            StrategyText);
+
+        Assert.Throws<EditorValidationException>(() => fixture.Files.CloneFromWorkspace("Old.cs", "New.cs"));
+        Assert.That(File.Exists(Path.Combine(fixture.Root, "New.cs")), Is.False);
     }
 }

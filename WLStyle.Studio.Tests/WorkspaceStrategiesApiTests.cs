@@ -129,6 +129,11 @@ public class WorkspaceStrategiesApiTests
         Assert.IsTrue(builtIns.All(item => item.GetProperty("readOnly").GetBoolean()));
         Assert.IsTrue(builtIns.Any(item =>
             item.GetProperty("typeName").GetString() == "QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle"));
+        // Every built-in carries cloneable and a reason from the same code the clone uses; this
+        // scratch host has no Lean checkout sources, so none is cloneable and each says why.
+        Assert.IsTrue(builtIns.All(item => !item.GetProperty("cloneable").GetBoolean()));
+        Assert.IsTrue(builtIns.All(item =>
+            !string.IsNullOrEmpty(item.GetProperty("reason").GetString())));
     }
 
     [Test]
@@ -226,31 +231,61 @@ public class WorkspaceStrategiesApiTests
         Assert.AreEqual(HttpStatusCode.NotFound, unknown.StatusCode);
     }
 
+    /// <summary>
+    /// The built-ins a clone can accept, held explicitly by the test (not derived from the code
+    /// under test): the catalog types whose source file in Algorithm.CSharp/WLStyle declares
+    /// exactly one runnable strategy. The seven WLPhase4Transactions* types share one file that
+    /// declares seven runnable strategies, and the WLStyle* types at the checkout root have no
+    /// source file in that directory.
+    /// </summary>
+    private static readonly string[] ExpectedCloneableBuiltIns =
+    {
+        "QuantConnect.Algorithm.CSharp.WLStyle.BollingerSqueezeWLStyle",
+        "QuantConnect.Algorithm.CSharp.WLStyle.DualMomentumRotationWLStyle",
+        "QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle",
+        "QuantConnect.Algorithm.CSharp.WLStyle.StudioSmaCrossWLStyle",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLParityDemo",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4HooksRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4OptimizerRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ParameterExportRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4PortfolioRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4ScoreCardRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4SizingRegressionAlgorithm",
+        "QuantConnect.Algorithm.CSharp.WLStyle.WLStudioChartRegressionAlgorithm"
+    };
+
     [Test]
-    public async Task CloneOfEachCatalogBuiltInWithASourceFileCompiles()
+    public async Task CloneableBuiltInsMatchAnExplicitListAndEachCloneCompiles()
     {
         var scratch = BacktestTestSupport.NewScratch("ws-str-clone-all");
         await using var host = await StartRepoLeanHost(scratch);
-        var checkout = BacktestTestSupport.RepoRoot;
-        var sourceDirectory = Path.Combine(checkout, "Algorithm.CSharp", "WLStyle");
 
+        // The strategies list advertises exactly the explicit cloneable set, with a reason for
+        // every built-in that is not cloneable.
         var list = await host.Client.GetAsync("/api/workspace/strategies");
         using var listDocument = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
         var builtIns = listDocument.RootElement.GetProperty("builtIns").EnumerateArray()
-            .Select(item => item.GetProperty("typeName").GetString()!).ToArray();
-        Assert.IsNotEmpty(builtIns);
+            .ToDictionary(item => item.GetProperty("typeName").GetString()!, StringComparer.Ordinal);
+        var actualCloneable = builtIns.Where(pair => pair.Value.GetProperty("cloneable").GetBoolean())
+            .Select(pair => pair.Key)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+        Assert.That(actualCloneable, Is.EqualTo(ExpectedCloneableBuiltIns.OrderBy(name => name, StringComparer.Ordinal).ToArray()),
+            "the list advertises exactly the explicitly expected cloneable built-ins");
+        foreach (var (typeName, item) in builtIns)
+        {
+            if (!item.GetProperty("cloneable").GetBoolean())
+            {
+                Assert.IsFalse(string.IsNullOrEmpty(item.GetProperty("reason").GetString()),
+                    typeName + " is not cloneable and must carry a reason");
+            }
+        }
 
+        // Every explicitly expected cloneable built-in clones and compiles.
         var cloned = 0;
         var failures = new List<string>();
-        foreach (var typeName in builtIns)
+        foreach (var typeName in ExpectedCloneableBuiltIns)
         {
-            // Only built-ins with a source file in Algorithm.CSharp/WLStyle can be cloned.
-            var hasSource = Directory.EnumerateFiles(sourceDirectory, "*.cs")
-                .Any(file => StrategySourceEditor.DeclaresType(File.ReadAllText(file), typeName));
-            if (!hasSource)
-            {
-                continue;
-            }
             var path = "Clone" + cloned + ".cs";
             var response = await Post(host, "/api/workspace/strategies/clone",
                 new { path, builtIn = typeName });
@@ -272,9 +307,23 @@ public class WorkspaceStrategiesApiTests
                     .Select(d => d.Code + " " + d.Message)));
             }
         }
-        Assert.Greater(cloned, 0, "at least one catalog built-in has a source file");
-        Assert.IsEmpty(failures, "every catalog built-in with a source file must compile as a clone: " +
+        Assert.AreEqual(ExpectedCloneableBuiltIns.Length, cloned);
+        Assert.IsEmpty(failures, "every cloneable built-in must compile as a clone: " +
             string.Join(" | ", failures));
+
+        // A built-in whose source file declares several runnable strategies is refused (400),
+        // because the single-file copy could never run.
+        var multi = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "Multi.cs", builtIn = "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4TransactionsGapRegressionAlgorithm" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, multi.StatusCode,
+            await multi.Content.ReadAsStringAsync());
+        Assert.IsFalse(File.Exists(Path.Combine(scratch.Strategy, "Multi.cs")));
+
+        // A built-in with no source file in Algorithm.CSharp/WLStyle is a 404.
+        var noSource = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "NoSource.cs", builtIn = "QuantConnect.Algorithm.CSharp.WLStyleFillForwardRegressionAlgorithm" });
+        Assert.AreEqual(HttpStatusCode.NotFound, noSource.StatusCode,
+            await noSource.Content.ReadAsStringAsync());
     }
 
     [Test]
@@ -329,6 +378,16 @@ public class WorkspaceStrategiesApiTests
         var stale = await Post(host, "/api/workspace/strategies/rename",
             new { path = "sub/Renamed.cs", newPath = "Third.cs", sourceHash = "deadbeef" });
         Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
+
+        // Same path: 400, and the settings (bytes and id) are untouched.
+        var same = await Post(host, "/api/workspace/strategies/rename",
+            new { path = "sub/Renamed.cs", newPath = "sub/Renamed.cs", sourceHash = newHash });
+        Assert.AreEqual(HttpStatusCode.BadRequest, same.StatusCode,
+            await same.Content.ReadAsStringAsync());
+        using var afterSame = await GetSettings(host, "sub/Renamed.cs");
+        Assert.AreEqual(id, afterSame.RootElement.GetProperty("id").GetString(),
+            "a refused rename leaves the settings id untouched");
+        Assert.IsTrue(File.Exists(Path.Combine(roots.Strategy, "sub", "Renamed.cs")));
     }
 
     [Test]
@@ -341,8 +400,15 @@ public class WorkspaceStrategiesApiTests
 
         // A workspace run compile holds the same gate while the fake dotnet sleeps; the run
         // itself fails afterwards (no build output) and starts nothing.
+        var compileService = host.Services.GetRequiredService<CompileService>();
         var compile = WorkspaceRunApiTests.PostRun(host, "Alpha.cs", hash);
-        await Task.Delay(600);
+        // Wait for the compile to actually be running instead of a fixed delay.
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (!compileService.IsBusy && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+        Assert.IsTrue(compileService.IsBusy, "the compile is running");
 
         var rename = await Post(host, "/api/workspace/strategies/rename",
             new { path = "Alpha.cs", newPath = "Beta.cs", sourceHash = hash });
@@ -353,6 +419,8 @@ public class WorkspaceStrategiesApiTests
         var delete = await Post(host, "/api/workspace/strategies/delete",
             new { path = "Alpha.cs", sourceHash = hash });
         Assert.AreEqual(HttpStatusCode.Conflict, delete.StatusCode);
+        using var deleteDocument = JsonDocument.Parse(await delete.Content.ReadAsStringAsync());
+        Assert.AreEqual("compile-busy", deleteDocument.RootElement.GetProperty("error").GetString());
 
         await compile; // the sleeping compile finishes on its own
         Assert.IsTrue(File.Exists(Path.Combine(roots.Strategy, "Alpha.cs")), "nothing moved");

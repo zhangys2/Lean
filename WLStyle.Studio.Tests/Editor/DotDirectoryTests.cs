@@ -5,8 +5,9 @@ namespace WLStyle.Studio.Tests.Editor;
 
 /// <summary>
 /// Dot-directories (".git", ".studio") are skipped without descending when listing, snapshotting
-/// or compiling, and API paths with a dot-segment are refused. The workspace may be a git repo
-/// whose .git would otherwise hit the 10,000-entry traversal limit.
+/// or compiling, and dot-files are skipped like them, so a stray "._Foo.cs" breaks nothing. API
+/// paths with a dot-segment are refused. The workspace may be a git repo whose .git would
+/// otherwise hit the 10,000-entry traversal limit.
 /// </summary>
 [TestFixture]
 public class DotDirectoryTests
@@ -71,16 +72,30 @@ public class DotDirectoryTests
     }
 
     [Test]
-    public void DotFilesWithAllowedExtensionAreListedButTheirApiPathIsRefused()
+    public void DotFilesAreSkippedInListingAndSnapshotsLikeDotFolders()
     {
         using var harness = new WorkspaceHarness();
-        // The brief skips dot-DIRECTORIES only; a dot-file keeps existing listing behavior,
-        // while its API path is refused like any other dot-segment path.
+        // A stray dot-file (an AppleDouble "._Foo.cs" from a macOS copy, or a draft created
+        // outside Studio) must not break listing, snapshots, compiles, runs or creates.
         harness.AddSource(".hidden.cs", "public class HiddenFile { }\n");
+        harness.AddSource("._AlphaOne.cs", "not even valid C# \u0000\u0001\n");
+        harness.AddSource("sub/._Beta.cs", "garbage\n");
 
         var files = harness.Workspace.ListFiles();
+        Assert.That(files, Is.EqualTo(new[] { "AlphaOne.cs" }));
 
-        Assert.That(files, Does.Contain(".hidden.cs"));
+        var snapshot = harness.Workspace.Snapshot();
+        Assert.That(snapshot.Keys, Is.EqualTo(new[] { "AlphaOne.cs" }));
+        var scoped = harness.Workspace.SnapshotScoped("AlphaOne.cs");
+        Assert.That(scoped.Keys, Is.EqualTo(new[] { "AlphaOne.cs" }));
+
+        // Creates and aggregate accounting ignore the dot-files too.
+        var created = harness.Workspace.CreateNew("Beta.cs", "public class Beta { }\n");
+        Assert.That(created.Path, Is.EqualTo("Beta.cs"));
+        Assert.That(harness.Workspace.ListFiles(), Is.EqualTo(new[] { "AlphaOne.cs", "Beta.cs" }));
+
+        // The API path of a dot-file is still refused like any dot-segment path.
         Assert.Throws<EditorPathException>(() => harness.Workspace.Read(".hidden.cs"));
+        Assert.Throws<EditorPathException>(() => harness.Workspace.Read("._AlphaOne.cs"));
     }
 }
