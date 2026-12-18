@@ -263,7 +263,8 @@ namespace QuantConnect.Algorithm.WLStyle
         /// directory the strategy was compiled from, which is why this is the only value stored.
         /// </summary>
         /// <returns>the source, or null when the call carries no usable location (Python callers, a
-        /// helper invoked through reflection, a synthetic call in a test)</returns>
+        /// helper invoked through reflection, a synthetic call in a test) or when the file name is one
+        /// the Studio importer would reject</returns>
         private static WLOrderSource OrderSourceOf(string callerFilePath, int callerLineNumber)
         {
             if (callerLineNumber <= 0 || string.IsNullOrEmpty(callerFilePath))
