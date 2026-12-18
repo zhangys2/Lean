@@ -341,6 +341,127 @@ public class WorkspaceParametersApiTests
             "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
     }
 
+    [Test]
+    public async Task GetListsTheReleaseParametersEvenWhenTheEditorConfigurationIsDebug()
+    {
+        // The listing parses with the Release symbols a workspace run build uses, not the
+        // editor's own configuration: with the editor configuration at its Debug default, an
+        // #if RELEASE parameter is listed and an #if DEBUG one is not — exactly what the run
+        // gate validates against.
+        var roots = BacktestTestSupport.NewScratch("ws-params-config");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Config.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "using QuantConnect.Data;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class ConfigStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Initialize(BarHistory bars)\n" +
+            "        {\n" +
+            "#if RELEASE\n" +
+            "            var rel = AddParameter(\"Rel\", 10, 5, 15, 1);\n" +
+            "#endif\n" +
+            "#if DEBUG\n" +
+            "            var dbg = AddParameter(\"Dbg\", 10, 5, 15, 1);\n" +
+            "#endif\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Config.cs");
+        var names = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .Select(item => item.GetProperty("name").GetString()).ToArray();
+        Assert.That(names, Is.EqualTo(new[] { "Rel" }),
+            "the listing follows the Release run build, not the Debug editor default");
+    }
+
+    [Test]
+    public async Task GetRefusesRenamePendingPathsWith409()
+    {
+        // While a rename record that could not be finished is on disk, the parameters endpoint
+        // answers 409 rename-pending for its two paths — not a 404, and not a listing of a
+        // half-moved strategy. Other paths keep working.
+        var roots = BacktestTestSupport.NewScratch("ws-params-rename-pending");
+        File.WriteAllText(Path.Combine(roots.Strategy, "A.cs"), StrategySource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"),
+            StrategySource.Replace("ParamStrategy", "OtherStrategy"));
+        WritePendingRenameRecord(roots, from: "A.cs", to: "sub/B.cs");
+        // Finishing fails: the target directory exists but is not writable, so the move fails.
+        var sub = Path.Combine(roots.Strategy, "sub");
+        Directory.CreateDirectory(sub);
+        var mode = File.GetUnixFileMode(sub);
+#pragma warning disable CA1416 // tests run on the Linux box only
+        File.SetUnixFileMode(sub, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
+        try
+        {
+            await using var host = await StartHostWithRealReferences(roots);
+            foreach (var path in new[] { "A.cs", "sub/B.cs" })
+            {
+                var response = await host.Client.GetAsync(
+                    "/api/workspace/parameters?path=" + Uri.EscapeDataString(path));
+                Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode,
+                    path + ": " + await response.Content.ReadAsStringAsync());
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.AreEqual("rename-pending", body.RootElement.GetProperty("error").GetString());
+            }
+
+            // An unrelated path still lists its parameters.
+            using var other = await GetParameters(host, "Other.cs");
+            Assert.AreEqual("WorkspaceStrategies.OtherStrategy",
+                other.RootElement.GetProperty("strategy").GetString());
+        }
+        finally
+        {
+#pragma warning disable CA1416 // tests run on the Linux box only
+            File.SetUnixFileMode(sub, mode);
+#pragma warning restore CA1416
+        }
+
+        // Recovery: once the obstacle is gone the next operation finishes the rename, so the old
+        // path is a 404 and the new path lists normally.
+        await using (var host = await StartHostWithRealReferences(roots))
+        {
+            var oldPath = await host.Client.GetAsync(
+                "/api/workspace/parameters?path=" + Uri.EscapeDataString("A.cs"));
+            Assert.AreEqual(HttpStatusCode.NotFound, oldPath.StatusCode);
+            using var moved = await GetParameters(host, "sub/B.cs");
+            Assert.AreEqual("WorkspaceStrategies.ParamStrategy",
+                moved.RootElement.GetProperty("strategy").GetString());
+        }
+    }
+
+    /// <summary>
+    /// Writes a rename recovery record at .studio/rename.json whose source hash matches the real
+    /// file, so a finish attempt gets as far as the move (and fails there, not as "broken").
+    /// </summary>
+    private static void WritePendingRenameRecord(BacktestRoots roots, string from, string to)
+    {
+        var studio = Path.Combine(roots.Strategy, ".studio");
+        Directory.CreateDirectory(studio);
+        string hash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            hash = Convert.ToHexString(sha.ComputeHash(
+                File.ReadAllBytes(Path.Combine(roots.Strategy, from)))).ToLowerInvariant();
+        }
+        File.WriteAllText(Path.Combine(studio, "rename.json"),
+            "{\"from\":\"" + from + "\",\"to\":\"" + to + "\",\"sourceHash\":\"" + hash +
+            "\",\"settingsHash\":null}");
+    }
+
     private static async Task AssertNoRuns(BacktestHostFixture host)
     {
         var runs = await host.Client.GetAsync("/api/runs");

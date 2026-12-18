@@ -458,4 +458,68 @@ public class WorkspaceRunApiTests
         Assert.IsEmpty(await RunIds(host), "no run folder may be created");
         Assert.IsFalse(coordinator.HasActiveRun, "the admission slot stays free");
     }
+
+    [Test]
+    public async Task RunRefusesRenamePendingPathsWith409()
+    {
+        // While a rename record that could not be finished is on disk, POST /api/workspace/runs
+        // answers 409 rename-pending for its two paths and starts no run — a half-moved strategy
+        // is never compiled or admitted.
+        var roots = BacktestTestSupport.NewScratch("ws-run-rename-pending");
+        AddRunReferences(roots, real: false);
+        File.WriteAllText(Path.Combine(roots.Strategy, "A.cs"), "public class A { }\n");
+        // A record whose source hash matches the real file, so a finish attempt gets as far as
+        // the move; the target directory is not writable, so the move fails and the record stays.
+        string hash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            hash = Convert.ToHexString(sha.ComputeHash(
+                File.ReadAllBytes(Path.Combine(roots.Strategy, "A.cs")))).ToLowerInvariant();
+        }
+        var studio = Path.Combine(roots.Strategy, ".studio");
+        Directory.CreateDirectory(studio);
+        File.WriteAllText(Path.Combine(studio, "rename.json"),
+            "{\"from\":\"A.cs\",\"to\":\"sub/B.cs\",\"sourceHash\":\"" + hash +
+            "\",\"settingsHash\":null}");
+        var sub = Path.Combine(roots.Strategy, "sub");
+        Directory.CreateDirectory(sub);
+        var mode = File.GetUnixFileMode(sub);
+#pragma warning disable CA1416 // tests run on the Linux box only
+        File.SetUnixFileMode(sub, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
+        try
+        {
+            var dotnet = WriteFakeDotnet(roots, "exit 0");
+            await using var host = await BacktestHostFixture.StartAsync(roots, EditorOverrides(roots, dotnet));
+            foreach (var path in new[] { "A.cs", "sub/B.cs" })
+            {
+                var response = await PostRun(host, path, hash,
+                    new BacktestSettings { Dataset = "local-lean" });
+                Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode,
+                    path + ": " + await response.Content.ReadAsStringAsync());
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.AreEqual("rename-pending", body.RootElement.GetProperty("error").GetString());
+            }
+            Assert.IsEmpty(await RunIds(host), "no run folder may be created for a pending path");
+        }
+        finally
+        {
+#pragma warning disable CA1416 // tests run on the Linux box only
+            File.SetUnixFileMode(sub, mode);
+#pragma warning restore CA1416
+        }
+
+        // Recovery: once the obstacle is gone the next operation finishes the rename, so the old
+        // path is a 404 (the file moved) rather than a 409.
+        var recoveredDotnet = WriteFakeDotnet(roots, "exit 0");
+        await using (var host = await BacktestHostFixture.StartAsync(roots,
+            EditorOverrides(roots, recoveredDotnet)))
+        {
+            var response = await PostRun(host, "A.cs", hash, new BacktestSettings { Dataset = "local-lean" });
+            Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode,
+                await response.Content.ReadAsStringAsync());
+            Assert.IsTrue(File.Exists(Path.Combine(sub, "B.cs")), "the finish moved the source");
+            Assert.IsEmpty(await RunIds(host), "no run folder may be created");
+        }
+    }
 }

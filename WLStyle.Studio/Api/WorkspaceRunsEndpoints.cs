@@ -82,6 +82,10 @@ public static class WorkspaceRunsEndpoints
             {
                 return Results.Json(new { error = exception.Message }, Json, statusCode: StatusCodes.Status404NotFound);
             }
+            catch (EditorRenamePendingException)
+            {
+                return Results.Json(new { error = "rename-pending" }, Json, statusCode: StatusCodes.Status409Conflict);
+            }
             catch (Exception exception) when (exception is EditorPathException or EditorValidationException)
             {
                 return Results.Json(new { error = exception.Message }, Json, statusCode: StatusCodes.Status400BadRequest);

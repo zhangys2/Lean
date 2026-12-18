@@ -8,7 +8,10 @@ namespace QuantConnect.WLStyle.Studio.Api;
 /// declared in that file (all partial parts plus base classes in the same compiled set: the file
 /// plus shared/**) from one in-memory Roslyn compilation — the semantic model binds the calls
 /// against the same references a run compiles with; no strategy code is run or loaded and the
-/// compilation is never emitted. Broken syntax never produces a 500; what cannot be read is simply
+/// compilation is never emitted. The scan parses with the Release configuration symbols a
+/// workspace run build uses (WorkspaceBuildIdentity.Configuration), not the editor's own
+/// configuration, so a parameter inside #if RELEASE / #if DEBUG is listed exactly as the run
+/// gate will see it. Broken syntax never produces a 500; what cannot be read is simply
 /// not listed, and an unresolvable base chain, several strategies or a missing reference set
 /// return a clear `reason` with no editable rows. Same login and CSRF protection as the other
 /// /api routes (the security middleware covers every /api route).
@@ -30,10 +33,14 @@ public static class WorkspaceParametersEndpoints
                     return Results.Json(new { error = "A workspace path is required." }, Json,
                         statusCode: StatusCodes.Status400BadRequest);
                 }
+                workspace.RefuseIfRenamePendingPath(path);
                 workspace.ValidateSourcePath(path);
                 var snapshot = workspace.SnapshotScoped(path);
                 var references = StrategySemantics.AnalysisReferences(compile.RunAssemblyReferences);
-                var scan = WorkspaceParameters.Scan(snapshot, path, references, compile.Configuration);
+                // The same Release configuration symbols the run build and its parameter gate use,
+                // so the listing agrees with what a run would compile.
+                var scan = WorkspaceParameters.Scan(snapshot, path, references,
+                    WorkspaceBuildIdentity.Configuration);
                 return Results.Json(new
                 {
                     path,
@@ -47,6 +54,11 @@ public static class WorkspaceParametersEndpoints
             {
                 return Results.Json(new { error = exception.Message }, Json,
                     statusCode: StatusCodes.Status404NotFound);
+            }
+            catch (EditorRenamePendingException)
+            {
+                return Results.Json(new { error = "rename-pending" }, Json,
+                    statusCode: StatusCodes.Status409Conflict);
             }
             catch (Exception exception) when (exception is EditorPathException or EditorValidationException)
             {

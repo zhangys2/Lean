@@ -39,7 +39,10 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             throw new EditorValidationException("Settings are required.");
         }
 
-        // Bad paths are client errors and surface before any compile or admission check.
+        // Bad paths are client errors and surface before any compile or admission check. A path
+        // named by a rename record that could not be finished is refused first, so a half-moved
+        // strategy is a 409 "rename-pending" rather than a 404 or a run without an id.
+        workspace.RefuseIfRenamePendingPath(request.Path);
         workspace.ValidateSourcePath(request.Path);
 
         // One run at a time: checked before compiling and again at admission.
