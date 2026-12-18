@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using WLStyle.Studio.Editor;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
@@ -21,6 +22,9 @@ public sealed record RunEventView(
 /// The only run shape that leaves the process (JSON and SSE). It is projected field by field from
 /// a manifest. Shape checks alone are not trusted: type names must be catalog entries, artifact
 /// paths must be exact known names, and the id and result link are those of the requested run.
+/// A workspace run (a manifest with a valid workspace source record) is the exception: its type is
+/// not a catalog entry and may share a name with one, so it is described from its own manifest
+/// record and its own fixed build identity, never from the built-in of the same name.
 /// Manifests from before <see cref="RunStore.CurrentSchema"/> are legacy: their identity,
 /// settings and paths are reported unavailable; only enum-mapped status and codes survive.
 /// </summary>
@@ -158,12 +162,18 @@ public sealed record RunView
         var resultId = status == RunStatus.Completed && string.Equals(manifest.ResultId, id, StringComparison.Ordinal)
             && string.Equals(manifest.Id, id, StringComparison.Ordinal) ? id : string.Empty;
         var launchedName = "build/" + Path.GetFileName(context.ConfiguredAssembly ?? string.Empty);
+        var workspaceBuildName = "build/" + WorkspaceBuildIdentity.AssemblyFileName;
+        // A workspace run is described from its own manifest record, never from the built-in
+        // catalog: its type is not a catalog entry and may share a name with one.
+        var workspaceSource = !legacy && WorkspaceSourceFacts.IsValid(manifest.WorkspaceSource)
+            ? manifest.WorkspaceSource
+            : null;
         // Symbols and parameters are vouched for only through the catalog entry that admitted the
         // run: its fixed universe and its declared parameter names.
-        context.Strategies.TryGetValue(manifest.Strategy ?? string.Empty, out var descriptor);
-        if (legacy)
+        StrategyDescriptor descriptor = null;
+        if (workspaceSource == null && !legacy)
         {
-            descriptor = null;
+            context.Strategies.TryGetValue(manifest.Strategy ?? string.Empty, out descriptor);
         }
         // The run view shows the catalog universe, not manifest text: symbols, traded symbols and
         // the wl-symbols passed value are projected only against the catalog fixed set.
@@ -173,9 +183,10 @@ public sealed record RunView
             Id = id,
             Status = status,
             Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
-            Strategy = legacy ? Unavailable : CatalogType(manifest.Strategy, context),
+            Strategy = legacy ? Unavailable
+                : workspaceSource != null ? TypeName(manifest.Strategy) : CatalogType(manifest.Strategy, context),
             Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = BoundSymbols(manifest.Symbols, descriptor),
+            Symbols = workspaceSource != null ? SafeSymbols(manifest.Symbols) : BoundSymbols(manifest.Symbols, descriptor),
             Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
             StartDate = legacy ? Unavailable : Date(manifest.StartDate),
             EndDate = legacy ? Unavailable : Date(manifest.EndDate),
@@ -184,24 +195,37 @@ public sealed record RunView
             Sizer = legacy ? Unavailable : OneOf(manifest.Sizer, BacktestValidation.Sizers),
             CommissionPerShare = legacy ? null : manifest.CommissionPerShare,
             SlippagePercent = legacy ? null : manifest.SlippagePercent,
-            Parameters = BoundParameters(manifest.Parameters, descriptor),
+            Parameters = workspaceSource != null ? SafeParameters(manifest.Parameters) : BoundParameters(manifest.Parameters, descriptor),
             PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
-                    ? new Dictionary<string, string>() : SafePassed(manifest.PassedParameters, descriptor),
+                    ? new Dictionary<string, string>()
+                    : SafePassed(manifest.PassedParameters, workspaceSource != null ? null : descriptor),
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
-            Requested = legacy ? SafeRequested(null) : SafeRequested(manifest.Requested, descriptor),
-            Effective = descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
-            BuildAssembly = !legacy && string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal)
+            Requested = legacy ? SafeRequested(null)
+                : workspaceSource != null ? SafeRequested(manifest.Requested) : SafeRequested(manifest.Requested, descriptor),
+            Effective = workspaceSource != null ? SafeEffective(manifest.Effective)
+                : descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
+            BuildAssembly = !legacy && (workspaceSource != null
+                    ? string.Equals(manifest.BuildAssembly, WorkspaceBuildIdentity.AssemblyName, StringComparison.Ordinal)
+                    : string.Equals(manifest.BuildAssembly, context.ConfiguredAssembly, StringComparison.Ordinal))
                 ? manifest.BuildAssembly : Unavailable,
-            LaunchedAssembly = !legacy && string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal)
+            LaunchedAssembly = !legacy && (workspaceSource != null
+                    ? string.Equals(manifest.LaunchedAssembly, workspaceBuildName, StringComparison.Ordinal)
+                    : string.Equals(manifest.LaunchedAssembly, launchedName, StringComparison.Ordinal))
                 ? manifest.LaunchedAssembly : Unavailable,
             BuildDigest = !legacy && manifest.BuildDigest != null && DigestPattern.IsMatch(manifest.BuildDigest)
                 ? manifest.BuildDigest : Unavailable,
-            // Studio records no source revision; any stored value is not served.
-            SourceRevision = Unavailable,
-            BuiltType = legacy ? Unavailable : CatalogType(manifest.BuiltType, context),
+            // A workspace run's recorded source revision is served only when it is the aggregate
+            // hash of its own manifest record; built-in runs record none.
+            SourceRevision = workspaceSource != null
+                    && string.Equals(manifest.SourceRevision, workspaceSource.AggregateHash, StringComparison.OrdinalIgnoreCase)
+                    && WorkspaceSourceFacts.HashPattern.IsMatch(manifest.SourceRevision ?? string.Empty)
+                ? manifest.SourceRevision
+                : Unavailable,
+            BuiltType = legacy ? Unavailable
+                : workspaceSource != null ? TypeName(manifest.BuiltType) : CatalogType(manifest.BuiltType, context),
             ConfigPath = legacy ? string.Empty : FixedPath(manifest.ConfigPath, "config/lean.json"),
             StdoutPath = legacy ? string.Empty : FixedPath(manifest.StdoutPath, "stdout.log"),
             StderrPath = legacy ? string.Empty : FixedPath(manifest.StderrPath, "stderr.log"),

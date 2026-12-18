@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
+using WLStyle.Studio.Editor;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
@@ -143,6 +144,18 @@ public sealed class RunCoordinator
     }
 
     public StrategyCatalog Catalog => _catalog;
+
+    /// <summary>True while a run holds the admission slot; checked before a workspace compile.</summary>
+    public bool HasActiveRun
+    {
+        get
+        {
+            lock (_admission)
+            {
+                return _current != null;
+            }
+        }
+    }
 
     public RootedPathResolver Resolver => _resolver;
 
@@ -364,6 +377,29 @@ public sealed class RunCoordinator
         {
             throw new SettingsRejectedException(errors);
         }
+        return await StartValidatedAsync(settings, descriptor, null).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Admits a run of one exact workspace build. The descriptor and the bytes come from the same
+    /// compile; the run snapshots those bytes and their sources, never the configured DLL or an
+    /// earlier build. Admission re-checks the active-run slot.
+    /// </summary>
+    public async Task<RunView> StartWorkspaceAsync(BacktestSettings settings, StrategyDescriptor descriptor,
+        WorkspaceBuild build)
+    {
+        ArgumentNullException.ThrowIfNull(build);
+        var errors = BacktestValidation.Validate(settings, descriptor, _resolver);
+        if (errors.Count != 0)
+        {
+            throw new SettingsRejectedException(errors);
+        }
+        return await StartValidatedAsync(settings, descriptor, build).ConfigureAwait(false);
+    }
+
+    private async Task<RunView> StartValidatedAsync(BacktestSettings settings, StrategyDescriptor descriptor,
+        WorkspaceBuild build)
+    {
         await SeamAsync("admit").ConfigureAwait(false);
 
         RunState state;
@@ -386,13 +422,21 @@ public sealed class RunCoordinator
                 }
                 throw new RunActiveException();
             }
-            if (!File.Exists(Path.ChangeExtension(_catalog.AssemblyPath, ".pdb")))
+            if (build == null)
             {
-                // Without a pdb Lean calls Assembly.LoadFrom, which can bind an already-loaded
-                // same-identity assembly instead of the snapshot; with one it loads the bytes.
+                if (!File.Exists(Path.ChangeExtension(_catalog.AssemblyPath, ".pdb")))
+                {
+                    // Without a pdb Lean calls Assembly.LoadFrom, which can bind an already-loaded
+                    // same-identity assembly instead of the snapshot; with one it loads the bytes.
+                    throw new BuildUnverifiableException();
+                }
+            }
+            else if (build.Assembly == null || build.Assembly.Length == 0
+                     || build.Symbols == null || build.Symbols.Length == 0)
+            {
                 throw new BuildUnverifiableException();
             }
-            var manifest = NewManifest(settings, descriptor);
+            var manifest = NewManifest(settings, descriptor, build);
             _store.Create(manifest);
             state = new RunState(manifest);
             // Retain the candidate before any fallible durable transition so a refused/unsynced
@@ -400,7 +444,7 @@ public sealed class RunCoordinator
             _current = state;
             try
             {
-                var digest = SnapshotBuild(manifest);
+                var digest = build == null ? SnapshotBuild(manifest) : SnapshotWorkspaceBuild(manifest, build);
                 if (!string.Equals(digest, descriptor.BuildDigest, StringComparison.Ordinal))
                 {
                     lock (state.Gate)
@@ -408,6 +452,10 @@ public sealed class RunCoordinator
                         CommitLocked(state, RunStatus.Failed, FailureCodes.BuildChanged, null, null);
                     }
                     throw new BuildChangedException(manifest.Id);
+                }
+                if (build != null)
+                {
+                    WriteWorkspaceSources(manifest, build);
                 }
                 lock (state.Gate)
                 {
@@ -945,7 +993,7 @@ public sealed class RunCoordinator
         return result;
     }
 
-    private RunManifest NewManifest(BacktestSettings settings, StrategyDescriptor descriptor)
+    private RunManifest NewManifest(BacktestSettings settings, StrategyDescriptor descriptor, WorkspaceBuild build = null)
     {
         var now = DateTimeOffset.UtcNow;
         var parameters = new Dictionary<string, string>(settings.Parameters ?? new Dictionary<string, string>(),
@@ -982,10 +1030,13 @@ public sealed class RunCoordinator
                     ? new ChartCaptureRequest(true, chartCapture.Symbols.ToArray(), chartCapture.Indicators.ToArray())
                     : new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>())),
             Effective = EffectiveSettings.Unknown(),
-            BuildAssembly = _options.AlgorithmAssembly,
+            BuildAssembly = build == null ? _options.AlgorithmAssembly : WorkspaceBuildIdentity.AssemblyName,
             BuiltType = descriptor.TypeName,
             EngineDigest = descriptor.EngineDigest,
-            SourceRevision = "unavailable",
+            SourceRevision = build == null ? "unavailable" : build.AggregateHash,
+            WorkspaceSource = build == null
+                ? null
+                : new WorkspaceSourceRecord(build.WorkspacePath, build.AggregateHash, build.FileHashes),
             CreatedUtc = now,
             UpdatedUtc = now,
             Events = new List<RunEvent>()
@@ -1004,13 +1055,22 @@ public sealed class RunCoordinator
     {
         var source = _catalog.AssemblyPath;
         var pdb = Path.ChangeExtension(source, ".pdb");
-        var name = Path.GetFileName(source);
-        var bytes = File.ReadAllBytes(source);
-        var symbols = File.ReadAllBytes(pdb);
+        return SnapshotBuildBytes(manifest, File.ReadAllBytes(source), File.ReadAllBytes(pdb),
+            Path.GetFileName(source), Path.GetFileName(pdb));
+    }
+
+    /// <summary>Snapshots one exact workspace build's bytes under their fixed identity.</summary>
+    private string SnapshotWorkspaceBuild(RunManifest manifest, WorkspaceBuild build) =>
+        SnapshotBuildBytes(manifest, build.Assembly, build.Symbols,
+            WorkspaceBuildIdentity.AssemblyFileName, WorkspaceBuildIdentity.SymbolsFileName);
+
+    private string SnapshotBuildBytes(RunManifest manifest, byte[] bytes, byte[] symbols,
+        string name, string pdbName)
+    {
         var folder = _store.Leaf(manifest.Id, "build");
         Directory.CreateDirectory(folder);
         var assemblyCopy = _store.Leaf(manifest.Id, "build/" + name);
-        var pdbCopy = _store.Leaf(manifest.Id, "build/" + Path.GetFileName(pdb));
+        var pdbCopy = _store.Leaf(manifest.Id, "build/" + pdbName);
         WriteNew(assemblyCopy, bytes);
         WriteNew(pdbCopy, symbols);
         foreach (var file in new[] { assemblyCopy, pdbCopy })
@@ -1028,6 +1088,87 @@ public sealed class RunCoordinator
         manifest.BuildDigest = "sha256:" + digest;
         return digest;
     }
+
+    /// <summary>
+    /// Writes the exact compiled sources into the run's read-only source/ folder, keeping their
+    /// workspace-relative paths. Runs before launch, inside admission.
+    /// </summary>
+    private void WriteWorkspaceSources(RunManifest manifest, WorkspaceBuild build)
+    {
+        var folder = _store.Leaf(manifest.Id, "source");
+        Directory.CreateDirectory(folder);
+        var directories = new List<string> { folder };
+        foreach (var (relative, bytes) in build.Sources.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            var destination = _store.Leaf(manifest.Id, "source/" + relative);
+            var parent = Path.GetDirectoryName(destination)!;
+            for (var current = parent; current.Length > folder.Length; current = Path.GetDirectoryName(current)!)
+            {
+                if (directories.Contains(current))
+                {
+                    break;
+                }
+                directories.Add(current);
+            }
+            Directory.CreateDirectory(parent);
+            WriteNew(destination, bytes);
+            File.SetUnixFileMode(destination, UnixFileMode.UserRead | UnixFileMode.GroupRead);
+        }
+        foreach (var directory in directories)
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute
+                                                 | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+        }
+        foreach (var directory in directories)
+        {
+            if (!RunStore.SyncDirectory(directory))
+            {
+                throw new IOException("The source snapshot is not durable.");
+            }
+        }
+        if (!RunStore.SyncDirectory(_store.RunDirectory(manifest.Id)))
+        {
+            throw new IOException("The source snapshot is not durable.");
+        }
+    }
+
+    /// <summary>
+    /// The exact compiled sources recorded for a workspace run. Null when the run does not exist or
+    /// carries no valid workspace source record. Throws <see cref="RunSourceMismatchException"/>
+    /// when a stored file no longer matches its recorded hash.
+    /// </summary>
+    public WorkspaceRunSource ReadSource(string id)
+    {
+        var manifest = Get(id);
+        if (manifest == null || !WorkspaceSourceFacts.IsValid(manifest.WorkspaceSource))
+        {
+            return null;
+        }
+        var record = manifest.WorkspaceSource;
+        var files = new List<WorkspaceRunSourceFile>();
+        foreach (var (relative, hash) in record.FileHashes.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            var path = _store.Leaf(id, "source/" + relative);
+            byte[] bytes;
+            try
+            {
+                bytes = File.ReadAllBytes(path);
+            }
+            catch (IOException)
+            {
+                throw new RunSourceMismatchException(id, relative);
+            }
+            if (bytes.Length > MaxSourceFileBytes
+                || !string.Equals(SourceHash.Compute(bytes), hash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new RunSourceMismatchException(id, relative);
+            }
+            files.Add(new WorkspaceRunSourceFile(relative, hash, SourceText.Decode(bytes)));
+        }
+        return new WorkspaceRunSource(record.WorkspacePath, record.AggregateHash, files);
+    }
+
+    private const int MaxSourceFileBytes = 1_048_576;
 
     private static void WriteNew(string path, byte[] bytes)
     {

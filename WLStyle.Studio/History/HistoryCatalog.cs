@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using QuantConnect.WLStyle.Studio.Api;
 using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
@@ -117,13 +118,17 @@ public sealed class HistoryCatalog
             var imported = _importer.TryImport(id, out var document) && document != null;
             var ownership = Ownership(rootFd, id);
             var (deletable, deleteReason) = DeleteOffer(ownership, imported ? document : null);
+            // A Studio workspace run records its compiled sources' aggregate hash in its own
+            // manifest; the imported result document never carries a source revision.
+            var recordedSourceHash = TryReadWorkspaceSourceHash(rootFd, id);
             HistoryRunSummary row;
             if (!imported)
             {
                 row = new HistoryRunSummary(
                     id, null, "unavailable", null, null,
                     null, null, new Dictionary<string, string>(StringComparer.Ordinal),
-                    null, null, ResultImporter.NotRecorded, "unavailable",
+                    null, recordedSourceHash,
+                    recordedSourceHash == null ? ResultImporter.NotRecorded : null, "unavailable",
                     "The result document could not be imported; no source file was changed.",
                     deletable, deleteReason);
                 if (filters.Parameter.HasValue)
@@ -135,6 +140,7 @@ public sealed class HistoryCatalog
             {
                 artifacts[id] = document.Artifacts;
                 var revision = document.Strategy.SourceRevision;
+                var sourceHash = revision?.Value ?? recordedSourceHash;
                 var (parameters, parametersTruncated) = CapParameters(document.Strategy.Parameters);
                 row = new HistoryRunSummary(
                     id, Cap(document.Strategy.Name), document.Run.Status,
@@ -144,8 +150,10 @@ public sealed class HistoryCatalog
                     filters.ResultHash == null
                         ? null
                         : HistoryArtifactHash.Compute(_roots, id, document.Artifacts, _hashLimit),
-                    revision?.Value,
-                    string.IsNullOrEmpty(revision?.Reason) ? ResultImporter.NotRecorded : revision.Reason,
+                    sourceHash,
+                    sourceHash != null
+                        ? null
+                        : string.IsNullOrEmpty(revision?.Reason) ? ResultImporter.NotRecorded : revision.Reason,
                     document.ScoreCard.Availability, document.ScoreCard.Reason,
                     deletable, deleteReason, parametersTruncated);
                 // Parameter filters match the recorded value, not the display copy.
@@ -182,6 +190,69 @@ public sealed class HistoryCatalog
             return null;
         }
     }
+
+    /// <summary>
+    /// The aggregate source hash a Studio workspace run recorded in its own manifest; null when
+    /// the folder has no readable manifest or no valid workspace source record. Read handle-
+    /// relative without following links, bounded like the eligibility read. History keeps its own
+    /// copy of the hash rule so it does not reference the Backtests namespace.
+    /// </summary>
+    private static string TryReadWorkspaceSourceHash(Fd rootFd, string id)
+    {
+        if (rootFd == null)
+        {
+            return null;
+        }
+        try
+        {
+            using var run = NativeRunFs.OpenDirectoryAt(rootFd, id);
+            using var fd = NativeRunFs.OpenFileAt(run, RunEligibility.ManifestName);
+            using var stream = NativeRunFs.ReadStream(fd);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[16 * 1024];
+            int read;
+            while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                if (buffer.Length + read > RunEligibility.MaxManifestBytes)
+                {
+                    return null;
+                }
+                buffer.Write(chunk, 0, read);
+            }
+            using var document = JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions { MaxDepth = 64 });
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (!string.Equals(property.Name, "workspaceSource", StringComparison.OrdinalIgnoreCase)
+                    || property.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+                foreach (var field in property.Value.EnumerateObject())
+                {
+                    if (string.Equals(field.Name, "aggregateHash", StringComparison.OrdinalIgnoreCase)
+                        && field.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var hash = field.Value.GetString();
+                        return IsLowerHexHash(hash) ? hash : null;
+                    }
+                }
+                return null;
+            }
+            return null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsLowerHexHash(string value) =>
+        value != null && value.Length == 64
+        && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     /// <summary>Null when the folder has no ownership sentinel (or delete is unsupported here).</summary>
     private static EligibilityVerdict Ownership(Fd rootFd, string id)

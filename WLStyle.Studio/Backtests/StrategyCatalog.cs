@@ -180,6 +180,43 @@ public sealed class StrategyCatalog
         ? null
         : List().FirstOrDefault(strategy => string.Equals(strategy.TypeName, typeName, StringComparison.Ordinal));
 
+    /// <summary>
+    /// Describes one strategy type from given assembly bytes (a workspace run build) with the same
+    /// rules <see cref="List"/> uses: the digest of these exact bytes, opt-in keys read from these
+    /// bytes, base keys gated on the engine contract, and the same parameter/validation tables.
+    /// Metadata reads only; no assembly is loaded. Returns null when the bytes do not contain this
+    /// runnable type (fail closed).
+    /// </summary>
+    public StrategyDescriptor DescribeFromBytes(byte[] assembly, string typeName)
+    {
+        if (assembly == null || assembly.Length == 0 || assembly.Length > StudioCapabilityReader.MaxAssemblyBytes
+            || string.IsNullOrEmpty(typeName))
+        {
+            return null;
+        }
+        IReadOnlyList<string> names;
+        try
+        {
+            names = ReadStrategyTypeNames(assembly);
+        }
+        catch (Exception exception) when (exception is BadImageFormatException or ArgumentException
+                                           or InvalidOperationException)
+        {
+            return null;
+        }
+        if (!names.Contains(typeName, StringComparer.Ordinal))
+        {
+            return null;
+        }
+        var (contractVersion, engineDigest) = ReadContract();
+        var optIn = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        if (StudioCapabilityReader.TryReadOptInKeys(assembly, typeName, P5GContractVersion, out var keys))
+        {
+            optIn[typeName] = keys;
+        }
+        return Describe(typeName, Digest(assembly), contractVersion, engineDigest, optIn);
+    }
+
     /// <summary>Lowercase hex SHA-256 of exactly these bytes; the same format P4 sidecars bind to.</summary>
     public static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 

@@ -1,0 +1,115 @@
+using System.Text.RegularExpressions;
+using WLStyle.Studio.Editor;
+
+namespace QuantConnect.WLStyle.Studio.Backtests;
+
+/// <summary>
+/// One request compiles one workspace strategy and backtests exactly that build. The selected
+/// file plus shared/** is compiled against the assemblies beside the configured launcher; the
+/// built bytes must yield exactly one runnable WLStrategyBase type, and the run snapshots those
+/// bytes and their sources. Built-in strategies keep running through POST /api/backtests.
+/// </summary>
+public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileService compile,
+    RunCoordinator coordinator)
+{
+    private static readonly Regex SafeFieldPattern = new("^[A-Za-z][A-Za-z0-9_-]{0,39}$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public async Task<RunView> StartAsync(WorkspaceRunRequest request, CancellationToken cancellationToken)
+    {
+        if (request == null)
+        {
+            throw new EditorValidationException("A JSON body is required.");
+        }
+        if (request.Unknown.Count != 0)
+        {
+            throw new SettingsRejectedException(request.Unknown.Keys
+                .Select(name => new ValidationError(SafeField(name), "Unrecognized setting.")).ToArray());
+        }
+        if (string.IsNullOrWhiteSpace(request.Path))
+        {
+            throw new EditorValidationException("A workspace path is required.");
+        }
+        if (string.IsNullOrWhiteSpace(request.SourceHash))
+        {
+            throw new EditorValidationException("A source hash is required.");
+        }
+        if (request.Settings == null)
+        {
+            throw new EditorValidationException("Settings are required.");
+        }
+
+        // Bad paths are client errors and surface before any compile or admission check.
+        workspace.ValidateSourcePath(request.Path);
+
+        // One run at a time: checked before compiling and again at admission.
+        if (coordinator.HasActiveRun)
+        {
+            throw new RunActiveException();
+        }
+
+        WorkspaceCompileResult compiled;
+        try
+        {
+            compiled = await compile.CompileWorkspaceAsync(
+                new CompileRequestDto(request.SourceHash, request.Path), cancellationToken).ConfigureAwait(false);
+        }
+        catch (EditorNotFoundException)
+        {
+            // The file vanished after validation: it no longer matches the requested hash.
+            throw new WorkspaceSourceChangedException();
+        }
+        if (compiled.Outcome == WorkspaceCompileOutcome.SourceChanged)
+        {
+            throw new WorkspaceSourceChangedException();
+        }
+        if (compiled.Outcome != WorkspaceCompileOutcome.Success)
+        {
+            // Failed or cancelled (client disconnect): no run starts either way.
+            throw new WorkspaceCompileFailedException(compiled);
+        }
+
+        IReadOnlyList<string> typeNames;
+        try
+        {
+            typeNames = StrategyCatalog.ReadStrategyTypeNames(compiled.Assembly);
+        }
+        catch (Exception exception) when (exception is BadImageFormatException or ArgumentException
+                                           or InvalidOperationException)
+        {
+            throw new WorkspaceCompileFailedException(compiled);
+        }
+        if (typeNames.Count != 1)
+        {
+            var diagnostic = new CompileDiagnosticDto(request.Path, 0, 0, 0, 0, "error",
+                typeNames.Count == 0 ? "STUDIO005" : "STUDIO006",
+                typeNames.Count == 0
+                    ? "The compiled file contains no runnable WLStrategyBase strategy."
+                    : $"The compiled file contains {typeNames.Count} runnable strategies; exactly one is required.");
+            throw new WorkspaceCompileFailedException(compiled with
+            {
+                Diagnostics = compiled.Diagnostics.Concat(new[] { diagnostic }).ToArray()
+            });
+        }
+        var typeName = typeNames[0];
+        var descriptor = coordinator.Catalog.DescribeFromBytes(compiled.Assembly, typeName);
+        if (descriptor == null)
+        {
+            throw new WorkspaceCompileFailedException(compiled);
+        }
+
+        // The compiled file defines the strategy; a request-carried strategy name is not
+        // authoritative and is replaced with the type the build actually contains.
+        var settings = request.Settings;
+        settings.Strategy = typeName;
+
+        var build = new WorkspaceBuild(request.Path, compiled.AggregateHash,
+            compiled.Sources.ToDictionary(pair => pair.Key, pair => SourceHash.Compute(pair.Value),
+                StringComparer.Ordinal),
+            compiled.Sources, compiled.Assembly, compiled.Symbols);
+        return await coordinator.StartWorkspaceAsync(settings, descriptor, build).ConfigureAwait(false);
+    }
+
+    private static string SafeField(string name) =>
+        name != null && SafeFieldPattern.IsMatch(name) ? name : "request";
+}
