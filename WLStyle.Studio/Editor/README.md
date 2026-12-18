@@ -121,42 +121,52 @@ configuration as the Lean project outputs built by the test run.
 Beside the editor API, the host exposes the workspace strategy lifecycle under
 `/api/workspace` (see the Studio readme for the full contract):
 `GET /api/workspace/strategies` (workspace files plus read-only built-ins, each
-with `cloneable` and a `reason` from the same code the clone uses),
+with `cloneable` and a `reason` from the same code the clone uses, cached per
+built-in file content hash so the list stays fast after the first call),
 `POST .../create` (template; class name from the file name, refused when it is
 a reserved or contextual keyword or `WLStrategyBase`), `POST .../clone`
-(workspace file or catalog built-in, class renamed through syntax tokens; the
-rename is refused when it could change meaning, and a built-in whose source
-file declares several runnable strategies is refused because the copy could
-never run), `POST .../rename` and `POST .../delete` (source hash required;
-rename checks everything before moving anything, then moves the source and
-the settings, and a retry completes an interrupted rename; delete goes to a
-recoverable `.studio/trash/` with list and restore, and restore checks both
-targets before moving either file), `POST .../restore-run` (a run's
-hash-verified source as a new file), `GET`/`PUT /api/workspace/settings`
-(per-strategy remembered settings at `.studio/strategies/<path>.json`,
-revision-checked PUTs; the run id is not created for a source that no longer
-exists) and `GET /api/workspace/parameters` (literal `AddParameter` calls read
-from Roslyn syntax trees only: an explicit type argument sets the type,
-otherwise C# inference over the literals; only bare/`this.`/`base.` calls
-count; one row per exact name, with case-differing names listed separately as
-not editable and never blocking a run; base classes resolved by full type name
-across all partial parts, respecting namespaces and `using` lines, and an
-unresolvable chain lists the strategy's own parameters not editable with a
-reason instead of guessing). A settings file whose source does not exist is a
-leftover: New, Clone, Rename and Restore to that path move it aside, without
-loss, to a unique dot-name the settings API never reads, instead of inheriting
-it. All of them hold the workspace lock, refuse links and dot-segment paths,
-never overwrite an existing target (atomic no-replace renames) and are refused
-while a compile is running. New files are created with an atomic no-replace
-rename (`renameat2` with `RENAME_NOREPLACE` on Linux), so two concurrent
-creates cannot both win.
+(workspace file or catalog built-in; the class rename is semantic — exactly the
+tokens whose symbol is the strategy class, verified by recompiling the renamed
+text in memory with the same sources and references, refused when it would
+introduce errors or change any other binding — and a built-in whose source file
+declares several runnable strategies is refused because the copy could never
+run; a particular target name can still be refused), `POST .../rename` and
+`POST .../delete` (source hash required; rename checks everything before moving
+anything, then writes and syncs a recovery record at `.studio/rename.json`
+before the first move, moves the leftover aside, the source and the settings,
+and deletes the record — every lock-taking operation finishes a pending record
+first, so an interrupted rename is completed by the next operation of any kind
+and no run or save can fork the id between the moves; a missing source is a
+404), `POST .../restore-run` (a run's hash-verified source as a new file),
+`GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
+`.studio/strategies/<path>.json`, revision-checked PUTs; the run id is not
+created for a source that no longer exists) and `GET /api/workspace/parameters`
+(the bound `AddParameter` calls of the strategy class, read from one in-memory
+Roslyn compilation against the run references: the type is the bound `T`
+however spelled, values are the compiler's constant values converted to `T`,
+and a call is editable only when it always runs during an `Initialize`
+override; one row per exact name, with case-differing names listed separately
+as not editable and never blocking a run; an unresolvable base chain, several
+strategies or a missing reference set return a clear `reason` with no editable
+rows). A settings file whose source does not exist is a leftover: New
+(including the editor's New File PUT), Clone, Rename and Restore to that path
+move it aside, without loss, to a unique dot-name the settings API never reads,
+instead of inheriting it. All of them hold the workspace lock, refuse links and
+dot-segment paths, never overwrite an existing target (atomic no-replace
+renames) and are refused while a compile is running. New files are created with
+an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE` on Linux), so
+two concurrent creates cannot both win.
 
 ## Licences
 
 System.* / Microsoft.AspNetCore.* are part of the .NET 10 SDK (MIT licence).
 Microsoft.CodeAnalysis.CSharp 4.8.0 (MIT licence, with Microsoft.CodeAnalysis.Common
-4.8.0) is used for syntax-tree-only source reading (parameters, class renaming);
-no strategy code is compiled, loaded or run by these readers. 4.8.0 is the
-version already present in the local NuGet cache, so restore stays offline.
-Tests use NUnit 4.2.2 (MIT), NUnit3TestAdapter 4.6.0 (MIT) and
-Microsoft.NET.Test.Sdk 16.9.4 (MIT), already available in the local NuGet cache.
+4.8.0) is used for the semantic source analysis (parameters, class renaming):
+one in-memory compilation per analysis, bound against the .NET reference set
+plus the run assembly references, never emitted, loaded or run — no strategy
+code is compiled to disk or executed by these readers. 4.8.0 is the version
+already present in the local NuGet cache, so restore stays offline; its
+newest parseable language version (`LanguageVersion.Preview`) is used because
+it predates the C# version the net10.0 SDK defaults to. Tests use NUnit 4.2.2
+(MIT), NUnit3TestAdapter 4.6.0 (MIT) and Microsoft.NET.Test.Sdk 16.9.4 (MIT),
+already available in the local NuGet cache.
