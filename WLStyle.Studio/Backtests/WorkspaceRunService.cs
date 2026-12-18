@@ -63,9 +63,13 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
         {
             throw new WorkspaceSourceChangedException();
         }
+        if (compiled.Outcome == WorkspaceCompileOutcome.Cancelled)
+        {
+            // A client disconnect cancels the compile; surface cancellation, not a 422.
+            throw new OperationCanceledException(cancellationToken);
+        }
         if (compiled.Outcome != WorkspaceCompileOutcome.Success)
         {
-            // Failed or cancelled (client disconnect): no run starts either way.
             throw new WorkspaceCompileFailedException(compiled);
         }
 
@@ -92,6 +96,28 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             });
         }
         var typeName = typeNames[0];
+
+        // The one runnable type must be declared in the selected file, not only in shared/**:
+        // otherwise a strategy living in shared/ would run when any file is selected. Decided from
+        // the build's portable pdb (method documents plus Roslyn's TypeDefinitionDocuments custom
+        // debug information), never by text search; a partial class with a part in the selected
+        // file counts as declared there. Unreadable symbols fail closed.
+        var declaredInSelectedFile = compiled.TypeDeclarations != null
+            && compiled.TypeDeclarations.TryGetValue(typeName, out var declaringFiles)
+            && declaringFiles.Contains(request.Path, StringComparer.Ordinal);
+        if (!declaredInSelectedFile)
+        {
+            var diagnostic = new CompileDiagnosticDto(request.Path, 0, 0, 0, 0, "error",
+                "STUDIO008",
+                compiled.TypeDeclarations == null
+                    ? "The build's portable symbols could not be read, so the strategy's declaring file cannot be verified."
+                    : $"The runnable strategy {typeName} is not declared in the selected file '{request.Path}'; select the file that declares it.");
+            throw new WorkspaceCompileFailedException(compiled with
+            {
+                Diagnostics = compiled.Diagnostics.Concat(new[] { diagnostic }).ToArray()
+            });
+        }
+
         var descriptor = coordinator.Catalog.DescribeFromBytes(compiled.Assembly, typeName);
         if (descriptor == null)
         {
@@ -107,7 +133,7 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             compiled.Sources.ToDictionary(pair => pair.Key, pair => SourceHash.Compute(pair.Value),
                 StringComparer.Ordinal),
             compiled.Sources, compiled.Assembly, compiled.Symbols);
-        return await coordinator.StartWorkspaceAsync(settings, descriptor, build).ConfigureAwait(false);
+        return await coordinator.StartWorkspaceAsync(settings, descriptor, build, cancellationToken).ConfigureAwait(false);
     }
 
     private static string SafeField(string name) =>

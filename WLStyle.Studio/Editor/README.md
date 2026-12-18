@@ -87,6 +87,10 @@ replacement characters, but saves are rejected and leave the original bytes inta
   Lean assembly uses that name) with a portable pdb, and returns the built DLL
   and pdb bytes to the caller together with the exact compiled sources and their
   hashes. The output directory is deleted after the bytes are read. The result
+  also carries the type-to-declaring-file map read from the portable pdb (method
+  sequence-point documents plus Roslyn's TypeDefinitionDocuments custom debug
+  information), which the run admission uses to require the one runnable strategy
+  to be declared in the selected file. The result
   carries an explicit outcome: success, source-changed (the selected file or a
   compiled shared file changed before or during the build), failed, or cancelled
   (client disconnect — no run may start).

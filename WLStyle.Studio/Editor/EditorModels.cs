@@ -59,6 +59,8 @@ public enum WorkspaceCompileOutcome
 /// Result of a workspace run build. <see cref="Sources"/>, <see cref="Assembly"/> and
 /// <see cref="Symbols"/> are present only on <see cref="WorkspaceCompileOutcome.Success"/>;
 /// <see cref="AggregateHash"/> is the aggregate hash over exactly the compiled sources.
+/// <see cref="TypeDeclarations"/> maps each compiled type to the workspace-relative files that
+/// declare it (from the build's portable pdb); null when the symbols could not be read.
 /// </summary>
 public sealed record WorkspaceCompileResult(
     WorkspaceCompileOutcome Outcome,
@@ -68,7 +70,8 @@ public sealed record WorkspaceCompileResult(
     IReadOnlyList<CompileDiagnosticDto> Diagnostics,
     IReadOnlyDictionary<string, byte[]> Sources,
     byte[] Assembly,
-    byte[] Symbols);
+    byte[] Symbols,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? TypeDeclarations = null);
 
 public sealed class EditorValidationException(string message) : Exception(message);
 

@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
 
@@ -343,5 +345,117 @@ public class WorkspaceRunApiTests
 
         var unknown = await host.Client.GetAsync("/api/runs/run-00000000-0000/source");
         Assert.AreEqual(HttpStatusCode.NotFound, unknown.StatusCode);
+
+        // A pre-change manifest has no workspaceSource property at all: remove the key the new
+        // writer emitted and re-read the run view and History.
+        var node = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+        node.Remove("workspaceSource");
+        File.WriteAllText(manifestPath, node.ToJsonString());
+
+        var viewAfter = await host.Client.GetAsync($"/api/runs/{id}");
+        Assert.AreEqual(HttpStatusCode.OK, viewAfter.StatusCode);
+        using var viewAfterDocument = JsonDocument.Parse(await viewAfter.Content.ReadAsStringAsync());
+        Assert.AreEqual(BacktestTestSupport.Strategy, viewAfterDocument.RootElement.GetProperty("strategy").GetString());
+        Assert.AreEqual("unavailable", viewAfterDocument.RootElement.GetProperty("sourceRevision").GetString());
+
+        var history = await host.Client.GetAsync("/api/history");
+        Assert.AreEqual(HttpStatusCode.OK, history.StatusCode);
+        using var historyDocument = JsonDocument.Parse(await history.Content.ReadAsStringAsync());
+        var row = historyDocument.RootElement.EnumerateArray()
+            .First(item => item.GetProperty("id").GetString() == id);
+        Assert.AreEqual(JsonValueKind.Null, row.GetProperty("sourceHash").ValueKind,
+            "a manifest without the property records no source hash");
+        Assert.AreEqual("not recorded by source", row.GetProperty("sourceHashReason").GetString());
+    }
+
+    [Test]
+    public async Task CancelledCompileSurfacesCancellationAndStartsNoRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-cancelled-compile");
+        AddRunReferences(roots, real: false);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Good.cs"), GoodSource);
+        var dotnet = WriteFakeDotnet(roots, "sleep 30\nexit 0");
+        await using var host = await BacktestHostFixture.StartAsync(roots, EditorOverrides(roots, dotnet));
+        var service = host.Services.GetRequiredService<WorkspaceRunService>();
+        var coordinator = host.Services.GetRequiredService<RunCoordinator>();
+        var hash = await SourceHashOf(host, "Good.cs");
+        using var cancellation = new CancellationTokenSource();
+
+        var pending = service.StartAsync(new WorkspaceRunRequest
+        {
+            Path = "Good.cs",
+            SourceHash = hash,
+            Settings = new BacktestSettings { Dataset = "local-lean" }
+        }, cancellation.Token);
+        await Task.Delay(400);
+        cancellation.Cancel();
+
+        Assert.CatchAsync<OperationCanceledException>(async () => await pending,
+            "a cancelled compile surfaces cancellation, not a 422 compile-failed");
+        Assert.IsEmpty(await RunIds(host), "no run folder may be created");
+        Assert.IsFalse(coordinator.HasActiveRun, "the admission slot stays free");
+    }
+
+    [Test]
+    public async Task DisconnectAfterCompileBeforeAdmissionStartsNoRun()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-cancel-admission");
+        AddRunReferences(roots, real: false);
+        var dotnet = WriteFakeDotnet(roots, "exit 0");
+        await using var host = await BacktestHostFixture.StartAsync(roots, EditorOverrides(roots, dotnet));
+        var coordinator = host.Services.GetRequiredService<RunCoordinator>();
+
+        var assemblyPath = Path.Combine(roots.Lean, "fixtures", "QuantConnect.Algorithm.CSharp.dll");
+        var pdbPath = Path.ChangeExtension(assemblyPath, ".pdb");
+        Assume.That(File.Exists(assemblyPath) && File.Exists(pdbPath), "Release fixtures not built");
+        var assembly = File.ReadAllBytes(assemblyPath);
+        var descriptor = coordinator.Catalog.DescribeFromBytes(assembly, BacktestTestSupport.Strategy);
+        Assume.That(descriptor is { Runnable: true }, "the fixture engine contract is not available");
+
+        var settings = new BacktestSettings
+        {
+            Strategy = BacktestTestSupport.Strategy,
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Resolution = "Minute",
+            StartDate = "2013-10-07",
+            EndDate = "2013-10-08",
+            StartingCapital = 100000m,
+            MarginFactor = 1m,
+            Sizer = "Quantity",
+            CommissionPerShare = 0m,
+            SlippagePercent = 0m
+        };
+        var build = new WorkspaceBuild(
+            "Strategy.cs",
+            "aggregate",
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["Strategy.cs"] = "hash" },
+            new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["Strategy.cs"] = new byte[] { 1, 2, 3 } },
+            assembly,
+            File.ReadAllBytes(pdbPath));
+
+        // The client disconnects in the window after the compile and before admission.
+        using var cancellation = new CancellationTokenSource();
+        coordinator.Gate = name =>
+        {
+            if (name == "admit")
+            {
+                cancellation.Cancel();
+            }
+            return Task.CompletedTask;
+        };
+        try
+        {
+            Assert.CatchAsync<OperationCanceledException>(async () =>
+                    await coordinator.StartWorkspaceAsync(settings, descriptor!, build, cancellation.Token),
+                "a disconnect before admission starts no run");
+        }
+        finally
+        {
+            coordinator.Gate = null;
+        }
+
+        Assert.IsEmpty(await RunIds(host), "no run folder may be created");
+        Assert.IsFalse(coordinator.HasActiveRun, "the admission slot stays free");
     }
 }

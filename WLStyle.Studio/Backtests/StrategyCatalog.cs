@@ -181,11 +181,13 @@ public sealed class StrategyCatalog
         : List().FirstOrDefault(strategy => string.Equals(strategy.TypeName, typeName, StringComparison.Ordinal));
 
     /// <summary>
-    /// Describes one strategy type from given assembly bytes (a workspace run build) with the same
-    /// rules <see cref="List"/> uses: the digest of these exact bytes, opt-in keys read from these
-    /// bytes, base keys gated on the engine contract, and the same parameter/validation tables.
-    /// Metadata reads only; no assembly is loaded. Returns null when the bytes do not contain this
-    /// runnable type (fail closed).
+    /// Describes one strategy type from given assembly bytes (a workspace run build). The digest is
+    /// of these exact bytes, opt-in keys are read from these bytes, and base keys are gated on the
+    /// engine contract. Unlike <see cref="List"/>, no name-keyed table applies: a workspace type
+    /// may share a name with a built-in, so <see cref="FixedSettings"/>, <see cref="StandaloneMargins"/>,
+    /// <see cref="DeclaredDefaults"/> and the parameter sidecar are never consulted — only facts
+    /// from these bytes plus the engine contract describe the type. Metadata reads only; no assembly
+    /// is loaded. Returns null when the bytes do not contain this runnable type (fail closed).
     /// </summary>
     public StrategyDescriptor DescribeFromBytes(byte[] assembly, string typeName)
     {
@@ -214,7 +216,7 @@ public sealed class StrategyCatalog
         {
             optIn[typeName] = keys;
         }
-        return Describe(typeName, Digest(assembly), contractVersion, engineDigest, optIn);
+        return Describe(typeName, Digest(assembly), contractVersion, engineDigest, optIn, nameKeyedTables: false);
     }
 
     /// <summary>Lowercase hex SHA-256 of exactly these bytes; the same format P4 sidecars bind to.</summary>
@@ -339,12 +341,34 @@ public sealed class StrategyCatalog
     }
 
     private StrategyDescriptor Describe(string typeName, string digest, int contractVersion,
-        string engineDigest, IReadOnlyDictionary<string, IReadOnlyList<string>> optInMap)
+        string engineDigest, IReadOnlyDictionary<string, IReadOnlyList<string>> optInMap,
+        bool nameKeyedTables = true)
     {
-        var (parameters, availability, reason) = ReadParameters(typeName, digest);
+        // Name-keyed tables (fixed settings, standalone margins, declared defaults, the parameter
+        // sidecar) bind a BUILT-IN type name. A workspace descriptor (nameKeyedTables: false) may
+        // share that name, so it uses none of them: only its own bytes plus the engine contract.
+        IReadOnlyList<ParameterDescriptor> parameters;
+        string availability;
+        string? reason;
+        if (nameKeyedTables)
+        {
+            (parameters, availability, reason) = ReadParameters(typeName, digest);
+        }
+        else
+        {
+            parameters = Array.Empty<ParameterDescriptor>();
+            availability = MetadataUnavailable;
+            reason = "No parameter metadata is bound to a workspace build.";
+        }
         var shortName = typeName[(typeName.LastIndexOf('.') + 1)..];
-        FixedSettings.TryGetValue(typeName, out var fixedValues);
-        decimal? standaloneMargin = StandaloneMargins.TryGetValue(typeName, out var marginValue) ? marginValue : null;
+        Dictionary<string, string>? fixedValues = null;
+        if (nameKeyedTables)
+        {
+            FixedSettings.TryGetValue(typeName, out fixedValues);
+        }
+        decimal? standaloneMargin = nameKeyedTables && StandaloneMargins.TryGetValue(typeName, out var marginValue)
+            ? marginValue
+            : null;
         // Opt-in keys come from the strategy's own build-bound attribute, parsed from the same bytes
         // as the descriptor digest. Missing attribute / version mismatch => unknown.
         IReadOnlyList<string> optIn = optInMap != null && optInMap.TryGetValue(typeName, out var declaredKeys)

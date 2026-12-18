@@ -112,7 +112,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         return new WorkspaceCompileResult(outcome, core.CurrentHash, core.ScopeAggregate,
             stopwatch.ElapsedMilliseconds, core.Diagnostics,
             outcome == WorkspaceCompileOutcome.Success ? core.Snapshot : null,
-            core.Assembly, core.Symbols);
+            core.Assembly, core.Symbols, core.TypeDeclarations);
     }
 
     /// <summary>One compile's scope: what is compiled, checked against, and referenced.</summary>
@@ -133,7 +133,8 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
         string ScopeAggregate,          // aggregate over exactly the compiled snapshot
         IReadOnlyList<CompileDiagnosticDto> Diagnostics,
         IReadOnlyDictionary<string, byte[]> Snapshot,
-        byte[] Assembly, byte[] Symbols);
+        byte[] Assembly, byte[] Symbols,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> TypeDeclarations = null);
 
     private async Task<CompileResultDto> CompileExclusiveAsync(CompileRequestDto request, CancellationToken cancellationToken)
     {
@@ -279,6 +280,7 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                           diagnostics.All(d => d.Severity != "error");
             byte[] assembly = null;
             byte[] symbols = null;
+            IReadOnlyDictionary<string, IReadOnlyList<string>> typeDeclarations = null;
             if (success && scope.CaptureOutput)
             {
                 var outputDirectory = Path.Combine(buildDirectory, "bin", scope.Configuration);
@@ -294,12 +296,14 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
                 {
                     assembly = File.ReadAllBytes(assemblyPath);
                     symbols = File.ReadAllBytes(symbolsPath);
+                    typeDeclarations = ReadTypeDeclarations(assembly, symbols, srcDirectory);
                 }
             }
             return new CoreResult(Stale: false, StaleMessage: null,
                 Cancelled: cancelled, TimedOut: timedOut, Success: success,
                 CurrentHash: postHash, ScopeAggregate: preAggregate,
-                Diagnostics: diagnostics, Snapshot: snapshot, Assembly: assembly, Symbols: symbols);
+                Diagnostics: diagnostics, Snapshot: snapshot, Assembly: assembly, Symbols: symbols,
+                TypeDeclarations: typeDeclarations);
         }
         finally
         {
@@ -317,6 +321,46 @@ public sealed class CompileService(StrategyWorkspace workspace, CompileOptions o
             CurrentHash: currentHash, ScopeAggregate: scopeAggregate,
             Diagnostics: new[] { ServiceDiagnostic("STUDIO001", message) },
             Snapshot: snapshot, Assembly: null, Symbols: null);
+
+    /// <summary>
+    /// Maps each compiled type to the workspace-relative files that declare it, read from the
+    /// build's portable pdb while the build directory still exists. Null when the symbols cannot
+    /// be read; the run admission fails closed on that. Documents outside the compiled source
+    /// tree are dropped.
+    /// </summary>
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ReadTypeDeclarations(
+        byte[] assembly, byte[] symbols, string srcDirectory)
+    {
+        var documents = TypeDeclarationReader.ReadTypeDeclarationDocuments(assembly, symbols);
+        if (documents == null)
+        {
+            return null;
+        }
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var (typeName, names) in documents)
+        {
+            var relative = new List<string>();
+            foreach (var name in names)
+            {
+                string path;
+                try
+                {
+                    path = Path.GetRelativePath(srcDirectory, Path.GetFullPath(name));
+                }
+                catch (Exception exception) when (exception is ArgumentException or IOException)
+                {
+                    continue;
+                }
+                if (path.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(path))
+                {
+                    continue;
+                }
+                relative.Add(path.Replace('\\', '/'));
+            }
+            result[typeName] = relative;
+        }
+        return result;
+    }
 
     private string WriteProject(string buildDirectory, IReadOnlyList<string> references,
         string assemblyName, bool portableSymbols)

@@ -49,18 +49,30 @@ the saved file's hash from the editor API. The build references the five Lean
 assemblies beside the configured launcher, uses the fixed assembly name
 `WLStyle.Workspace.Strategy` with a portable pdb, and must yield exactly one
 runnable `WLStrategyBase` type (metadata reads only; the assembly is never
-loaded into Studio). `settings.strategy` is not authoritative — the compiled
-file defines the strategy.
+loaded into Studio), and that type must be declared in the selected file — a
+strategy that lives only in `shared/**` is refused (decided from the build's
+portable pdb, so a partial class with a part in the selected file counts).
+`settings.strategy` is not authoritative — the compiled file defines the
+strategy. A workspace descriptor uses only facts from its own bytes plus the
+engine contract: a workspace type that shares a built-in's name does not
+inherit the built-in's pinned settings. Workspace strategies do not accept
+`settings.parameters` yet (parameter parsing is a later PR); supplying them is
+refused with **400**.
 
 Responses: **202** `{ id, status, resultUrl }` as `/api/backtests`;
 **409** `source-changed` when the file no longer matches, also if it (or a
 compiled shared file) changes during the compile; **409** `another-run-active`,
 checked before compiling and again at admission; **422** `compile-failed` with
-the existing diagnostic shape (compile errors, zero or several strategies);
-**400** for bad paths or settings; **404** for a missing file; **429** when a
-compile is already running. Same body cap, login and CSRF protection as the
-existing endpoints. If the client disconnects during the compile, the compile
-is cancelled and no run starts. No failure path creates a run folder.
+the existing diagnostic shape (compile errors, zero or several strategies, or
+the one strategy not declared in the selected file); **400** for bad paths or
+settings, and for a compiled source path that is nested deeper or longer than
+the run delete budget allows (the run would otherwise be undeletable; refused
+before any run folder is created, naming the file); **404** for a missing file;
+**429** when a compile is already running. Same body cap, login and CSRF
+protection as the existing endpoints. If the client disconnects during the
+compile or before admission, the compile is cancelled and no run starts; after
+the run is created a disconnect changes nothing. No failure before admission
+creates a run folder.
 
 The run snapshots the compiled bytes into its `build/` folder under the fixed
 name and launches them through the existing digest checks — never the

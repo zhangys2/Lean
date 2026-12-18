@@ -164,14 +164,19 @@ public sealed record RunView
         var launchedName = "build/" + Path.GetFileName(context.ConfiguredAssembly ?? string.Empty);
         var workspaceBuildName = "build/" + WorkspaceBuildIdentity.AssemblyFileName;
         // A workspace run is described from its own manifest record, never from the built-in
-        // catalog: its type is not a catalog entry and may share a name with one.
-        var workspaceSource = !legacy && WorkspaceSourceFacts.IsValid(manifest.WorkspaceSource)
-            ? manifest.WorkspaceSource
+        // catalog: its type is not a catalog entry and may share a name with one. A record that
+        // is present but invalid is still a workspace run — it must not fall back to the
+        // built-in catalog lookup of the same name; its identity and settings are reported
+        // unavailable instead.
+        var workspaceRecord = !legacy ? manifest.WorkspaceSource : null;
+        var workspaceSource = workspaceRecord != null && WorkspaceSourceFacts.IsValid(workspaceRecord)
+            ? workspaceRecord
             : null;
+        var workspaceRun = workspaceRecord != null;
         // Symbols and parameters are vouched for only through the catalog entry that admitted the
         // run: its fixed universe and its declared parameter names.
         StrategyDescriptor descriptor = null;
-        if (workspaceSource == null && !legacy)
+        if (!workspaceRun && !legacy)
         {
             context.Strategies.TryGetValue(manifest.Strategy ?? string.Empty, out descriptor);
         }
@@ -184,9 +189,13 @@ public sealed record RunView
             Status = status,
             Phase = persistenceFault ? RunStatus.PersistenceFault : OneOf(manifest.Phase, RunStatus.All),
             Strategy = legacy ? Unavailable
-                : workspaceSource != null ? TypeName(manifest.Strategy) : CatalogType(manifest.Strategy, context),
+                : workspaceRun
+                    ? workspaceSource != null ? TypeName(manifest.Strategy) : Unavailable
+                    : CatalogType(manifest.Strategy, context),
             Dataset = !legacy && manifest.Dataset == BacktestValidation.LocalDataset ? manifest.Dataset : Unavailable,
-            Symbols = workspaceSource != null ? SafeSymbols(manifest.Symbols) : BoundSymbols(manifest.Symbols, descriptor),
+            Symbols = workspaceRun
+                ? workspaceSource != null ? SafeSymbols(manifest.Symbols) : Array.Empty<string>()
+                : BoundSymbols(manifest.Symbols, descriptor),
             Resolution = legacy ? Unavailable : OneOf(manifest.Resolution, BacktestValidation.Resolutions),
             StartDate = legacy ? Unavailable : Date(manifest.StartDate),
             EndDate = legacy ? Unavailable : Date(manifest.EndDate),
@@ -195,17 +204,25 @@ public sealed record RunView
             Sizer = legacy ? Unavailable : OneOf(manifest.Sizer, BacktestValidation.Sizers),
             CommissionPerShare = legacy ? null : manifest.CommissionPerShare,
             SlippagePercent = legacy ? null : manifest.SlippagePercent,
-            Parameters = workspaceSource != null ? SafeParameters(manifest.Parameters) : BoundParameters(manifest.Parameters, descriptor),
+            Parameters = workspaceRun
+                ? workspaceSource != null ? SafeParameters(manifest.Parameters) : new Dictionary<string, string>()
+                : BoundParameters(manifest.Parameters, descriptor),
             PassedParameters = legacy || !string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? new Dictionary<string, string>()
-                    : SafePassed(manifest.PassedParameters, workspaceSource != null ? null : descriptor),
+                    : workspaceRun && workspaceSource == null
+                        ? new Dictionary<string, string>()
+                        : SafePassed(manifest.PassedParameters, workspaceSource != null ? null : descriptor,
+                            workspaceSource != null),
             PassedProvenance = !legacy && string.Equals(manifest.PassedProvenance,
                 SettingKeys.PassedProvenance, StringComparison.Ordinal)
                     ? SettingKeys.PassedProvenance : Unavailable,
             Requested = legacy ? SafeRequested(null)
-                : workspaceSource != null ? SafeRequested(manifest.Requested) : SafeRequested(manifest.Requested, descriptor),
-            Effective = workspaceSource != null ? SafeEffective(manifest.Effective)
+                : workspaceRun
+                    ? workspaceSource != null ? SafeRequested(manifest.Requested) : SafeRequested(null)
+                    : SafeRequested(manifest.Requested, descriptor),
+            Effective = workspaceRun
+                ? workspaceSource != null ? SafeEffective(manifest.Effective) : EffectiveSettings.Unknown()
                 : descriptor == null ? EffectiveSettings.Unknown() : SafeEffective(manifest.Effective, descriptor),
             BuildAssembly = !legacy && (workspaceSource != null
                     ? string.Equals(manifest.BuildAssembly, WorkspaceBuildIdentity.AssemblyName, StringComparison.Ordinal)
@@ -225,7 +242,9 @@ public sealed record RunView
                 ? manifest.SourceRevision
                 : Unavailable,
             BuiltType = legacy ? Unavailable
-                : workspaceSource != null ? TypeName(manifest.BuiltType) : CatalogType(manifest.BuiltType, context),
+                : workspaceRun
+                    ? workspaceSource != null ? TypeName(manifest.BuiltType) : Unavailable
+                    : CatalogType(manifest.BuiltType, context),
             ConfigPath = legacy ? string.Empty : FixedPath(manifest.ConfigPath, "config/lean.json"),
             StdoutPath = legacy ? string.Empty : FixedPath(manifest.StdoutPath, "stdout.log"),
             StderrPath = legacy ? string.Empty : FixedPath(manifest.StderrPath, "stderr.log"),
@@ -373,9 +392,11 @@ public sealed record RunView
     /// Per-key typed allowlist for the recorded wl-* set. Dates, bounded invariant numbers, the
     /// sizer enum and the paired sizer amount are projected canonically; symbols are accepted only
     /// against the run-bound universe. A broad character regex is never used for stored text.
+    /// <paramref name="workspaceSymbols"/>: a workspace run has no catalog universe, so wl-symbols
+    /// is projected with the same shape checks as <see cref="SafeSymbols"/> instead.
     /// </summary>
     private static IReadOnlyDictionary<string, string> SafePassed(IReadOnlyDictionary<string, string> passed,
-        StrategyDescriptor descriptor)
+        StrategyDescriptor descriptor, bool workspaceSymbols = false)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in (passed ?? new Dictionary<string, string>()))
@@ -405,6 +426,18 @@ public sealed record RunView
                 case SettingKeys.Symbols:
                     var symbols = SymbolList(value);
                     if (symbols == Unavailable || symbols == EffectiveSettings.UnknownValue) break;
+                    if (workspaceSymbols)
+                    {
+                        // No catalog universe binds a workspace run: the same shape checks as
+                        // SafeSymbols, all-or-nothing so a dropped symbol is never hidden.
+                        var workspaceParts = symbols.Split(',');
+                        var safe = SafeSymbols(workspaceParts);
+                        if (safe.Length == workspaceParts.Length)
+                        {
+                            result[key] = string.Join(",", safe.Select(part => part.ToUpperInvariant()));
+                        }
+                        break;
+                    }
                     var universe = Universe(descriptor);
                     var parts = symbols.Split(',');
                     var set = parts.Select(part => part.ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);

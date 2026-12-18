@@ -7,6 +7,7 @@ using QuantConnect.WLStyle.Studio.Configuration;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
 using WLStyle.Studio.Editor;
+using RunFingerprint = QuantConnect.WLStyle.Studio.History.RunFingerprint;
 
 namespace QuantConnect.WLStyle.Studio.Backtests;
 
@@ -377,28 +378,55 @@ public sealed class RunCoordinator
         {
             throw new SettingsRejectedException(errors);
         }
-        return await StartValidatedAsync(settings, descriptor, null).ConfigureAwait(false);
+        return await StartValidatedAsync(settings, descriptor, null, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Admits a run of one exact workspace build. The descriptor and the bytes come from the same
     /// compile; the run snapshots those bytes and their sources, never the configured DLL or an
-    /// earlier build. Admission re-checks the active-run slot.
+    /// earlier build. Admission re-checks the active-run slot and the caller's cancellation.
     /// </summary>
     public async Task<RunView> StartWorkspaceAsync(BacktestSettings settings, StrategyDescriptor descriptor,
-        WorkspaceBuild build)
+        WorkspaceBuild build, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(build);
+        RefuseUndeletableSourcePaths(build);
         var errors = BacktestValidation.Validate(settings, descriptor, _resolver);
         if (errors.Count != 0)
         {
             throw new SettingsRejectedException(errors);
         }
-        return await StartValidatedAsync(settings, descriptor, build).ConfigureAwait(false);
+        return await StartValidatedAsync(settings, descriptor, build, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A workspace source tree the delete fingerprint could never walk would make the run
+    /// permanently undeletable, so it is refused before any run folder exists. source/ consumes
+    /// one directory level of the fingerprint's depth budget and its prefix counts toward the
+    /// per-path byte budget; the constants are shared with <see cref="RunFingerprint"/>.
+    /// </summary>
+    private static void RefuseUndeletableSourcePaths(WorkspaceBuild build)
+    {
+        foreach (var relative in build.Sources.Keys.OrderBy(key => key, StringComparer.Ordinal))
+        {
+            var segments = relative.Split('/');
+            if (segments.Length > RunFingerprint.MaxDepth)
+            {
+                throw new EditorValidationException(
+                    $"The source path '{relative}' is nested deeper than the run delete budget allows " +
+                    $"(at most {RunFingerprint.MaxDepth} path segments under source/); shorten the path.");
+            }
+            if (Encoding.UTF8.GetByteCount("source/" + relative) > RunFingerprint.MaxNameBytes)
+            {
+                throw new EditorValidationException(
+                    $"The source path '{relative}' exceeds the run delete budget of " +
+                    $"{RunFingerprint.MaxNameBytes} bytes per path; shorten the path.");
+            }
+        }
     }
 
     private async Task<RunView> StartValidatedAsync(BacktestSettings settings, StrategyDescriptor descriptor,
-        WorkspaceBuild build)
+        WorkspaceBuild build, CancellationToken cancellationToken)
     {
         await SeamAsync("admit").ConfigureAwait(false);
 
@@ -436,6 +464,10 @@ public sealed class RunCoordinator
             {
                 throw new BuildUnverifiableException();
             }
+            // A disconnect after the compile but before admission starts no run; once the run is
+            // created a disconnect changes nothing. Checked inside the admission lock, immediately
+            // before the run folder is created.
+            cancellationToken.ThrowIfCancellationRequested();
             var manifest = NewManifest(settings, descriptor, build);
             _store.Create(manifest);
             state = new RunState(manifest);
@@ -1152,13 +1184,14 @@ public sealed class RunCoordinator
             byte[] bytes;
             try
             {
-                bytes = File.ReadAllBytes(path);
+                // Bounded at 1 MiB: an oversized stored file is refused without reading it whole.
+                bytes = ReadSourceBounded(path, MaxSourceFileBytes);
             }
             catch (IOException)
             {
                 throw new RunSourceMismatchException(id, relative);
             }
-            if (bytes.Length > MaxSourceFileBytes
+            if (bytes == null
                 || !string.Equals(SourceHash.Compute(bytes), hash, StringComparison.OrdinalIgnoreCase))
             {
                 throw new RunSourceMismatchException(id, relative);
@@ -1169,6 +1202,35 @@ public sealed class RunCoordinator
     }
 
     private const int MaxSourceFileBytes = 1_048_576;
+
+    /// <summary>
+    /// Reads at most maxBytes and never more: null when the file is larger (also when it grows
+    /// during the read), so an oversized stored file is refused without allocating its size.
+    /// </summary>
+    private static byte[] ReadSourceBounded(string path, int maxBytes)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length > maxBytes)
+        {
+            return null;
+        }
+        using var memory = new MemoryStream((int)Math.Max(0, stream.Length));
+        var chunk = new byte[81920];
+        while (true)
+        {
+            var remaining = maxBytes + 1L - memory.Length;
+            if (remaining <= 0)
+            {
+                return null;
+            }
+            var read = stream.Read(chunk, 0, (int)Math.Min(chunk.Length, remaining));
+            if (read == 0)
+            {
+                return memory.ToArray();
+            }
+            memory.Write(chunk, 0, read);
+        }
+    }
 
     private static void WriteNew(string path, byte[] bytes)
     {
