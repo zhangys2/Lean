@@ -33,8 +33,9 @@ valid. Paths are relative, URL-encoded and may contain `/`. Only `.cs` files are
 visible. Traversal, absolute paths, links/reparse points, dangling links and
 out-of-root components are rejected, and so is any path segment starting with
 `.` (`.studio`, `.git`): dot-directories are skipped without descending when
-listing, snapshotting or compiling, so a workspace that is a git repo never
-hits the traversal-entry limit and Studio's own files never count as sources.
+listing, snapshotting or compiling, and dot-files are skipped like them, so a
+workspace that is a git repo never hits the traversal-entry limit, a stray
+`._Foo.cs` breaks nothing, and Studio's own files never count as sources.
 File reads and writes revalidate every path component before filesystem access. The non-Linux filesystem fallback is
 best effort; race protection is Linux only. The workspace defaults to at most 200
 files, 1 MiB per file and 8 MiB total. PUT JSON bodies are independently capped
@@ -119,20 +120,36 @@ configuration as the Lean project outputs built by the test run.
 
 Beside the editor API, the host exposes the workspace strategy lifecycle under
 `/api/workspace` (see the Studio readme for the full contract):
-`GET /api/workspace/strategies` (workspace files plus read-only built-ins),
-`POST .../create` (template; class name from the file name), `POST .../clone`
-(workspace file or catalog built-in, class renamed through syntax tokens),
-`POST .../rename` and `POST .../delete` (source hash required; settings move
-with the source; delete goes to a recoverable `.studio/trash/` with list and
-restore), `POST .../restore-run` (a run's hash-verified source as a new file),
-`GET`/`PUT /api/workspace/settings` (per-strategy remembered settings at
-`.studio/strategies/<path>.json`, revision-checked PUTs) and
-`GET /api/workspace/parameters` (literal `AddParameter` calls read from Roslyn
-syntax trees only). All of them hold the workspace lock, refuse links and
-dot-segment paths, never overwrite an existing target (atomic no-replace
-renames) and are refused while a compile is running. New files are created
-with an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE` on
-Linux), so two concurrent creates cannot both win.
+`GET /api/workspace/strategies` (workspace files plus read-only built-ins, each
+with `cloneable` and a `reason` from the same code the clone uses),
+`POST .../create` (template; class name from the file name, refused when it is
+a reserved or contextual keyword or `WLStrategyBase`), `POST .../clone`
+(workspace file or catalog built-in, class renamed through syntax tokens; the
+rename is refused when it could change meaning, and a built-in whose source
+file declares several runnable strategies is refused because the copy could
+never run), `POST .../rename` and `POST .../delete` (source hash required;
+rename checks everything before moving anything, then moves the source and
+the settings, and a retry completes an interrupted rename; delete goes to a
+recoverable `.studio/trash/` with list and restore, and restore checks both
+targets before moving either file), `POST .../restore-run` (a run's
+hash-verified source as a new file), `GET`/`PUT /api/workspace/settings`
+(per-strategy remembered settings at `.studio/strategies/<path>.json`,
+revision-checked PUTs; the run id is not created for a source that no longer
+exists) and `GET /api/workspace/parameters` (literal `AddParameter` calls read
+from Roslyn syntax trees only: an explicit type argument sets the type,
+otherwise C# inference over the literals; only bare/`this.`/`base.` calls
+count; one row per exact name, with case-differing names listed separately as
+not editable and never blocking a run; base classes resolved by full type name
+across all partial parts, respecting namespaces and `using` lines, and an
+unresolvable chain lists the strategy's own parameters not editable with a
+reason instead of guessing). A settings file whose source does not exist is a
+leftover: New, Clone, Rename and Restore to that path move it aside, without
+loss, to a unique dot-name the settings API never reads, instead of inheriting
+it. All of them hold the workspace lock, refuse links and dot-segment paths,
+never overwrite an existing target (atomic no-replace renames) and are refused
+while a compile is running. New files are created with an atomic no-replace
+rename (`renameat2` with `RENAME_NOREPLACE` on Linux), so two concurrent
+creates cannot both win.
 
 ## Licences
 

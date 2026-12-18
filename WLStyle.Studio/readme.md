@@ -105,10 +105,12 @@ before.
 Every directory whose name starts with `.` is skipped — without descending —
 when listing, snapshotting or compiling, so a workspace that is a git repo
 (`.git` with its many entries) never hits the 10,000-entry traversal limit and
-Studio's own files never count as sources. API paths with a segment starting
-with `.` are refused with **400** at any depth, which keeps `.studio/` (below)
-and `.git/` unreachable through the source API. Studio never runs git and works
-without a repo.
+Studio's own files never count as sources. Files whose names start with `.`
+(`.hidden.cs`, AppleDouble `._Foo.cs`, Studio's own temporary files) are
+skipped the same way, so a stray dot-file breaks no listing, snapshot, compile,
+run or create. API paths with a segment starting with `.` are refused with
+**400** at any depth, which keeps `.studio/` (below) and `.git/` unreachable
+through the source API. Studio never runs git and works without a repo.
 
 ## Parameters from source
 
@@ -118,18 +120,34 @@ file — all its partial parts plus base classes found in the same compiled set
 (`Microsoft.CodeAnalysis.CSharp`; no strategy code is run or loaded). It returns
 `{ path, sourceHash, strategy, parameters }`, each parameter with `name`,
 `type`, `default`, `min`, `max`, `step`, `editable` and `reason`. The real
-overload is `AddParameter<T>(name, defaultValue, minValue, maxValue, step)`;
-the type is derived as the engine derives it (int / double / decimal from the
-literal suffixes; anything else is not editable). Literals, negative numbers,
+overload is `AddParameter<T>(name, defaultValue, minValue, maxValue, step)`.
+An explicit type argument (`AddParameter<decimal>("x", 2, 0, 10, 1)`) sets the
+type — int, decimal or double; anything else is not editable. Without one, the
+type is inferred exactly as C# infers `T`: int with double is double, int with
+decimal is decimal, double with decimal does not compile and is not editable,
+and any other literal type (float, long, uint, ...) is not editable. Only bare
+`AddParameter(...)`, `this.AddParameter(...)` and `base.AddParameter(...)`
+calls count — a call on another object does not. Literals, negative numbers,
 numeric suffixes, named arguments and omitted arguments are understood. A call
-with any non-literal argument, or inside a loop, condition, lambda or local
-function, is listed as **set in code** and is not editable; duplicate names are
-not editable with a reason; a non-literal name is not listed at all. Broken
-syntax never causes a 500 — what cannot be read is simply not listed. A
-workspace run derives the same parameters from the exact compiled snapshot (not
-the live file) and validates `settings.parameters` with the existing checks:
-unknown, non-editable or out-of-range values are **400** with no run, and only
-supplied values are passed to Lean. Built-in strategies are unchanged.
+with any non-literal argument, inside a loop, condition, lambda, local function
+or `catch`, or on the right of `&&`, `||` or `??`, is listed as **set in code**
+and is not editable. There is one row per exact name: duplicate names collapse
+into a single not-editable row, and names differing only by letter case are
+listed as separate rows, not editable, with a reason — the engine treats them
+as distinct parameters, so neither duplicates nor case-differing names ever
+block a run (the case-collision error stays for built-in catalog metadata). A
+non-literal name is not listed at all. Base classes are resolved by full type
+name across all partial parts (the base list may sit on any part), respecting
+namespaces: a qualified base name must match exactly, an unqualified one is
+looked up through the class's own and enclosing namespaces and the file's
+`using` lines. When the chain cannot be resolved with certainty, the strategy's
+own parameters are listed not editable with a reason instead of being guessed
+from a class that happens to have the same name. Broken syntax never causes a
+500 — what cannot be read is simply not listed. A workspace run derives the
+same parameters from the exact compiled snapshot (not the live file) and
+validates `settings.parameters` with the existing checks: unknown, non-editable
+or out-of-range values are **400** with no run, and only supplied values are
+passed to Lean. Built-in strategies are unchanged.
 
 ## Remembered settings
 
@@ -147,13 +165,21 @@ revision, so an explicit PUT can replace it), is never overwritten silently, and
 does not block reading or running the source. The strategy `id` is created on
 first need (first settings write or first run), is recorded in a workspace
 run's manifest as `strategyId` and exposed in the run view, so runs can be
-found after a rename; old manifests still load and show no id.
+found after a rename; old manifests still load and show no id. The id is not
+created for a source that no longer exists (renamed or deleted while the
+compile ran) — without the source, the run has no id and no settings file is
+created. A settings file whose source does not exist is a **leftover**: New,
+Clone, Rename and Restore to that path never inherit it — it is moved aside,
+without loss (bytes and id intact), to a unique dot-name next to it that the
+settings API never reads. The one exception: restoring the trash entry those
+settings belong to (same hash) uses them.
 
 ## Strategy files
 
 `GET /api/workspace/strategies` lists workspace strategies (`path`, `folder`,
 `name`; `shared/**` marked `shared`) and built-ins (`typeName`, `displayName`,
-read-only). All mutations hold the workspace lock, refuse links, respect the
+read-only, plus `cloneable` and a `reason` computed by the same code the clone
+uses). All mutations hold the workspace lock, refuse links, respect the
 file and size limits, and never overwrite an existing target — an atomic
 no-replace rename, not check-then-write (**409** on conflict):
 
@@ -161,26 +187,43 @@ no-replace rename, not check-then-write (**409** on conflict):
   that compiles, runs on the local SPY data, opts in to symbols and sizer
   overrides the way `StudioSmaCrossWLStyle` does, and declares two literal
   parameters. The class name comes from the file name, which must be a valid
-  C# identifier and not a keyword (**400** otherwise).
+  C# identifier and not a keyword — reserved or contextual (`record`, `file`,
+  `required`, `scoped`, `partial`, `var`, `dynamic`, `nint`, ...) — and not
+  `WLStrategyBase` (**400** otherwise).
 - `POST /api/workspace/strategies/clone` `{ path, sourcePath }` clones a
   workspace file, renaming the strategy class (declaration, constructors and
   self-references, through syntax tokens) to match the target file name and
-  copying the settings under a new `id`. `{ path, builtIn }` clones a catalog
-  built-in from its source in `Algorithm.CSharp/WLStyle` of the configured Lean
-  checkout, matched by parsed type name — never by a client-supplied path.
+  copying the settings under a new `id`. The rename refuses (**400**) when it
+  could change meaning: the old name is also declared in the file as anything
+  else (member, local, parameter, other type), the new name is already used as
+  an identifier in the file, or a reference after a dot would bind to something
+  else (only the class's own namespace or enclosing type on the left of the dot
+  is renamed). `{ path, builtIn }` clones a catalog built-in from its source in
+  `Algorithm.CSharp/WLStyle` of the configured Lean checkout, matched by parsed
+  type name — never by a client-supplied path. A built-in whose source file
+  declares several runnable strategies is refused (**400**), because the
+  single-file copy could never run; one with no source file there is a **404**.
   A strategy whose partial parts span several files is refused rather than
   copied broken.
 - `POST /api/workspace/strategies/rename` `{ path, newPath, sourceHash }` moves
   the source and its settings file and keeps the `id`; the class name stays and
-  past runs are untouched. Settings move first (idempotently), then the source,
-  so a failure between the two moves loses neither file and a retry completes.
+  past runs are untouched. Everything is checked before anything moves: no
+  compile running, the source exists and matches the hash, the target differs
+  from the source (same path: **400**, nothing touched), the target source is
+  absent, and the target settings are absent or a leftover (moved aside, never
+  inherited, never deleted). Then the source moves, then the settings; a failed
+  source move leaves the settings byte-identical at the old path, and an
+  interrupted rename is completed by a retry — a source already at the target
+  with the expected hash is recognized as this rename's own earlier move.
 - `POST /api/workspace/strategies/delete` `{ path, sourceHash }` moves source
   and settings to `.studio/trash/<timestamp>-<random>/` with the original path
   and content hashes recorded in `origin.json` (written before any move).
   Nothing is deleted permanently. `GET /api/workspace/trash` lists entries;
-  `POST /api/workspace/trash/restore` `{ id, path? }` hash-verifies and moves
-  them back, skipping files already back in place, and removes the entry only
-  when everything is restored. Past runs are kept.
+  `POST /api/workspace/trash/restore` `{ id, path? }` checks both targets and
+  compares hashes before moving either file, so a refusal leaves the trash
+  entry complete; files already back with the recorded bytes are skipped, a
+  different existing target is a **409** conflict, and the entry is removed
+  only when everything is restored. Past runs are kept.
 - `POST /api/workspace/strategies/restore-run` `{ runId, path }` writes that
   run's selected source — verified against its recorded hash — as a new file.
   `shared/**` is not changed; the response lists the shared files that now
