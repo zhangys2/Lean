@@ -398,12 +398,12 @@ export async function mountEditor(host, options = {}) {
     say('Loading…');
     const file = await api.getFile(path);
     if (sequence !== loadSequence || state.destroyed) return false;
-    showFile(file, forceReload);
+    showFile(file, forceReload, path);
     return true;
   }
 
-  function showFile(file, forceReload = false) {
-    const loadedPath = file.path;
+  function showFile(file, forceReload = false, requestedPath = '') {
+    const loadedPath = file.path || requestedPath;
     const text = file.text || '';
     const existingModel = models.get(loadedPath);
     const model = modelFor(loadedPath, text);
@@ -623,7 +623,8 @@ export async function mountEditor(host, options = {}) {
     /** Opens a file by path, retaining any unsaved text in its model. */
     open: (path) => loadFile(path),
     // The workspace already fetched this file alongside its settings. A second asynchronous GET
-    // here could select an old file after the host switched to a different strategy.
+    // here could select an old file after the host switched to a different strategy. The host's
+    // file object must carry its path.
     show(file) {
       ++loadSequence;
       applyDiagnostics([]);

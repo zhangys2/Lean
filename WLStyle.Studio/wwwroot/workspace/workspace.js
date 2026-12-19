@@ -346,10 +346,11 @@ async function openStrategy(path, options = {}) {
     }
 
     if (corrupt) {
-      // A corrupt settings file never blocks the open: the problem is shown, the form stays
-      // visible but disabled, and the runs are listed by the recorded path (no readable id).
+      // A corrupt settings file never blocks the open: the problem is shown and the form stays
+      // visible but disabled. Without a readable id, historical runs are not guessed by path.
       state.settingsProblem = `The settings file of ${path} is corrupt (${corrupt.message}); `
-        + 'the settings form is disabled. Fix or remove .studio/strategies/' + path + '.json to edit settings again.';
+        + 'the settings form is disabled and past runs are not reachable until the settings file is readable. '
+        + 'Fix or remove .studio/strategies/' + path + '.json to edit settings again.';
       state.settingsTab.showSettingsProblem(state.settingsProblem, parameters);
       showError(state.settingsProblem);
     } else {
@@ -477,9 +478,11 @@ function renderRunSelect() {
   const runs = state.runs.filter((run) => run.status === 'completed');
   const none = document.createElement('option');
   none.value = '';
-  none.textContent = runs.length === 0
-    ? (state.runs.length === 0 ? 'no runs yet' : 'no completed runs yet')
-    : 'no run shown';
+  none.textContent = state.settingsProblem
+    ? 'runs unavailable (settings unreadable)'
+    : runs.length === 0
+      ? (state.runs.length === 0 ? 'no runs yet' : 'no completed runs yet')
+      : 'no run shown';
   select.append(none);
   for (const run of runs) {
     const option = document.createElement('option');

@@ -386,9 +386,10 @@ export function createResultsTab(elements, options = {}) {
       svg.append(sideText);
     });
 
-    // Axis labels: the first edge, zero, and the last edge. Zero is labelled only when it lies
-    // strictly inside the range and each value is labelled once, so two zeros (or two equal
-    // edges) never overlap.
+    // Axis labels: the first edge, zero, and the last edge, in that priority order. Zero is
+    // labelled only when it lies strictly inside the range and each value is labelled once.
+    // Measure the actual SVG text: a close zero or a long edge is omitted rather than painted
+    // over its neighbour. The table below still carries every exact bin edge.
     const axisLabels = [];
     const labelled = new Set();
     const addAxisLabel = (value, anchor) => {
@@ -399,6 +400,7 @@ export function createResultsTab(elements, options = {}) {
     addAxisLabel(min, 'start');
     if (min < 0 && max > 0) addAxisLabel(0, 'middle');
     addAxisLabel(max, 'end');
+    const placedLabels = [];
     for (const [value, anchor] of axisLabels) {
       const text = document.createElementNS(svgNS, 'text');
       text.setAttribute('x', String(x(value)));
@@ -408,6 +410,15 @@ export function createResultsTab(elements, options = {}) {
       text.setAttribute('fill', 'var(--muted)');
       text.textContent = formatEdge(value);
       svg.append(text);
+      const width = text.getComputedTextLength();
+      const position = x(value);
+      const left = anchor === 'start' ? position : anchor === 'end' ? position - width : position - width / 2;
+      const right = left + width;
+      if (placedLabels.some((placed) => left < placed.right + 4 && right + 4 > placed.left)) {
+        text.remove();
+        continue;
+      }
+      placedLabels.push({ left, right });
     }
     host.append(svg);
 
@@ -426,6 +437,9 @@ export function createResultsTab(elements, options = {}) {
   }
 
   function formatEdge(value) {
+    // Four fraction digits must not turn a small loss into "-0". Keep enough significant
+    // digits to distinguish it from a real zero; ordinary edges keep the compact display.
+    if (value !== 0 && Math.abs(value) < 0.00005) return String(Number(value.toPrecision(6)));
     return number(value, 4);
   }
 

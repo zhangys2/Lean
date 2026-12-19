@@ -127,6 +127,19 @@ public sealed class WorkspacePageBrowserTests
         ]
         """;
 
+    private static string TinyDistributionTrades(string minimum) => $$"""
+        [
+          { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:32:00Z",
+            "ExitTimeUtc": "2013-10-07T13:34:00Z", "EntryPrice": 100.0, "ExitPrice": 110.0,
+            "EntryBasis": 100.0, "Quantity": 1, "NetProfit": {{minimum}}, "ReturnPercent": 0.0,
+            "Fees": 0.0, "BarsHeld": 2 },
+          { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:35:00Z",
+            "ExitTimeUtc": "2013-10-07T13:38:00Z", "EntryPrice": 110.0, "ExitPrice": 105.0,
+            "EntryBasis": 110.0, "Quantity": 1, "NetProfit": 5.0, "ReturnPercent": 0.0,
+            "Fees": 0.0, "BarsHeld": 3 }
+        ]
+        """;
+
     /// <summary>The staged trades plus two SPYG trades: a fixture where SPY and SPYG both trade,
     /// so an exact SPY filter and a substring SPY filter are told apart in the browser.</summary>
     private const string StagedTradesWithSpygJson = """
@@ -830,6 +843,25 @@ public sealed class WorkspacePageBrowserTests
         // The second run must stay active while the completed one is picked: stop the stager.
         session.StopStager();
         await session.RunDriverAsync("pick-run-while-active", 300, "second");
+        var activeRun = Directory.GetDirectories(roots.Results)
+            .Single(directory => !File.Exists(Path.Combine(directory, "release")));
+        StageRichResult(activeRun);
+        File.WriteAllText(Path.Combine(activeRun, "parent-first"), "1");
+        File.WriteAllText(Path.Combine(activeRun, "release"), "1");
+        await session.RunDriverAsync("pick-run-while-active", 120, "after-completion");
+    }
+
+    [TestCase("-0.00003")]
+    [TestCase("-0.01")]
+    public async Task DistributionAxisLabelsDoNotOverlapOrHideSmallLosses(string minimum)
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-distribution-axis");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py",
+            stageRuns: true, stagedTradesJson: TinyDistributionTrades(minimum));
+        await session.RunDriverAsync("distribution-axis", 180, minimum);
     }
 
     [Test]

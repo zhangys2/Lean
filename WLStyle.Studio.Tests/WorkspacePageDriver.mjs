@@ -308,6 +308,11 @@ async function pressKey(key) {
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }))`);
 }
 
+async function pressTab() {
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+}
+
 /** Fetches JSON from the page's own API (same origin, with the session cookie). */
 async function apiJson(path) {
   return evaluate(`(async () => {
@@ -1145,8 +1150,10 @@ if (scenario === 'page-flow') {
       return !box.hidden && box.textContent.includes('corrupt');
     })()`, 60);
     await waitFor('the settings form disabled', `document.querySelector('[data-field="symbols"]').disabled`, 30);
-    await waitFor('no runs are guessed from the path while the id is unreadable',
-      `document.getElementById('run-select').options.length === 1 && document.getElementById('run-select').disabled`, 60);
+    await waitFor('unavailable runs are not misreported as no runs',
+      `document.getElementById('run-select').options.length === 1 && document.getElementById('run-select').disabled
+        && document.getElementById('run-select').options[0].textContent === 'runs unavailable (settings unreadable)'
+        && document.getElementById('workspace-error').textContent.includes('past runs are not reachable until the settings file is readable')`, 10);
     await click('#tab-code');
     await waitEditorLoaded(60);
     const source = await readEditorText();
@@ -1440,7 +1447,14 @@ if (scenario === 'page-flow') {
       if (reclosedVisibility !== 'hidden') {
         fail(`the closed drawer stays visible to Tab after closing: ${reclosedVisibility}`);
       }
-      step('the closed phone drawer is unreachable with Tab; the open drawer is visible');
+      await evaluate(`document.getElementById('tab-chart').focus()`);
+      for (let index = 0; index < 60; index += 1) {
+        await pressTab();
+        if (await evaluate(`!!document.activeElement.closest('.workspace-tree')`)) {
+          fail(`Tab reached the closed drawer at stop ${index}: ${await evaluate(`document.activeElement.outerHTML.slice(0, 200)`)}`);
+        }
+      }
+      step('60 Tab stops avoid the closed phone drawer; the open drawer is visible');
     }
   }
   assertNoConsoleErrors();
@@ -1487,10 +1501,16 @@ if (scenario === 'page-flow') {
   const netProfit = netRaw;
   const tradeCount = countRaw;
   const leanRatio = doc.body.leanStatistics.values['Sharpe Ratio']?.rawValue;
-  if (pick(scoreCard, 'sharpeRatio', 'SharpeRatio') == null) {
+  const scoreSharpe = pick(scoreCard, 'sharpeRatio', 'SharpeRatio');
+  if (scoreSharpe == null) {
     const expectedSharpe = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 }).format(Number(leanRatio));
     if (!leanRatio || await text('#bottom-sharpe span:nth-child(2)') !== `${expectedSharpe} (Lean statistics)`) {
       fail(`real run: Lean Sharpe ${leanRatio} disagrees with ${await text('#bottom-sharpe')}`);
+    }
+  } else {
+    const expectedSharpe = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 }).format(Number(scoreSharpe));
+    if (await text('#bottom-sharpe span:nth-child(2)') !== expectedSharpe) {
+      fail(`real run: ScoreCard Sharpe ${scoreSharpe} disagrees with ${await text('#bottom-sharpe')}`);
     }
   }
   // The same formatting the page uses, computed inside the page (same engine, same locale),
@@ -2215,15 +2235,17 @@ if (scenario === 'page-flow') {
   // stops the stager; phase 'second' starts a run that stays active, picks the completed run, and
   // checks the active run keeps polling independently of what is shown.
   const phase = args[0] ?? 'first';
-  await navigate(`${base}/workspace/`);
-  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
-  await openFromTree('PageStrategy.cs');
-  await fillRequiredRunFields();
+  if (phase !== 'after-completion') {
+    await navigate(`${base}/workspace/`);
+    await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+    await openFromTree('PageStrategy.cs');
+    await fillRequiredRunFields();
+  }
   if (phase === 'first') {
     await click('#strategy-run');
     await waitRunCompleted(300);
     step('the first run completed and is shown');
-  } else {
+  } else if (phase === 'second') {
     await click('#strategy-run');
     await waitFor('the second run active', `!document.getElementById('run-active').hidden`, 240);
     const allRuns = await apiJson('/api/runs');
@@ -2258,9 +2280,46 @@ if (scenario === 'page-flow') {
       fail(`the active run painted over the picked run: ${JSON.stringify(stillActive)}`);
     }
     step('the active run keeps polling without painting over the picked run');
-    await click('#run-cancel');
-    await waitFor('the run cancelled', `document.getElementById('run-active').hidden`, 60);
+  } else {
+    const picked = await evaluate(`document.getElementById('run-select').value`);
+    const before = await evaluate(`document.getElementById('run-select').options.length`);
+    if (!picked) fail('no earlier run remained picked before the active run completed');
+    await waitFor('the active completion is processed',
+      `document.getElementById('workspace-error').textContent.includes('finished with status completed')
+        && document.getElementById('run-select').options.length > ${before}`, 60);
+    if (await evaluate(`document.getElementById('run-select').value`) !== picked
+      || !(await text('#bottom-profit')).includes('24.5')) {
+      fail('the active completion replaced the run the reader explicitly picked');
+    }
+    step('completion leaves the explicitly picked run and its figures unchanged');
   }
+  assertNoConsoleErrors();
+} else if (scenario === 'distribution-axis') {
+  const minimum = args[0];
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted(180);
+  await click('#tab-results');
+  await click('#subtab-distributions');
+  await waitFor('the distribution metric selector', `!!document.querySelector('select[aria-label="Distribution metric"]')`);
+  await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
+  await waitFor('distribution axis labels', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
+  const labels = await evaluate(`[...document.querySelectorAll('#subpanel-distributions svg text[y="292"]')].map(node => {
+    const rect = node.getBoundingClientRect();
+    return { text: node.textContent, left: rect.left, right: rect.right, width: rect.width };
+  })`);
+  if (!labels.some(label => label.text === minimum)) fail(`small loss ${minimum} is hidden or rounded: ${JSON.stringify(labels)}`);
+  if (labels.some(label => label.text === '-0' || label.text === '−0')) fail(`negative zero is displayed: ${JSON.stringify(labels)}`);
+  for (let left = 0; left < labels.length; left += 1) {
+    for (let right = left + 1; right < labels.length; right += 1) {
+      const a = labels[left], b = labels[right];
+      if (a.left < b.right - 1 && a.right > b.left + 1) fail(`axis labels overlap: ${JSON.stringify([a, b])}`);
+    }
+  }
+  step(`axis labels are distinct and preserve ${minimum}: ${JSON.stringify(labels)}`);
   assertNoConsoleErrors();
 } else if (scenario === 'nothing-captured') {
   // C2 (E): a run with no capturable symbol shows the page's own "nothing was captured" message
