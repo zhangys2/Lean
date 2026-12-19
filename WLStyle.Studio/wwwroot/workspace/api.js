@@ -90,6 +90,8 @@ export const workspaceApi = {
   }),
   getParameters: (path) => request(`/api/workspace/parameters${query({ path })}`),
   listRuns: (strategyId) => request(`/api/workspace/runs${query({ strategyId })}`),
+  // Fallback when the settings file is corrupt (no readable id): runs found by recorded path.
+  listRunsByPath: (path) => request(`/api/workspace/runs${query({ path })}`),
   getSourceState: (path) => request(`/api/workspace/source-state${query({ path })}`),
   getRunSource: (runId) => request(`/api/runs/${encodeURIComponent(runId)}/source`),
   startRun: (body) => request('/api/workspace/runs', {

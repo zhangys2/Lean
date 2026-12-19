@@ -10,10 +10,12 @@ namespace QuantConnect.WLStyle.Studio.Api;
 /// Workspace run endpoints: POST /api/workspace/runs compiles one workspace file plus shared/**
 /// and backtests exactly that build; GET /api/workspace/runs?strategyId= lists the runs of one
 /// strategy id (so a rename keeps them findable) with the recorded source hashes and settings the
-/// workspace page needs for its "Outdated" badge; GET /api/workspace/source-state?path= returns
-/// the current scoped hashes (selected file plus shared/**) to compare against; GET
-/// /api/runs/{id}/source returns the sources a workspace run recorded. Same body cap, login and
-/// CSRF protection as the existing endpoints (the security middleware covers every /api route).
+/// workspace page needs for its "Outdated" badge; GET /api/workspace/runs?path= lists them by the
+/// recorded workspace path instead, for a strategy whose settings file is corrupt (no readable
+/// id); GET /api/workspace/source-state?path= returns the current scoped hashes (selected file
+/// plus shared/**) to compare against; GET /api/runs/{id}/source returns the sources a workspace
+/// run recorded. Same body cap, login and CSRF protection as the existing endpoints (the security
+/// middleware covers every /api route).
 /// </summary>
 public static class WorkspaceRunsEndpoints
 {
@@ -21,9 +23,44 @@ public static class WorkspaceRunsEndpoints
 
     public static IEndpointRouteBuilder MapWorkspaceRunsEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/workspace/runs", (HttpContext context, RunCoordinator coordinator) =>
+        endpoints.MapGet("/api/workspace/runs", (HttpContext context, RunCoordinator coordinator,
+            StrategyWorkspace workspace) =>
         {
             var strategyId = context.Request.Query["strategyId"].ToString();
+            var path = context.Request.Query["path"].ToString();
+            if (!string.IsNullOrEmpty(path))
+            {
+                // Fallback for a strategy whose settings file is corrupt (its id is unreadable):
+                // the runs are found by the workspace path each run recorded at run time. A rename
+                // keeps the id findable, so the page uses this only when no id is available.
+                try
+                {
+                    workspace.RefuseIfRenamePendingPath(path);
+                    workspace.ValidateSourcePath(path);
+                }
+                catch (EditorRenamePendingException)
+                {
+                    return Results.Json(new { error = "rename-pending" }, Json,
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+                catch (EditorNotFoundException exception)
+                {
+                    return Results.Json(new { error = exception.Message }, Json,
+                        statusCode: StatusCodes.Status404NotFound);
+                }
+                catch (Exception exception) when (exception is EditorPathException or EditorValidationException)
+                {
+                    return Results.Json(new { error = exception.Message }, Json,
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+                var byPath = coordinator.List()
+                    .Where(manifest => WorkspaceSourceFacts.IsValid(manifest.WorkspaceSource)
+                        && string.Equals(manifest.WorkspaceSource.WorkspacePath, path, StringComparison.Ordinal))
+                    .OrderByDescending(manifest => manifest.CreatedUtc)
+                    .Select(ProjectWorkspaceRun)
+                    .ToArray();
+                return Results.Json(new { path, runs = byPath }, Json);
+            }
             if (!StudioSettingsStore.IdPattern.IsMatch(strategyId ?? string.Empty))
             {
                 return Results.Json(new { error = "A valid strategyId is required." }, Json,

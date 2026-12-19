@@ -426,6 +426,9 @@ export function createResultsTab(elements, options = {}) {
       if (changed) {
         destroyEquity();
         state.rendered = new Set();
+        // The Positions filter resets when the strategy or run changes (B6): a filter typed for
+        // one run must never silently narrow another run's positions or the chart's "n of N".
+        state.positionsFilter = '';
         for (const subpanel of subpanels.values()) clear(subpanel);
       }
       state.resultId = resultId ?? '';

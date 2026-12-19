@@ -144,14 +144,15 @@ export function renderTrash(listHost, entries, onRestore) {
   }
 }
 
-/** Loads the strategies listing and the trash, and renders both. */
-export async function loadTree(host, trashHost, state, statusEl) {
+/**
+ * Loads the strategies listing and the trash WITHOUT rendering: the caller checks that the
+ * answer still belongs to the current strategy and session before painting it (a late tree
+ * answer must not repaint over a newer one).
+ */
+export async function loadTree() {
   const [listing, trash] = await Promise.all([
     workspaceApi.listStrategies(),
     workspaceApi.listTrash()
   ]);
-  renderTree(host, listing, state);
-  renderTrash(trashHost, trash?.entries, state.onRestoreTrash);
-  if (statusEl) statusEl.textContent = '';
   return { listing, trash };
 }

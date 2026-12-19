@@ -371,6 +371,11 @@ body {
   color: var(--muted);
 }
 
+.workspace-bottom-na-reason {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .workspace-chart-nav {
   display: flex;
   align-items: center;

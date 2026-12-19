@@ -614,6 +614,61 @@ public class WorkspaceRunApiTests
             "the run keeps the path it recorded at run time");
     }
 
+    /// <summary>
+    /// GET /api/workspace/runs?path= lists a strategy's runs by the workspace path they recorded,
+    /// for a strategy whose settings file is corrupt (its id is unreadable, so the id listing
+    /// cannot find them). Bad paths are 400, a missing source 404, a rename-pending path 409.
+    /// </summary>
+    [Test]
+    public async Task RunsAreListedByPathWhenTheSettingsFileIsCorrupt()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-runs-by-path");
+        await using var host = await StartRealCompileHost(roots);
+
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "TemplateSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var hash = await SourceHashOf(host, "TemplateSma.cs");
+        var started = await PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode, await started.Content.ReadAsStringAsync());
+        using var startedDocument = JsonDocument.Parse(await started.Content.ReadAsStringAsync());
+        var runId = startedDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+
+        // Corrupt the settings file: the id is unreadable and the settings GET answers 422.
+        var settingsFile = Path.Combine(roots.Strategy, ".studio", "strategies", "TemplateSma.cs.json");
+        Assert.IsTrue(File.Exists(settingsFile), "the run created the settings file with the id");
+        File.WriteAllText(settingsFile, "{ this is not json");
+        var settings = await host.Client.GetAsync("/api/workspace/settings?path=TemplateSma.cs");
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, settings.StatusCode);
+
+        // The runs are still found, by the path they recorded.
+        var list = await host.Client.GetAsync("/api/workspace/runs?path=TemplateSma.cs");
+        Assert.AreEqual(HttpStatusCode.OK, list.StatusCode, await list.Content.ReadAsStringAsync());
+        using var listDocument = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var runs = listDocument.RootElement.GetProperty("runs");
+        Assert.AreEqual(1, runs.GetArrayLength());
+        Assert.AreEqual(runId, runs[0].GetProperty("id").GetString());
+        Assert.AreEqual("TemplateSma.cs", runs[0].GetProperty("workspacePath").GetString());
+
+        // An unrelated path lists nothing; bad and missing paths are client errors.
+        var other = await host.Client.GetAsync("/api/workspace/runs?path=Other.cs");
+        Assert.AreEqual(HttpStatusCode.NotFound, other.StatusCode, "the source does not exist");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"), "public class Other { }\n");
+        var empty = await host.Client.GetAsync("/api/workspace/runs?path=Other.cs");
+        Assert.AreEqual(HttpStatusCode.OK, empty.StatusCode);
+        using var emptyDocument = JsonDocument.Parse(await empty.Content.ReadAsStringAsync());
+        Assert.AreEqual(0, emptyDocument.RootElement.GetProperty("runs").GetArrayLength());
+        var bad = await host.Client.GetAsync("/api/workspace/runs?path=../escape.cs");
+        Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
+    }
+
     [Test]
     public async Task SourceStateReturnsTheCurrentScopedHashesForTheOutdatedComparison()
     {

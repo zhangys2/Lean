@@ -150,6 +150,13 @@ export function createSettingsTab(panel, options = {}) {
   noticeBox.hidden = true;
   panel.append(noticeBox, actions);
 
+  // A settings problem (a corrupt settings file) is shown above the form, which stays visible
+  // but disabled: the strategy still opens for code and runs.
+  const problemNote = document.createElement('p');
+  problemNote.className = 'workspace-field-error';
+  problemNote.hidden = true;
+  panel.prepend(problemNote);
+
   // Field errors for fields this form does not know are shown at the top of the panel; they
   // are tracked so clearFieldErrors can remove them again.
   const panelNotes = [];
@@ -203,7 +210,10 @@ export function createSettingsTab(panel, options = {}) {
     slippageInput.value = v.slippagePercent ?? '';
     for (const [name, row] of paramRows) {
       const supplied = v.parameters && typeof v.parameters === 'object' ? v.parameters[name] : undefined;
-      row.input.value = supplied !== undefined && supplied !== null ? String(supplied) : (row.defaultValue ?? '');
+      // Only a value actually present (saved or drafted) goes into the input; the parameter's
+      // default is shown as the placeholder and in the note, never stored as a value (a later
+      // change of the default in code must not be silently ignored).
+      row.input.value = supplied !== undefined && supplied !== null ? String(supplied) : '';
     }
     values = getValues();
   }
@@ -296,7 +306,10 @@ export function createSettingsTab(panel, options = {}) {
         input.readOnly = true;
         input.title = parameter.reason ?? 'set in code';
       } else {
-        input.value = row.defaultValue;
+        // The default is a placeholder, not a value: only what the user enters is stored and
+        // sent, so a later change of the default in code is not silently ignored.
+        input.value = '';
+        input.placeholder = row.defaultValue === '' ? '' : `default ${row.defaultValue}`;
       }
       input.addEventListener('input', () => { values = getValues(); emitChange(); });
       paramRows.set(name, row);
@@ -315,6 +328,7 @@ export function createSettingsTab(panel, options = {}) {
     /** Loads a strategy's settings and parameters into the form. */
     load(settingsResponse, parametersResponse) {
       noticeBox.hidden = true;
+      problemNote.hidden = true;
       grid.hidden = false;
       actions.hidden = false;
       clearFieldErrors();
@@ -328,9 +342,36 @@ export function createSettingsTab(panel, options = {}) {
         : '';
       setEnabled(true);
     },
+    /**
+     * Restores a stored unsaved draft into the form (switching back to a strategy). The saved
+     * baseline stays the server's values, so the draft is still marked unsaved.
+     */
+    restoreDraft(draftValues) {
+      if (!draftValues || typeof draftValues !== 'object') return;
+      setFormValues(draftValues);
+      values = getValues();
+    },
+    /** Shows a settings problem (a corrupt settings file) with the form visible but disabled. */
+    showSettingsProblem(message, parametersResponse) {
+      clearFieldErrors();
+      noticeBox.hidden = true;
+      grid.hidden = false;
+      actions.hidden = false;
+      // The form is blanked: the previous strategy's values must not sit in a disabled form.
+      // The parameters still render (the source is readable); every input stays disabled.
+      renderParameters(parametersResponse);
+      setFormValues(emptyValues());
+      savedValues = getValues();
+      values = getValues();
+      savedNote.textContent = '';
+      problemNote.textContent = String(message ?? '');
+      problemNote.hidden = false;
+      setEnabled(false);
+    },
     /** Renders the read-only notice for a built-in or a non-strategy file. */
     showNotice(title, reason) {
       clearFieldErrors();
+      problemNote.hidden = true;
       // A notice means no editable strategy is loaded: the form must not accept input that a
       // later load would silently wipe.
       setEnabled(false);

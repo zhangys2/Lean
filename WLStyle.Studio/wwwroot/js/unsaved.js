@@ -41,6 +41,7 @@ export function deepEqual(left, right) {
  *   isDirty: (strategyPath: string) => boolean,
  *   dirtyStrategies: () => string[],
  *   drop: (strategyPath: string) => void,
+ *   move: (fromPath: string, toPath: string) => void,
  *   clear: () => void
  * }}
  */
@@ -122,6 +123,29 @@ export function createUnsavedStore() {
     },
     drop(strategyPath) {
       strategies.delete(strategyPath);
+    },
+    /**
+     * Moves one strategy's unsaved state to a new path (a rename): the bucket key and the code
+     * entry of the renamed file itself follow; entries of other files (shared/**) keep their
+     * paths. When the target already holds unsaved state, the code entries merge and the moving
+     * settings win (they are the ones the reader was just editing).
+     */
+    move(fromPath, toPath) {
+      if (!fromPath || !toPath || fromPath === toPath) return;
+      const entry = strategies.get(fromPath);
+      if (!entry) return;
+      strategies.delete(fromPath);
+      const code = new Map();
+      for (const [filePath, value] of entry.code) {
+        code.set(filePath === fromPath ? toPath : filePath, value);
+      }
+      const target = strategies.get(toPath);
+      if (target) {
+        for (const [filePath, value] of code) target.code.set(filePath, value);
+        if (entry.settings) target.settings = entry.settings;
+      } else {
+        strategies.set(toPath, { code, settings: entry.settings });
+      }
     },
     clear() {
       strategies.clear();

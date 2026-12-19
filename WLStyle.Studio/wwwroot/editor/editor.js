@@ -228,8 +228,9 @@ function makeShell() {
  * - initialPath loads that file at mount instead of the first listed file.
  * - onDirtyChange(path, dirty) runs whenever a file's dirty state may have changed.
  * The controller also exposes open(path), getText(path), savedText(path), isDirty(path),
- * dirtyPaths(), saveActive(), saveFile(path), sourceHashOf(path), showDiagnostics(diagnostics)
- * and revealFirstError() so a host page can drive the editor without copying it.
+ * dirtyPaths(), saveActive(), saveFile(path), sourceHashOf(path), showDiagnostics(diagnostics),
+ * revealFirstError(), moveModel(from, to, savedText, sourceHash) and dropModel(path) so a host
+ * page can drive the editor without copying it.
  */
 export async function mountEditor(host, options = {}) {
   if (!host) throw new Error('mountEditor needs a host element.');
@@ -318,6 +319,47 @@ export async function mountEditor(host, options = {}) {
 
   function modelUri(path) {
     return monaco.Uri.parse(`inmemory://studio/${encodeURIComponent(path)}`);
+  }
+
+  /** Drops every per-path record of one file (its model included) so a later file at the same
+   *  path starts from the server text, never from this file's old text. */
+  function dropPath(path) {
+    const subscription = modelSubscriptions.get(path);
+    if (subscription) {
+      subscription.dispose();
+      modelSubscriptions.delete(path);
+    }
+    const model = models.get(path);
+    if (model) {
+      models.delete(path);
+      model.dispose();
+    }
+    savedTexts.delete(path);
+    baseSourceHashes.delete(path);
+    markersByPath.delete(path);
+    conflictsByPath.delete(path);
+    fileButtons.delete(path);
+    if (state.activePath === path) {
+      state.activePath = null;
+      editor.setModel(null);
+      setConflict('');
+    }
+  }
+
+  /** Moves one file's model and records to a new path (a rename): the unsaved text follows, the
+   *  saved baseline becomes the renamed file's server text, and the old path is dropped so a
+   *  later file created there never shows this file's old text. */
+  function movePath(fromPath, toPath, savedText, sourceHash) {
+    if (!fromPath || !toPath || fromPath === toPath) return;
+    const model = models.get(fromPath);
+    if (!model) return;
+    const text = model.getValue();
+    dropPath(fromPath);
+    const moved = modelFor(toPath, text);
+    if (moved.getValue() !== text) moved.setValue(text);
+    savedTexts.set(toPath, savedText ?? text);
+    if (sourceHash) baseSourceHashes.set(toPath, sourceHash);
+    updateFileButton(toPath);
   }
 
   function applyMarkers() {
@@ -590,6 +632,10 @@ export async function mountEditor(host, options = {}) {
     getSourceHash: () => baseSourceHashes.get(state.activePath) || null,
     /** The base source hash of one file, or null when it was never loaded. */
     sourceHashOf: (path) => baseSourceHashes.get(path) || null,
+    /** Moves one file's model and records to a new path (a rename); see movePath(). */
+    moveModel: (fromPath, toPath, savedText, sourceHash) => movePath(fromPath, toPath, savedText, sourceHash),
+    /** Drops one file's model and records so a later file at the same path starts clean. */
+    dropModel: (path) => dropPath(path),
   };
 }
 

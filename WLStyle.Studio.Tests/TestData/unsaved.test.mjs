@@ -73,3 +73,41 @@ test('deepEqual compares plain JSON-shaped values', () => {
   assert.equal(deepEqual(null, {}), false);
   assert.equal(deepEqual(null, null), true);
 });
+
+test('move carries the unsaved state to the new path of a rename', () => {
+  const store = createUnsavedStore();
+  // The page keys every bucket by the file path (setCode(path, path, ...)).
+  store.setCode('A.cs', 'A.cs', 'edited text', 'saved text');
+  store.setCode('shared/Helper.cs', 'shared/Helper.cs', 'helper edit', 'helper saved');
+  store.setSettings('A.cs', { startingCapital: 50000 }, { startingCapital: 100000 });
+  store.move('A.cs', 'B.cs');
+  assert.equal(store.isDirty('A.cs'), false, 'the old path no longer carries the draft');
+  assert.equal(store.isDirty('B.cs'), true);
+  assert.equal(store.codeText('B.cs', 'B.cs'), 'edited text', 'the renamed file entry follows');
+  assert.equal(store.codeText('B.cs', 'A.cs'), undefined);
+  assert.deepEqual(store.settings('B.cs').values, { startingCapital: 50000 });
+  assert.equal(store.isSettingsDirty('B.cs'), true);
+  // A shared file keeps its own path and its own bucket: the rename does not touch it.
+  assert.equal(store.codeText('shared/Helper.cs', 'shared/Helper.cs'), 'helper edit');
+  assert.deepEqual(store.dirtyStrategies(), ['B.cs', 'shared/Helper.cs'].sort());
+});
+
+test('move merges into a target that already holds unsaved state', () => {
+  const store = createUnsavedStore();
+  store.setCode('A.cs', 'A.cs', 'from A', 'saved A');
+  store.setSettings('A.cs', { a: 1 }, { a: 0 });
+  store.setCode('B.cs', 'B.cs', 'from B', 'saved B');
+  store.move('A.cs', 'B.cs');
+  assert.equal(store.codeText('B.cs', 'B.cs'), 'from A', 'the moving code entry wins the file key');
+  assert.deepEqual(store.settings('B.cs').values, { a: 1 }, 'the moving settings win');
+  assert.equal(store.isDirty('A.cs'), false);
+});
+
+test('move of a path with no unsaved state is a no-op', () => {
+  const store = createUnsavedStore();
+  store.setCode('B.cs', 'B.cs', 'edited', 'saved');
+  store.move('A.cs', 'B.cs');
+  assert.equal(store.codeText('B.cs', 'B.cs'), 'edited');
+  store.move('A.cs', 'A.cs');
+  assert.equal(store.isDirty('B.cs'), true);
+});
