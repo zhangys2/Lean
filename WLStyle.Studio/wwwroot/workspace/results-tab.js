@@ -73,7 +73,10 @@ export function createResultsTab(elements, options = {}) {
     if (state.rendered.has(key)) return;
     try {
       if (name === 'metrics') {
-        renderMetrics(subpanel, state.doc);
+        // The workspace page rounds long numbers for display (full value in the tooltip) and
+        // hides the Parsed column, which repeats the raw cell's tooltip, so the value stays
+        // visible without sideways scrolling at any width (D2). The old page keeps its table.
+        renderMetrics(subpanel, state.doc, { roundValues: true, hideParsed: true });
       } else if (name === 'equity') {
         destroyEquity();
         const controller = await renderEquity(subpanel, state.doc, resultId);
@@ -85,6 +88,9 @@ export function createResultsTab(elements, options = {}) {
       } else if (name === 'positions') {
         await renderTrades(subpanel, state.doc, resultId, {
           symbolFilter: { query: state.positionsFilter.query, exact: state.positionsFilter.exact },
+          // The workspace page shows the ticker with the full symbol id in the tooltip (A7);
+          // the old Results page keeps the full symbol id (D1).
+          tickerLabels: true,
           onOpen: () => options.onOpenChart?.()
         });
       } else if (name === 'returns') {
@@ -97,7 +103,9 @@ export function createResultsTab(elements, options = {}) {
       if (!options.isCurrent?.() || resultGeneration() !== generation || state.active !== name) return;
       state.rendered.add(key);
     } catch (error) {
-      if (!options.isCurrent?.()) return;
+      // A late error belongs to the run that was shown when the render started: it appears only
+      // while that run is still the one on screen, never appended under another run (B6).
+      if (!options.isCurrent?.() || resultGeneration() !== generation || state.resultId !== resultId) return;
       const box = document.createElement('p');
       box.className = 'error';
       box.textContent = `Could not render ${name}: ${error.message}`;
@@ -190,8 +198,13 @@ export function createResultsTab(elements, options = {}) {
     for (const column of columns) {
       const td = document.createElement('td');
       if (column.numeric) td.className = 'num';
-      const value = column.key === 'symbol' ? 'Total (all closed trades)' : totals[column.key];
-      td.textContent = column.render ? column.render({ ...totals, symbol: 'Total' }) : String(value ?? '—');
+      // The symbol column names what the row totals: every closed trade of the run, not the
+      // filtered or paged rows above it.
+      if (column.key === 'symbol') {
+        td.textContent = 'Total (all closed trades)';
+      } else {
+        td.textContent = column.render ? column.render(totals) : String(totals[column.key] ?? '—');
+      }
       totalsRow.append(td);
     }
     totalsTable.append(headRow, totalsRow);
@@ -362,10 +375,20 @@ export function createResultsTab(elements, options = {}) {
       svg.append(sideText);
     });
 
-    // Axis labels: the first edge, zero, and the last edge.
-    const axisLabels = [[min, 'start'], [0, 'middle'], [max, 'end']];
+    // Axis labels: the first edge, zero, and the last edge. Zero is labelled only when it lies
+    // strictly inside the range and each value is labelled once, so two zeros (or two equal
+    // edges) never overlap.
+    const axisLabels = [];
+    const labelled = new Set();
+    const addAxisLabel = (value, anchor) => {
+      if (value < min || value > max || labelled.has(value)) return;
+      labelled.add(value);
+      axisLabels.push([value, anchor]);
+    };
+    addAxisLabel(min, 'start');
+    if (min < 0 && max > 0) addAxisLabel(0, 'middle');
+    addAxisLabel(max, 'end');
     for (const [value, anchor] of axisLabels) {
-      if (value < min || value > max) continue;
       const text = document.createElementNS(svgNS, 'text');
       text.setAttribute('x', String(x(value)));
       text.setAttribute('y', String(height - 8));

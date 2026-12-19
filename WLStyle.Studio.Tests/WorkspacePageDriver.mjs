@@ -104,6 +104,18 @@ async function navigate(url) {
 }
 
 /**
+ * Waits until the fetch handler has held a request of the given kind (stored in heldRequests).
+ * Node-side poll: the held map lives in this process, not in the page.
+ */
+async function waitHeld(kind, seconds = 120) {
+  const deadline = Date.now() + seconds * 1000;
+  while (!heldRequests.get(kind) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (!heldRequests.get(kind)) fail(`the ${kind} request was never held`);
+}
+
+/**
  * Clicks the element through the DOM, but only when it is really clickable: present, not
  * disabled, not inside a hidden subtree, visible, and not covered at its centre (the topmost
  * element at the centre point must be the element or one of its descendants). This is what
@@ -160,22 +172,98 @@ async function clickLabel(selector, name) {
 }
 
 /**
+ * Clicks the row whose FIRST cell's text equals the given text exactly, through the same checked
+ * click as click(): the row must be present, visible, on screen and not covered at its centre — a
+ * plain row.click() would sail past a dialog or overlay covering it, and a substring match would
+ * confuse SPY with SPYG.
+ */
+async function clickRow(selector, firstCellText) {
+  const state = await evaluate(`(() => {
+    const element = [...document.querySelectorAll(${JSON.stringify(selector)})]
+      .find((node) => (node.cells?.[0]?.textContent ?? node.textContent).trim() === ${JSON.stringify(firstCellText)});
+    if (!element) return 'missing';
+    if (element.closest('[hidden]')) return 'hidden';
+    const style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') return 'hidden';
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return 'zero-size';
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+    const top = document.elementFromPoint(cx, cy);
+    if (!top || (top !== element && !element.contains(top))) {
+      return 'covered by ' + (top ? (top.id || top.className || top.tagName) : 'nothing');
+    }
+    element.click();
+    return 'clicked';
+  })()`);
+  if (state !== 'clicked') fail(`row ${selector} with first cell "${firstCellText}" is not clickable (${state})`);
+}
+
+/**
  * Sets a form field's value and fires the input/change events the page listens to. The settings
  * tab reads .value directly and reacts to input/change; the ask dialogs read .value on submit.
+ * The field must not be disabled, and when it is visible it must not be covered at its centre —
+ * so a test that types into a disabled field or into a field a dialog covers fails here instead of
+ * passing vacuously. A field on an inactive tab panel is neither disabled nor covered (the page
+ * reads .value and reacts to the events exactly as it would visible), so it stays typable.
  */
 async function typeInto(selector, text) {
-  const ok = await evaluate(`(() => {
+  const state = await evaluate(`(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
-    if (!element) return false;
+    if (!element) return 'missing';
+    if (element.disabled) return 'disabled';
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    const visible = style.display !== 'none' && style.visibility !== 'hidden'
+      && !element.closest('[hidden]') && rect.width > 0 && rect.height > 0;
+    if (visible) {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+      const top = document.elementFromPoint(cx, cy);
+      if (!top || (top !== element && !element.contains(top))) {
+        return 'covered by ' + (top ? (top.id || top.className || top.tagName) : 'nothing');
+      }
+    }
     element.focus();
     const setter = Object.getOwnPropertyDescriptor(element.constructor.prototype, 'value')?.set;
     if (setter) setter.call(element, ${JSON.stringify(text)});
     else element.value = ${JSON.stringify(text)};
     element.dispatchEvent(new Event('input', { bubbles: true }));
     element.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
+    return 'typed';
   })()`);
-  if (!ok) fail(`no element ${selector} to type into`);
+  if (state !== 'typed') fail(`cannot type into ${selector}: ${state}`);
+}
+
+/** Sets a select's value and fires the change event the page listens to; same checks as typeInto. */
+async function selectOption(selector, value) {
+  const state = await evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    if (!element) return 'missing';
+    if (element.disabled) return 'disabled';
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    const visible = style.display !== 'none' && style.visibility !== 'hidden'
+      && !element.closest('[hidden]') && rect.width > 0 && rect.height > 0;
+    if (visible) {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+      const top = document.elementFromPoint(cx, cy);
+      if (!top || (top !== element && !element.contains(top))) {
+        return 'covered by ' + (top ? (top.id || top.className || top.tagName) : 'nothing');
+      }
+    }
+    element.value = ${JSON.stringify(value)};
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'selected';
+  })()`);
+  if (state !== 'selected') fail(`cannot select in ${selector}: ${state}`);
 }
 
 /** The Monaco model's current text (the editor exposes the monaco global). */
@@ -194,21 +282,30 @@ async function setEditorText(text) {
   if (!ok) fail('no Monaco model to edit');
 }
 
+/** The Monaco model's text for the file whose URI contains the given part (several files open). */
+async function readEditorTextOf(pathPart) {
+  return evaluate(`(() => {
+    const model = (window.monaco?.editor?.getModels?.() ?? [])
+      .find((m) => m.uri.toString().includes(${JSON.stringify(pathPart)}));
+    return model ? model.getValue() : null;
+  })()`);
+}
+
+/** Replaces the content of the model whose URI contains the given part. */
+async function setEditorTextOf(pathPart, text) {
+  const ok = await evaluate(`(() => {
+    const model = (window.monaco?.editor?.getModels?.() ?? [])
+      .find((m) => m.uri.toString().includes(${JSON.stringify(pathPart)}));
+    if (!model) return false;
+    model.setValue(${JSON.stringify(text)});
+    return true;
+  })()`);
+  if (!ok) fail(`no Monaco model for ${pathPart} to edit`);
+}
+
 /** Presses a key on the focused element as a DOM keydown the page's handlers read. */
 async function pressKey(key) {
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }))`);
-}
-
-/** Sets a select's value and fires the change event the page listens to. */
-async function selectOption(selector, value) {
-  const ok = await evaluate(`(() => {
-    const element = document.querySelector(${JSON.stringify(selector)});
-    if (!element) return false;
-    element.value = ${JSON.stringify(value)};
-    element.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  })()`);
-  if (!ok) fail(`no element ${selector} to select in`);
 }
 
 /** Fetches JSON from the page's own API (same origin, with the session cookie). */
@@ -896,12 +993,18 @@ if (scenario === 'page-flow') {
   step('two completed runs');
 
   await click('#tab-results');
-  await click('#subtab-positions');
-  await waitFor('six position rows', `document.querySelectorAll('#subpanel-positions tbody tr').length === 6`);
-  await typeInto('#subpanel-positions .symbol-filter input', 'SPY');
-  await waitFor('the filter applied',
-    `document.querySelector('#subpanel-positions .symbol-filter-count').textContent === '3 of 6'`);
-  step('positions filtered to SPY');
+  await click('#subtab-bysymbol');
+  await waitFor('the by-symbol table', `document.querySelectorAll('#subpanel-bysymbol table tbody tr').length >= 3`);
+  // The filter is set the way a reader sets it — by clicking a By Symbol row — so the stored
+  // positionsFilter really holds it (typing into the box alone never reaches that state, which
+  // made the old reset assertion pass vacuously).
+  await clickRow('#subpanel-bysymbol table tbody tr', 'SPY');
+  await waitFor('the filter applied by the By Symbol row', `(() => {
+    const input = document.querySelector('#subpanel-positions .symbol-filter input');
+    const count = document.querySelector('#subpanel-positions .symbol-filter-count');
+    return !!input && input.value === 'SPY R735QTJ8XC9X' && !!count && count.textContent === '3 of 6';
+  })()`);
+  step('positions filtered to exactly SPY by a By Symbol row click');
 
   const runs = await runOptions();
   const shown = await evaluate(`document.getElementById('run-select').value`);
@@ -1101,8 +1204,10 @@ if (scenario === 'page-flow') {
 
   assertNoConsoleErrors();
 } else if (scenario === 'bysymbol-exact') {
-  // C7+A7: a By Symbol row filters Positions to exactly that symbol; the tables show the ticker
-  // with the full symbol id in the tooltip.
+  // C7+A7+B5: a By Symbol row filters Positions to exactly that symbol — SPY does not include
+  // SPYG (the fixture trades both) — through the checked row click; the tables show the ticker
+  // with the full symbol id in the tooltip; and while the filter narrows only Positions, the
+  // chart's "n of N" and its buttons still cover every trade of the run.
   await navigate(`${base}/workspace/`);
   await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
   await openFromTree('PageStrategy.cs');
@@ -1111,32 +1216,52 @@ if (scenario === 'page-flow') {
   await waitRunCompleted();
   await click('#tab-results');
   await click('#subtab-bysymbol');
-  await waitFor('the by-symbol table', `document.querySelectorAll('#subpanel-bysymbol table tbody tr').length >= 3`);
+  await waitFor('the by-symbol table with SPY and SPYG rows',
+    `document.querySelectorAll('#subpanel-bysymbol table tbody tr').length >= 4`);
   const cell = await evaluate(`(() => {
     const row = [...document.querySelectorAll('#subpanel-bysymbol table tbody tr')]
-      .find((r) => r.textContent.includes('SPY'));
+      .find((r) => (r.cells?.[0]?.textContent ?? '').trim() === 'SPY');
     const span = row ? row.querySelector('td span') : null;
     return span ? { text: span.textContent, title: span.title } : null;
   })()`);
   if (!cell || cell.text !== 'SPY') fail(`the by-symbol cell does not show the ticker: ${JSON.stringify(cell)}`);
   if (!cell.title.includes('R735QTJ8XC9X')) fail(`the full symbol id is not in the tooltip: ${JSON.stringify(cell)}`);
-  await evaluate(`(() => {
-    const row = [...document.querySelectorAll('#subpanel-bysymbol table tbody tr')]
-      .find((r) => r.textContent.includes('SPY'));
-    row.click();
-  })()`);
+  // The checked row click: a covered row would fail here instead of passing through row.click().
+  await clickRow('#subpanel-bysymbol table tbody tr', 'SPY');
   await waitFor('positions filtered exactly', `(() => {
     const input = document.querySelector('#subpanel-positions .symbol-filter input');
     const count = document.querySelector('#subpanel-positions .symbol-filter-count');
-    return !!input && input.value === 'SPY R735QTJ8XC9X' && !!count && count.textContent === '3 of 6';
+    return !!input && input.value === 'SPY R735QTJ8XC9X' && !!count && count.textContent === '3 of 8';
   })()`);
   const rows = await evaluate(`document.querySelectorAll('#subpanel-positions tbody tr').length`);
-  if (rows !== 3) fail(`the exact filter shows ${rows} rows, expected 3`);
-  step('a By Symbol row filters Positions to exactly that symbol; the ticker shows with the id in the tooltip');
+  if (rows !== 3) fail(`the exact filter shows ${rows} rows, expected 3 (SPYG must not match SPY)`);
+  step('a By Symbol row filters Positions to exactly that symbol (SPY, not SPYG), via the checked click');
+
+  // Editing the filter text turns the exact match back into a substring search, which DOES match
+  // SPYG — proving the exact behaviour above was exact and not a substring coincidence.
+  await typeInto('#subpanel-positions .symbol-filter input', 'SPY');
+  await waitFor('the substring filter matches SPY and SPYG',
+    `document.querySelector('#subpanel-positions .symbol-filter-count').textContent === '5 of 8'`);
+  step('typing SPY as a substring matches SPY and SPYG (5 of 8), unlike the exact row filter');
+
+  // B5: with the Positions filter active, the chart still counts every trade of the run.
+  await click('#tab-chart');
+  await waitFor('the chart counts all trades, not the filtered ones',
+    `document.getElementById('trade-position').textContent.includes('of 8')`, 60);
+  await click('#trade-next');
+  await waitFor('the first trade selected', `document.getElementById('trade-position').textContent.includes('Trade 1 of 8')`, 30);
+  for (let index = 0; index < 4; index++) await click('#trade-next');
+  await waitFor('the buttons reach trades beyond the filtered set',
+    `document.getElementById('trade-position').textContent.includes('Trade 5 of 8')`, 30);
+  step('the chart "n of N" and its buttons cover all 8 trades while Positions shows 3');
 
   assertNoConsoleErrors();
 } else if (scenario === 'layout') {
-  // D2: layout checks at 1600x900 and 400x900 on each tab.
+  // D2/D4 (E): layout checks at 1600x900 and 400x900 on each tab. Sideways scrolling is measured
+  // per visible panel and per table (the document element cannot move: body overflow is hidden),
+  // the summary bar and Run must have a non-zero size inside the window, the metrics tables must
+  // fit without sideways scrolling at both widths, and the closed phone drawer must be invisible
+  // to keyboard focus.
   await navigate(`${base}/workspace/`);
   await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
   await openFromTree('PageStrategy.cs');
@@ -1148,6 +1273,30 @@ if (scenario === 'page-flow') {
     await new Promise((resolve) => setTimeout(resolve, 300)); // let the drawer transition settle
     for (const tab of ['settings', 'code', 'results', 'chart']) {
       await click(`#tab-${tab}`);
+      if (tab === 'results') {
+        // The metrics tables (D2) and a wide table (positions) both get measured.
+        await click('#subtab-metrics');
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        // D2: the Parsed column repeats the raw cell's tooltip and is hidden on this page.
+        const parsedHeader = await evaluate(`(() => {
+          const headers = [...document.querySelectorAll('#subpanel-metrics th')]
+            .map((th) => th.textContent.trim());
+          return headers.includes('Parsed') ? headers : null;
+        })()`);
+        if (parsedHeader) {
+          fail(`${width}px results: the metrics table still shows the Parsed column: ${JSON.stringify(parsedHeader)}`);
+        }
+        // The raw cells must show the values themselves, never a stringified object.
+        const objectCells = await evaluate(`(() => {
+          const bad = [...document.querySelectorAll('#subpanel-metrics td')]
+            .filter((td) => td.textContent.includes('[object'))
+            .map((td) => td.textContent.trim());
+          return bad.length > 0 ? bad.slice(0, 3) : null;
+        })()`);
+        if (objectCells) {
+          fail(`${width}px results: a metrics cell shows a stringified object: ${JSON.stringify(objectCells)}`);
+        }
+      }
       await new Promise((resolve) => setTimeout(resolve, 600));
       const report = await evaluate(`(() => {
         const dialogs = [...document.querySelectorAll('.workspace-dialog')]
@@ -1158,30 +1307,88 @@ if (scenario === 'page-flow') {
         const panel = document.getElementById('panel-code').getBoundingClientRect();
         const monaco = document.querySelector('#code-editor-root .monaco-editor');
         const monacoRect = monaco ? monaco.getBoundingClientRect() : null;
+        const visible = (el) => !el.hidden && el.getBoundingClientRect().width > 0
+          && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden';
+        // Per panel and per table, not the document element (body overflow is hidden, so that
+        // number can never move and the old assertion was dead).
+        const panels = [...document.querySelectorAll('[id^="panel-"], [id^="subpanel-"]')]
+          .filter(visible)
+          .map((el) => ({ id: el.id, over: el.scrollWidth - el.clientWidth }));
+        const tables = [...document.querySelectorAll('.table-scroll')]
+          .filter(visible)
+          .map((el) => ({
+            panel: el.closest('[id^="panel-"], [id^="subpanel-"]')?.id ?? '',
+            over: el.scrollWidth - el.clientWidth,
+            scrolls: ['auto', 'scroll'].includes(getComputedStyle(el).overflowX)
+          }));
+        const tree = document.querySelector('.workspace-tree');
         return {
           dialogsOpen: dialogs.length,
           conflictOpen: !!conflict && getComputedStyle(conflict).display !== 'none',
-          barTop: bar.top, barBottom: bar.bottom, runBottom: run.bottom, runRight: run.right,
+          barTop: bar.top, barBottom: bar.bottom, barWidth: bar.width, barHeight: bar.height,
+          runBottom: run.bottom, runRight: run.right, runWidth: run.width, runHeight: run.height,
           innerHeight: window.innerHeight, innerWidth: window.innerWidth,
-          scrollWidth: document.documentElement.scrollWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+          panels, tables,
+          treeVisibility: tree ? getComputedStyle(tree).visibility : '',
           monacoWidth: monacoRect ? monacoRect.width : 0, panelWidth: panel.width
         };
       })()`);
       if (report.dialogsOpen > 0) fail(`${width}px ${tab}: a dialog is open`);
       if (report.conflictOpen) fail(`${width}px ${tab}: the editor conflict box is open`);
+      // The summary bar and Run must be really visible (a display:none bar has a zero rect and
+      // used to pass the inside-the-window check) and inside the window.
+      if (report.barWidth <= 0 || report.barHeight <= 0) {
+        fail(`${width}px ${tab}: the summary bar has no visible size: ${JSON.stringify(report)}`);
+      }
       if (report.barBottom > report.innerHeight + 1 || report.barTop < 0) {
         fail(`${width}px ${tab}: the summary bar is outside the window: ${JSON.stringify(report)}`);
+      }
+      if (report.runWidth <= 0 || report.runHeight <= 0) {
+        fail(`${width}px ${tab}: Run has no visible size: ${JSON.stringify(report)}`);
       }
       if (report.runBottom > report.innerHeight + 1 || report.runRight > report.innerWidth + 1) {
         fail(`${width}px ${tab}: Run is outside the window: ${JSON.stringify(report)}`);
       }
-      if (report.scrollWidth > report.innerWidth + 1) {
-        fail(`${width}px ${tab}: the page scrolls sideways (${report.scrollWidth} > ${report.innerWidth})`);
+      if (report.bodyScrollWidth > report.innerWidth + 1) {
+        fail(`${width}px ${tab}: the body scrolls sideways (${report.bodyScrollWidth} > ${report.innerWidth})`);
+      }
+      const overflowingPanels = report.panels.filter((p) => p.over > 1);
+      if (overflowingPanels.length > 0) {
+        fail(`${width}px ${tab}: panels scroll sideways: ${JSON.stringify(overflowingPanels)}`);
+      }
+      const metricsOverflow = report.tables.filter((t) => t.panel === 'subpanel-metrics' && t.over > 1);
+      if (metricsOverflow.length > 0) {
+        fail(`${width}px ${tab}: a metrics table needs sideways scrolling: ${JSON.stringify(metricsOverflow)}`);
+      }
+      const clippedTables = report.tables.filter((t) => t.over > 1 && !t.scrolls);
+      if (clippedTables.length > 0) {
+        fail(`${width}px ${tab}: a table overflows without a scrolling container: ${JSON.stringify(clippedTables)}`);
       }
       if (width === 1600 && tab === 'code' && report.monacoWidth < 0.7 * report.panelWidth) {
         fail(`desktop code editor is ${report.monacoWidth}px of a ${report.panelWidth}px panel (under 70%)`);
       }
-      step(`layout ok at ${width}px on ${tab}`);
+      step(`layout ok at ${width}px on ${tab} (${report.panels.length} panels, ${report.tables.length} tables measured)`);
+    }
+    if (width === 400) {
+      // D4: the closed phone drawer is invisible to keyboard focus (visibility, not just the
+      // transform), so Tab never reaches an off-screen control; the open drawer is visible.
+      const closedVisibility = await evaluate(`getComputedStyle(document.querySelector('.workspace-tree')).visibility`);
+      if (closedVisibility !== 'hidden') {
+        fail(`the closed phone drawer is still visible to keyboard focus: ${closedVisibility}`);
+      }
+      await click('#tree-toggle');
+      await waitFor('the drawer open', `document.body.classList.contains('tree-open')`);
+      const openVisibility = await evaluate(`getComputedStyle(document.querySelector('.workspace-tree')).visibility`);
+      if (openVisibility !== 'visible') fail(`the open drawer is not visible: ${openVisibility}`);
+      await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitFor('the drawer closed', `!document.body.classList.contains('tree-open')`);
+      await new Promise((resolve) => setTimeout(resolve, 400)); // let the visibility transition finish
+      const reclosedVisibility = await evaluate(`getComputedStyle(document.querySelector('.workspace-tree')).visibility`);
+      if (reclosedVisibility !== 'hidden') {
+        fail(`the closed drawer stays visible to Tab after closing: ${reclosedVisibility}`);
+      }
+      step('the closed phone drawer is unreachable with Tab; the open drawer is visible');
     }
   }
   assertNoConsoleErrors();
@@ -1253,6 +1460,33 @@ if (scenario === 'page-flow') {
   await waitFor('the positions rows match the trades API',
     `document.querySelectorAll('#subpanel-positions tbody tr').length === Math.min(${totalTrades}, 25)`, 60);
   step(`positions rows match the trades API (${totalTrades} trades)`);
+  // E10: the rows are compared by CONTENT with the trades the page itself loaded — symbol id,
+  // entry and exit price, net profit, cell by cell — not only by count. The expected strings come
+  // from the page's own loader and formatters, so the comparison cannot drift from the render.
+  const content = await evaluate(`(async () => {
+    const { loadTrades } = await import('/js/trade-data.js');
+    const { number, metric } = await import('/js/format.js');
+    const trades = await loadTrades(${JSON.stringify(runId)});
+    const rows = [...document.querySelectorAll('#subpanel-positions tbody tr')];
+    return rows.map((row, index) => {
+      const trade = trades[index];
+      const symbolSpan = row.cells[0].querySelector('span');
+      return {
+        symbolOk: !!trade && (symbolSpan ? symbolSpan.title : row.cells[0].textContent.trim()) === trade.symbol,
+        entryOk: !!trade && row.cells[4].textContent === number(trade.entryPrice),
+        exitOk: !!trade && row.cells[5].textContent === number(trade.exitPrice),
+        netOk: !!trade && row.cells[8].textContent === metric(trade.netProfit, ${JSON.stringify(currency)}),
+        symbol: row.cells[0].textContent.trim(),
+        entry: row.cells[4].textContent,
+        net: row.cells[8].textContent
+      };
+    });
+  })()`);
+  const mismatched = content.filter((cell) => !cell.symbolOk || !cell.entryOk || !cell.exitOk || !cell.netOk);
+  if (mismatched.length > 0) {
+    fail(`positions rows do not match the trades by content: ${JSON.stringify(mismatched.slice(0, 3))}`);
+  }
+  step(`positions rows match the trades by content (${content.length} rows: symbol id, prices, net)`);
   await click('#subtab-bysymbol');
   // The by-symbol totals count every closed trade the page loaded (all pages), so compare
   // with the API's total, not with the first page this scenario fetched.
@@ -1312,6 +1546,553 @@ if (scenario === 'page-flow') {
     writeFileSync(join(shotsDir, '1600-chart-trade-selected.png'), Buffer.from(shot.data, 'base64'));
     step(`captured 20 screenshots from the real run into ${shotsDir}`);
   }
+  assertNoConsoleErrors();
+} else if (scenario === 'held-run-switch') {
+  // B1/B2 (E): hold the file PUT, the settings PUT and the run POST, switch strategy while they
+  // are in flight, and release them one by one. Run and Save stay disabled from the click until
+  // the start answer; the saved code is exactly what was captured at the click; the started run is
+  // tracked and polled for the captured path whatever strategy is open by then; the open
+  // strategy's form is never painted over; and only one run POST is ever made.
+  await send('Fetch.enable', { patterns: [
+    { urlPattern: '*api/editor/files*', requestStage: 'Request' },
+    { urlPattern: '*api/workspace/settings*', requestStage: 'Request' },
+    { urlPattern: '*api/workspace/runs*', requestStage: 'Request' }
+  ] });
+  let runPosts = 0;
+  fetchHandler = (params) => {
+    const method = params.request.method;
+    const url = params.request.url;
+    if (method === 'PUT' && url.includes('/api/editor/files/')) {
+      heldRequests.set('file-put', params.requestId);
+      step('held the file PUT');
+    } else if (method === 'PUT' && url.includes('/api/workspace/settings')) {
+      heldRequests.set('settings-put', params.requestId);
+      step('held the settings PUT');
+    } else if (method === 'POST' && url.includes('/api/workspace/runs')) {
+      runPosts += 1;
+      heldRequests.set('run-post', params.requestId);
+      step('held the run POST');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#tab-code');
+  await waitEditorLoaded();
+  const original = await readEditorText();
+  await setEditorText(`// captured at the click\n${original}`);
+  await click('#strategy-run');
+  await waitHeld('file-put');
+  const duringFlight = await evaluate(`(() => ({
+    run: document.getElementById('strategy-run').disabled,
+    save: document.getElementById('strategy-save').disabled
+  }))()`);
+  if (!duringFlight.run || !duringFlight.save) {
+    fail(`Run and Save are not disabled while the click is in flight: ${JSON.stringify(duringFlight)}`);
+  }
+  step('Run and Save are disabled from the click while the requests are held');
+  // Switch strategy while every request of the click is still held.
+  await clickLabel('#tree-groups button', 'Beta');
+  await waitFor('Beta open while the click is in flight', `(() => {
+    const field = document.querySelector('[data-field="startingCapital"]');
+    return document.getElementById('strategy-name').textContent === 'Beta.cs'
+      && !!field && field.value === '54321' && !field.disabled;
+  })()`, 60);
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('file-put') });
+  await waitHeld('settings-put');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('settings-put') });
+  await waitHeld('run-post');
+  const midFlight = await evaluate(`(() => ({
+    run: document.getElementById('strategy-run').disabled,
+    save: document.getElementById('strategy-save').disabled,
+    name: document.getElementById('strategy-name').textContent,
+    capital: document.querySelector('[data-field="startingCapital"]')?.value
+  }))()`);
+  if (!midFlight.run || !midFlight.save) {
+    fail(`Run and Save re-enabled before the start answer: ${JSON.stringify(midFlight)}`);
+  }
+  if (midFlight.name !== 'Beta.cs' || midFlight.capital !== '54321') {
+    fail(`the in-flight save painted over Beta: ${JSON.stringify(midFlight)}`);
+  }
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('run-post') });
+  // The start answer arrives with Beta open: the run is tracked for PageStrategy anyway (B1).
+  await waitFor('the active run tracked across the switch', `(() => {
+    const bar = document.getElementById('run-active');
+    return !bar.hidden && bar.textContent.includes('PageStrategy.cs');
+  })()`, 60);
+  if (runPosts !== 1) fail(`expected exactly one run POST (no double run), got ${runPosts}`);
+  const afterStart = await evaluate(`(() => ({
+    name: document.getElementById('strategy-name').textContent,
+    capital: document.querySelector('[data-field="startingCapital"]')?.value,
+    error: document.getElementById('workspace-error').hidden ? '' : document.getElementById('workspace-error').textContent
+  }))()`);
+  if (afterStart.name !== 'Beta.cs' || afterStart.capital !== '54321') {
+    fail(`the start answer painted over Beta: ${JSON.stringify(afterStart)}`);
+  }
+  if (afterStart.error) fail(`unexpected error box: ${afterStart.error}`);
+  step('the started run is tracked and polled for PageStrategy while Beta stays open; one run POST');
+  // The saved code is exactly the text captured at the click.
+  const savedFile = await apiJson('/api/editor/files/PageStrategy.cs');
+  if (!savedFile.body?.text?.includes('// captured at the click')) {
+    fail('the code saved for the run is not the text captured at the click');
+  }
+  step('the file saved for the run is exactly the text captured at the click');
+  await click('#run-cancel');
+  await waitFor('the run cancelled', `document.getElementById('run-active').hidden`, 60);
+  await send('Fetch.disable');
+  fetchHandler = null;
+  assertNoConsoleErrors();
+} else if (scenario === 'save-typed-meanwhile') {
+  // B2/K2 (E): hold the settings PUT, type while it is in flight, and release it. The saved
+  // baseline is the values that were sent, never the live form: the text typed meanwhile stays in
+  // the form, marked unsaved, and survives a switch as a draft against the sent baseline.
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/settings*', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (params.request.method === 'PUT') {
+      heldRequests.set('settings-put', params.requestId);
+      step('held the settings PUT');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  await waitFor('Alpha settings loaded', `document.querySelector('[data-field="startingCapital"]').value === '11111'`);
+  await typeInto('[data-field="startingCapital"]', '50000');
+  await click('#strategy-save');
+  await waitHeld('settings-put');
+  const duringFlight = await evaluate(`(() => ({
+    run: document.getElementById('strategy-run').disabled,
+    save: document.getElementById('strategy-save').disabled
+  }))()`);
+  if (!duringFlight.run || !duringFlight.save) {
+    fail(`Run and Save are not disabled while the save is in flight: ${JSON.stringify(duringFlight)}`);
+  }
+  await typeInto('[data-field="startingCapital"]', '60000');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('settings-put') });
+  await waitFor('the save finished', `!document.getElementById('strategy-save').disabled`, 60);
+  const server = await apiJson('/api/workspace/settings?path=Alpha.cs');
+  if (server.body?.settings?.startingCapital !== 50000) {
+    fail(`the server holds ${JSON.stringify(server.body?.settings)}, not the sent 50000`);
+  }
+  const form = await evaluate(`(() => ({
+    capital: document.querySelector('[data-field="startingCapital"]')?.value,
+    dirty: document.getElementById('tree-groups').textContent.includes('•')
+  }))()`);
+  if (form.capital !== '60000') fail(`the text typed during the save was lost: ${JSON.stringify(form)}`);
+  if (!form.dirty) fail('the text typed during the save is not marked unsaved');
+  step('the server holds the sent 50000; the typed 60000 stays in the form, marked unsaved');
+  await openFromTree('Beta.cs');
+  await openFromTree('Alpha.cs');
+  await waitFor('the draft restored against the sent baseline',
+    `document.querySelector('[data-field="startingCapital"]').value === '60000'`);
+  const dot = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('#tree-groups button')]
+      .find((node) => node.firstChild && node.firstChild.textContent === 'Alpha');
+    return !!button && button.textContent.includes('•');
+  })()`);
+  if (!dot) fail('Alpha lost its unsaved mark after the switch back');
+  step('the typed-meanwhile text survives a switch as a draft, still marked unsaved');
+  await send('Fetch.disable');
+  fetchHandler = null;
+  assertNoConsoleErrors();
+} else if (scenario === 'held-rename-switch') {
+  // B3 (E): hold the rename POST, switch strategy, and release it. After the server confirms, the
+  // code model and the drafts of the captured paths move whatever strategy is open by then; only
+  // the painting (the tree, the open strategy) waits.
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/strategies/rename*', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (params.request.method === 'POST') {
+      heldRequests.set('rename-post', params.requestId);
+      step('held the rename POST');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  await click('#tab-code');
+  await waitEditorLoaded();
+  const original = await readEditorText();
+  await setEditorText(`// unsaved edit of Alpha\n${original}`);
+  await typeInto('[data-field="startingCapital"]', '50000');
+  await waitFor('Alpha marked dirty', `document.getElementById('tree-groups').textContent.includes('•')`);
+  await click('#tree-rename');
+  await waitFor('the rename dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Gamma.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitHeld('rename-post');
+  await openFromTreeLoaded('Beta.cs');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('rename-post') });
+  await waitFor('the rename answered', `(() => {
+    const models = window.monaco?.editor?.getModels?.() ?? [];
+    return models.some((model) => model.uri.toString().includes('Gamma.cs'));
+  })()`, 60);
+  const state = await evaluate(`(() => ({
+    name: document.getElementById('strategy-name').textContent,
+    capital: document.querySelector('[data-field="startingCapital"]')?.value,
+    error: document.getElementById('workspace-error').hidden ? '' : document.getElementById('workspace-error').textContent,
+    models: (window.monaco?.editor?.getModels?.() ?? []).map((model) => ({
+      uri: model.uri.toString(), head: model.getValue().slice(0, 60)
+    }))
+  }))()`);
+  if (state.name !== 'Beta.cs' || state.capital !== '54321') {
+    fail(`the rename answer painted over Beta: ${JSON.stringify(state)}`);
+  }
+  if (state.error) fail(`unexpected error box: ${state.error}`);
+  const moved = state.models.find((model) => model.uri.includes('Gamma.cs'));
+  if (!moved || !moved.head.includes('// unsaved edit of Alpha')) {
+    fail(`the code model did not move to Gamma with its unsaved text: ${JSON.stringify(state.models)}`);
+  }
+  if (state.models.some((model) => model.uri.includes('Alpha.cs'))) {
+    fail(`the old Alpha model was not re-keyed: ${JSON.stringify(state.models)}`);
+  }
+  step('the code model moved to Gamma with its unsaved text while Beta stayed open');
+  // A tree refresh (any action that re-lists) shows Gamma; opening it restores the moved drafts.
+  await click('#tree-new');
+  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Delta.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor('Delta.cs open', `document.getElementById('strategy-name').textContent === 'Delta.cs'`);
+  await openFromTree('Gamma.cs');
+  await waitFor('the unsaved settings moved to Gamma',
+    `document.querySelector('[data-field="startingCapital"]').value === '50000'`);
+  await click('#tab-code');
+  await waitEditorLoaded();
+  await waitFor('the unsaved code moved to Gamma', editorViewIncludes('// unsaved edit of Alpha'));
+  const dot = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('#tree-groups button')]
+      .find((node) => node.firstChild && node.firstChild.textContent === 'Gamma');
+    return !!button && button.textContent.includes('•');
+  })()`);
+  if (!dot) fail('Gamma lost its unsaved mark after the switch');
+  step('the settings and code drafts moved to Gamma across the switch, still marked unsaved');
+  await send('Fetch.disable');
+  fetchHandler = null;
+  assertNoConsoleErrors();
+} else if (scenario === 'held-delete-switch') {
+  // B3/B4 (E): hold the delete POST, switch strategy, and release it. The model and drafts of the
+  // captured path are dropped whatever is open; a new file at the old path never shows the old
+  // text; unsaved shared/** edits are not dropped and the dialog does not promise they are.
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/strategies/delete*', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (params.request.method === 'POST') {
+      heldRequests.set('delete-post', params.requestId);
+      step('held the delete POST');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  // A dirty shared file first: its unsaved edits must survive the delete and stay marked (B4).
+  await clickLabel('#tree-groups button', 'Helper');
+  await waitFor('the shared file open', `document.getElementById('strategy-name').textContent === 'shared/Helper.cs'`);
+  await click('#tab-code');
+  await waitFor('the Helper model loaded', `!!(window.monaco?.editor?.getModels?.() ?? [])
+    .find((m) => m.uri.toString().includes('Helper.cs'))`, 60);
+  const helperOriginal = await readEditorTextOf('Helper.cs');
+  await setEditorTextOf('Helper.cs', `// unsaved shared edit\n${helperOriginal}`);
+  await openFromTree('Alpha.cs');
+  await click('#tab-code');
+  await waitEditorLoaded();
+  const original = await readEditorTextOf('Alpha.cs');
+  await setEditorTextOf('Alpha.cs', `// unsaved edit of Alpha\n${original}`);
+  await typeInto('[data-field="startingCapital"]', '50000');
+  await waitFor('Alpha marked dirty', `document.getElementById('tree-groups').textContent.includes('•')`);
+  await click('#tree-delete');
+  await waitFor('the delete dialog', `!!document.querySelector('.workspace-ask-dialog .workspace-dialog-card')`);
+  const message = await text('.workspace-ask-dialog .workspace-dialog-card');
+  if (!message.includes('shared/** files stay and remain marked')) {
+    fail(`the delete dialog promises the shared edits are lost: ${message}`);
+  }
+  step('the delete dialog says shared/** unsaved edits stay and remain marked');
+  await click('.workspace-ask-dialog .workspace-settings-actions button:first-child');
+  await waitHeld('delete-post');
+  await openFromTreeLoaded('Beta.cs');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('delete-post') });
+  await waitFor('the tree refreshed without Alpha', `(() => {
+    const buttons = [...document.querySelectorAll('#tree-groups button')]
+      .map((node) => node.firstChild?.textContent ?? '');
+    return !buttons.includes('Alpha') && buttons.includes('Beta');
+  })()`, 60);
+  const state = await evaluate(`(() => ({
+    name: document.getElementById('strategy-name').textContent,
+    capital: document.querySelector('[data-field="startingCapital"]')?.value,
+    error: document.getElementById('workspace-error').hidden ? '' : document.getElementById('workspace-error').textContent
+  }))()`);
+  if (state.name !== 'Beta.cs' || state.capital !== '54321') {
+    fail(`the delete answer painted over Beta: ${JSON.stringify(state)}`);
+  }
+  if (state.error) fail(`unexpected error box: ${state.error}`);
+  step('the delete dropped Alpha across the switch; Beta stayed open and untouched');
+  // A new file at the old path never shows the deleted strategy's old text (the model was dropped).
+  await click('#tree-new');
+  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Alpha.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor('Alpha.cs open again', `document.getElementById('strategy-name').textContent === 'Alpha.cs'`);
+  await click('#tab-code');
+  await waitFor('the new file loaded the template text', `(() => {
+    const model = (window.monaco?.editor?.getModels?.() ?? [])
+      .find((m) => m.uri.toString().includes('Alpha.cs'));
+    return !!model && model.getValue().includes('WLStrategyBase');
+  })()`, 60);
+  const created = await readEditorTextOf('Alpha.cs');
+  if (created.includes('// unsaved edit of Alpha')) fail('the new file at the old path shows the old unsaved text');
+  step('a new file at the old path shows clean text: the deleted model was dropped');
+  // The shared file's unsaved edit survived the delete and is still there (B4).
+  await clickLabel('#tree-groups button', 'Helper');
+  await waitFor('the shared file open again', `document.getElementById('strategy-name').textContent === 'shared/Helper.cs'`);
+  await click('#tab-code');
+  await waitEditorLoaded();
+  await waitFor('the shared unsaved edit survived', editorViewIncludes('// unsaved shared edit'));
+  step('the unsaved shared/** edit survived the delete');
+  await send('Fetch.disable');
+  fetchHandler = null;
+  assertNoConsoleErrors();
+} else if (scenario === 'poll-failures') {
+  // B5 (E): the run poll's 404 and repeated-failure branches. A 404 ends the active state with its
+  // own message; repeated failures say so and keep retrying; a later good answer keeps polling.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('the run active bar', `!document.getElementById('run-active').hidden`, 240);
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/runs/*', requestStage: 'Request' }] });
+  let pollMode = '404';
+  let polls = 0;
+  fetchHandler = (params) => {
+    if (params.request.method !== 'GET') {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+      return;
+    }
+    polls += 1;
+    if (pollMode === '404') {
+      send('Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 404,
+        responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+        body: Buffer.from('{"error":"no such run"}').toString('base64') });
+    } else if (pollMode === 'fail') {
+      send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Failed' });
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await waitFor('the 404 ends the active state with its own message', `(() => {
+    const bar = document.getElementById('run-active');
+    const box = document.getElementById('workspace-error');
+    return bar.hidden && !box.hidden && box.textContent.includes('404');
+  })()`, 60);
+  step('a poll 404 clears the active run with its own message');
+  // The 404 was intercepted, so the run still exists server-side and holds the active slot.
+  // Cancel it through the API before starting the second run.
+  const runsList = await apiJson('/api/runs');
+  const firstRun = (Array.isArray(runsList.body) ? runsList.body : [])[0];
+  if (!firstRun) fail('no run to cancel after the 404');
+  const cancelStatus = await evaluate(`(async () => {
+    const csrf = document.cookie.split(';').map((c) => c.trim())
+      .find((c) => c.startsWith('studio-csrf='))?.slice('studio-csrf='.length);
+    const response = await fetch('/api/runs/${firstRun.id}/cancel', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}'
+    });
+    return response.status;
+  })()`);
+  if (cancelStatus !== 200 && cancelStatus !== 202) fail(`cancelling the first run returned ${cancelStatus}`);
+  // A second run whose poll keeps failing: the page says so and keeps retrying.
+  pollMode = 'fail';
+  polls = 0;
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('the second run active', `!document.getElementById('run-active').hidden`, 240);
+  await waitFor('the repeated failures said so', `(() => {
+    const box = document.getElementById('workspace-error');
+    return !box.hidden && box.textContent.includes('retrying');
+  })()`, 60);
+  if (polls < 3) fail(`the retry message appeared after only ${polls} polls`);
+  const stillActive = await evaluate(`!document.getElementById('run-active').hidden`);
+  if (!stillActive) fail('the active run was dropped on repeated poll failures instead of retrying');
+  step(`repeated poll failures say so and keep retrying (after ${polls} polls)`);
+  // A later good answer keeps the poll alive: the run is still active and polled.
+  pollMode = 'good';
+  const pollsBefore = polls;
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  if (polls <= pollsBefore) fail('the poll stopped after the failures instead of recovering');
+  const activeAfterRecovery = await evaluate(`!document.getElementById('run-active').hidden`);
+  if (!activeAfterRecovery) fail('the active run was lost when the poll recovered');
+  step('the poll recovers on a good answer and keeps the run active');
+  await send('Fetch.disable');
+  fetchHandler = null;
+  await click('#run-cancel');
+  await waitFor('the run cancelled', `document.getElementById('run-active').hidden`, 60);
+  assertNoConsoleErrors();
+} else if (scenario === 'pick-run-while-active') {
+  // B5 (E): another run picked while one is active. Phase 'first' completes a run; the fixture then
+  // stops the stager; phase 'second' starts a run that stays active, picks the completed run, and
+  // checks the active run keeps polling independently of what is shown.
+  const phase = args[0] ?? 'first';
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  if (phase === 'first') {
+    await click('#strategy-run');
+    await waitRunCompleted(300);
+    step('the first run completed and is shown');
+  } else {
+    await click('#strategy-run');
+    await waitFor('the second run active', `!document.getElementById('run-active').hidden`, 240);
+    const allRuns = await apiJson('/api/runs');
+    const completedRun = (Array.isArray(allRuns.body) ? allRuns.body : [])
+      .find((run) => run.status === 'completed');
+    if (!completedRun) fail('no completed run to pick');
+    const completed = completedRun.id;
+    await selectOption('#run-select', completed);
+    await waitFor('the picked run shown while another is active',
+      `document.getElementById('bottom-profit').textContent.includes('24.5')`, 60);
+    const state = await evaluate(`(() => ({
+      active: !document.getElementById('run-active').hidden,
+      activeText: document.getElementById('run-active').textContent,
+      runDisabled: document.getElementById('strategy-run').disabled,
+      shown: document.getElementById('run-select').value
+    }))()`);
+    if (!state.active || !state.activeText.includes('PageStrategy.cs')) {
+      fail(`picking a run dropped the active run: ${JSON.stringify(state)}`);
+    }
+    if (!state.runDisabled) fail('Run is enabled while a run is active');
+    if (state.shown !== completed) fail(`the picked run is not the shown one: ${JSON.stringify(state)}`);
+    step('the picked run is shown while the active run keeps its bar and Run stays disabled');
+    // The poll keeps running independently of the shown run.
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const stillActive = await evaluate(`(() => ({
+      active: !document.getElementById('run-active').hidden,
+      shown: document.getElementById('run-select').value,
+      profit: document.getElementById('bottom-profit').textContent
+    }))()`);
+    if (!stillActive.active) fail('the active run was dropped while another run is shown');
+    if (stillActive.shown !== completed || !stillActive.profit.includes('24.5')) {
+      fail(`the active run painted over the picked run: ${JSON.stringify(stillActive)}`);
+    }
+    step('the active run keeps polling without painting over the picked run');
+    await click('#run-cancel');
+    await waitFor('the run cancelled', `document.getElementById('run-active').hidden`, 60);
+  }
+  assertNoConsoleErrors();
+} else if (scenario === 'nothing-captured') {
+  // C2 (E): a run with no capturable symbol shows the page's own "nothing was captured" message
+  // with the reason, never an empty chart and never a false grammar blame.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTreeLoaded('Plain.cs');
+  await click('#strategy-run');
+  await waitRunCompleted(300);
+  await click('#tab-chart');
+  await waitFor('the nothing-captured message with its reason', `(() => {
+    const text = document.getElementById('chart-root').textContent;
+    return text.includes('Chart data was not captured for this run')
+      && text.includes('no symbols were chosen for this run');
+  })()`, 60);
+  step('the chart tab says nothing was captured and why (no symbols were chosen)');
+  assertNoConsoleErrors();
+} else if (scenario === 'compile-error-second-file') {
+  // C6 (E): an error behind a warning and in a second file. The strategy file carries only a
+  // warning; the error sits in shared/Helper.cs. The run is refused, and Code opens the SECOND
+  // file at the first severity-error — not the warning, not the open file.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  // The error in the second file first.
+  await clickLabel('#tree-groups button', 'Helper');
+  await waitFor('the shared file open', `document.getElementById('strategy-name').textContent === 'shared/Helper.cs'`);
+  await click('#tab-code');
+  await waitFor('the Helper model loaded', `!!(window.monaco?.editor?.getModels?.() ?? [])
+    .find((m) => m.uri.toString().includes('Helper.cs'))`, 60);
+  await setEditorTextOf('Helper.cs', [
+    'namespace WorkspaceStrategies',
+    '{',
+    '    public static class Helper',
+    '    {',
+    '        public static int Broken()',
+    '        {',
+    '            return missingName;',   // the error: CS0103, a name that does not exist
+    '        }',
+    '    }',
+    '}',
+    ''
+  ].join('\n'));
+  // The warning in the strategy file: an assigned-but-never-used local (CS0219).
+  await openFromTree('PageStrategy.cs');
+  await click('#tab-code');
+  await waitEditorLoaded();
+  const original = await readEditorTextOf('PageStrategy.cs');
+  await setEditorTextOf('PageStrategy.cs', original.replace('SetCash(100000);',
+    'SetCash(100000);\n            int unused = 5;'));
+  await click('#strategy-run');
+  await waitFor('the compile failure shown', `(() => {
+    const box = document.getElementById('workspace-error');
+    return !box.hidden && box.textContent.includes('Compile failed for PageStrategy.cs');
+  })()`, 120);
+  await waitFor('the Code tab active', `document.getElementById('tab-code').getAttribute('aria-selected') === 'true'`);
+  // The editor opened the second file at the error, not the warning in the open file.
+  await waitFor('the second file opened at the error', `(() => {
+    const active = document.querySelector('#code-editor-root [data-role="files"] button.is-active');
+    const status = document.querySelector('#code-editor-root [data-role="status"]')?.textContent ?? '';
+    return !!active && active.dataset.path === 'shared/Helper.cs' && status.includes('shared/Helper.cs');
+  })()`, 60);
+  const diagnostics = await evaluate(`(() => {
+    const list = document.querySelector('#code-editor-root [data-role="diagnostics"]');
+    return list ? list.textContent : '';
+  })()`);
+  if (!diagnostics.includes('shared/Helper.cs')) fail(`the diagnostics do not name the second file: ${diagnostics.slice(0, 300)}`);
+  if (!diagnostics.includes('warning')) fail(`the warning in the strategy file is not listed: ${diagnostics.slice(0, 300)}`);
+  // The cursor sits on the first severity-error of the second file, not on the warning.
+  const errorLine = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('#code-editor-root [data-role="diagnostics"] button')]
+      .find((node) => node.textContent.startsWith('error') && node.textContent.includes('shared/Helper.cs'));
+    const match = button && button.textContent.match(/:(\\d+):/);
+    return match ? Number(match[1]) : null;
+  })()`);
+  if (!errorLine) fail(`no error diagnostic line for the second file: ${diagnostics.slice(0, 300)}`);
+  const position = await editorPosition();
+  if (!position || position.line !== errorLine) {
+    fail(`the editor cursor is at ${JSON.stringify(position)}, not the second file's error line ${errorLine}`);
+  }
+  const runs = await runOptions();
+  if (runs.length !== 0) fail('a compile error must not start a run');
+  step(`the error behind a warning and in a second file opens that file at the error (line ${errorLine})`);
+  assertNoConsoleErrors();
+} else if (scenario === 'old-page-symbols') {
+  // D1 (E): the old Results page shows the full symbol id again — the ticker display is an option
+  // only the workspace page turns on.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted(300);
+  const runs = await apiJson('/api/runs');
+  const completed = (Array.isArray(runs.body) ? runs.body : []).filter((run) => run.status === 'completed');
+  if (completed.length !== 1) fail(`expected one completed run, got ${completed.length}`);
+  const runId = completed[0].id;
+  await navigate(`${base}/index.html?result=${encodeURIComponent(runId)}`);
+  await waitFor('the old page loaded the result',
+    `document.getElementById('result-status').textContent.includes('Loaded')`, 60);
+  await click('#tab-trades');
+  await waitFor('the old page trades table', `document.querySelectorAll('#panel-trades tbody tr').length >= 3`, 60);
+  const cells = await evaluate(`[...document.querySelectorAll('#panel-trades tbody tr')]
+    .slice(0, 3).map((row) => row.cells[0].textContent.trim())`);
+  for (const cell of cells) {
+    if (!cell.includes('R735QTJ8XC9X')) {
+      fail(`the old page shows a ticker instead of the full symbol id: ${JSON.stringify(cells)}`);
+    }
+  }
+  step(`the old Results page shows the full symbol id again: ${JSON.stringify(cells)}`);
   assertNoConsoleErrors();
 } else {
   fail(`unknown scenario ${scenario}`);

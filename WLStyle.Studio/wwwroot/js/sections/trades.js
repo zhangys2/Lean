@@ -61,12 +61,15 @@ function columns(currency, labels = new Map()) {
  * @param {HTMLElement} panel the tab panel
  * @param {object} doc the imported result document
  * @param {string} id result id
- * @param {{onOpen?: (trade: object) => void, symbolFilter?: boolean|object}} [options] `onOpen` runs
- *   after the trade is selected; `symbolFilter` adds the ticker filter box (case-insensitive,
- *   "n of N") — the shared selection then holds the filtered list, so selection and paging stay
- *   correct. Without it the tab behaves exactly as before.
+ * @param {{onOpen?: (trade: object) => void, symbolFilter?: boolean|object, tickerLabels?: boolean}} [options]
+ *   `onOpen` runs after the trade is selected; `symbolFilter` adds the ticker filter box
+ *   (case-insensitive, "n of N") — the filter narrows only this table, the shared selection keeps
+ *   every trade of the run so the chart's "n of N" and its buttons still cover all trades;
+ *   `tickerLabels` shows the ticker with the full symbol id in the tooltip (only the workspace
+ *   page turns it on — without it the cell shows the full symbol id, as the old pages always did).
+ *   Without these options the tab behaves exactly as before.
  */
-export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = false } = {}) {
+export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = false, tickerLabels = false } = {}) {
   // The read below belongs to this result: an answer that lands after the reader moved on describes
   // another run's trades and must not enter the shared store or paint into a replaced panel.
   const atRender = resultGeneration();
@@ -123,9 +126,9 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
   hint.className = 'chart-label';
   hint.textContent = 'Select a trade to open it on the chart.';
   const host = document.createElement('div');
-  // The ticker on screen, the full symbol id in the tooltip; the id is shown only when two
-  // symbols of this run share a ticker.
-  const labels = symbolLabels(trades.map((trade) => trade.symbol));
+  // The ticker on screen with the full symbol id in the tooltip is an option only the workspace
+  // page turns on; without it the cell shows the full symbol id, as the old pages always did.
+  const labels = tickerLabels ? symbolLabels(trades.map((trade) => trade.symbol)) : new Map();
 
   /** (Re)builds the table for the given rows; the paint subscription below reads the live DOM. */
   function mountTable(rows) {
@@ -147,10 +150,11 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
   }
 
   if (symbolFilter) {
-    // The ticker filter: case-insensitive substring while typing, "n of N", and the shared
-    // selection holds the filtered list so selection and paging stay correct under the filter.
-    // A filter set by a By Symbol row is exact (the whole symbol) until the reader edits the
-    // text, which turns it back into a substring search.
+    // The ticker filter: case-insensitive substring while typing, "n of N", and the filter
+    // narrows only this table — the shared selection keeps every trade of the run, so the
+    // chart's "n of N" and its buttons still cover all trades (B5). A filter set by a By Symbol
+    // row is exact (the whole symbol) until the reader edits the text, which turns it back into
+    // a substring search.
     const filterRow = document.createElement('div');
     filterRow.className = 'symbol-filter';
     const label = document.createElement('label');
@@ -171,7 +175,6 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
       const useExact = exactQuery !== null && input.value === exactQuery;
       const result = filterBySymbol(trades, input.value, { exact: useExact });
       count.textContent = `${result.matched} of ${result.total}`;
-      selection.setTrades(result.trades);
       mountTable(result.trades);
     };
     input.addEventListener('input', applyFilter);

@@ -450,12 +450,17 @@ export function createSettingsTab(panel, options = {}) {
     getValues,
     getSavedValues: () => savedValues,
     isDirty: () => !deepEqual(getValues(), savedValues),
-    /** Marks the current form values as saved (after a successful PUT). */
-    markSaved(settingsResponse) {
-      savedValues = getValues();
+    /**
+     * Marks the values that were sent as the saved baseline (after a successful PUT). The live
+     * form is never re-read: text typed while the save was in flight stays in the form and is
+     * marked unsaved against the sent baseline (B2). `sent` is { values, revision }.
+     */
+    markSaved(sent) {
+      savedValues = sent && sent.values ? sent.values : getValues();
       values = getValues();
-      if (settingsResponse?.revision) {
-        savedNote.textContent = `Saved on the server (revision ${String(settingsResponse.revision).slice(0, 12)}).`;
+      const revision = sent && sent.revision;
+      if (revision) {
+        savedNote.textContent = `Saved on the server (revision ${String(revision).slice(0, 12)}).`;
       }
       emitChange();
     },

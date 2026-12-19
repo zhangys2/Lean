@@ -530,6 +530,20 @@ body {
   white-space: nowrap;
 }
 
+/* Exception: the Metrics tables fit the panel instead of scrolling sideways, so the value is
+   visible without sideways scrolling at any width (D2). Long numbers are rounded for display
+   with the full value in the tooltip (metrics.js), and the cells wrap. */
+#subpanel-metrics .table-scroll table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+#subpanel-metrics .table-scroll th,
+#subpanel-metrics .table-scroll td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* The chart toolbar wraps instead of overlapping on a narrow screen. */
 .chart-toolbar {
   flex-wrap: wrap;
@@ -550,7 +564,10 @@ body {
     padding: 8px;
   }
 
-  /* The tree becomes a drawer so the strategy's content starts near the top. */
+  /* The tree becomes a drawer so the strategy's content starts near the top. Closed, it is also
+     invisible to keyboard focus and the accessibility tree (visibility, not just the transform),
+     so Tab never reaches an off-screen control (D4); the delayed visibility transition lets the
+     slide-out finish first. */
   .workspace-tree-toggle {
     display: inline-block;
   }
@@ -566,12 +583,15 @@ body {
     border-right: 1px solid var(--line);
     padding: 12px;
     transform: translateX(-105%);
-    transition: transform 0.15s ease-out;
+    visibility: hidden;
+    transition: transform 0.15s ease-out, visibility 0s linear 0.15s;
     max-height: none;
   }
 
   body.tree-open .workspace-tree {
     transform: translateX(0);
+    visibility: visible;
+    transition: transform 0.15s ease-out, visibility 0s;
   }
 
   .workspace-tree-backdrop {

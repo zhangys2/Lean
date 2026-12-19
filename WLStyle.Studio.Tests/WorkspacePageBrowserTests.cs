@@ -127,6 +127,45 @@ public sealed class WorkspacePageBrowserTests
         ]
         """;
 
+    /// <summary>The staged trades plus two SPYG trades: a fixture where SPY and SPYG both trade,
+    /// so an exact SPY filter and a substring SPY filter are told apart in the browser.</summary>
+    private const string StagedTradesWithSpygJson = """
+        [
+          { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:32:00Z",
+            "ExitTimeUtc": "2013-10-07T13:34:00Z", "EntryPrice": 100.0, "ExitPrice": 110.0,
+            "EntryBasis": 100.0, "Quantity": 1, "NetProfit": 10.0, "ReturnPercent": 1.0,
+            "Fees": 1.0, "BarsHeld": 2 },
+          { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:35:00Z",
+            "ExitTimeUtc": "2013-10-07T13:38:00Z", "EntryPrice": 110.0, "ExitPrice": 105.0,
+            "EntryBasis": 110.0, "Quantity": 1, "NetProfit": -5.0, "ReturnPercent": -0.5,
+            "Fees": 1.0, "BarsHeld": 3 },
+          { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Short", "EntryTimeUtc": "2013-10-07T13:39:00Z",
+            "ExitTimeUtc": "2013-10-07T13:40:00Z", "EntryPrice": 105.0, "ExitPrice": 97.5,
+            "EntryBasis": 105.0, "Quantity": 1, "NetProfit": 7.5, "ReturnPercent": 0.75,
+            "Fees": 1.0, "BarsHeld": 1 },
+          { "Symbol": "SPYG R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:40:30Z",
+            "ExitTimeUtc": "2013-10-07T13:42:00Z", "EntryPrice": 60.0, "ExitPrice": 64.0,
+            "EntryBasis": 60.0, "Quantity": 1, "NetProfit": 4.0, "ReturnPercent": 0.4,
+            "Fees": 1.0, "BarsHeld": 2 },
+          { "Symbol": "SPYG R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:43:00Z",
+            "ExitTimeUtc": "2013-10-07T13:44:00Z", "EntryPrice": 64.0, "ExitPrice": 62.0,
+            "EntryBasis": 64.0, "Quantity": 1, "NetProfit": -2.0, "ReturnPercent": -0.2,
+            "Fees": 1.0, "BarsHeld": 1 },
+          { "Symbol": "QQQ R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:41:00Z",
+            "ExitTimeUtc": "2013-10-07T13:45:00Z", "EntryPrice": 50.0, "ExitPrice": 70.0,
+            "EntryBasis": 50.0, "Quantity": 1, "NetProfit": 20.0, "ReturnPercent": 2.0,
+            "Fees": 2.0, "BarsHeld": 4 },
+          { "Symbol": "QQQ R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:46:00Z",
+            "ExitTimeUtc": "2013-10-07T13:48:00Z", "EntryPrice": 70.0, "ExitPrice": 62.0,
+            "EntryBasis": 70.0, "Quantity": 1, "NetProfit": -8.0, "ReturnPercent": -0.8,
+            "Fees": 2.0, "BarsHeld": 2 },
+          { "Symbol": "IWM R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:49:00Z",
+            "ExitTimeUtc": "2013-10-07T13:50:00Z", "EntryPrice": 80.0, "ExitPrice": 80.0,
+            "EntryBasis": 80.0, "Quantity": 1, "NetProfit": 0.0, "ReturnPercent": 0.0,
+            "Fees": 1.0, "BarsHeld": 1 }
+        ]
+        """;
+
     private const string StagedCurveJson = """
         [
           { "TimeUtc": "2013-10-07T13:31:00Z", "Equity": 100000.0, "Drawdown": 0.0, "DrawdownPercent": 0 },
@@ -254,7 +293,7 @@ public sealed class WorkspacePageBrowserTests
     }
 
     /// <summary>Publishes the staged result tree into a held run folder and releases the gate.</summary>
-    private static void StageRichResult(string runDirectory)
+    private static void StageRichResult(string runDirectory, string tradesJson = null, bool includeChartArtifact = true)
     {
         var storage = Path.Combine(runDirectory, "storage", "wl-scorecard");
         var charts = Path.Combine(runDirectory, "storage", "wl-studio-chart");
@@ -263,12 +302,16 @@ public sealed class WorkspacePageBrowserTests
         File.WriteAllText(Path.Combine(runDirectory, "result.json"), StagedResultJson);
         File.WriteAllText(Path.Combine(runDirectory, "result-summary.json"), StagedResultJson);
         File.WriteAllText(Path.Combine(storage, "equity-drawdown.json"), StagedCurveJson);
-        File.WriteAllText(Path.Combine(storage, "closed-trades.json"), StagedTradesJson);
+        File.WriteAllText(Path.Combine(storage, "closed-trades.json"), tradesJson ?? StagedTradesJson);
         File.WriteAllText(Path.Combine(storage, "nsf-positions.json"), "[]");
-        File.WriteAllText(Path.Combine(charts, "SPY_R735QTJ8XC9X.json"), StagedChartJson);
+        if (includeChartArtifact)
+        {
+            File.WriteAllText(Path.Combine(charts, "SPY_R735QTJ8XC9X.json"), StagedChartJson);
+        }
     }
 
-    private static async Task RunStagerAsync(string resultsRoot, CancellationToken cancellation)
+    private static async Task RunStagerAsync(string resultsRoot, CancellationToken cancellation,
+        string tradesJson = null, bool includeChartArtifact = true)
     {
         var staged = new HashSet<string>(StringComparer.Ordinal);
         while (!cancellation.IsCancellationRequested)
@@ -281,7 +324,7 @@ public sealed class WorkspacePageBrowserTests
                     if (staged.Contains(id)) continue;
                     if (!File.Exists(Path.Combine(directory, "ready"))) continue;
                     if (File.Exists(Path.Combine(directory, "release"))) continue;
-                    StageRichResult(directory);
+                    StageRichResult(directory, tradesJson, includeChartArtifact);
                     File.WriteAllText(Path.Combine(directory, "parent-first"), "1");
                     File.WriteAllText(Path.Combine(directory, "release"), "1");
                     staged.Add(id);
@@ -310,7 +353,7 @@ public sealed class WorkspacePageBrowserTests
 
         private PageSession(BacktestRoots roots, Dictionary<string, string> overrides, int port,
             WebApplication app, Process browser, Task<string> browserOut, Task<string> browserErr,
-            string devToolsPort, bool stageRuns)
+            string devToolsPort, bool stageRuns, string stagedTradesJson, bool includeChartArtifact)
         {
             _roots = roots;
             _overrides = overrides;
@@ -322,15 +365,23 @@ public sealed class WorkspacePageBrowserTests
             DevToolsPort = devToolsPort;
             BaseUrl = $"http://127.0.0.1:{port}";
             _stager = stageRuns
-                ? Task.Run(() => RunStagerAsync(roots.Results, _stagerCts.Token))
+                ? Task.Run(() => RunStagerAsync(roots.Results, _stagerCts.Token, stagedTradesJson, includeChartArtifact))
                 : Task.CompletedTask;
         }
 
         public string BaseUrl { get; }
         public string DevToolsPort { get; }
 
+        /// <summary>Stops the run stager so later runs stay active (held at the gate) instead of
+        /// completing — for scenarios that need a run active while another is picked.</summary>
+        public void StopStager()
+        {
+            _stagerCts.Cancel();
+        }
+
         public static async Task<PageSession> StartAsync(BacktestRoots roots, string chromium,
-            string launcher, bool stageRuns, bool realEngine = false)
+            string launcher, bool stageRuns, bool realEngine = false, string stagedTradesJson = null,
+            bool includeChartArtifact = true)
         {
             var port = FreePort();
             var overrides = realEngine
@@ -367,7 +418,7 @@ public sealed class WorkspacePageBrowserTests
             await BacktestTestSupport.WaitForFile(activePort, 15);
             var devToolsPort = File.ReadLines(activePort).First();
             return new PageSession(roots, overrides, port, app, browser, browserOut, browserErr,
-                devToolsPort, stageRuns);
+                devToolsPort, stageRuns, stagedTradesJson, includeChartArtifact);
         }
 
         /// <summary>Stops the host and starts a fresh one on the same port and roots.</summary>
@@ -650,8 +701,135 @@ public sealed class WorkspacePageBrowserTests
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
         var roots = BacktestTestSupport.NewScratch("ws-page-bysymbol-exact");
         File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
-        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        // The fixture trades SPY and SPYG, so the exact row filter and a substring filter are told
+        // apart, and the chart's trade count is checked against all trades while Positions is
+        // filtered.
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py",
+            stageRuns: true, stagedTradesJson: StagedTradesWithSpygJson);
         await session.RunDriverAsync("bysymbol-exact", 420);
+    }
+
+    [Test]
+    public async Task RunClickedBeforeASwitchIsSavedStartedAndTrackedForTheCapturedPath()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-held-run");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        // No stager: the started run stays active at the gate until the scenario cancels it.
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("held-run-switch", 420);
+    }
+
+    [Test]
+    public async Task TextTypedDuringASaveStaysMarkedUnsavedAgainstTheSentBaseline()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-typed-meanwhile");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("save-typed-meanwhile", 240);
+    }
+
+    [Test]
+    public async Task RenameConfirmedAfterASwitchStillMovesTheModelAndDrafts()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-held-rename");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("held-rename-switch", 240);
+    }
+
+    [Test]
+    public async Task DeleteConfirmedAfterASwitchDropsThePathAndKeepsSharedEdits()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-held-delete");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"),
+            "namespace WorkspaceStrategies\n{\n    public static class Helper\n    {\n        public static int Value() => 1;\n    }\n}\n");
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("held-delete-switch", 240);
+    }
+
+    [Test]
+    public async Task Poll404EndsTheActiveRunAndRepeatedFailuresKeepRetrying()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-poll-failures");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("poll-failures", 420);
+    }
+
+    [Test]
+    public async Task PickingARunWhileAnotherIsActiveKeepsBothHonest()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-pick-while-active");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("pick-run-while-active", 420, "first");
+        // The second run must stay active while the completed one is picked: stop the stager.
+        session.StopStager();
+        await session.RunDriverAsync("pick-run-while-active", 300, "second");
+    }
+
+    [Test]
+    public async Task NothingCapturedSaysWhyOnTheChartTab()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-nothing-captured");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), PlainStrategySource);
+        // The run completes with a result but no chart artifact, so the chart tab must show the
+        // page's own nothing-captured message with the reason.
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py",
+            stageRuns: true, includeChartArtifact: false);
+        await session.RunDriverAsync("nothing-captured", 420);
+    }
+
+    [Test]
+    public async Task CompileErrorBehindAWarningInASecondFileOpensThatFileAtTheError()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-error-second-file");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        Directory.CreateDirectory(Path.Combine(roots.Strategy, "shared"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "shared", "Helper.cs"),
+            "namespace WorkspaceStrategies\n{\n    public static class Helper\n    {\n        public static int Value() => 1;\n    }\n}\n");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("compile-error-second-file", 300);
+    }
+
+    [Test]
+    public async Task OldResultsPageShowsTheFullSymbolIdAgain()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-old-symbols");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("old-page-symbols", 420);
     }
 
     [Test]

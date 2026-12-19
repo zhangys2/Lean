@@ -49,6 +49,7 @@ const state = {
   resultId: '',
   resultNote: '',        // why the figures are unavailable ('loading…', a load error, …)
   activeRun: null,       // { id, label } while a run is active
+  actionPending: false,  // a save or run click is in flight: Run and Save are disabled
   editor: null,
   editorPromise: null,
   chartsController: null,
@@ -641,27 +642,50 @@ function buildRunSettings(values) {
 }
 
 /**
- * Saves code (every dirty file of the compile set) and settings; returns the source hash to run,
- * or null when stopped. The path, revision and values are captured at the start and only those
- * are used after the awaits, so a switch mid-save can never write one strategy's values into
- * another's file (B2).
+ * Captures everything a save or a run uses, once, at the click: the path, the code text of every
+ * dirty file of the compile set, the settings values and the revision. The form values are read
+ * synchronously, before any await; after this only the captured values are used, so a switch or
+ * typing while the requests are in flight can never change what is saved or started (B1/B2).
+ * Returns null when the open strategy changed while the editor was mounting.
  */
-async function saveAll() {
-  const path = state.openPath;
-  if (!path) return null;
-  const sessionGeneration = captureSessionGeneration();
-  const sequence = openSequence;
-  const stillHere = () => isOpenCurrent(sequence, sessionGeneration) && state.openPath === path;
+async function captureSaveIntention(path, sequence, sessionGeneration) {
+  const values = state.settingsTab.getValues();
+  // The run omits a capability-disabled setting (C1); the settings save keeps the full values,
+  // so a saved value is never silently erased.
+  const runValues = state.settingsTab.getValues({ includeDisabled: false });
+  const revision = state.settings?.revision ?? '';
   const editor = await ensureEditor();
-  if (!stillHere()) return null;
+  if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return null;
   // A run compiles the selected file plus shared/**, so every dirty file of that set is saved
-  // first: the run must compile exactly the code the editor shows, not a stale shared file.
+  // first: the run must compile exactly the code that was captured, not a stale shared file.
   const scope = scopeOf(path, state.listing);
   const dirty = editor.dirtyPaths().filter((filePath) => scope.has(filePath));
-  let sourceHash = editor.sourceHashOf?.(path) ?? null;
-  for (const filePath of dirty) {
-    const result = await editor.saveFile(filePath);
-    if (!stillHere()) return null;
+  return {
+    path,
+    editor,
+    sequence,
+    codeTexts: new Map(dirty.map((filePath) => [filePath, editor.getText(filePath) ?? ''])),
+    sourceHash: editor.sourceHashOf?.(path) ?? null,
+    values,
+    runValues,
+    revision
+  };
+}
+
+/**
+ * Saves the captured code texts and settings of one click and returns the source hash to run, or
+ * null when stopped. Only the captured values are used after the awaits: the save belongs to the
+ * click, not to whatever strategy is open when an answer arrives, so a switch mid-save can never
+ * write one strategy's values into another's file (B2). Text typed while a save is in flight
+ * stays in the editor and the form, marked unsaved against the sent baseline.
+ */
+async function saveAll(captured, sessionGeneration) {
+  const { path, editor, codeTexts, revision, values } = captured;
+  const stillHere = () => isOpenCurrent(captured.sequence, sessionGeneration) && state.openPath === path;
+  let sourceHash = captured.sourceHash;
+  for (const [filePath, text] of codeTexts) {
+    const result = await editor.saveFile(filePath, text);
+    if (!isSessionCurrent(sessionGeneration)) return null;
     if (!result.ok) {
       if (result.conflict) {
         showError(`Save conflict in ${filePath}: the file changed on the server. Your edits are kept; reload before saving again. The run was not started.`);
@@ -670,31 +694,37 @@ async function saveAll() {
       }
       return null;
     }
-    state.unsaved.clearCode(filePath, filePath);
+    // The sent text is the new baseline; text typed meanwhile keeps the model dirty and marked.
+    if (!editor.isDirty(filePath)) state.unsaved.clearCode(filePath, filePath);
     if (filePath === path) sourceHash = result.sourceHash;
   }
   if (!sourceHash) {
     const file = await workspaceApi.getFile(path);
-    if (!stillHere()) return null;
+    if (!isSessionCurrent(sessionGeneration)) return null;
     sourceHash = file.sourceHash;
   }
-  // Settings are saved on the server; a 409 is shown, never silently overwritten. The values and
-  // the revision are the ones captured for this open, never a re-read state.
-  const values = state.settingsTab.getValues();
-  const revision = state.settings?.revision ?? '';
+  // Settings are saved on the server; a 409 is shown, never silently overwritten.
   try {
     const saved = await workspaceApi.putSettings(path, revision, values);
-    if (!stillHere()) return null;
-    state.settings = saved;
-    state.settingsTab.markSaved(saved);
-    state.unsaved.setSettings(path, values, values);
-  } catch (error) {
-    if (!stillHere() || isStaleSessionRequest(error)) return null;
-    if (error instanceof WorkspaceApiError && error.status === 409) {
-      showError(`Settings conflict: ${error.message}. The run was not started; reload the settings before saving again.`);
-      state.settingsTab.setSavedNote('Settings changed on the server; reload before saving.');
+    if (!isSessionCurrent(sessionGeneration)) return null;
+    if (stillHere()) {
+      state.settings = saved;
+      // The saved baseline is the values that were sent, never the live form: text typed while
+      // the PUT was in flight stays and is marked unsaved against them (B2).
+      state.settingsTab.markSaved({ values, revision: saved?.revision ?? revision });
     } else {
-      showError(`Could not save settings: ${error.message}. The run was not started.`);
+      // Another strategy is open: the form is not touched. The captured path's baseline moves to
+      // the sent values; a draft typed meanwhile stays marked against them.
+      const draft = state.unsaved.settings(path);
+      state.unsaved.setSettings(path, draft ? draft.values : values, values);
+    }
+  } catch (error) {
+    if (!isSessionCurrent(sessionGeneration) || isStaleSessionRequest(error)) return null;
+    if (error instanceof WorkspaceApiError && error.status === 409) {
+      showError(`Settings conflict in ${path}: ${error.message}. The run was not started; reload the settings before saving again.`);
+      if (stillHere()) state.settingsTab.setSavedNote('Settings changed on the server; reload before saving.');
+    } else {
+      showError(`Could not save settings of ${path}: ${error.message}. The run was not started.`);
     }
     return null;
   }
@@ -703,72 +733,97 @@ async function saveAll() {
 
 async function onSave() {
   const path = state.openPath;
-  if (!path) return;
+  if (!path || state.actionPending) return;
   clearError();
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
-  const hash = await saveAll();
-  if (!hash) return;
-  if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return;
-  rerenderTree();
-  await updateOutdated();
+  // Save and Run are disabled from the click until the answer: no double save, no double run.
+  state.actionPending = true;
+  updateRunButtons();
+  try {
+    const captured = await captureSaveIntention(path, sequence, sessionGeneration);
+    if (!captured) return;
+    const hash = await saveAll(captured, sessionGeneration);
+    if (!hash) return;
+    if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return;
+    rerenderTree();
+    await updateOutdated();
+  } catch (error) {
+    if (!isSessionCurrent(sessionGeneration) || isStaleSessionRequest(error)) return;
+    showError(`Could not save ${path}: ${error.message}.`);
+  } finally {
+    state.actionPending = false;
+    updateRunButtons();
+  }
 }
 
 async function onRun() {
   const path = state.openPath;
-  if (!path || state.activeRun) return;
+  if (!path || state.activeRun || state.actionPending) return;
   clearError();
   state.settingsTab.clearFieldErrors();
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   const stillHere = () => isOpenCurrent(sequence, sessionGeneration) && state.openPath === path;
-  // The values the run will use are captured now; a switch mid-save cannot change them. A
-  // capability-disabled setting is not sent (C1).
-  const values = state.settingsTab.getValues({ includeDisabled: false });
-  let sourceHash;
+  // Run and Save are disabled from the click until the start answer: no double run (B1).
+  state.actionPending = true;
+  updateRunButtons();
   try {
-    sourceHash = await saveAll();
-  } catch (error) {
-    if (!stillHere() || isStaleSessionRequest(error)) return;
-    showError(`Could not save: ${error.message}. The run was not started.`);
-    return;
-  }
-  if (!sourceHash) return;
-  if (!stillHere()) return;
-  try {
-    const started = await workspaceApi.startRun({
-      path,
-      sourceHash,
-      settings: buildRunSettings(values)
-    });
-    if (!stillHere()) return;
+    const captured = await captureSaveIntention(path, sequence, sessionGeneration);
+    if (!captured) return;
+    const sourceHash = await saveAll(captured, sessionGeneration);
+    if (!sourceHash) return;
+    let started;
+    try {
+      started = await workspaceApi.startRun({
+        path,
+        sourceHash,
+        settings: buildRunSettings(captured.runValues)
+      });
+    } catch (error) {
+      if (!isSessionCurrent(sessionGeneration) || isStaleSessionRequest(error)) return;
+      // A start that fails after a switch says which strategy it was; only the painting (the
+      // form, the Code tab) depends on what is open by then.
+      if (error instanceof WorkspaceApiError) {
+        if (error.status === 422 && error.body?.diagnostics) {
+          // A compile error stops the run and opens Code at the first error; earlier results stay.
+          if (stillHere()) {
+            const editor = await ensureEditor();
+            if (stillHere()) {
+              activateTab('code');
+              editor.showDiagnostics(error.body.diagnostics);
+              editor.revealFirstError();
+            }
+          }
+          showError(`Compile failed for ${path}; the run was not started. ${error.body.diagnostics.length} diagnostic(s)${stillHere() ? ' — the first error is shown in Code' : ''}.`);
+          return;
+        }
+        if (error.status === 400 && Array.isArray(error.body?.errors)) {
+          if (stillHere()) {
+            state.settingsTab.setFieldErrors(error.body.errors);
+            activateTab('settings');
+          }
+          showError(`The run of ${path} was refused; ${stillHere() ? 'the field errors are shown beside the fields.' : 'the strategy is no longer open.'}`);
+          return;
+        }
+        if (error.status === 409 && error.body?.error === 'source-changed') {
+          showError(`The source of ${path} changed since it was read; the run was not started. Reload and run again.`);
+          return;
+        }
+      }
+      showError(`The run of ${path} was not started: ${error.message}`);
+      return;
+    }
+    // The run exists server-side now: set the active run and start polling whatever strategy is
+    // open by then — a start made just before a switch is never forgotten (B1).
     setActiveRun({ id: started.id, label: path });
     pollActiveRun(started.id);
   } catch (error) {
-    if (!stillHere() || isStaleSessionRequest(error)) return;
-    if (error instanceof WorkspaceApiError) {
-      if (error.status === 422 && error.body?.diagnostics) {
-        // A compile error stops the run and opens Code at the first error; earlier results stay.
-        const editor = await ensureEditor();
-        if (!stillHere()) return;
-        activateTab('code');
-        editor.showDiagnostics(error.body.diagnostics);
-        editor.revealFirstError();
-        showError(`Compile failed; the run was not started. ${error.body.diagnostics.length} diagnostic(s) — the first error is shown in Code.`);
-        return;
-      }
-      if (error.status === 400 && Array.isArray(error.body?.errors)) {
-        state.settingsTab.setFieldErrors(error.body.errors);
-        activateTab('settings');
-        showError('The run was refused; the field errors are shown beside the fields.');
-        return;
-      }
-      if (error.status === 409 && error.body?.error === 'source-changed') {
-        showError('The source changed since it was read; the run was not started. Reload and run again.');
-        return;
-      }
-    }
-    showError(`The run was not started: ${error.message}`);
+    if (!isSessionCurrent(sessionGeneration) || isStaleSessionRequest(error)) return;
+    showError(`Could not save ${path}: ${error.message}. The run was not started.`);
+  } finally {
+    state.actionPending = false;
+    updateRunButtons();
   }
 }
 
@@ -798,19 +853,21 @@ function updateRunButtons() {
   const shared = state.openPath.startsWith('shared/');
   const reason = state.loading
     ? 'The strategy is still loading.'
-    : !state.openPath && !state.openBuiltIn
-      ? 'Open a strategy first.'
-      : state.openBuiltIn
-        ? 'Built-in strategies are read-only; clone to edit and run.'
-        : shared
-          ? 'Shared files are compiled with every strategy; select the strategy file to run.'
-          : state.activeRun
-            ? 'A run is active.'
-            : '';
+    : state.actionPending
+      ? 'A save or run is still in flight.'
+      : !state.openPath && !state.openBuiltIn
+        ? 'Open a strategy first.'
+        : state.openBuiltIn
+          ? 'Built-in strategies are read-only; clone to edit and run.'
+          : shared
+            ? 'Shared files are compiled with every strategy; select the strategy file to run.'
+            : state.activeRun
+              ? 'A run is active.'
+              : '';
   run.disabled = Boolean(reason);
   run.title = reason;
-  // While a strategy loads, Save is disabled with the form (B3).
-  save.disabled = state.loading || (!state.openPath && !state.openBuiltIn);
+  // While a strategy loads or a save/run is in flight, Save is disabled with the form (B3).
+  save.disabled = state.loading || state.actionPending || (!state.openPath && !state.openBuiltIn);
 }
 
 /**
@@ -1161,13 +1218,23 @@ async function onRename() {
     const hash = editor.sourceHashOf?.(path) ?? (await workspaceApi.getFile(path)).sourceHash;
     if (!stillHere()) return;
     const moved = await workspaceApi.renameStrategy({ path, newPath: target, sourceHash: hash });
-    if (!stillHere()) return;
-    // The unsaved code and settings move to the new path (B4): the editor's model is re-keyed
-    // with the renamed file's server text as its saved baseline, and the store entry follows.
-    const file = await workspaceApi.getFile(moved.path);
-    if (!stillHere()) return;
-    editor.moveModel(path, moved.path, file.text, file.sourceHash);
+    // The server confirmed the rename: the code model and the drafts of the captured paths move
+    // whatever strategy is open by now (B3); only the painting below depends on what is open.
+    // The renamed file's server text becomes the model's saved baseline; when it cannot be
+    // re-read, the old baseline is kept so the unsaved text stays marked instead of silently
+    // becoming "saved".
+    let baselineText = editor.savedText(path);
+    let baselineHash = editor.sourceHashOf?.(path) ?? hash;
+    try {
+      const file = await workspaceApi.getFile(moved.path);
+      baselineText = file.text;
+      baselineHash = file.sourceHash;
+    } catch {
+      // Keep the old baseline (see above).
+    }
+    editor.moveModel(path, moved.path, baselineText, baselineHash);
     state.unsaved.move(path, moved.path);
+    if (!stillHere()) return;
     await refreshTree();
     if (!stillHere()) return;
     await openStrategy(moved.path);
@@ -1186,10 +1253,19 @@ async function onDelete() {
   clearError();
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
-  // Delete asks first, and says so when there are unsaved edits, which the delete drops (B4).
+  // Delete asks first. Its own unsaved code and settings are dropped with it, but unsaved edits
+  // in shared/** files are not: they stay and remain marked (B4), so the dialog must not promise
+  // they are lost.
   const dirty = isStrategyDirty(path);
+  const scope = scopeOf(path, state.listing);
+  const sharedDirty = Object.keys(dirtyCodeMap())
+    .some((filePath) => filePath.startsWith('shared/') && scope.has(filePath));
+  const unsavedNote = !dirty ? ''
+    : sharedDirty
+      ? ' Its own unsaved edits are dropped with it; unsaved edits in shared/** files stay and remain marked.'
+      : ' Its unsaved edits are dropped with it.';
   const ok = await askConfirm('Delete strategy',
-    `Move ${path} to the trash?${dirty ? ' It has unsaved edits, which are lost.' : ''}`
+    `Move ${path} to the trash?${unsavedNote}`
     + ' Past runs are kept and the strategy can be restored from the trash.',
     'Move to trash');
   if (!ok || !isOpenCurrent(sequence, sessionGeneration)) return;
@@ -1199,24 +1275,32 @@ async function onDelete() {
     const hash = editor.sourceHashOf?.(path) ?? (await workspaceApi.getFile(path)).sourceHash;
     if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return;
     await workspaceApi.deleteStrategy({ path, sourceHash: hash });
-    if (!isOpenCurrent(sequence, sessionGeneration)) return;
-    // The model and the draft are dropped, so a new file created at the old path never shows
-    // this strategy's old text (B4).
+    // The server confirmed the delete: the code model and the drafts of the captured path are
+    // dropped whatever strategy is open by now (B3), so a new file created at the old path never
+    // shows this strategy's old text. Unsaved shared/** edits are not touched (B4).
     editor.dropModel(path);
     state.unsaved.drop(path);
-    state.openPath = '';
-    state.loading = false;
-    state.settings = null;
-    state.settingsProblem = '';
-    state.parameters = null;
-    state.runs = [];
-    state.shownRun = null;
-    state.runSource = null;
-    state.resultDoc = null;
-    state.resultId = '';
-    state.resultNote = '';
-    beginOpen();
+    const clearsOpen = state.openPath === path && isOpenCurrent(sequence, sessionGeneration);
+    let afterDelete = 0;
+    if (clearsOpen) {
+      state.openPath = '';
+      state.loading = false;
+      state.settings = null;
+      state.settingsProblem = '';
+      state.parameters = null;
+      state.runs = [];
+      state.shownRun = null;
+      state.runSource = null;
+      state.resultDoc = null;
+      state.resultId = '';
+      state.resultNote = '';
+      afterDelete = beginOpen();
+    }
     await refreshTree();
+    if (!clearsOpen) return;
+    // Check again after the tree refresh: another strategy may have been opened meanwhile, and
+    // the delete must not paint over it.
+    if (!isOpenCurrent(afterDelete, sessionGeneration) || state.openPath !== '') return;
     $('strategy-name').textContent = 'No strategy open';
     state.settingsTab.showNotice('No strategy open', 'Open a strategy from the tree, or create one with New.');
     showCodeNotice('No strategy open. Open a strategy from the tree, or create one with New.');

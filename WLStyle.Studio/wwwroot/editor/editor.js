@@ -228,7 +228,7 @@ function makeShell() {
  * - initialPath loads that file at mount instead of the first listed file.
  * - onDirtyChange(path, dirty) runs whenever a file's dirty state may have changed.
  * The controller also exposes open(path), getText(path), savedText(path), isDirty(path),
- * dirtyPaths(), saveActive(), saveFile(path), sourceHashOf(path), showDiagnostics(diagnostics),
+ * dirtyPaths(), saveActive(), saveFile(path, text), sourceHashOf(path), showDiagnostics(diagnostics),
  * revealFirstError(), moveModel(from, to, savedText, sourceHash) and dropModel(path) so a host
  * page can drive the editor without copying it.
  */
@@ -465,13 +465,16 @@ export async function mountEditor(host, options = {}) {
    * Saves one file (the active one by default). Resolves with { ok: true, sourceHash } on
    * success, { ok: false, conflict: true } on a save conflict (the local edits are kept and
    * the conflict banner shows), or { ok: false, conflict: false, message } on any other failure.
+   * `text` is the exact text to send (a host that captured the code at a click passes it); when
+   * omitted the model's current text is sent. The sent text becomes the saved baseline, so text
+   * typed while the PUT is in flight stays in the model, marked dirty.
    */
-  async function save(path = state.activePath) {
+  async function save(path = state.activePath, text = null) {
     const savePath = path;
     if (!savePath) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
     const model = models.get(savePath);
     if (!model) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
-    const submittedText = model.getValue();
+    const submittedText = text ?? model.getValue();
     try {
       say('Saving…');
       const result = await api.putFile(savePath, submittedText, baseSourceHashes.get(savePath));
@@ -605,7 +608,7 @@ export async function mountEditor(host, options = {}) {
     /** Saves the active file; resolves with the save result (see save()). */
     saveActive: () => save(),
     /** Saves one file by path without switching the active file; same result shape. */
-    saveFile: (path) => save(path),
+    saveFile: (path, text) => save(path, text),
     /** Shows a diagnostics array (markers plus the clickable list) without compiling. */
     showDiagnostics: (diagnostics) => applyDiagnostics(Array.isArray(diagnostics) ? diagnostics : []),
     /** Opens the file of the first error diagnostic and jumps to its line. The first compile
