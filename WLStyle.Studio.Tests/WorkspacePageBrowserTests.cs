@@ -851,9 +851,11 @@ public sealed class WorkspacePageBrowserTests
         await session.RunDriverAsync("pick-run-while-active", 120, "after-completion");
     }
 
-    [TestCase("-0.00003")]
-    [TestCase("-0.01")]
-    public async Task DistributionAxisLabelsDoNotOverlapOrHideSmallLosses(string minimum)
+    [TestCase("-0.00003", "-0.00003")]
+    [TestCase("-0.01", "-0.01")]
+    [TestCase("-0.03", "-0.03")]
+    [TestCase("-0", "0")]
+    public async Task DistributionAxisLabelsDoNotOverlapOrHideSmallLosses(string minimum, string expectedLabel)
     {
         var chromium = Chromium();
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
@@ -861,7 +863,7 @@ public sealed class WorkspacePageBrowserTests
         File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py",
             stageRuns: true, stagedTradesJson: TinyDistributionTrades(minimum));
-        await session.RunDriverAsync("distribution-axis", 180, minimum);
+        await session.RunDriverAsync("distribution-axis", 180, minimum, expectedLabel);
     }
 
     [Test]

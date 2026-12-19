@@ -308,9 +308,12 @@ async function pressKey(key) {
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }))`);
 }
 
-async function pressTab() {
-  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+async function pressTab(shift = false) {
+  const modifiers = shift ? 8 : 0;
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', modifiers,
+    windowsVirtualKeyCode: 9 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', modifiers,
+    windowsVirtualKeyCode: 9 });
 }
 
 /** Fetches JSON from the page's own API (same origin, with the session cookie). */
@@ -1447,14 +1450,15 @@ if (scenario === 'page-flow') {
       if (reclosedVisibility !== 'hidden') {
         fail(`the closed drawer stays visible to Tab after closing: ${reclosedVisibility}`);
       }
-      await evaluate(`document.getElementById('tab-chart').focus()`);
-      for (let index = 0; index < 60; index += 1) {
-        await pressTab();
-        if (await evaluate(`!!document.activeElement.closest('.workspace-tree')`)) {
-          fail(`Tab reached the closed drawer at stop ${index}: ${await evaluate(`document.activeElement.outerHTML.slice(0, 200)`)}`);
-        }
-      }
-      step('60 Tab stops avoid the closed phone drawer; the open drawer is visible');
+      await evaluate(`document.getElementById('tree-toggle').focus()`);
+      await pressTab(true);
+      const backward = await evaluate(`document.activeElement.id`);
+      if (backward === 'tree-toggle') fail('Shift+Tab did not move focus');
+      if (backward !== 'nav-history') fail(`Shift+Tab entered or skipped the wrong focus target: ${backward}`);
+      await pressTab();
+      const forward = await evaluate(`document.activeElement.id`);
+      if (forward !== 'tree-toggle') fail(`Tab did not skip the closed drawer back to Strategies: ${forward}`);
+      step('Shift+Tab and Tab skip the closed phone drawer in both directions; keys move focus');
     }
   }
   assertNoConsoleErrors();
@@ -1507,11 +1511,13 @@ if (scenario === 'page-flow') {
     if (!leanRatio || await text('#bottom-sharpe span:nth-child(2)') !== `${expectedSharpe} (Lean statistics)`) {
       fail(`real run: Lean Sharpe ${leanRatio} disagrees with ${await text('#bottom-sharpe')}`);
     }
+    step('real-run Sharpe checked against Lean statistics (ScoreCard value absent)');
   } else {
     const expectedSharpe = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 }).format(Number(scoreSharpe));
     if (await text('#bottom-sharpe span:nth-child(2)') !== expectedSharpe) {
       fail(`real run: ScoreCard Sharpe ${scoreSharpe} disagrees with ${await text('#bottom-sharpe')}`);
     }
+    step(`real-run Sharpe checked against ScoreCard value ${scoreSharpe}`);
   }
   // The same formatting the page uses, computed inside the page (same engine, same locale),
   // with the same account-currency fallback the bottom bar uses.
@@ -2296,6 +2302,7 @@ if (scenario === 'page-flow') {
   assertNoConsoleErrors();
 } else if (scenario === 'distribution-axis') {
   const minimum = args[0];
+  const expectedLabel = args[1];
   await navigate(`${base}/workspace/`);
   await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
   await openFromTree('PageStrategy.cs');
@@ -2311,7 +2318,7 @@ if (scenario === 'page-flow') {
     const rect = node.getBoundingClientRect();
     return { text: node.textContent, left: rect.left, right: rect.right, width: rect.width };
   })`);
-  if (!labels.some(label => label.text === minimum)) fail(`small loss ${minimum} is hidden or rounded: ${JSON.stringify(labels)}`);
+  if (!labels.some(label => label.text === expectedLabel)) fail(`edge ${minimum} is hidden or rounded; expected ${expectedLabel}: ${JSON.stringify(labels)}`);
   if (labels.some(label => label.text === '-0' || label.text === '−0')) fail(`negative zero is displayed: ${JSON.stringify(labels)}`);
   for (let left = 0; left < labels.length; left += 1) {
     for (let right = left + 1; right < labels.length; right += 1) {
@@ -2319,7 +2326,7 @@ if (scenario === 'page-flow') {
       if (a.left < b.right - 1 && a.right > b.left + 1) fail(`axis labels overlap: ${JSON.stringify([a, b])}`);
     }
   }
-  step(`axis labels are distinct and preserve ${minimum}: ${JSON.stringify(labels)}`);
+  step(`axis labels are distinct and preserve ${minimum} as ${expectedLabel}: ${JSON.stringify(labels)}`);
   assertNoConsoleErrors();
 } else if (scenario === 'nothing-captured') {
   // C2 (E): a run with no capturable symbol shows the page's own "nothing was captured" message

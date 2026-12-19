@@ -400,6 +400,8 @@ export function createResultsTab(elements, options = {}) {
     addAxisLabel(min, 'start');
     if (min < 0 && max > 0) addAxisLabel(0, 'middle');
     addAxisLabel(max, 'end');
+    // Measure in the live document: detached SVG text has no reliable laid-out width or font.
+    host.append(svg);
     const placedLabels = [];
     for (const [value, anchor] of axisLabels) {
       const text = document.createElementNS(svgNS, 'text');
@@ -420,7 +422,6 @@ export function createResultsTab(elements, options = {}) {
       }
       placedLabels.push({ left, right });
     }
-    host.append(svg);
 
     const edgeNote = document.createElement('p');
     edgeNote.className = 'workspace-distribution-note';
@@ -439,7 +440,10 @@ export function createResultsTab(elements, options = {}) {
   function formatEdge(value) {
     // Four fraction digits must not turn a small loss into "-0". Keep enough significant
     // digits to distinguish it from a real zero; ordinary edges keep the compact display.
-    if (value !== 0 && Math.abs(value) < 0.00005) return String(Number(value.toPrecision(6)));
+    if (value === 0) return number(0, 4);
+    if (Math.abs(value) < 0.00005) {
+      return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 6 }).format(value);
+    }
     return number(value, 4);
   }
 
