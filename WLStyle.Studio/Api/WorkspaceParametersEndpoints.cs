@@ -49,9 +49,10 @@ public static class WorkspaceParametersEndpoints
                 // Capabilities: only when the scan found the strategy, the engine reference set
                 // exposes the attribute type, and any declaration read cleanly with the contract
                 // version the catalog expects. Otherwise null — the settings stay enabled and the
-                // run check decides.
+                // run check decides. An attribute that is present but unreadable is null too, never
+                // a not-declared mapping that would disable the fields as "not supported".
                 IReadOnlyList<SettingCapability>? capabilities = null;
-                if (scan.Reason == null && scan.ContractKnown)
+                if (scan.Reason == null && scan.ContractKnown && !scan.CapabilityUnreadable)
                 {
                     var declarationUnreadable = scan.CapabilityVersion != null
                         && scan.CapabilityVersion != StrategyCatalog.P5GContractVersion;

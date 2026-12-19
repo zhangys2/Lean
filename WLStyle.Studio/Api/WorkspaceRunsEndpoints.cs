@@ -320,8 +320,9 @@ public static class WorkspaceRunsEndpoints
     /// requested symbols that were left out with the reason (not accepted by the engine's ticker
     /// grammar, beyond the capture limit of 8, or capture disabled), and the reason nothing was
     /// captured when that is the case. Null for a manifest that predates the workspace record.
+    /// Internal so the reason mirror is unit-tested directly against constructed manifests.
     /// </summary>
-    private static object? ProjectChartCapture(RunManifest manifest)
+    internal static object? ProjectChartCapture(RunManifest manifest)
     {
         if (manifest.SchemaVersion < RunStore.CurrentSchema)
         {
@@ -338,14 +339,16 @@ public static class WorkspaceRunsEndpoints
                 .ToArray()
             : Array.Empty<string>();
         var capturedSet = new HashSet<string>(captured, StringComparer.OrdinalIgnoreCase);
-        // The reason mirrors the capture defaulting exactly: a symbol the engine's ticker grammar
-        // does not accept was never capturable; a valid one beyond the first 8 hit the limit.
+        // The reason mirrors the capture defaulting exactly: symbols are normalized (trimmed,
+        // upper-cased) before the grammar check, as the run treats them, so a lower-case ticker
+        // the run trades is capturable; one the grammar still refuses was never capturable, and
+        // a valid one beyond the first 8 hit the limit.
         var leftOut = requested
-            .Where(symbol => !capturedSet.Contains(symbol))
+            .Where(symbol => !capturedSet.Contains(BacktestValidation.NormalizeEngineSymbol(symbol)))
             .Select(symbol => new
             {
                 symbol,
-                reason = !BacktestValidation.IsEngineSymbol(symbol)
+                reason = !BacktestValidation.IsEngineSymbol(BacktestValidation.NormalizeEngineSymbol(symbol))
                     ? "not accepted by the engine's ticker grammar"
                     : capture is { Enabled: true }
                         ? $"beyond the capture limit of {ChartCaptureBudget.MaxSymbols} symbols"
@@ -355,7 +358,8 @@ public static class WorkspaceRunsEndpoints
         string? offReason = null;
         if (captured.Length == 0)
         {
-            var accepted = requested.Count(symbol => BacktestValidation.IsEngineSymbol(symbol));
+            var accepted = requested.Count(symbol =>
+                BacktestValidation.IsEngineSymbol(BacktestValidation.NormalizeEngineSymbol(symbol)));
             offReason = requested.Length == 0
                 ? "no symbols were chosen for this run"
                 : accepted == 0

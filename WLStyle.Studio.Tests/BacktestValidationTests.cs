@@ -135,6 +135,54 @@ public class BacktestValidationTests
         Assert.AreEqual("SMA,RSI", passed["wl-charts-indicators"]);
     }
 
+    /// <summary>
+    /// Chart capture checks symbols the way the run does: trimmed and upper-cased first, so a
+    /// lower-case ticker the run trades (spy) is captured as SPY. The normalized form is stored
+    /// back on the request, recorded in the manifest and sent to the engine, whose chart parser
+    /// expects uppercase tickers. What normalization still refuses (an underscore) keeps the
+    /// captureCharts field error, and symbols that collide only after normalization are duplicates.
+    /// </summary>
+    [Test]
+    public void ChartCaptureNormalizesSymbolsBeforeCheckingThem()
+    {
+        var (catalog, resolver) = Build();
+        var settings = BacktestTestSupport.Settings();
+        settings.CaptureCharts = new ChartCaptureSettings
+        {
+            Enabled = true, Symbols = new[] { "spy", " qqq " }, Indicators = new[] { "SMA" }
+        };
+        var errors = Validate(catalog, resolver, settings);
+        Assert.IsFalse(errors.Any(error => error.Field.StartsWith("captureCharts", StringComparison.Ordinal)),
+            "lower-case and padded tickers are normalized, not refused: "
+            + string.Join("; ", errors.Select(error => error.Message)));
+        CollectionAssert.AreEqual(new[] { "SPY", "QQQ" }, settings.CaptureCharts.Symbols,
+            "the normalized form is stored back on the request");
+
+        var passed = BacktestValidation.PassedParameters(settings, catalog.Find(settings.Strategy));
+        Assert.AreEqual("SPY,QQQ", passed["wl-charts-symbols"],
+            "the engine receives the normalized tickers its chart parser accepts");
+
+        // What normalization still refuses keeps the field error.
+        settings.CaptureCharts = new ChartCaptureSettings
+        {
+            Enabled = true, Symbols = new[] { "SPY_EXTRA" }, Indicators = new string[0]
+        };
+        Assert.IsTrue(Validate(catalog, resolver, settings)
+            .Any(error => error.Field == "captureCharts.symbols"),
+            "an underscore the engine's ticker grammar refuses is still refused");
+
+        // Symbols that collide only after normalization are duplicates.
+        settings.CaptureCharts = new ChartCaptureSettings
+        {
+            Enabled = true, Symbols = new[] { "spy", "SPY" }, Indicators = new string[0]
+        };
+        var duplicateErrors = Validate(catalog, resolver, settings);
+        Assert.IsTrue(duplicateErrors.Any(error => error.Field == "captureCharts.symbols"
+                && error.Message.Contains("Duplicate", StringComparison.Ordinal)),
+            "spy and SPY are the same symbol once normalized: "
+            + string.Join("; ", duplicateErrors.Select(error => error.Message)));
+    }
+
     [Test]
     public void UnknownJsonPropertiesAreRejected()
     {

@@ -261,6 +261,14 @@ public static class BacktestValidation
         && !symbol.Split('.').Any(part => part.Length == 0 || part.All(character => !char.IsAsciiLetterOrDigit(character)));
 
     /// <summary>
+    /// The form a symbol is checked and sent in: trimmed and upper-cased, the way the run treats
+    /// its own symbols (the engine's parsers trim and expect uppercase tickers). Chart capture
+    /// normalizes before checking so a lower-case ticker the run trades (spy) is captured as SPY.
+    /// </summary>
+    internal static string NormalizeEngineSymbol(string symbol) =>
+        (symbol ?? string.Empty).Trim().ToUpperInvariant();
+
+    /// <summary>
     /// Studio accepts only values it can round-trip through the manifest and the engine without
     /// losing precision; sub-rounding decimals are rejected instead of being silently ignored.
     /// Trailing zeros do not count against the scale (1.0000000 == 1).
@@ -297,10 +305,18 @@ public static class BacktestValidation
             {
                 if (descriptor == null)
                     errors.Add(new ValidationError("captureCharts", "Chart capture requires a catalog-verified WLStrategyBase strategy."));
+                // Capture checks symbols the way the run does: trimmed and upper-cased first, so a
+                // lower-case ticker the run trades (spy) is captured as SPY. The normalized form is
+                // stored back on the request, so what the manifest records and what is sent to the
+                // engine (whose chart parser expects uppercase) is exactly what was checked.
+                if (chartCapture.Symbols != null)
+                {
+                    chartCapture.Symbols = chartCapture.Symbols.Select(NormalizeEngineSymbol).ToArray();
+                }
                 var chartSymbols = chartCapture.Symbols ?? Array.Empty<string>();
                 if (chartSymbols.Length is < 1 or > 8 || chartSymbols.Any(symbol => !IsEngineSymbol(symbol)))
-                    errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 uppercase US equity tickers accepted by the engine."));
-                else if (chartSymbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != chartSymbols.Length)
+                    errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 US equity tickers accepted by the engine (case is normalized)."));
+                else if (chartSymbols.Distinct(StringComparer.Ordinal).Count() != chartSymbols.Length)
                     errors.Add(new ValidationError("captureCharts.symbols", "Duplicate chart symbols are not allowed."));
                 var chartIndicators = chartCapture.Indicators ?? Array.Empty<string>();
                 if (chartIndicators.Length > ChartIndicators.Length
@@ -827,7 +843,10 @@ public static class BacktestValidation
         if (settings.CaptureCharts is { Enabled: true } capture)
         {
             passed["wl-charts"] = "true";
-            passed["wl-charts-symbols"] = string.Join(",", capture.Symbols);
+            // The engine's chart parser expects uppercase tickers; send the normalized form
+            // admission checked (Validate stores it back on the request, so this is idempotent).
+            passed["wl-charts-symbols"] = string.Join(",",
+                (capture.Symbols ?? Array.Empty<string>()).Select(NormalizeEngineSymbol));
             if (capture.Indicators.Length > 0)
                 passed["wl-charts-indicators"] = string.Join(",", capture.Indicators);
             // The engine's own limits are too small for a real capture: state ours, sized from the

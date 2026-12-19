@@ -474,8 +474,9 @@ public class WorkspaceParametersApiTests
     /// WLStudioCapabilities attribute in the semantic model and mapped by the same code the
     /// catalog uses: declared opt-in keys are applicable, undeclared ones are not (with the
     /// reason), base keys are applicable, resolution never is. A strategy without the attribute,
-    /// a file without a strategy class, and a declaration with an unknown contract version leave
-    /// capabilities null so the page keeps the settings enabled and the run check decides.
+    /// a file without a strategy class, a declaration with an unknown contract version, and a
+    /// declaration that is present but cannot be decoded leave capabilities null so the page
+    /// keeps the settings enabled and the run check decides.
     /// </summary>
     [Test]
     public async Task GetReturnsTheStrategyCapabilitiesFromItsAttribute()
@@ -493,6 +494,14 @@ public class WorkspaceParametersApiTests
             "    public sealed class ParamStrategy : WLStrategyBase\n",
             "    [WLStudioCapabilities(99, \"wl-symbols\")]\n" +
             "    public sealed class ParamStrategy : WLStrategyBase\n"));
+        // A declaration that is present but cannot be decoded as the engine's (int, string[]):
+        // the keys argument is not a constant, so the compiler cannot bind it (CS0182) and the
+        // semantic read cannot decode the declaration. It must not be mistaken for no declaration.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Unreadable.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n    {\n",
+            "    [WLStudioCapabilities(1, DeclaredKeys)]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n    {\n" +
+            "        private static readonly string[] DeclaredKeys = { \"wl-symbols\" };\n"));
         // No strategy class at all.
         File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), "public class Plain { }\n");
         await using var host = await StartHostWithRealReferences(roots);
@@ -526,6 +535,14 @@ public class WorkspaceParametersApiTests
         using var wrongVersion = await GetParameters(host, "WrongVersion.cs");
         Assert.AreEqual(JsonValueKind.Null, wrongVersion.RootElement.GetProperty("capabilities").ValueKind,
             "a declaration against an unknown contract version is unreadable: capabilities null");
+
+        using var unreadable = await GetParameters(host, "Unreadable.cs");
+        Assert.AreEqual(JsonValueKind.Null, unreadable.RootElement.GetProperty("capabilities").ValueKind,
+            "an attribute that is present but cannot be decoded gives capabilities null, not a " +
+            "not-declared mapping that would disable the fields as not supported");
+        Assert.AreEqual("WorkspaceStrategies.ParamStrategy",
+            unreadable.RootElement.GetProperty("strategy").GetString(),
+            "the strategy itself is still found behind the unreadable declaration");
 
         using var plain = await GetParameters(host, "Plain.cs");
         Assert.AreEqual(JsonValueKind.Null, plain.RootElement.GetProperty("capabilities").ValueKind,

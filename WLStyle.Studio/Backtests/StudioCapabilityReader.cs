@@ -137,21 +137,37 @@ public static class StudioCapabilityReader
         {
             return false;
         }
-        foreach (var handle in type.GetCustomAttributes())
+        // The attribute is inherited (AttributeUsage Inherited = true), so the declaration may sit
+        // on a base class. Walk the metadata base chain while the base type is defined in this same
+        // assembly (a TypeDefinition handle); a TypeReference base lives in another assembly — the
+        // engine's own bases — and is not walked. Most derived first, so the declaration the
+        // semantic-model read of the parameters endpoint finds is the same one this read finds and
+        // the page and the run agree. The visited set guards against a cyclic (invalid) chain.
+        var visited = new HashSet<TypeDefinitionHandle>();
+        for (var current = type; ; )
         {
-            var attribute = reader.GetCustomAttribute(handle);
-            if (!IsCapabilityAttribute(reader, attribute.Constructor))
+            foreach (var handle in current.GetCustomAttributes())
             {
-                continue;
+                var attribute = reader.GetCustomAttribute(handle);
+                if (!IsCapabilityAttribute(reader, attribute.Constructor))
+                {
+                    continue;
+                }
+                if (!TryDecodeAttribute(reader, attribute, expectedVersion, out var decoded))
+                {
+                    return false;
+                }
+                keys = decoded;
+                return true;
             }
-            if (!TryDecodeAttribute(reader, attribute, expectedVersion, out var decoded))
+            var baseHandle = current.BaseType;
+            if (baseHandle.Kind != HandleKind.TypeDefinition
+                || !visited.Add((TypeDefinitionHandle)baseHandle))
             {
                 return false;
             }
-            keys = decoded;
-            return true;
+            current = reader.GetTypeDefinition((TypeDefinitionHandle)baseHandle);
         }
-        return false;
     }
 
     private static bool HasEngineContract(PEReader peReader)

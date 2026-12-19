@@ -17,7 +17,9 @@ public sealed record WorkspaceParameterInfo(
 /// <see cref="Reason"/> says why and <see cref="Parameters"/> carries no editable rows.
 /// <see cref="CapabilityVersion"/>/<see cref="CapabilityKeys"/> are the strategy's own
 /// WLStudioCapabilities attribute declaration read from the same semantic model (null when the
-/// strategy declares none), and <see cref="ContractKnown"/> tells whether the engine reference
+/// strategy declares none), <see cref="CapabilityUnreadable"/> tells an attribute that is present
+/// but whose declaration cannot be decoded apart from one that is absent, and
+/// <see cref="ContractKnown"/> tells whether the engine reference
 /// set exposes the attribute type at all — the endpoint turns these into setting capabilities
 /// with the same mapping the catalog uses, and leaves the settings enabled when they cannot be
 /// read.
@@ -26,7 +28,7 @@ public sealed record WorkspaceParameterScan(
     string? StrategyTypeName, IReadOnlyList<WorkspaceParameterInfo> Parameters,
     IReadOnlyList<string> StrategyPartPaths, string? Reason,
     int? CapabilityVersion = null, IReadOnlyList<string>? CapabilityKeys = null,
-    bool ContractKnown = false);
+    bool ContractKnown = false, bool CapabilityUnreadable = false);
 
 /// <summary>
 /// Reads AddParameter(...) calls from one in-memory Roslyn compilation (see
@@ -289,17 +291,19 @@ public static class WorkspaceParameters
         // against the contract the catalog expects happens at the endpoint, which owns that
         // constant; an unreadable declaration stays null here.
         var contractKnown = compilation.GetTypeByMetadataName(CapabilityAttributeMetadataName) != null;
-        var (capabilityVersion, capabilityKeys) = ReadCapabilityDeclaration(chain);
+        var (capabilityVersion, capabilityKeys, capabilityUnreadable) = ReadCapabilityDeclaration(chain);
         return new WorkspaceParameterScan(StrategySemantics.FullName(strategy), grouped, partPaths, null,
-            capabilityVersion, capabilityKeys, contractKnown);
+            capabilityVersion, capabilityKeys, contractKnown, capabilityUnreadable);
     }
 
     /// <summary>
     /// Reads the WLStudioCapabilities attribute declaration from the strategy class chain (most
-    /// derived first). Returns (null, null) when no class in the chain declares it or the
-    /// declaration cannot be read; never throws for bad source.
+    /// derived first). Returns (null, null, false) when no class in the chain declares it;
+    /// (null, null, true) when a class declares it but the declaration cannot be decoded as the
+    /// engine's (int, string[]) — present but unreadable, which the endpoint turns into
+    /// `capabilities: null` instead of a not-declared mapping; never throws for bad source.
     /// </summary>
-    private static (int? Version, IReadOnlyList<string>? Keys) ReadCapabilityDeclaration(
+    private static (int? Version, IReadOnlyList<string>? Keys, bool Unreadable) ReadCapabilityDeclaration(
         List<INamedTypeSymbol> chain)
     {
         foreach (var type in chain)
@@ -315,28 +319,33 @@ public static class WorkspaceParameters
                 {
                     continue;
                 }
+                // The attribute is present. It is readable only when its arguments decode as the
+                // engine's (int version, params string[] keys); anything else — a wrong shape, an
+                // argument the compiler could not bind, a decode failure — is unreadable, not absent.
                 try
                 {
                     var arguments = attribute.ConstructorArguments;
-                    if (arguments.Length < 2 || arguments[0].Value is not int version
+                    if (arguments.Length < 2
+                        || arguments[0].Kind == TypedConstantKind.Error
+                        || arguments[0].Value is not int version
                         || arguments[1].Kind != TypedConstantKind.Array)
                     {
-                        return (null, null);
+                        return (null, null, true);
                     }
                     var keys = arguments[1].Values
                         .Select(value => value.Value as string)
                         .Where(value => value != null)
                         .Cast<string>()
                         .ToArray();
-                    return (version, keys);
+                    return (version, keys, false);
                 }
                 catch (Exception)
                 {
-                    return (null, null);
+                    return (null, null, true);
                 }
             }
         }
-        return (null, null);
+        return (null, null, false);
     }
 
     /// <summary>

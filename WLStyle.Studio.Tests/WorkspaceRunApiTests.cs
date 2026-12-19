@@ -793,8 +793,9 @@ public class WorkspaceRunApiTests
     /// <summary>
     /// The run listing names the symbols left out of chart capture and why: beyond the limit of 8
     /// for a run with more valid tickers than the budget, and not accepted by the engine's ticker
-    /// grammar for a symbol that passed the request grammar but not the engine's (a strategy
-    /// without the wl-symbols declaration). A run with no symbols says none were chosen.
+    /// grammar for a symbol that passed the request grammar but not the engine's even after
+    /// normalization. A lower-case ticker the run trades (spy) is captured as SPY, because capture
+    /// normalizes symbols the way the run does. A run with no symbols says none were chosen.
     /// </summary>
     [Test]
     public async Task RunListingNamesTheSymbolsLeftOutOfChartCaptureAndWhy()
@@ -837,8 +838,9 @@ public class WorkspaceRunApiTests
             StringAssert.Contains("limit of 8", entry.GetProperty("reason").GetString());
         }
 
-        // A strategy without the wl-symbols declaration: a lowercase ticker passes the request
-        // grammar but not the engine's, so it is named as not accepted and nothing was captured.
+        // A strategy without the wl-symbols declaration: a lower-case ticker passes the request
+        // grammar and the run trades it (the run normalizes symbols the same way), so capture
+        // normalizes it too and SPY is captured.
         File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), PlainStrategySource);
         var plainHash = await SourceHashOf(host, "Plain.cs");
         var plainStarted = await PostRun(host, "Plain.cs", plainHash, new BacktestSettings
@@ -856,12 +858,12 @@ public class WorkspaceRunApiTests
         var plainList = await host.Client.GetAsync("/api/workspace/runs?path=Plain.cs");
         using var plainListDocument = JsonDocument.Parse(await plainList.Content.ReadAsStringAsync());
         var plainCapture = plainListDocument.RootElement.GetProperty("runs")[0].GetProperty("chartCapture");
-        Assert.IsFalse(plainCapture.GetProperty("enabled").GetBoolean(), "nothing was captured");
-        var plainLeftOut = plainCapture.GetProperty("leftOut").EnumerateArray().ToArray();
-        Assert.AreEqual(1, plainLeftOut.Length);
-        Assert.AreEqual("spy", plainLeftOut[0].GetProperty("symbol").GetString());
-        StringAssert.Contains("not accepted", plainLeftOut[0].GetProperty("reason").GetString());
-        StringAssert.Contains("ticker grammar", plainCapture.GetProperty("offReason").GetString());
+        Assert.IsTrue(plainCapture.GetProperty("enabled").GetBoolean(),
+            "the lower-case ticker the run trades is captured, normalized to SPY");
+        Assert.AreEqual("SPY", plainCapture.GetProperty("symbols")[0].GetString());
+        Assert.AreEqual(0, plainCapture.GetProperty("leftOut").GetArrayLength(),
+            "nothing is left out when the only symbol was captured");
+        Assert.AreEqual(JsonValueKind.Null, plainCapture.GetProperty("offReason").ValueKind);
     }
 
     [Test]

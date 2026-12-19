@@ -44,8 +44,23 @@ public sealed class ChartCaptureRequestProjectionTests
         CollectionAssert.AreEqual(new[] { "SMA" }, view.Requested.ChartCapture.Indicators);
     }
 
-    [TestCase("spy")]
-    [TestCase("Spy")]
+    /// <summary>
+    /// The projection applies the same normalization admission does: a lower-case or padded ticker
+    /// is checked trimmed and upper-cased and projected in that normalized form, so the reader is
+    /// shown exactly the symbol the engine's chart parser accepts.
+    /// </summary>
+    [TestCase("spy", "SPY")]
+    [TestCase("Spy", "SPY")]
+    [TestCase(" spy ", "SPY")]
+    [TestCase("brk.b", "BRK.B")]
+    public void ChartSymbolsAreNormalizedBeforeTheProjectionChecksThem(string raw, string expected)
+    {
+        var view = LoadAndProject($$"""{"enabled":true,"symbols":["{{raw}}"],"indicators":["SMA"]}""");
+        Assert.NotNull(view.Requested.ChartCapture);
+        Assert.IsTrue(view.Requested.ChartCapture!.Enabled, raw);
+        CollectionAssert.AreEqual(new[] { expected }, view.Requested.ChartCapture.Symbols);
+    }
+
     [TestCase("SPY_EXTRA")]
     [TestCase("ABCDEFGHIJKLMNOPQ")]
     [TestCase("$SPY")]
