@@ -37,3 +37,24 @@
 
 .opt-heat td, .opt-heat th { text-align: center; }
 .opt-heat th:first-child { text-align: left; }
+
+/* The dedicated host page (M3 PR4): shell padding and the shared top-bar navigation links. */
+.optimizer-shell { padding: 12px; }
+
+.topbar .view-tab-link {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+
+.topbar .view-tab-link:hover {
+  color: var(--accent);
+  border-color: var(--line);
+}
+
+.topbar .view-tab-link[aria-current="page"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}

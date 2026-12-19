@@ -43,7 +43,7 @@ public class OptimizerFix3Tests
         {
             OptimizerFixture.Stage(_scratch, fixture, fixture);
         }
-        // Static files are served from ContentRoot/wwwroot; stage a copy for GET /.
+        // Static files are served from ContentRoot/wwwroot; stage a copy for the host.
         CopyDirectory(WwwrootPath(), Path.Combine(_scratch.ContentRoot, "wwwroot"));
         var builder = StudioHost.CreateBuilder(Array.Empty<string>(), _scratch.ContentRoot);
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string>
@@ -62,23 +62,23 @@ public class OptimizerFix3Tests
     }
 
     [Test]
-    public async Task Fix3_ShellOptimizerTabMountsNewModule()
+    public async Task Fix3_DedicatedOptimizerHostMountsNewModule()
     {
+        // PR4: the old shell's Optimizer tab is gone; the dedicated /optimizer/ host page mounts
+        // the same pinned read-only module through its thin boot module.
         await StartHost();
-        var response = await Client.GetAsync("/");
+        var response = await Client.GetAsync("/optimizer/");
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         var html = await response.Content.ReadAsStringAsync();
         StringAssert.Contains("/optimizer/optimizer.js", html);
-        var section = File.ReadAllText(WwwrootPath("js", "sections", "optimizer.js"));
-        StringAssert.Contains("/optimizer/optimizer.js", section);
-        StringAssert.Contains("mountOptimizer", section);
-        Assert.IsFalse(section.Contains("PR #9 not merged"), "the provisional placeholder must be gone");
-        var app = File.ReadAllText(WwwrootPath("js", "app.js"));
-        Assert.Multiple(() =>
-        {
-            StringAssert.Contains("mountOptimizer(root, { id: state.id })", app);
-            StringAssert.Contains("optimizerMountGeneration", app);
-        });
+        StringAssert.Contains("id=\"optimizer-root\"", html);
+        StringAssert.Contains("id=\"login-overlay\"", html);
+        var boot = await Client.GetAsync("/optimizer/page.js");
+        Assert.AreEqual(HttpStatusCode.OK, boot.StatusCode);
+        var script = await boot.Content.ReadAsStringAsync();
+        StringAssert.Contains("mountOptimizer", script);
+        StringAssert.Contains("./optimizer.js", script);
+        Assert.IsFalse(script.Contains("PR #9 not merged"), "the provisional placeholder must be gone");
     }
 
     [Test]

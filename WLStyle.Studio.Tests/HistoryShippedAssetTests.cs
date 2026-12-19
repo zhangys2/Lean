@@ -83,11 +83,15 @@ public class HistoryShippedAssetTests
     }
 
     [Test]
-    public void ShellTopBarLinksToHistory()
+    public void WorkspaceTopBarLinksToOptimizerAndHistory()
     {
-        var html = File.ReadAllText(Path.Combine(WebRoot, "index.html"));
-        StringAssert.Contains("href=\"/history/\"", html);
-        StringAssert.Contains("id=\"view-link-history\"", html);
+        // PR4: the workspace page is the home page; its navigation is Workspace · Optimizer ·
+        // History. The old shell top bar this test pinned is removed.
+        var html = File.ReadAllText(Path.Combine(WebRoot, "workspace", "index.html"));
+        StringAssert.Contains("href=\"../history/\"", html);
+        StringAssert.Contains("id=\"nav-history\"", html);
+        StringAssert.Contains("href=\"../optimizer/\"", html);
+        StringAssert.Contains("id=\"nav-optimizer\"", html);
     }
 
     [Test]
