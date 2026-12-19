@@ -1,8 +1,49 @@
 // Small modal dialogs for the workspace page: a text prompt and a confirm, built as DOM so
 // browser tests can drive them deterministically (window.prompt dialogs cannot be automated
 // reliably). Text reaches the DOM as textContent.
+//
+// Every dialog: Escape closes it (with the cancel answer), Tab keeps the focus inside the card,
+// and the focus returns to the control that opened it when it closes.
 
-function openDialog(build) {
+/**
+ * Registers the dialog key rules for a card: Escape calls onEscape, Tab cycles inside the card.
+ * Returns the unsubscribe function. Shared by the ask dialogs and the page's static dialogs.
+ */
+export function trapDialogKeys(card, onEscape) {
+  const focusable = () => [...card.querySelectorAll(
+    'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter((element) => !element.disabled && element.offsetParent !== null);
+  const onKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onEscape();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const items = focusable();
+    if (items.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || !card.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || !card.contains(active))) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener('keydown', onKeyDown, true);
+  return () => document.removeEventListener('keydown', onKeyDown, true);
+}
+
+function openDialog(onCancel) {
+  // The control that opened the dialog gets the focus back when it closes.
+  const returnFocus = document.activeElement;
   const overlay = document.createElement('div');
   overlay.className = 'workspace-dialog';
   const card = document.createElement('div');
@@ -11,7 +52,17 @@ function openDialog(build) {
   card.setAttribute('aria-modal', 'true');
   overlay.append(card);
   document.body.append(overlay);
-  const close = () => overlay.remove();
+  let closed = false;
+  const untrap = trapDialogKeys(card, () => onCancel());
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    untrap();
+    overlay.remove();
+    if (returnFocus && typeof returnFocus.focus === 'function' && document.contains(returnFocus)) {
+      returnFocus.focus();
+    }
+  };
   return { overlay, card, close };
 }
 
@@ -21,7 +72,8 @@ function openDialog(build) {
  */
 export function askText(title, labelText, defaultValue = '') {
   return new Promise((resolve) => {
-    const { overlay, card, close } = openDialog();
+    let finish = () => {};
+    const { overlay, card, close } = openDialog(() => finish(null));
     const heading = document.createElement('h2');
     heading.textContent = title;
     const form = document.createElement('form');
@@ -43,7 +95,7 @@ export function askText(title, labelText, defaultValue = '') {
     form.append(label, actions);
     card.append(heading, form);
     let done = false;
-    const finish = (value) => {
+    finish = (value) => {
       if (done) return;
       done = true;
       close();
@@ -70,7 +122,8 @@ export function askText(title, labelText, defaultValue = '') {
  */
 export function askConfirm(title, message, confirmLabel = 'OK') {
   return new Promise((resolve) => {
-    const { overlay, card, close } = openDialog();
+    let finish = () => {};
+    const { overlay, card, close } = openDialog(() => finish(false));
     const heading = document.createElement('h2');
     heading.textContent = title;
     const body = document.createElement('p');
@@ -86,7 +139,7 @@ export function askConfirm(title, message, confirmLabel = 'OK') {
     actions.append(ok, cancel);
     card.append(heading, body, actions);
     let done = false;
-    const finish = (value) => {
+    finish = (value) => {
       if (done) return;
       done = true;
       close();

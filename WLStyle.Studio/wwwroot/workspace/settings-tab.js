@@ -12,6 +12,21 @@ import { deepEqual } from '../js/unsaved.js';
 const Resolutions = ['', 'Tick', 'Second', 'Minute', 'Hour', 'Daily'];
 const Sizers = ['', 'Quantity', 'FixedValue', 'PercentEquity', 'MaxRiskPercent'];
 
+// The setting capability keys of the parameters endpoint, mapped to the form fields. A field
+// whose capability is not applicable is disabled with the reason and is not sent to the run.
+const CapabilityFields = {
+  'wl-symbols': 'symbols',
+  'wl-resolution': 'resolution',
+  'wl-start': 'startDate',
+  'wl-end': 'endDate',
+  'wl-cash': 'startingCapital',
+  'wl-margin-factor': 'marginFactor',
+  'wl-sizer': 'sizer',
+  'wl-sizer-amount': 'sizerAmount',
+  'wl-commission': 'commissionPerShare',
+  'wl-slippage': 'slippagePercent'
+};
+
 function numberOrNull(text) {
   const trimmed = String(text ?? '').trim();
   if (trimmed === '') return null;
@@ -165,6 +180,15 @@ export function createSettingsTab(panel, options = {}) {
   let savedValues = emptyValues();
   let enabled = true;
 
+  // The fixed inputs with their field keys, so setEnabled and getValues can treat a
+  // capability-disabled field as one unit.
+  const fixedInputs = [
+    ['symbols', symbolsInput], ['resolution', resolutionInput], ['startDate', startInput],
+    ['endDate', endInput], ['startingCapital', capitalInput], ['sizer', sizerInput],
+    ['sizerAmount', sizerAmountInput], ['marginFactor', marginInput],
+    ['commissionPerShare', commissionInput], ['slippagePercent', slippageInput]
+  ];
+
   function emptyValues() {
     return {
       symbols: [], resolution: '', startDate: '', endDate: '',
@@ -177,18 +201,23 @@ export function createSettingsTab(panel, options = {}) {
     if (typeof options.onChange === 'function') options.onChange(getValues());
   }
 
-  function getValues() {
+  function getValues(options = {}) {
+    // A capability-disabled setting is not sent to the run: with includeDisabled false it
+    // contributes its empty value (which the run request then omits). The settings save and the
+    // Outdated comparison keep the full values, so a saved value is never silently erased.
+    const includeDisabled = options.includeDisabled !== false;
+    const off = (key) => !includeDisabled && Boolean(fields[key]?.capabilityReason);
     return {
-      symbols: symbolsInput.value.split(',').map((s) => s.trim()).filter((s) => s !== ''),
-      resolution: resolutionInput.value,
-      startDate: startInput.value,
-      endDate: endInput.value,
-      startingCapital: numberOrNull(capitalInput.value),
-      marginFactor: numberOrNull(marginInput.value),
-      sizer: sizerInput.value,
-      sizerAmount: numberOrNull(sizerAmountInput.value),
-      commissionPerShare: numberOrNull(commissionInput.value),
-      slippagePercent: numberOrNull(slippageInput.value),
+      symbols: off('symbols') ? [] : symbolsInput.value.split(',').map((s) => s.trim()).filter((s) => s !== ''),
+      resolution: off('resolution') ? '' : resolutionInput.value,
+      startDate: off('startDate') ? '' : startInput.value,
+      endDate: off('endDate') ? '' : endInput.value,
+      startingCapital: off('startingCapital') ? null : numberOrNull(capitalInput.value),
+      marginFactor: off('marginFactor') ? null : numberOrNull(marginInput.value),
+      sizer: off('sizer') ? '' : sizerInput.value,
+      sizerAmount: off('sizerAmount') ? null : numberOrNull(sizerAmountInput.value),
+      commissionPerShare: off('commissionPerShare') ? null : numberOrNull(commissionInput.value),
+      slippagePercent: off('slippagePercent') ? null : numberOrNull(slippageInput.value),
       parameters: Object.fromEntries([...paramRows.entries()]
         .filter(([, row]) => row.editable)
         .map(([name, row]) => [name, row.input.value.trim()])
@@ -220,12 +249,43 @@ export function createSettingsTab(panel, options = {}) {
 
   function setEnabled(next) {
     enabled = Boolean(next);
-    for (const input of [symbolsInput, resolutionInput, startInput, endInput, capitalInput,
-      sizerInput, sizerAmountInput, marginInput, commissionInput, slippageInput]) {
-      input.disabled = !enabled;
+    for (const [key, input] of fixedInputs) {
+      input.disabled = !enabled || Boolean(fields[key]?.capabilityReason);
     }
     for (const row of paramRows.values()) {
       row.input.disabled = !enabled || !row.editable;
+    }
+  }
+
+  /**
+   * Applies the strategy's setting capabilities (the parameters endpoint response): a field whose
+   * capability is not applicable is disabled with the reason and is not sent to the run; when a
+   * saved value exists in it, the note says the value is ignored. When the capabilities cannot be
+   * read (null) every field stays enabled and the run check decides.
+   */
+  function applyCapabilities(capabilities) {
+    for (const row of Object.values(fields)) {
+      row.capabilityReason = null;
+      if (row.capabilityNote) {
+        row.capabilityNote.remove();
+        row.capabilityNote = null;
+      }
+    }
+    if (!Array.isArray(capabilities)) return;
+    for (const capability of capabilities) {
+      const key = CapabilityFields[String(capability && capability.key !== undefined ? capability.key : '')];
+      const row = key ? fields[key] : null;
+      if (!row || capability.applicable === true) continue;
+      const reason = String(capability.reason ?? '').trim() || 'not supported by this strategy';
+      row.capabilityReason = reason;
+      const hasValue = String(row.input.value ?? '').trim() !== '';
+      const note = document.createElement('span');
+      note.className = 'workspace-field-note';
+      note.textContent = hasValue
+        ? `Not sent to the run: ${reason}. The saved value is ignored.`
+        : `Not sent to the run: ${reason}.`;
+      row.label.append(note);
+      row.capabilityNote = note;
     }
   }
 
@@ -318,8 +378,7 @@ export function createSettingsTab(panel, options = {}) {
     }
   }
 
-  for (const input of [symbolsInput, resolutionInput, startInput, endInput, capitalInput,
-    sizerInput, sizerAmountInput, marginInput, commissionInput, slippageInput]) {
+  for (const [, input] of fixedInputs) {
     input.addEventListener('input', () => { values = getValues(); emitChange(); });
     input.addEventListener('change', () => { values = getValues(); emitChange(); });
   }
@@ -337,6 +396,9 @@ export function createSettingsTab(panel, options = {}) {
       setFormValues(settings);
       savedValues = getValues();
       values = getValues();
+      // Unsupported settings are disabled with the reason (C1); unreadable capabilities leave
+      // every field enabled.
+      applyCapabilities(parametersResponse?.capabilities);
       savedNote.textContent = settingsResponse?.revision
         ? `Saved on the server (revision ${String(settingsResponse.revision).slice(0, 12)}).`
         : '';

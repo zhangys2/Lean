@@ -669,6 +669,107 @@ public class WorkspaceRunApiTests
         Assert.AreEqual(HttpStatusCode.BadRequest, bad.StatusCode);
     }
 
+    /// <summary>A minimal WLStrategyBase strategy that declares no Studio capabilities.</summary>
+    private const string PlainStrategySource = "using QuantConnect;\n" +
+        "using QuantConnect.Algorithm.WLStyle;\n" +
+        "using QuantConnect.Data;\n" +
+        "\n" +
+        "namespace WorkspaceStrategies\n" +
+        "{\n" +
+        "    public sealed class PlainStrategy : WLStrategyBase\n" +
+        "    {\n" +
+        "        public override void Initialize()\n" +
+        "        {\n" +
+        "            SetStartDate(2013, 10, 7);\n" +
+        "            SetEndDate(2013, 10, 11);\n" +
+        "            SetCash(100000);\n" +
+        "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Initialize(BarHistory bars)\n" +
+        "        {\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Execute(BarHistory bars, int idx)\n" +
+        "        {\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+
+    /// <summary>
+    /// The run listing names the symbols left out of chart capture and why: beyond the limit of 8
+    /// for a run with more valid tickers than the budget, and not accepted by the engine's ticker
+    /// grammar for a symbol that passed the request grammar but not the engine's (a strategy
+    /// without the wl-symbols declaration). A run with no symbols says none were chosen.
+    /// </summary>
+    [Test]
+    public async Task RunListingNamesTheSymbolsLeftOutOfChartCaptureAndWhy()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-capture-left-out");
+        await using var host = await StartRealCompileHost(roots);
+
+        // Ten valid uppercase tickers: the capture default keeps the first 8.
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "TemplateSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var hash = await SourceHashOf(host, "TemplateSma.cs");
+        var symbols = new[] { "SPY", "QQQ", "IWM", "AAPL", "MSFT", "AMZN", "NVDA", "TSLA", "META", "GOOG" };
+        var started = await PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = symbols,
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode, await started.Content.ReadAsStringAsync());
+        using var startedDocument = JsonDocument.Parse(await started.Content.ReadAsStringAsync());
+        var runId = startedDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+
+        var settingsResponse = await host.Client.GetAsync("/api/workspace/settings?path=TemplateSma.cs");
+        using var settingsDocument = JsonDocument.Parse(await settingsResponse.Content.ReadAsStringAsync());
+        var strategyId = settingsDocument.RootElement.GetProperty("id").GetString()!;
+        var list = await host.Client.GetAsync("/api/workspace/runs?strategyId=" + strategyId);
+        using var listDocument = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
+        var capture = listDocument.RootElement.GetProperty("runs")[0].GetProperty("chartCapture");
+        Assert.IsTrue(capture.GetProperty("enabled").GetBoolean());
+        Assert.AreEqual(8, capture.GetProperty("symbols").GetArrayLength(), "the first 8 are captured");
+        var leftOut = capture.GetProperty("leftOut").EnumerateArray().ToArray();
+        Assert.AreEqual(2, leftOut.Length, "two symbols are named as left out");
+        Assert.AreEqual("META", leftOut[0].GetProperty("symbol").GetString());
+        Assert.AreEqual("GOOG", leftOut[1].GetProperty("symbol").GetString());
+        foreach (var entry in leftOut)
+        {
+            StringAssert.Contains("limit of 8", entry.GetProperty("reason").GetString());
+        }
+
+        // A strategy without the wl-symbols declaration: a lowercase ticker passes the request
+        // grammar but not the engine's, so it is named as not accepted and nothing was captured.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), PlainStrategySource);
+        var plainHash = await SourceHashOf(host, "Plain.cs");
+        var plainStarted = await PostRun(host, "Plain.cs", plainHash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "spy" }
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, plainStarted.StatusCode,
+            await plainStarted.Content.ReadAsStringAsync());
+        using var plainStartedDocument = JsonDocument.Parse(await plainStarted.Content.ReadAsStringAsync());
+        var plainId = plainStartedDocument.RootElement.GetProperty("id").GetString()!;
+        var plainManifest = await BacktestTestSupport.WaitForTerminal(host, plainId, 120);
+        Assert.AreEqual(RunStatus.Completed, plainManifest.Status,
+            "run failed: " + plainManifest.FailureCode + " " + plainManifest.FailureReason);
+        var plainList = await host.Client.GetAsync("/api/workspace/runs?path=Plain.cs");
+        using var plainListDocument = JsonDocument.Parse(await plainList.Content.ReadAsStringAsync());
+        var plainCapture = plainListDocument.RootElement.GetProperty("runs")[0].GetProperty("chartCapture");
+        Assert.IsFalse(plainCapture.GetProperty("enabled").GetBoolean(), "nothing was captured");
+        var plainLeftOut = plainCapture.GetProperty("leftOut").EnumerateArray().ToArray();
+        Assert.AreEqual(1, plainLeftOut.Length);
+        Assert.AreEqual("spy", plainLeftOut[0].GetProperty("symbol").GetString());
+        StringAssert.Contains("not accepted", plainLeftOut[0].GetProperty("reason").GetString());
+        StringAssert.Contains("ticker grammar", plainCapture.GetProperty("offReason").GetString());
+    }
+
     [Test]
     public async Task SourceStateReturnsTheCurrentScopedHashesForTheOutdatedComparison()
     {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using QuantConnect.WLStyle.Studio.Backtests;
 using WLStyle.Studio.Editor;
 
 namespace QuantConnect.WLStyle.Studio.Api;
@@ -13,8 +14,12 @@ namespace QuantConnect.WLStyle.Studio.Api;
 /// configuration, so a parameter inside #if RELEASE / #if DEBUG is listed exactly as the run
 /// gate will see it. Broken syntax never produces a 500; what cannot be read is simply
 /// not listed, and an unresolvable base chain, several strategies or a missing reference set
-/// return a clear `reason` with no editable rows. Same login and CSRF protection as the other
-/// /api routes (the security middleware covers every /api route).
+/// return a clear `reason` with no editable rows. The response also carries the strategy's
+/// setting capabilities, read from its WLStudioCapabilities attribute in the same semantic model
+/// and turned into capabilities by the same mapping StrategyCatalog uses; when they cannot be
+/// read (no strategy, no engine contract, an unreadable declaration) `capabilities` is null and
+/// the page keeps the settings enabled — the run check decides. Same login and CSRF protection
+/// as the other /api routes (the security middleware covers every /api route).
 /// </summary>
 public static class WorkspaceParametersEndpoints
 {
@@ -41,13 +46,30 @@ public static class WorkspaceParametersEndpoints
                 // so the listing agrees with what a run would compile.
                 var scan = WorkspaceParameters.Scan(snapshot, path, references,
                     WorkspaceBuildIdentity.Configuration);
+                // Capabilities: only when the scan found the strategy, the engine reference set
+                // exposes the attribute type, and any declaration read cleanly with the contract
+                // version the catalog expects. Otherwise null — the settings stay enabled and the
+                // run check decides.
+                IReadOnlyList<SettingCapability>? capabilities = null;
+                if (scan.Reason == null && scan.ContractKnown)
+                {
+                    var declarationUnreadable = scan.CapabilityVersion != null
+                        && scan.CapabilityVersion != StrategyCatalog.P5GContractVersion;
+                    if (!declarationUnreadable)
+                    {
+                        capabilities = StrategyCatalog.MapCapabilities(
+                            scan.CapabilityVersion != null ? scan.CapabilityKeys : null,
+                            contractKnown: true, fixedValues: null);
+                    }
+                }
                 return Results.Json(new
                 {
                     path,
                     sourceHash = SourceHash.Compute(snapshot[path]),
                     strategy = scan.StrategyTypeName,
                     reason = scan.Reason,
-                    parameters = scan.Parameters
+                    parameters = scan.Parameters,
+                    capabilities
                 }, Json);
             }
             catch (EditorNotFoundException exception)

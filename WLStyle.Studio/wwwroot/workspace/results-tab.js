@@ -35,7 +35,9 @@ export function createResultsTab(elements, options = {}) {
     active: 'metrics',
     rendered: new Set(),
     equityController: null,
-    positionsFilter: '',
+    // { query, exact }: exact is set by a By Symbol row (the whole symbol, so SPY excludes
+    // SPYG); typed text stays a substring search.
+    positionsFilter: { query: '', exact: false },
     generation: 0
   };
 
@@ -82,7 +84,7 @@ export function createResultsTab(elements, options = {}) {
         state.equityController = controller;
       } else if (name === 'positions') {
         await renderTrades(subpanel, state.doc, resultId, {
-          symbolFilter: { query: state.positionsFilter },
+          symbolFilter: { query: state.positionsFilter.query, exact: state.positionsFilter.exact },
           onOpen: () => options.onOpenChart?.()
         });
       } else if (name === 'returns') {
@@ -309,10 +311,13 @@ export function createResultsTab(elements, options = {}) {
       svg.append(zeroLine);
     }
 
-    const slot = plotWidth / result.bins.length;
     result.bins.forEach((bin, index) => {
-      const barWidth = Math.max(1, slot - 2);
-      const barX = padding.left + index * slot + 1;
+      // Bars are placed value-linearly (not by slot), so the dashed zero line sits exactly on
+      // the boundary between the last loss bin and the flat/gain bins even when the two sides
+      // have different bin widths.
+      const degenerate = bin.from === bin.to;
+      const barX = degenerate ? x(bin.from) - 3 : x(bin.from) + 1;
+      const barWidth = degenerate ? 6 : Math.max(1, x(bin.to) - x(bin.from) - 2);
       const barY = y(bin.count);
       const barHeight = Math.max(bin.count === 0 ? 0 : 1, padding.top + plotHeight - barY);
       const rect = document.createElementNS(svgNS, 'rect');
@@ -329,7 +334,11 @@ export function createResultsTab(elements, options = {}) {
         rect.setAttribute('fill', 'var(--muted)');
       }
       const title = document.createElementNS(svgNS, 'title');
-      title.textContent = `[${formatEdge(bin.from)}, ${formatEdge(bin.to)}) ${bin.side}: ${bin.count}`;
+      // Bins are [from, to); the last bin includes its end, and its text says so.
+      const isLast = index === result.bins.length - 1;
+      title.textContent = isLast
+        ? `[${formatEdge(bin.from)}, ${formatEdge(bin.to)}] (end included) ${bin.side}: ${bin.count}`
+        : `[${formatEdge(bin.from)}, ${formatEdge(bin.to)}) ${bin.side}: ${bin.count}`;
       rect.append(title);
       svg.append(rect);
       if (bin.count > 0) {
@@ -367,6 +376,11 @@ export function createResultsTab(elements, options = {}) {
       svg.append(text);
     }
     host.append(svg);
+
+    const edgeNote = document.createElement('p');
+    edgeNote.className = 'workspace-distribution-note';
+    edgeNote.textContent = 'Bins are [from, to); the last bin includes its end value.';
+    host.append(edgeNote);
 
     if (result.noValue > 0) {
       const note = document.createElement('p');
@@ -428,7 +442,7 @@ export function createResultsTab(elements, options = {}) {
         state.rendered = new Set();
         // The Positions filter resets when the strategy or run changes (B6): a filter typed for
         // one run must never silently narrow another run's positions or the chart's "n of N".
-        state.positionsFilter = '';
+        state.positionsFilter = { query: '', exact: false };
         for (const subpanel of subpanels.values()) clear(subpanel);
       }
       state.resultId = resultId ?? '';
@@ -448,9 +462,9 @@ export function createResultsTab(elements, options = {}) {
     },
     activate,
     getActive: () => state.active,
-    /** Switches to Positions with the symbol filter set (a By Symbol row was chosen). */
+    /** Switches to Positions with the symbol filter set exactly (a By Symbol row was chosen). */
     filterPositions(symbol) {
-      state.positionsFilter = symbol;
+      state.positionsFilter = { query: String(symbol ?? ''), exact: true };
       state.rendered.delete(`${state.resultId}:positions`);
       activate('positions');
       // Re-render even when Positions was already the active sub-tab.

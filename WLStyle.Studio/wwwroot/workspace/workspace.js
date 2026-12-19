@@ -19,7 +19,7 @@ import { mountEditor } from '../editor/editor.js';
 import { metric, pick } from '../js/format.js';
 import { clear } from '../js/ui.js';
 import { workspaceApi, WorkspaceApiError } from './api.js';
-import { askConfirm, askText } from './ask.js';
+import { askConfirm, askText, trapDialogKeys } from './ask.js';
 import { loadTree, renderTree, renderTrash } from './tree.js';
 import { createSettingsTab } from './settings-tab.js';
 import { createResultsTab } from './results-tab.js';
@@ -241,7 +241,7 @@ async function ensureEditor() {
           state.unsaved.clearCode(path, path);
         }
         rerenderTree();
-        void updateOutdated();
+        scheduleOutdated();
       }
     });
     state.editor = controller;
@@ -601,6 +601,18 @@ function updateOutdatedBadge() {
   if (state.openPath && state.shownRun) void updateOutdated();
 }
 
+// The Outdated check issues a request, so typing must not fire one per keystroke: edits
+// schedule it with a debounce (C9); saves, runs and opens still await it directly.
+let outdatedTimer = null;
+
+function scheduleOutdated() {
+  if (outdatedTimer) clearTimeout(outdatedTimer);
+  outdatedTimer = setTimeout(() => {
+    outdatedTimer = null;
+    void updateOutdated();
+  }, 400);
+}
+
 // ---------------------------------------------------------------- save and run
 
 /** Builds the run request settings from the Settings tab form values. */
@@ -710,8 +722,9 @@ async function onRun() {
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   const stillHere = () => isOpenCurrent(sequence, sessionGeneration) && state.openPath === path;
-  // The values the run will use are captured now; a switch mid-save cannot change them.
-  const values = state.settingsTab.getValues();
+  // The values the run will use are captured now; a switch mid-save cannot change them. A
+  // capability-disabled setting is not sent (C1).
+  const values = state.settingsTab.getValues({ includeDisabled: false });
   let sourceHash;
   try {
     sourceHash = await saveAll();
@@ -925,6 +938,35 @@ async function renderActiveTab() {
   }
 }
 
+/**
+ * The Chart tab's own "nothing was captured" message, built from the shown run's chartCapture
+ * projection: it names the symbols left out and why, and never sends the reader to another page.
+ */
+function chartCaptureMessage(listReason) {
+  const capture = state.shownRun?.chartCapture ?? null;
+  const parts = [];
+  if (capture?.offReason) parts.push(String(capture.offReason));
+  const leftOut = Array.isArray(capture?.leftOut) ? capture.leftOut : [];
+  if (leftOut.length > 0) {
+    parts.push('left out: '
+      + leftOut.map((entry) => `${entry.symbol} (${entry.reason})`).join('; '));
+  }
+  const detail = parts.length > 0 ? parts.join('; ') : (listReason || 'no chart data was recorded');
+  return `Chart data was not captured for this run: ${detail}.`;
+}
+
+/** Names the symbols left out of the capture next to a chart that did capture the others. */
+function renderCaptureNote(host) {
+  const capture = state.shownRun?.chartCapture ?? null;
+  const leftOut = Array.isArray(capture?.leftOut) ? capture.leftOut : [];
+  if (capture?.enabled !== true || leftOut.length === 0) return;
+  const note = document.createElement('p');
+  note.className = 'workspace-distribution-note';
+  note.textContent = 'No chart was captured for: '
+    + leftOut.map((entry) => `${entry.symbol} (${entry.reason})`).join('; ') + '.';
+  host.append(note);
+}
+
 async function renderChartTab() {
   destroyCharts();
   const host = $('chart-root');
@@ -941,13 +983,18 @@ async function renderChartTab() {
   }
   const generation = resultGeneration();
   // The page owns the trade navigation above the chart, so the chart's own previous/next set is
-  // not shown here (one set on this page).
-  const controller = await mountCharts(host, { id: state.resultId, tradeNav: false });
+  // not shown here (one set on this page); the not-captured message is this page's own (C2).
+  const controller = await mountCharts(host, {
+    id: state.resultId,
+    tradeNav: false,
+    notCapturedText: chartCaptureMessage
+  });
   if (resultGeneration() !== generation || state.tab !== 'chart') {
     controller.destroy();
     return;
   }
   state.chartsController = controller;
+  renderCaptureNote(host);
   updateTradeNav();
 }
 
@@ -1208,7 +1255,7 @@ async function onViewSource() {
         body.append(heading, document.createTextNode(`${file.text ?? ''}\n`));
       }
     }
-    $('source-dialog').hidden = false;
+    openSourceDialog();
   } catch (error) {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
     showError(`Could not load the recorded source: ${error.message}`);
@@ -1235,6 +1282,31 @@ async function onRestoreRun() {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
     showError(`Could not restore the run source: ${error.message}`);
   }
+}
+
+// ---------------------------------------------------------------- source dialog
+
+let sourceDialogUntrap = null;
+
+/** Opens the recorded-source dialog: Escape closes it, the focus stays inside and returns. */
+function openSourceDialog() {
+  const dialog = $('source-dialog');
+  dialog.hidden = false;
+  const card = dialog.querySelector('.workspace-dialog-card');
+  sourceDialogUntrap = trapDialogKeys(card, closeSourceDialog);
+  $('source-dialog-close').focus();
+}
+
+function closeSourceDialog() {
+  const dialog = $('source-dialog');
+  if (dialog.hidden) return;
+  dialog.hidden = true;
+  if (sourceDialogUntrap) {
+    sourceDialogUntrap();
+    sourceDialogUntrap = null;
+  }
+  // The focus returns to the button that opened the dialog.
+  $('run-view-source').focus();
 }
 
 // ---------------------------------------------------------------- boot
@@ -1277,7 +1349,7 @@ function wireEvents() {
     const runId = event.target.value;
     if (runId) void showRun(runId);
   });
-  $('source-dialog-close').addEventListener('click', () => { $('source-dialog').hidden = true; });
+  $('source-dialog-close').addEventListener('click', closeSourceDialog);
 
   $('trade-first').addEventListener('click', () => { selection.select(0); });
   $('trade-prev').addEventListener('click', () => selection.previous());
@@ -1338,7 +1410,7 @@ async function boot() {
       if (state.openPath) {
         state.unsaved.setSettings(state.openPath, state.settingsTab.getValues(), state.settingsTab.getSavedValues());
         rerenderTree();
-        void updateOutdated();
+        scheduleOutdated();
       }
     }
   });

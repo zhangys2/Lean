@@ -51,3 +51,26 @@ test('the filtered list keeps the source order and the trade identities', () => 
 test('a non-array input is treated as an empty list', () => {
   assert.deepEqual(filterBySymbol(null, 'spy'), { trades: [], matched: 0, total: 0 });
 });
+
+test('an exact filter matches the whole symbol: SPY does not include SPYG', () => {
+  const list = [
+    { key: 'a', symbol: 'SPY R735QTJ8XC9X' },
+    { key: 'b', symbol: 'SPYG R735QTJ8XC9X' },
+    { key: 'c', symbol: 'SPY ABCD1234' }
+  ];
+  const exact = filterBySymbol(list, 'SPY R735QTJ8XC9X', { exact: true });
+  assert.deepEqual(exact.trades.map((trade) => trade.key), ['a']);
+  assert.equal(exact.matched, 1);
+  assert.equal(exact.total, 3);
+  // The same text typed as a substring still finds both SPY symbols (typing may stay a substring).
+  const typed = filterBySymbol(list, 'SPY R735QTJ8XC9X');
+  assert.deepEqual(typed.trades.map((trade) => trade.key), ['a']);
+  const spyTyped = filterBySymbol(list, 'spy');
+  assert.deepEqual(spyTyped.trades.map((trade) => trade.key), ['a', 'b', 'c']);
+  // Exact matching is case-insensitive and trims.
+  const lower = filterBySymbol(list, ' spy r735qtj8xc9x ', { exact: true });
+  assert.deepEqual(lower.trades.map((trade) => trade.key), ['a']);
+  // An exact filter with an empty query still matches everything.
+  const empty = filterBySymbol(list, '', { exact: true });
+  assert.equal(empty.matched, 3);
+});

@@ -468,4 +468,67 @@ public class WorkspaceParametersApiTests
         using var runsDocument = JsonDocument.Parse(await runs.Content.ReadAsStringAsync());
         Assert.AreEqual(0, runsDocument.RootElement.GetArrayLength(), "no run folder may be created");
     }
+
+    /// <summary>
+    /// The parameters endpoint also returns the strategy's setting capabilities, read from its
+    /// WLStudioCapabilities attribute in the semantic model and mapped by the same code the
+    /// catalog uses: declared opt-in keys are applicable, undeclared ones are not (with the
+    /// reason), base keys are applicable, resolution never is. A strategy without the attribute,
+    /// a file without a strategy class, and a declaration with an unknown contract version leave
+    /// capabilities null so the page keeps the settings enabled and the run check decides.
+    /// </summary>
+    [Test]
+    public async Task GetReturnsTheStrategyCapabilitiesFromItsAttribute()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-capabilities");
+        // A strategy that declares the opt-in keys, like the template does.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Declared.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n",
+            "    [WLStudioCapabilities(1, \"wl-symbols\", \"wl-sizer\")]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n"));
+        // The same strategy without any declaration.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Undeclared.cs"), StrategySource);
+        // A declaration against an unknown contract version is unreadable.
+        File.WriteAllText(Path.Combine(roots.Strategy, "WrongVersion.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n",
+            "    [WLStudioCapabilities(99, \"wl-symbols\")]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n"));
+        // No strategy class at all.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), "public class Plain { }\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var declared = await GetParameters(host, "Declared.cs");
+        var declaredCapabilities = declared.RootElement.GetProperty("capabilities").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("key").GetString()!, StringComparer.Ordinal);
+        Assert.AreEqual(10, declaredCapabilities.Count, "one capability per setting key");
+        Assert.IsTrue(declaredCapabilities["wl-symbols"].GetProperty("applicable").GetBoolean(),
+            "the declared opt-in key is applicable");
+        Assert.IsTrue(declaredCapabilities["wl-sizer"].GetProperty("applicable").GetBoolean());
+        Assert.IsFalse(declaredCapabilities["wl-sizer-amount"].GetProperty("applicable").GetBoolean(),
+            "an opt-in key the declaration does not name is not applicable");
+        Assert.IsFalse(string.IsNullOrEmpty(
+            declaredCapabilities["wl-sizer-amount"].GetProperty("reason").GetString()),
+            "a not-applicable key carries the reason");
+        Assert.IsTrue(declaredCapabilities["wl-cash"].GetProperty("applicable").GetBoolean(),
+            "a base key is applicable");
+        Assert.IsTrue(declaredCapabilities["wl-start"].GetProperty("applicable").GetBoolean());
+        Assert.IsFalse(declaredCapabilities["wl-resolution"].GetProperty("applicable").GetBoolean(),
+            "resolution has no engine override key");
+
+        using var undeclared = await GetParameters(host, "Undeclared.cs");
+        var undeclaredCapabilities = undeclared.RootElement.GetProperty("capabilities").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("key").GetString()!, StringComparer.Ordinal);
+        Assert.IsFalse(undeclaredCapabilities["wl-symbols"].GetProperty("applicable").GetBoolean(),
+            "without a declaration the opt-in keys are not applicable");
+        Assert.IsTrue(undeclaredCapabilities["wl-cash"].GetProperty("applicable").GetBoolean(),
+            "base keys stay applicable");
+
+        using var wrongVersion = await GetParameters(host, "WrongVersion.cs");
+        Assert.AreEqual(JsonValueKind.Null, wrongVersion.RootElement.GetProperty("capabilities").ValueKind,
+            "a declaration against an unknown contract version is unreadable: capabilities null");
+
+        using var plain = await GetParameters(host, "Plain.cs");
+        Assert.AreEqual(JsonValueKind.Null, plain.RootElement.GetProperty("capabilities").ValueKind,
+            "no strategy class: capabilities null, the settings stay enabled");
+    }
 }

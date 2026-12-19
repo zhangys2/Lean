@@ -298,13 +298,7 @@ public static class WorkspaceRunsEndpoints
                     : new Dictionary<string, string>(StringComparer.Ordinal)
             };
         }
-        var capture = manifest.Requested?.ChartCapture;
-        var captureSymbols = capture is { Enabled: true }
-            ? (capture.Symbols ?? Array.Empty<string>())
-                .Where(symbol => symbol is { Length: <= 32 })
-                .Take(ChartCaptureBudget.MaxSymbols)
-                .ToArray()
-            : null;
+        var capture = ProjectChartCapture(manifest);
         return new
         {
             id,
@@ -317,9 +311,65 @@ public static class WorkspaceRunsEndpoints
             aggregateHash = source?.AggregateHash,
             fileHashes = source?.FileHashes,
             settings,
-            chartCapture = captureSymbols is { Length: > 0 }
-                ? new { enabled = true, symbols = captureSymbols }
-                : null
+            chartCapture = capture
+        };
+    }
+
+    /// <summary>
+    /// The chart capture of one workspace run as the page needs it: the captured symbols, the
+    /// requested symbols that were left out with the reason (not accepted by the engine's ticker
+    /// grammar, beyond the capture limit of 8, or capture disabled), and the reason nothing was
+    /// captured when that is the case. Null for a manifest that predates the workspace record.
+    /// </summary>
+    private static object? ProjectChartCapture(RunManifest manifest)
+    {
+        if (manifest.SchemaVersion < RunStore.CurrentSchema)
+        {
+            return null;
+        }
+        var requested = (manifest.Symbols ?? Array.Empty<string>())
+            .Where(symbol => symbol is { Length: > 0 and <= 64 })
+            .ToArray();
+        var capture = manifest.Requested?.ChartCapture;
+        var captured = capture is { Enabled: true }
+            ? (capture.Symbols ?? Array.Empty<string>())
+                .Where(symbol => symbol is { Length: <= 32 })
+                .Take(ChartCaptureBudget.MaxSymbols)
+                .ToArray()
+            : Array.Empty<string>();
+        var capturedSet = new HashSet<string>(captured, StringComparer.OrdinalIgnoreCase);
+        // The reason mirrors the capture defaulting exactly: a symbol the engine's ticker grammar
+        // does not accept was never capturable; a valid one beyond the first 8 hit the limit.
+        var leftOut = requested
+            .Where(symbol => !capturedSet.Contains(symbol))
+            .Select(symbol => new
+            {
+                symbol,
+                reason = !BacktestValidation.IsEngineSymbol(symbol)
+                    ? "not accepted by the engine's ticker grammar"
+                    : capture is { Enabled: true }
+                        ? $"beyond the capture limit of {ChartCaptureBudget.MaxSymbols} symbols"
+                        : "chart capture was disabled for this run"
+            })
+            .ToArray();
+        string? offReason = null;
+        if (captured.Length == 0)
+        {
+            var accepted = requested.Count(symbol => BacktestValidation.IsEngineSymbol(symbol));
+            offReason = requested.Length == 0
+                ? "no symbols were chosen for this run"
+                : accepted == 0
+                    ? "no symbol the engine's ticker grammar accepts was chosen"
+                    : capture is { Enabled: false }
+                        ? "chart capture was disabled for this run"
+                        : "chart capture was not requested for this run";
+        }
+        return new
+        {
+            enabled = captured.Length > 0,
+            symbols = captured,
+            leftOut,
+            offReason
         };
     }
 }

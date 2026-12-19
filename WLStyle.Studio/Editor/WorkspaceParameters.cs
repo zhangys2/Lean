@@ -15,10 +15,18 @@ public sealed record WorkspaceParameterInfo(
 /// name of the one strategy class declared in the selected file that really derives from the
 /// engine base — null when there is none, several, or the chain cannot be resolved, in which case
 /// <see cref="Reason"/> says why and <see cref="Parameters"/> carries no editable rows.
+/// <see cref="CapabilityVersion"/>/<see cref="CapabilityKeys"/> are the strategy's own
+/// WLStudioCapabilities attribute declaration read from the same semantic model (null when the
+/// strategy declares none), and <see cref="ContractKnown"/> tells whether the engine reference
+/// set exposes the attribute type at all — the endpoint turns these into setting capabilities
+/// with the same mapping the catalog uses, and leaves the settings enabled when they cannot be
+/// read.
 /// </summary>
 public sealed record WorkspaceParameterScan(
     string? StrategyTypeName, IReadOnlyList<WorkspaceParameterInfo> Parameters,
-    IReadOnlyList<string> StrategyPartPaths, string? Reason);
+    IReadOnlyList<string> StrategyPartPaths, string? Reason,
+    int? CapabilityVersion = null, IReadOnlyList<string>? CapabilityKeys = null,
+    bool ContractKnown = false);
 
 /// <summary>
 /// Reads AddParameter(...) calls from one in-memory Roslyn compilation (see
@@ -59,6 +67,10 @@ public static class WorkspaceParameters
     public const string CaseCollisionReason = "differs only by letter case from another parameter name";
     public const string BaseChainReason = StrategySemantics.UnresolvedBaseChainReason;
     public const string ScanFailedReason = "the source could not be analyzed";
+
+    /// <summary>The metadata name of the engine's capability attribute type.</summary>
+    public const string CapabilityAttributeMetadataName =
+        "QuantConnect.Algorithm.WLStyle.WLStudioCapabilitiesAttribute";
 
     /// <summary>
     /// Scans the compiled set (selected file plus shared/**) for the strategy class declared in
@@ -253,7 +265,60 @@ public static class WorkspaceParameters
             .Distinct(StringComparer.Ordinal)
             .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
-        return new WorkspaceParameterScan(StrategySemantics.FullName(strategy), grouped, partPaths, null);
+        // The strategy's own capability declaration, read from the same semantic model: the
+        // WLStudioCapabilities attribute on the strategy class or one of its in-set base classes
+        // (the attribute is inherited, so the most derived declaration wins). The version check
+        // against the contract the catalog expects happens at the endpoint, which owns that
+        // constant; an unreadable declaration stays null here.
+        var contractKnown = compilation.GetTypeByMetadataName(CapabilityAttributeMetadataName) != null;
+        var (capabilityVersion, capabilityKeys) = ReadCapabilityDeclaration(chain);
+        return new WorkspaceParameterScan(StrategySemantics.FullName(strategy), grouped, partPaths, null,
+            capabilityVersion, capabilityKeys, contractKnown);
+    }
+
+    /// <summary>
+    /// Reads the WLStudioCapabilities attribute declaration from the strategy class chain (most
+    /// derived first). Returns (null, null) when no class in the chain declares it or the
+    /// declaration cannot be read; never throws for bad source.
+    /// </summary>
+    private static (int? Version, IReadOnlyList<string>? Keys) ReadCapabilityDeclaration(
+        List<INamedTypeSymbol> chain)
+    {
+        foreach (var type in chain)
+        {
+            foreach (var attribute in type.GetAttributes())
+            {
+                var attributeClass = attribute.AttributeClass;
+                if (attributeClass == null
+                    || !string.Equals(attributeClass.Name, "WLStudioCapabilitiesAttribute", StringComparison.Ordinal)
+                    || attributeClass.ContainingNamespace == null
+                    || !string.Equals(attributeClass.ContainingNamespace.ToDisplayString(),
+                        "QuantConnect.Algorithm.WLStyle", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                try
+                {
+                    var arguments = attribute.ConstructorArguments;
+                    if (arguments.Length < 2 || arguments[0].Value is not int version
+                        || arguments[1].Kind != TypedConstantKind.Array)
+                    {
+                        return (null, null);
+                    }
+                    var keys = arguments[1].Values
+                        .Select(value => value.Value as string)
+                        .Where(value => value != null)
+                        .Cast<string>()
+                        .ToArray();
+                    return (version, keys);
+                }
+                catch (Exception)
+                {
+                    return (null, null);
+                }
+            }
+        }
+        return (null, null);
     }
 
     /// <summary>

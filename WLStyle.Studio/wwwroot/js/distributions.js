@@ -5,9 +5,10 @@
 //
 // Rules:
 // - Zero is always a bin edge: no bin straddles zero, so losses and gains never share a bar.
-//   A bin entirely below zero is a loss bin, one starting at or above zero is a gain bin, and a
-//   degenerate all-zero bin is flat. The side is carried as text (`side`), so losses and gains
-//   are told apart without colour as well as by it.
+//   A bin entirely below zero is a loss bin, one above zero is a gain bin, and trades with an
+//   exact zero value get their own degenerate "flat" bin at zero — a zero is never counted as a
+//   gain. The side is carried as text (`side`), so losses, gains and flat are told apart without
+//   colour as well as by it.
 // - Trades with no recorded value for the metric are counted (`noValue`) and stated, never
 //   binned as zero.
 // - One trade, all-equal values and outliers are handled: a single value gives one degenerate
@@ -84,8 +85,16 @@ export function distribution(trades, metricKey) {
       bins.push({ from, to, count: 0, side: 'loss' });
     }
   }
+  // Exact zeros get their own degenerate flat bin at zero, between the loss and gain bins: a
+  // zero is never absorbed by a gain bin.
+  const hasZero = values.includes(0);
+  const flatIndex = hasZero ? bins.length : -1;
+  if (hasZero) {
+    bins.push({ from: 0, to: 0, count: 0, side: 'flat' });
+  }
   let positiveCount = 0;
   let positiveWidth = 0;
+  const positiveStart = bins.length;
   if (max > 0) {
     positiveCount = min < 0 ? Math.max(1, target - negativeCount) : target;
     positiveWidth = max / positiveCount;
@@ -95,20 +104,15 @@ export function distribution(trades, metricKey) {
       bins.push({ from, to, count: 0, side: 'gain' });
     }
   }
-  if (max === 0 && min < 0) {
-    // Every value is <= 0 and some are exactly 0: the zeros get their own degenerate bin so
-    // zero stays an edge and no loss bin silently absorbs them.
-    bins.push({ from: 0, to: 0, count: 0, side: 'flat' });
-  }
 
   for (const value of values) {
     let index;
     if (value < 0) {
       index = Math.min(negativeCount - 1, Math.max(0, Math.floor((value - min) / negativeWidth)));
-    } else if (max > 0) {
-      index = negativeCount + Math.min(positiveCount - 1, Math.max(0, Math.floor(value / positiveWidth)));
+    } else if (value === 0) {
+      index = flatIndex;
     } else {
-      index = bins.length - 1; // the degenerate zero bin
+      index = positiveStart + Math.min(positiveCount - 1, Math.max(0, Math.floor(value / positiveWidth)));
     }
     bins[index].count += 1;
   }

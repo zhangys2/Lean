@@ -147,8 +147,10 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
   }
 
   if (symbolFilter) {
-    // The ticker filter: case-insensitive substring, "n of N", and the shared selection holds
-    // the filtered list so selection and paging stay correct under the filter.
+    // The ticker filter: case-insensitive substring while typing, "n of N", and the shared
+    // selection holds the filtered list so selection and paging stay correct under the filter.
+    // A filter set by a By Symbol row is exact (the whole symbol) until the reader edits the
+    // text, which turns it back into a substring search.
     const filterRow = document.createElement('div');
     filterRow.className = 'symbol-filter';
     const label = document.createElement('label');
@@ -162,18 +164,21 @@ export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = fals
     label.append(input);
     filterRow.append(label, count);
     card.append(hint, filterRow, host);
+    const exactQuery = typeof symbolFilter === 'object' && symbolFilter.exact === true
+      ? String(symbolFilter.query ?? '')
+      : null;
     const applyFilter = () => {
-      const result = filterBySymbol(trades, input.value);
+      const useExact = exactQuery !== null && input.value === exactQuery;
+      const result = filterBySymbol(trades, input.value, { exact: useExact });
       count.textContent = `${result.matched} of ${result.total}`;
       selection.setTrades(result.trades);
       mountTable(result.trades);
     };
     input.addEventListener('input', applyFilter);
-    applyFilter();
     if (typeof symbolFilter === 'object' && typeof symbolFilter.query === 'string') {
       input.value = symbolFilter.query;
-      applyFilter();
     }
+    applyFilter();
   } else {
     card.append(hint, host);
     mountTable(trades);

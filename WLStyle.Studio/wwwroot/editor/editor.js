@@ -608,11 +608,17 @@ export async function mountEditor(host, options = {}) {
     saveFile: (path) => save(path),
     /** Shows a diagnostics array (markers plus the clickable list) without compiling. */
     showDiagnostics: (diagnostics) => applyDiagnostics(Array.isArray(diagnostics) ? diagnostics : []),
-    /** Opens the file of the first error diagnostic and jumps to its line. */
+    /** Opens the file of the first error diagnostic and jumps to its line. The first compile
+     *  error is the first marker with severity error, in the open file when it has one. */
     revealFirstError: () => {
-      const first = [...markersByPath.entries()]
-        .flatMap(([path, markers]) => markers.map((marker) => ({ file: path, ...marker })))
-        .sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.startLineNumber - b.startLineNumber))[0];
+      const all = [...markersByPath.entries()]
+        .flatMap(([path, markers]) => markers.map((marker) => ({ file: path, ...marker })));
+      const errors = all.filter((marker) => marker.severity === monaco.MarkerSeverity.Error);
+      const inOpenFile = errors.filter((marker) => marker.file === state.activePath);
+      const byPlace = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
+        || a.startLineNumber - b.startLineNumber || a.startColumn - b.startColumn;
+      const first = (inOpenFile.length > 0 ? inOpenFile : errors).sort(byPlace)[0]
+        ?? all.sort(byPlace)[0];
       if (first) {
         jumpTo({ file: first.file, line: first.startLineNumber, column: first.startColumn });
       }

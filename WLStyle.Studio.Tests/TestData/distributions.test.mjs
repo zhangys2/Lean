@@ -27,8 +27,29 @@ test('zero is a bin edge: no bin straddles it and sides are told apart as text',
   assert.equal(bins.reduce((sum, bin) => sum + bin.count, 0), 7);
   const lossCount = bins.filter((bin) => bin.side === 'loss').reduce((sum, bin) => sum + bin.count, 0);
   const gainCount = bins.filter((bin) => bin.side === 'gain').reduce((sum, bin) => sum + bin.count, 0);
+  const flatCount = bins.filter((bin) => bin.side === 'flat').reduce((sum, bin) => sum + bin.count, 0);
   assert.equal(lossCount, 3); // -10, -5, -1
-  assert.equal(gainCount, 4); // 0, 1, 5, 10 (zero sits in the first gain-side bin)
+  assert.equal(gainCount, 3); // 1, 5, 10
+  assert.equal(flatCount, 1); // the exact zero is flat, never a gain
+});
+
+test('an exact zero gets its own flat bin between the loss and gain bins', () => {
+  const { bins } = distribution(trades([-10, -5, 0, 1, 5, 10]), 'netProfit');
+  const flat = bins.filter((bin) => bin.side === 'flat');
+  assert.equal(flat.length, 1);
+  assert.deepEqual(flat[0], { from: 0, to: 0, count: 1, side: 'flat' });
+  const flatAt = bins.indexOf(flat[0]);
+  assert.ok(bins.slice(0, flatAt).every((bin) => bin.side === 'loss'), 'loss bins come first');
+  assert.ok(bins.slice(flatAt + 1).every((bin) => bin.side === 'gain'), 'gain bins come after');
+  assert.equal(bins.reduce((sum, bin) => sum + bin.count, 0), 6);
+});
+
+test('zeros among all-positive values are flat, not gain', () => {
+  const { bins } = distribution(trades([0, 1, 2, 3]), 'netProfit');
+  const flat = bins.filter((bin) => bin.side === 'flat');
+  assert.equal(flat.length, 1);
+  assert.equal(flat[0].count, 1);
+  assert.equal(bins.filter((bin) => bin.side === 'gain').reduce((sum, bin) => sum + bin.count, 0), 3);
 });
 
 test('trades with no value are counted and stated, never binned as zero', () => {
