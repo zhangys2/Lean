@@ -1,0 +1,607 @@
+/* The workspace page. Reuses the studio.css tokens and classes; only the layout the other
+   pages do not have lives here. Desktop first; on a narrow screen the tree collapses into a
+   drawer and the results remain readable. Everything here is scoped to this page (this file is
+   only loaded by workspace/index.html), so the old pages keep their look and behaviour. */
+
+/* One rule for every element this page hides: a class display (flex, grid) must never beat the
+   hidden attribute — the empty "Recorded source" dialog covered every page before this. */
+[hidden] {
+  display: none !important;
+}
+
+/* The page fits the window: the header, top bar, tabs and the summary bar are always visible
+   and only the tree and the active panel scroll. */
+body {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/* Form controls and links in the old pages' dark colours (studio.css tokens); studio.css styles
+   buttons and selects but not inputs, which looked like unstyled browser defaults here. */
+.workspace-shell input,
+.workspace-shell select,
+.workspace-shell textarea,
+.workspace-dialog input,
+.login-card input {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 9px;
+}
+
+.workspace-shell input:focus-visible,
+.workspace-shell select:focus-visible,
+.workspace-dialog input:focus-visible,
+.login-card input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.workspace-shell input[type="date"],
+.workspace-shell input[type="search"] {
+  color-scheme: dark;
+}
+
+.workspace-shell input::placeholder {
+  color: var(--muted);
+}
+
+/* Scrollbars in the page's colours. */
+.workspace-shell,
+.workspace-tree,
+.workspace-tree-groups,
+.workspace-panels,
+.workspace-trash-list,
+.table-scroll,
+.workspace-source-body {
+  scrollbar-color: var(--line) var(--panel);
+  scrollbar-width: thin;
+}
+
+/* Header links in the page's colours instead of the browser default link blue. */
+.topbar .view-tab-link {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+
+.topbar .view-tab-link:hover {
+  color: var(--accent);
+  border-color: var(--line);
+}
+
+.topbar .view-tab-link[aria-current="page"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+
+.workspace-shell {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.workspace-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: auto;
+}
+
+.workspace-tree-head h2 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+
+.workspace-tree-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.workspace-tree-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workspace-tree-filter input {
+  width: 100%;
+}
+
+.workspace-tree-groups {
+  flex: 1;
+  min-height: 120px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px;
+  background: var(--panel);
+}
+
+.workspace-tree-group h3 {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* The built-in group collapses; its heading says built-in, so the rows carry no badge. */
+.workspace-tree-builtins summary {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.workspace-tree-builtins[open] summary {
+  margin-bottom: 4px;
+}
+
+.workspace-tree-group ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.workspace-tree-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  color: var(--text);
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+/* One line with an ellipsis; the full path is the button's tooltip. */
+.workspace-tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-tree-item .workspace-tree-badge,
+.workspace-tree-item .workspace-tree-dirty {
+  flex-shrink: 0;
+}
+
+.workspace-tree-item:hover,
+.workspace-tree-item:focus-visible {
+  background: var(--panel-2);
+}
+
+.workspace-tree-item[aria-current="true"] {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.workspace-tree-item .workspace-tree-badge {
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+.workspace-tree-item .workspace-tree-dirty {
+  color: #f5c451;
+  font-weight: bold;
+}
+
+.workspace-tree-empty {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 6px;
+}
+
+.workspace-trash h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workspace-trash-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.workspace-trash-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.workspace-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.workspace-strategy-name {
+  margin: 0;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.workspace-outdated {
+  border: 1px solid #f5c451;
+  color: #f5c451;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12px;
+}
+
+.workspace-topbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.workspace-run {
+  font-weight: bold;
+  border-color: var(--good);
+}
+
+.workspace-run:disabled {
+  opacity: 0.5;
+}
+
+.workspace-run-active {
+  margin: 0;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.workspace-panels {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* Code tab: without the file list the editor uses the full panel width and the height that is
+   left; the page's own Save button is the one save (the editor's own is hidden here only). */
+#panel-code {
+  height: 100%;
+  min-height: 0;
+}
+
+#panel-code:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+
+#code-editor-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#code-editor-root .studio-editor {
+  flex: 1;
+  min-height: 0;
+}
+
+#code-editor-root .studio-editor__layout {
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#code-editor-root .studio-editor__main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#code-editor-root .studio-editor__monaco {
+  flex: 1;
+  height: auto;
+  min-height: 12rem;
+}
+
+#code-editor-root .studio-editor__toolbar [data-role="save"] {
+  display: none;
+}
+
+.workspace-subtabs {
+  margin-bottom: 8px;
+}
+
+.workspace-bottombar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding: 6px 12px;
+  font-size: 12px;
+  background: var(--panel);
+}
+
+.workspace-bottom-item .workspace-bottom-label {
+  color: var(--muted);
+  margin-right: 4px;
+}
+
+.workspace-bottom-na {
+  color: var(--muted);
+}
+
+.workspace-bottom-na-reason {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.workspace-chart-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.workspace-trade-position {
+  min-width: 120px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workspace-dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 30;
+}
+
+.workspace-dialog-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  max-width: 90vw;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workspace-source-body {
+  overflow: auto;
+  max-height: 65vh;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre;
+}
+
+/* Settings form */
+.workspace-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.workspace-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.workspace-settings-form label {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.workspace-settings-form input,
+.workspace-settings-form select {
+  width: 100%;
+}
+
+.workspace-field-error {
+  color: var(--bad);
+  font-size: 12px;
+  grid-column: 2;
+}
+
+.workspace-field-note {
+  color: var(--muted);
+  font-size: 12px;
+  grid-column: 2;
+}
+
+.workspace-settings-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+/* By Symbol and Distributions */
+.workspace-totals-row td {
+  font-weight: bold;
+  border-top: 2px solid var(--line);
+}
+
+.workspace-distribution-chart {
+  width: 100%;
+  max-width: 900px;
+}
+
+.workspace-distribution-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workspace-legend {
+  display: flex;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 4px 0;
+}
+
+.workspace-legend .workspace-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 4px;
+  vertical-align: -2px;
+  border: 1px solid var(--line);
+}
+
+.workspace-swatch-loss {
+  background: repeating-linear-gradient(45deg, var(--bad), var(--bad) 2px, transparent 2px, transparent 4px);
+}
+
+.workspace-swatch-gain {
+  background: var(--good);
+}
+
+.workspace-swatch-flat {
+  background: var(--muted);
+}
+
+.symbol-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+
+.symbol-filter-count {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Tables on this page do not wrap inside a word or number: money, "not recorded" and times
+   stay on one line (the table's own scroll wrapper takes any overflow, not the page). */
+.workspace-panels .table-scroll th,
+.workspace-panels .table-scroll td {
+  white-space: nowrap;
+}
+
+/* Exception: the Metrics tables fit the panel instead of scrolling sideways, so the value is
+   visible without sideways scrolling at any width (D2). Long numbers are rounded for display
+   with the full value in the tooltip (metrics.js), and the cells wrap. */
+#subpanel-metrics .table-scroll table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+#subpanel-metrics .table-scroll th,
+#subpanel-metrics .table-scroll td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* The chart toolbar wraps instead of overlapping on a narrow screen. */
+.chart-toolbar {
+  flex-wrap: wrap;
+}
+
+/* The tree drawer toggle and backdrop exist only on narrow screens (see the media query). */
+.workspace-tree-toggle {
+  display: none;
+}
+
+.workspace-tree-backdrop {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .workspace-shell {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px;
+  }
+
+  /* The tree becomes a drawer so the strategy's content starts near the top. Closed, it is also
+     invisible to keyboard focus and the accessibility tree (visibility, not just the transform),
+     so Tab never reaches an off-screen control (D4); the delayed visibility transition lets the
+     slide-out finish first. */
+  .workspace-tree-toggle {
+    display: inline-block;
+  }
+
+  .workspace-tree {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(320px, 85vw);
+    z-index: 40;
+    background: var(--bg);
+    border-right: 1px solid var(--line);
+    padding: 12px;
+    transform: translateX(-105%);
+    visibility: hidden;
+    transition: transform 0.15s ease-out, visibility 0s linear 0.15s;
+    max-height: none;
+  }
+
+  body.tree-open .workspace-tree {
+    transform: translateX(0);
+    visibility: visible;
+    transition: transform 0.15s ease-out, visibility 0s;
+  }
+
+  .workspace-tree-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 35;
+  }
+
+  body.tree-open .workspace-tree-backdrop {
+    display: block;
+  }
+}

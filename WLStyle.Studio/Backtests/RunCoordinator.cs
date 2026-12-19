@@ -1048,7 +1048,7 @@ public sealed class RunCoordinator
             CommissionPerShare = settings.CommissionPerShare,
             SlippagePercent = settings.SlippagePercent,
             Parameters = parameters,
-            PassedParameters = BacktestValidation.PassedParameters(settings, descriptor),
+            PassedParameters = BacktestValidation.PassedParameters(settings, descriptor, workspaceRun: build != null),
             PassedProvenance = string.Empty,
             Requested = new RequestedSettings(
                 (settings.Symbols ?? Array.Empty<string>()).ToArray(), settings.Resolution ?? string.Empty,

@@ -25,6 +25,15 @@ public static class SettingKeys
     public const string Commission = "wl-commission";
     public const string Slippage = "wl-slippage";
 
+    /// <summary>
+    /// The ScoreCard switch Studio sends with every workspace run: the engine turns the opt-in WL
+    /// ScoreCard on with default options after Initialize, unless the strategy enabled it itself
+    /// (Algorithm.WLStyle WLStrategyBase.StudioScoreCardKey). Reserved — a request's own parameters
+    /// can never set it. It is not a setting key: no form field, no capability row, and built-in
+    /// runs through POST /api/backtests do not send it.
+    /// </summary>
+    public const string ScoreCard = "wl-scorecard";
+
     public static readonly string[] All =
     {
         Symbols, Resolution, Start, End, Cash, Margin, Sizer, SizerAmount, Commission, Slippage
@@ -252,6 +261,14 @@ public static class BacktestValidation
         && !symbol.Split('.').Any(part => part.Length == 0 || part.All(character => !char.IsAsciiLetterOrDigit(character)));
 
     /// <summary>
+    /// The form a symbol is checked and sent in: trimmed and upper-cased, the way the run treats
+    /// its own symbols (the engine's parsers trim and expect uppercase tickers). Chart capture
+    /// normalizes before checking so a lower-case ticker the run trades (spy) is captured as SPY.
+    /// </summary>
+    internal static string NormalizeEngineSymbol(string symbol) =>
+        (symbol ?? string.Empty).Trim().ToUpperInvariant();
+
+    /// <summary>
     /// Studio accepts only values it can round-trip through the manifest and the engine without
     /// losing precision; sub-rounding decimals are rejected instead of being silently ignored.
     /// Trailing zeros do not count against the scale (1.0000000 == 1).
@@ -288,10 +305,18 @@ public static class BacktestValidation
             {
                 if (descriptor == null)
                     errors.Add(new ValidationError("captureCharts", "Chart capture requires a catalog-verified WLStrategyBase strategy."));
+                // Capture checks symbols the way the run does: trimmed and upper-cased first, so a
+                // lower-case ticker the run trades (spy) is captured as SPY. The normalized form is
+                // stored back on the request, so what the manifest records and what is sent to the
+                // engine (whose chart parser expects uppercase) is exactly what was checked.
+                if (chartCapture.Symbols != null)
+                {
+                    chartCapture.Symbols = chartCapture.Symbols.Select(NormalizeEngineSymbol).ToArray();
+                }
                 var chartSymbols = chartCapture.Symbols ?? Array.Empty<string>();
                 if (chartSymbols.Length is < 1 or > 8 || chartSymbols.Any(symbol => !IsEngineSymbol(symbol)))
-                    errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 uppercase US equity tickers accepted by the engine."));
-                else if (chartSymbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != chartSymbols.Length)
+                    errors.Add(new ValidationError("captureCharts.symbols", "Use 1 to 8 US equity tickers accepted by the engine (case is normalized)."));
+                else if (chartSymbols.Distinct(StringComparer.Ordinal).Count() != chartSymbols.Length)
                     errors.Add(new ValidationError("captureCharts.symbols", "Duplicate chart symbols are not allowed."));
                 var chartIndicators = chartCapture.Indicators ?? Array.Empty<string>();
                 if (chartIndicators.Length > ChartIndicators.Length
@@ -563,6 +588,15 @@ public static class BacktestValidation
         }
         foreach (var (name, value) in settings.Parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
         {
+            if (string.Equals(name, SettingKeys.ScoreCard, StringComparison.OrdinalIgnoreCase))
+            {
+                // Reserved: Studio sends this key itself with every workspace run, so a request's
+                // own parameters can never set it (a strategy knob of this name would otherwise
+                // reach the engine's parameter map and decide the switch).
+                errors.Add(new ValidationError("parameters",
+                    $"Parameter '{SettingKeys.ScoreCard}' is reserved by Studio and cannot be set."));
+                continue;
+            }
             var known = descriptor.Parameters.FirstOrDefault(parameter =>
                 string.Equals(parameter.Name, name, StringComparison.Ordinal));
             if (known == null)
@@ -739,8 +773,11 @@ public static class BacktestValidation
     /// The exact wl-* parameter set for one run. A declared key is sent only when its requested
     /// value differs from the strategy's published default, so an unchanged request keeps the
     /// engine's no-override behaviour. The sizer pair is sent together, and only on explicit opt-in.
+    /// <paramref name="workspaceRun"/> adds the reserved ScoreCard switch every workspace run
+    /// carries; built-in runs leave it out.
     /// </summary>
-    public static Dictionary<string, string> PassedParameters(BacktestSettings settings, StrategyDescriptor descriptor)
+    public static Dictionary<string, string> PassedParameters(BacktestSettings settings, StrategyDescriptor descriptor,
+        bool workspaceRun = false)
     {
         var passed = new Dictionary<string, string>(StringComparer.Ordinal);
         if (settings == null || descriptor == null)
@@ -806,13 +843,24 @@ public static class BacktestValidation
         if (settings.CaptureCharts is { Enabled: true } capture)
         {
             passed["wl-charts"] = "true";
-            passed["wl-charts-symbols"] = string.Join(",", capture.Symbols);
+            // The engine's chart parser expects uppercase tickers; send the normalized form
+            // admission checked (Validate stores it back on the request, so this is idempotent).
+            passed["wl-charts-symbols"] = string.Join(",",
+                (capture.Symbols ?? Array.Empty<string>()).Select(NormalizeEngineSymbol));
             if (capture.Indicators.Length > 0)
                 passed["wl-charts-indicators"] = string.Join(",", capture.Indicators);
             // The engine's own limits are too small for a real capture: state ours, sized from the
             // indicators and symbols asked for, so the artifact covers the whole bar range.
             foreach (var (key, value) in ChartCaptureBudget.Parameters(capture.Symbols.Length, capture.Indicators))
                 passed[key] = value;
+        }
+        if (workspaceRun)
+        {
+            // A normal workspace run must show results: the engine turns the opt-in ScoreCard on
+            // with default options after Initialize unless the strategy enabled it itself. The key
+            // is reserved (CheckParameters refuses a request-supplied value), and built-in runs
+            // through POST /api/backtests stay exactly as they are.
+            passed[SettingKeys.ScoreCard] = "true";
         }
         return passed;
     }

@@ -1523,4 +1523,162 @@ public class WorkspaceStrategyFilesTests
         Assert.That(renamed, Is.Null);
         Assert.That(reason, Is.EqualTo(WorkspaceParameters.ScanFailedReason));
     }
+
+    [Test]
+    public void ASyncThatReportsFailureCountsAsAFailureAndKeepsTheRecord()
+    {
+        // A sync that returns false — not only one that throws — is a failure: the record is
+        // kept and the rename counts as pending until a full sync completes.
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        var id = fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        fixture.Files.FaultSeam = point =>
+            point == "after-source" ? throw new WorkspaceStrategyFiles.SimulatedCrashException(point) : false;
+        Assert.Throws<WorkspaceStrategyFiles.SimulatedCrashException>(
+            () => fixture.Files.Rename("A.cs", "B.cs", hash));
+        fixture.Files.FaultSeam = null;
+        // Source at B, settings still at A, record pending.
+
+        var original = WorkspaceRenameRecord.SyncDirectoryImpl;
+        WorkspaceRenameRecord.SyncDirectoryImpl = _ => false; // reports failure without throwing
+        try
+        {
+            // The finish completes the settings move but its sync reports failure: the record is
+            // kept and the rename counts as pending with its known paths.
+            _ = fixture.Workspace.ListFiles();
+            Assert.That(File.Exists(fixture.RecordFile), Is.True, "a false sync keeps the record");
+            Assert.That(fixture.Log, Has.Some.Contains("kept"));
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("A.cs"));
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("B.cs"));
+            Assert.That(fixture.Settings.GetOrCreateId("A.cs"), Is.Null,
+                "no id is created at a pending path");
+        }
+        finally
+        {
+            WorkspaceRenameRecord.SyncDirectoryImpl = original;
+        }
+
+        // A sync that succeeds finishes the rename and keeps the id.
+        _ = fixture.Workspace.ListFiles();
+        Assert.That(File.Exists(fixture.RecordFile), Is.False);
+        Assert.That(fixture.Settings.Read("B.cs").Id, Is.EqualTo(id));
+    }
+
+    [Test]
+    public void NewlyCreatedParentFoldersOfTheTargetAreSyncedToo()
+    {
+        // A deep move creates intermediate parent folders whose own directory entries live in
+        // their parents; every one of them is synced, up to the workspace root.
+        using var fixture = new Fixture();
+        fixture.AddSource("A.cs", StrategyText);
+        fixture.WriteSettings("A.cs", new StrategySettingsData { Symbols = new[] { "SPY" } });
+        var hash = fixture.Workspace.Read("A.cs").SourceHash;
+        var synced = new List<string>();
+        var original = WorkspaceRenameRecord.SyncDirectoryImpl;
+        WorkspaceRenameRecord.SyncDirectoryImpl = directory =>
+        {
+            synced.Add(directory);
+            return true;
+        };
+        try
+        {
+            fixture.Files.Rename("A.cs", "x/y/B.cs", hash);
+        }
+        finally
+        {
+            WorkspaceRenameRecord.SyncDirectoryImpl = original;
+        }
+
+        Assert.That(File.Exists(fixture.RecordFile), Is.False, "the rename completed");
+        // The four directories of the rename (source and settings, old and new path) come first.
+        Assert.That(synced.Take(4), Is.EqualTo(new[]
+        {
+            fixture.Root,
+            Path.Combine(fixture.Root, "x", "y"),
+            Path.Combine(fixture.Root, ".studio", "strategies"),
+            Path.Combine(fixture.Root, ".studio", "strategies", "x", "y")
+        }));
+        // Every newly created parent folder of the two target paths is synced too.
+        Assert.That(synced, Does.Contain(Path.Combine(fixture.Root, "x")));
+        Assert.That(synced, Does.Contain(Path.Combine(fixture.Root, ".studio", "strategies", "x")));
+        Assert.That(synced, Does.Contain(Path.Combine(fixture.Root, ".studio")));
+        Assert.That(fixture.Settings.Read("x/y/B.cs").Exists, Is.True, "the settings moved along");
+    }
+
+    [Test]
+    public void ARecordStillOnDiskThatCannotBeReadAgainCountsAsPending()
+    {
+        // Failed finish + a record that can no longer be read: the record on disk still counts as
+        // pending — with unknown paths, no operation may name any path.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            fixture.AddSource("Other.cs", StrategyText.Replace("OldStrategy", "OtherStrategy"));
+            var hash = fixture.Workspace.Read("A.cs").SourceHash;
+            fixture.Files.FaultSeam = point =>
+                point == "after-source" ? throw new WorkspaceStrategyFiles.SimulatedCrashException(point) : false;
+            Assert.Throws<WorkspaceStrategyFiles.SimulatedCrashException>(
+                () => fixture.Files.Rename("A.cs", "B.cs", hash));
+            fixture.Files.FaultSeam = null;
+            // Source at B, record pending and readable.
+
+            // The record becomes unreadable: a link at the record path itself.
+            var recordBackup = fixture.RecordFile + ".backup";
+            File.Move(fixture.RecordFile, recordBackup);
+            File.CreateSymbolicLink(fixture.RecordFile, recordBackup);
+
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("A.cs"));
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("B.cs"));
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("Other.cs"),
+                "with unknown paths no operation may name any path");
+            Assert.Throws<EditorRenamePendingException>(() => fixture.Settings.Read("Other.cs"));
+            Assert.That(fixture.Settings.GetOrCreateId("Other.cs"), Is.Null,
+                "no id is created while an unreadable record is pending");
+            // Listing names no single path and keeps working.
+            Assert.That(fixture.Workspace.ListFiles(), Does.Contain("B.cs").And.Contain("Other.cs"));
+            Assert.That(fixture.Log, Has.Some.Contains("kept"));
+
+            // Recovery: with the record readable again the next operation finishes the rename.
+            File.Delete(fixture.RecordFile);
+            File.Move(recordBackup, fixture.RecordFile);
+            _ = fixture.Workspace.ListFiles();
+            Assert.That(File.Exists(fixture.RecordFile), Is.False, string.Join("\n", fixture.Log));
+            Assert.That(File.Exists(fixture.SourcePath("B.cs")), Is.True);
+            Assert.That(fixture.Workspace.Read("Other.cs").SourceHash, Is.Not.Null);
+        }
+
+        // Failed set-aside: a malformed record that cannot be moved aside still counts as pending.
+        using (var fixture = new Fixture())
+        {
+            fixture.AddSource("A.cs", StrategyText);
+            var studio = Path.Combine(fixture.Root, ".studio");
+            Directory.CreateDirectory(studio);
+            File.WriteAllText(fixture.RecordFile, "this is not json");
+            // The set-aside fails: the .studio directory is not writable.
+            var mode = File.GetUnixFileMode(studio);
+#pragma warning disable CA1416 // tests run on the Linux box only
+            File.SetUnixFileMode(studio, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
+            try
+            {
+                Assert.Throws<EditorRenamePendingException>(() => fixture.Workspace.Read("A.cs"));
+                Assert.That(File.Exists(fixture.RecordFile), Is.True,
+                    "the record that could not be set aside is still on disk");
+                Assert.That(fixture.Log, Has.Some.Contains("could not be moved aside"));
+            }
+            finally
+            {
+#pragma warning disable CA1416 // tests run on the Linux box only
+                File.SetUnixFileMode(studio, mode);
+#pragma warning restore CA1416
+            }
+
+            // Once the set-aside can run, the broken record is moved aside and nothing blocks.
+            _ = fixture.Workspace.ListFiles();
+            Assert.That(File.Exists(fixture.RecordFile), Is.False);
+            Assert.That(fixture.BrokenRecords, Has.Length.EqualTo(1));
+            Assert.That(fixture.Workspace.Read("A.cs").SourceHash, Is.Not.Null);
+        }
+    }
 }

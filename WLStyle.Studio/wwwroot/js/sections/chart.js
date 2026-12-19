@@ -610,9 +610,13 @@ async function loadArtifact(id, key) {
 
 /**
  * Mount the Charts tab for a selected result. Mirrors the Optimizer sub-tab lifecycle.
+ * Options: `id` the result id; `tradeNav` (default true) shows the tab's own previous/next trade
+ * buttons — a host page that owns its trade navigation (the workspace page) passes false so only
+ * one set is shown; `notCapturedText(reason)` overrides the "not captured" message (a host page
+ * that starts its own runs passes a message that fits it instead of pointing at the Backtest page).
  * @returns {{ destroy(): void }}
  */
-export async function mountCharts(panel, { id } = {}) {
+export async function mountCharts(panel, { id, tradeNav = true, notCapturedText = null } = {}) {
   // Every read below belongs to this result. If the reader switches result while one is in flight,
   // the answer describes a run nobody is looking at and is dropped rather than published.
   const atMount = resultGeneration();
@@ -639,13 +643,18 @@ export async function mountCharts(panel, { id } = {}) {
   if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
 
   if (!list || list.availability !== 'available') {
-    card.append(unavailable('Charts', `${text(list && list.reason, 'not available')}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
+    const reason = text(list && list.reason, 'not available');
+    card.append(unavailable('Charts', typeof notCapturedText === 'function'
+      ? notCapturedText(reason)
+      : `${reason}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
     return { destroy() { clear(panel); } };
   }
 
   const symbols = Array.isArray(list.symbols) ? list.symbols : [];
   if (symbols.length === 0) {
-    card.append(unavailable('Charts', 'Chart data was not captured. Enable “Capture chart data” on the Backtest page before starting a run.'));
+    card.append(unavailable('Charts', typeof notCapturedText === 'function'
+      ? notCapturedText('')
+      : 'Chart data was not captured. Enable “Capture chart data” on the Backtest page before starting a run.'));
     return { destroy() { clear(panel); } };
   }
 
@@ -676,8 +685,9 @@ export async function mountCharts(panel, { id } = {}) {
 
   // Trade navigation belongs next to the symbol it acts on: the same store drives the Trades tab,
   // the equity link, the inspector and the keyboard, so a step here moves all of them together.
-  const tradeNav = document.createElement('div');
-  tradeNav.className = 'chart-trade-nav';
+  // A host page with its own trade navigation passes tradeNav: false and this set is not shown.
+  const tradeNavHost = document.createElement('div');
+  tradeNavHost.className = 'chart-trade-nav';
   const previousButton = document.createElement('button');
   previousButton.type = 'button';
   previousButton.className = 'chart-trade-step';
@@ -699,7 +709,7 @@ export async function mountCharts(panel, { id } = {}) {
   const tradeChip = document.createElement('span');
   tradeChip.className = 'chart-trade-chip';
   tradeChip.setAttribute('role', 'status');
-  tradeNav.append(previousButton, nextButton, tradeChip, clearButton);
+  tradeNavHost.append(previousButton, nextButton, tradeChip, clearButton);
   previousButton.addEventListener('click', () => selection.previous());
   nextButton.addEventListener('click', () => selection.next());
   clearButton.addEventListener('click', () => selection.clear());
@@ -710,7 +720,9 @@ export async function mountCharts(panel, { id } = {}) {
   // run never captured.
   const tradeNotes = document.createElement('div');
   tradeNotes.className = 'chart-trade-notes';
-  toolbar.append(picker, fitButton, tradeNav, statusHost);
+  toolbar.append(picker, fitButton);
+  if (tradeNav) toolbar.append(tradeNavHost);
+  toolbar.append(statusHost);
   card.append(toolbar, tradeNotes);
   if (list.reason) {
     card.append(noteBox('Charts', text(list.reason)));

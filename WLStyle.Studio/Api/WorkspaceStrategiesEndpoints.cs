@@ -88,9 +88,10 @@ public static class WorkspaceStrategiesEndpoints
                         shared = normalized.StartsWith("shared/", StringComparison.Ordinal)
                     };
                 }).ToArray();
-                // cloneable/reason come from the same code the clone endpoint uses.
+                // cloneable/reason come from the same code the clone endpoint uses, parsed with
+                // the Release configuration symbols a workspace run build uses.
                 var builtInSources = WorkspaceBuiltInSources.FindAll(coordinator, resolver,
-                    compile.RunAssemblyReferences, compile.Configuration);
+                    compile.RunAssemblyReferences, WorkspaceBuildIdentity.Configuration);
                 var builtIns = coordinator.Catalog.List().Select(descriptor =>
                 {
                     var match = builtInSources.TryGetValue(descriptor.TypeName, out var found)
@@ -164,7 +165,7 @@ public static class WorkspaceStrategiesEndpoints
                         statusCode: StatusCodes.Status201Created);
                 }
                 var builtIn = CloneBuiltIn(request.BuiltIn!, request.Path, className, files, coordinator,
-                    resolver, compile.RunAssemblyReferences, compile.Configuration);
+                    resolver, compile.RunAssemblyReferences, WorkspaceBuildIdentity.Configuration);
                 return Results.Json(new { path = builtIn.Path, sourceHash = builtIn.SourceHash }, Json,
                     statusCode: StatusCodes.Status201Created);
             }

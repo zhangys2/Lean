@@ -230,6 +230,46 @@ public class WorkspaceStrategiesApiTests
     }
 
     [Test]
+    public async Task CloneAnalysesWithTheReleaseConfigurationLikeARunBuild()
+    {
+        // The clone analysis parses with the Release symbols a workspace run build uses, not the
+        // editor's own configuration: a strategy class declared inside #if RELEASE exists for the
+        // run build and is cloned, even though the editor configuration is the Debug default
+        // under which the class would not exist at all.
+        var roots = BacktestTestSupport.NewScratch("ws-str-clone-config");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Rel.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "#if RELEASE\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class RelStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n" +
+            "#endif\n");
+        await using var host = await StartRealReferenceHost(roots);
+
+        var cloned = await Post(host, "/api/workspace/strategies/clone",
+            new { path = "Copy.cs", sourcePath = "Rel.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, cloned.StatusCode,
+            await cloned.Content.ReadAsStringAsync());
+        var text = File.ReadAllText(Path.Combine(roots.Strategy, "Copy.cs"));
+        Assert.That(text, Does.Contain("class Copy"));
+        Assert.That(text, Does.Not.Contain("RelStrategy"));
+    }
+
+    [Test]
     public async Task NewFileThroughTheEditorApiDoesNotInheritALeftOver()
     {
         var roots = BacktestTestSupport.NewScratch("ws-str-newfile-leftover");

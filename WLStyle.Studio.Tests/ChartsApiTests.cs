@@ -460,6 +460,69 @@ public class ChartsApiTests
             $"Chart layout test failed. stdout: {await stdout}; stderr: {await stderr}");
     }
 
+    /// <summary>
+    /// The pure modules of the workspace page (By Symbol, Distributions, the Positions symbol
+    /// filter, the metric display rounding, the Outdated comparison, the unsaved-state store)
+    /// pass their node unit tests.
+    /// </summary>
+    [Test]
+    public async Task NodeWorkspacePageModuleTestsPass()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Ignore("The Node module harness is Linux-only.");
+            return;
+        }
+
+        var testsRoot = Path.GetFullPath(Path.Combine(
+            AppContext.BaseDirectory, "..", "..", "..", "..", "WLStyle.Studio.Tests"));
+        var start = new ProcessStartInfo("node")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        start.ArgumentList.Add("--test");
+        foreach (var name in new[]
+                 {
+                     "bysymbol.test.mjs", "distributions.test.mjs", "format-edge.test.mjs",
+                     "symbolfilter.test.mjs", "symbollabel.test.mjs", "metrics-rounding.test.mjs",
+                     "outdated.test.mjs", "unsaved.test.mjs"
+                 })
+        {
+            start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", name));
+        }
+
+        Process process;
+        try
+        {
+            process = Process.Start(start)
+                ?? throw new AssertionException("Unable to start Node for the workspace module tests.");
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Assert.Inconclusive("node not found");
+            return;
+        }
+
+        using var _ = process;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            throw new AssertionException("The workspace module tests exceeded their 15-second timeout.");
+        }
+
+        Assert.That(process.ExitCode, Is.Zero,
+            $"Workspace module tests failed. stdout: {await stdout}; stderr: {await stderr}");
+    }
+
     [Test]
     public void IndexHtmlLoadsNoInlineScript()
     {

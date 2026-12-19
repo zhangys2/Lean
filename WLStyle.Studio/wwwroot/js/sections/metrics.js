@@ -2,6 +2,21 @@ import { dateTime, metric, number, pick } from '../format.js';
 import { artifactFor, artifactInfo } from '../api.js';
 import { clear, rawSpan, section, sourceSpan, table, unavailable } from '../ui.js';
 
+// Display rounding for long raw numbers, only where a caller opts in (the workspace page): the
+// value is rounded for display and the full source text stays in the tooltip, so a wide table
+// never needs sideways scrolling to show the value. Exported for the node test.
+const RawDisplayMaxLength = 12;
+const RawDisplaySignificantDigits = 6;
+
+export function rawDisplay(raw) {
+  const text = String(raw ?? '');
+  if (text === '' || text.length <= RawDisplayMaxLength) return rawSpan(raw);
+  const numeric = Number(text);
+  if (!Number.isFinite(numeric)) return rawSpan(raw);
+  const rounded = String(Number(numeric.toPrecision(RawDisplaySignificantDigits)));
+  return rounded === text ? rawSpan(raw) : rawSpan(rounded, text);
+}
+
 const WL_UNITS = {
   WL_NetProfit: 'USD', WL_MaxDrawdown: 'USD', WL_GrossProfit: 'USD', WL_GrossLoss: 'USD',
   WL_NetProfitPct: 'percent', WL_APR: 'percent', WL_MaxDrawdownPct: 'percent',
@@ -29,7 +44,7 @@ const SCALARS = [
   ['nsfCount', 'NsfCount', 'count']
 ];
 
-function leanTable(values) {
+function leanTable(values, options = {}) {
   const rows = Object.entries(values || {}).map(([name, entry]) => ({
     name,
     raw: pick(entry, 'rawValue', 'RawValue') ?? '',
@@ -37,33 +52,41 @@ function leanTable(values) {
     unit: pick(entry, 'unit', 'Unit') ?? ''
   }));
   if (!rows.length) return null;
-  return table(rows, [
+  // The table calls render(row); the rounding helper takes the raw value, so wrap it.
+  const rawCell = options.roundValues
+    ? (row) => rawDisplay(row.raw)
+    : (row) => rawSpan(row.raw, row.parsed === null ? '' : `Parsed value: ${row.parsed}`);
+  const columns = [
     { label: 'Statistic', key: 'name', sortValue: (row) => row.name },
-    { label: 'Raw value', key: 'raw', sortValue: (row) => row.raw,
-      render: (row) => rawSpan(row.raw, row.parsed === null ? '' : `Parsed value: ${row.parsed}`) },
-    { label: 'Parsed', key: 'parsed', numeric: true, sortValue: (row) => row.parsed,
-      render: (row) => (row.parsed === null ? sourceSpan({ value: null, reason: 'not parsed by importer' }) : number(row.parsed)) },
-    { label: 'Unit', key: 'unit', sortValue: (row) => row.unit }
-  ], { pageSize: 50 });
+    { label: 'Raw value', key: 'raw', sortValue: (row) => row.raw, render: rawCell }
+  ];
+  // The Parsed column repeats what the raw cell's tooltip already carries; a caller that needs
+  // the width (the workspace page) hides it.
+  if (!options.hideParsed) {
+    columns.push({ label: 'Parsed', key: 'parsed', numeric: true, sortValue: (row) => row.parsed,
+      render: (row) => (row.parsed === null ? sourceSpan({ value: null, reason: 'not parsed by importer' }) : number(row.parsed)) });
+  }
+  columns.push({ label: 'Unit', key: 'unit', sortValue: (row) => row.unit });
+  return table(rows, columns, { pageSize: 50 });
 }
 
-function wlTable(values, currency) {
+function wlTable(values, currency, options = {}) {
   const rows = Object.entries(values || {}).map(([name, raw]) => ({
     name,
     raw: raw ?? '',
     unit: WL_UNITS[name] || 'undocumented'
   }));
   if (!rows.length) return null;
+  const rawCell = options.roundValues ? (row) => rawDisplay(row.raw) : (row) => rawSpan(row.raw);
   return table(rows, [
     { label: 'Statistic', key: 'name', sortValue: (row) => row.name },
-    { label: 'Source value', key: 'raw', sortValue: (row) => row.raw,
-      render: (row) => rawSpan(row.raw) },
+    { label: 'Source value', key: 'raw', sortValue: (row) => row.raw, render: rawCell },
     { label: 'Unit', key: 'unit', sortValue: (row) => row.unit,
       render: (row) => (row.unit === 'currency' ? currency : row.unit) }
   ], { pageSize: 50 });
 }
 
-export function renderMetrics(panel, doc) {
+export function renderMetrics(panel, doc, options = {}) {
   clear(panel);
   const grid = document.createElement('div');
   grid.className = 'panel-grid';
@@ -72,7 +95,7 @@ export function renderMetrics(panel, doc) {
 
   const lean = section('Lean statistics');
   if (pick(doc.leanStatistics || {}, 'availability', 'Availability') === 'available') {
-    const content = leanTable(pick(doc.leanStatistics || {}, 'values', 'Values'));
+    const content = leanTable(pick(doc.leanStatistics || {}, 'values', 'Values'), options);
     if (content) lean.append(content);
     else lean.append(unavailable('Lean statistics are empty', artifactFor(doc, 'lean-summary')));
   } else {
@@ -82,7 +105,7 @@ export function renderMetrics(panel, doc) {
 
   const wl = section('WL_* statistics (documented keys)');
   if (pick(doc.wlStatistics || {}, 'availability', 'Availability') === 'available') {
-    const content = wlTable(pick(doc.wlStatistics || {}, 'values', 'Values'), currency);
+    const content = wlTable(pick(doc.wlStatistics || {}, 'values', 'Values'), currency, options);
     if (content) wl.append(content);
     else wl.append(unavailable('WL statistics are empty', 'WL_* summary keys'));
   } else {
@@ -93,9 +116,10 @@ export function renderMetrics(panel, doc) {
   const extra = section('Additional statistics (undocumented keys)');
   const additional = Object.entries(pick(doc, 'additionalStatistics', 'AdditionalStatistics') || {});
   if (additional.length) {
+    const rawCell = options.roundValues ? (row) => rawDisplay(row.raw) : (row) => rawSpan(row.raw);
     extra.append(table(additional.map(([name, raw]) => ({ name, raw: raw ?? '' })), [
       { label: 'Statistic', key: 'name', sortValue: (row) => row.name },
-      { label: 'Source value', key: 'raw', render: (row) => rawSpan(row.raw) }
+      { label: 'Source value', key: 'raw', render: rawCell }
     ], { pageSize: 50 }));
   } else {
     extra.append(unavailable('No additional WL_* keys', 'additional statistics'));

@@ -341,10 +341,235 @@ public class WorkspaceParametersApiTests
             "failed: " + manifest.FailureCode + " " + manifest.FailureReason);
     }
 
+    [Test]
+    public async Task GetListsTheReleaseParametersEvenWhenTheEditorConfigurationIsDebug()
+    {
+        // The listing parses with the Release symbols a workspace run build uses, not the
+        // editor's own configuration: with the editor configuration at its Debug default, an
+        // #if RELEASE parameter is listed and an #if DEBUG one is not — exactly what the run
+        // gate validates against.
+        var roots = BacktestTestSupport.NewScratch("ws-params-config");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Config.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "using QuantConnect.Data;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class ConfigStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Initialize(BarHistory bars)\n" +
+            "        {\n" +
+            "#if RELEASE\n" +
+            "            var rel = AddParameter(\"Rel\", 10, 5, 15, 1);\n" +
+            "#endif\n" +
+            "#if DEBUG\n" +
+            "            var dbg = AddParameter(\"Dbg\", 10, 5, 15, 1);\n" +
+            "#endif\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Config.cs");
+        var names = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .Select(item => item.GetProperty("name").GetString()).ToArray();
+        Assert.That(names, Is.EqualTo(new[] { "Rel" }),
+            "the listing follows the Release run build, not the Debug editor default");
+    }
+
+    [Test]
+    public async Task GetRefusesRenamePendingPathsWith409()
+    {
+        // While a rename record that could not be finished is on disk, the parameters endpoint
+        // answers 409 rename-pending for its two paths — not a 404, and not a listing of a
+        // half-moved strategy. Other paths keep working.
+        var roots = BacktestTestSupport.NewScratch("ws-params-rename-pending");
+        File.WriteAllText(Path.Combine(roots.Strategy, "A.cs"), StrategySource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Other.cs"),
+            StrategySource.Replace("ParamStrategy", "OtherStrategy"));
+        WritePendingRenameRecord(roots, from: "A.cs", to: "sub/B.cs");
+        // Finishing fails: the target directory exists but is not writable, so the move fails.
+        var sub = Path.Combine(roots.Strategy, "sub");
+        Directory.CreateDirectory(sub);
+        var mode = File.GetUnixFileMode(sub);
+#pragma warning disable CA1416 // tests run on the Linux box only
+        File.SetUnixFileMode(sub, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+#pragma warning restore CA1416
+        try
+        {
+            await using var host = await StartHostWithRealReferences(roots);
+            foreach (var path in new[] { "A.cs", "sub/B.cs" })
+            {
+                var response = await host.Client.GetAsync(
+                    "/api/workspace/parameters?path=" + Uri.EscapeDataString(path));
+                Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode,
+                    path + ": " + await response.Content.ReadAsStringAsync());
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                Assert.AreEqual("rename-pending", body.RootElement.GetProperty("error").GetString());
+            }
+
+            // An unrelated path still lists its parameters.
+            using var other = await GetParameters(host, "Other.cs");
+            Assert.AreEqual("WorkspaceStrategies.OtherStrategy",
+                other.RootElement.GetProperty("strategy").GetString());
+        }
+        finally
+        {
+#pragma warning disable CA1416 // tests run on the Linux box only
+            File.SetUnixFileMode(sub, mode);
+#pragma warning restore CA1416
+        }
+
+        // Recovery: once the obstacle is gone the next operation finishes the rename, so the old
+        // path is a 404 and the new path lists normally.
+        await using (var host = await StartHostWithRealReferences(roots))
+        {
+            var oldPath = await host.Client.GetAsync(
+                "/api/workspace/parameters?path=" + Uri.EscapeDataString("A.cs"));
+            Assert.AreEqual(HttpStatusCode.NotFound, oldPath.StatusCode);
+            using var moved = await GetParameters(host, "sub/B.cs");
+            Assert.AreEqual("WorkspaceStrategies.ParamStrategy",
+                moved.RootElement.GetProperty("strategy").GetString());
+        }
+    }
+
+    /// <summary>
+    /// Writes a rename recovery record at .studio/rename.json whose source hash matches the real
+    /// file, so a finish attempt gets as far as the move (and fails there, not as "broken").
+    /// </summary>
+    private static void WritePendingRenameRecord(BacktestRoots roots, string from, string to)
+    {
+        var studio = Path.Combine(roots.Strategy, ".studio");
+        Directory.CreateDirectory(studio);
+        string hash;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            hash = Convert.ToHexString(sha.ComputeHash(
+                File.ReadAllBytes(Path.Combine(roots.Strategy, from)))).ToLowerInvariant();
+        }
+        File.WriteAllText(Path.Combine(studio, "rename.json"),
+            "{\"from\":\"" + from + "\",\"to\":\"" + to + "\",\"sourceHash\":\"" + hash +
+            "\",\"settingsHash\":null}");
+    }
+
     private static async Task AssertNoRuns(BacktestHostFixture host)
     {
         var runs = await host.Client.GetAsync("/api/runs");
         using var runsDocument = JsonDocument.Parse(await runs.Content.ReadAsStringAsync());
         Assert.AreEqual(0, runsDocument.RootElement.GetArrayLength(), "no run folder may be created");
+    }
+
+    /// <summary>
+    /// The parameters endpoint also returns the strategy's setting capabilities, read from its
+    /// WLStudioCapabilities attribute in the semantic model and mapped by the same code the
+    /// catalog uses: declared opt-in keys are applicable, undeclared ones are not (with the
+    /// reason), base keys are applicable, resolution never is. A strategy without the attribute,
+    /// a file without a strategy class, a declaration with an unknown contract version, and a
+    /// declaration that is present but cannot be decoded leave capabilities null so the page
+    /// keeps the settings enabled and the run check decides.
+    /// </summary>
+    [Test]
+    public async Task GetReturnsTheStrategyCapabilitiesFromItsAttribute()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-capabilities");
+        // A strategy that declares the opt-in keys, like the template does.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Declared.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n",
+            "    [WLStudioCapabilities(1, \"wl-symbols\", \"wl-sizer\")]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n"));
+        // The same strategy without any declaration.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Undeclared.cs"), StrategySource);
+        // A declaration against an unknown contract version is unreadable.
+        File.WriteAllText(Path.Combine(roots.Strategy, "WrongVersion.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n",
+            "    [WLStudioCapabilities(99, \"wl-symbols\")]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n"));
+        // A declaration that is present but cannot be decoded as the engine's (int, string[]):
+        // the keys argument is not a constant, so the compiler cannot bind it (CS0182) and the
+        // semantic read cannot decode the declaration. It must not be mistaken for no declaration.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Unreadable.cs"), StrategySource.Replace(
+            "    public sealed class ParamStrategy : WLStrategyBase\n    {\n",
+            "    [WLStudioCapabilities(1, DeclaredKeys)]\n" +
+            "    public sealed class ParamStrategy : WLStrategyBase\n    {\n" +
+            "        private static readonly string[] DeclaredKeys = { \"wl-symbols\" };\n"));
+        // No strategy class at all.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), "public class Plain { }\n");
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var declared = await GetParameters(host, "Declared.cs");
+        var declaredCapabilities = declared.RootElement.GetProperty("capabilities").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("key").GetString()!, StringComparer.Ordinal);
+        Assert.AreEqual(10, declaredCapabilities.Count, "one capability per setting key");
+        Assert.IsTrue(declaredCapabilities["wl-symbols"].GetProperty("applicable").GetBoolean(),
+            "the declared opt-in key is applicable");
+        Assert.IsTrue(declaredCapabilities["wl-sizer"].GetProperty("applicable").GetBoolean());
+        Assert.IsFalse(declaredCapabilities["wl-sizer-amount"].GetProperty("applicable").GetBoolean(),
+            "an opt-in key the declaration does not name is not applicable");
+        Assert.IsFalse(string.IsNullOrEmpty(
+            declaredCapabilities["wl-sizer-amount"].GetProperty("reason").GetString()),
+            "a not-applicable key carries the reason");
+        Assert.IsTrue(declaredCapabilities["wl-cash"].GetProperty("applicable").GetBoolean(),
+            "a base key is applicable");
+        Assert.IsTrue(declaredCapabilities["wl-start"].GetProperty("applicable").GetBoolean());
+        Assert.IsFalse(declaredCapabilities["wl-resolution"].GetProperty("applicable").GetBoolean(),
+            "resolution has no engine override key");
+
+        using var undeclared = await GetParameters(host, "Undeclared.cs");
+        var undeclaredCapabilities = undeclared.RootElement.GetProperty("capabilities").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("key").GetString()!, StringComparer.Ordinal);
+        Assert.IsFalse(undeclaredCapabilities["wl-symbols"].GetProperty("applicable").GetBoolean(),
+            "without a declaration the opt-in keys are not applicable");
+        Assert.IsTrue(undeclaredCapabilities["wl-cash"].GetProperty("applicable").GetBoolean(),
+            "base keys stay applicable");
+
+        using var wrongVersion = await GetParameters(host, "WrongVersion.cs");
+        Assert.AreEqual(JsonValueKind.Null, wrongVersion.RootElement.GetProperty("capabilities").ValueKind,
+            "a declaration against an unknown contract version is unreadable: capabilities null");
+
+        using var unreadable = await GetParameters(host, "Unreadable.cs");
+        Assert.AreEqual(JsonValueKind.Null, unreadable.RootElement.GetProperty("capabilities").ValueKind,
+            "an attribute that is present but cannot be decoded gives capabilities null, not a " +
+            "not-declared mapping that would disable the fields as not supported");
+        Assert.AreEqual("WorkspaceStrategies.ParamStrategy",
+            unreadable.RootElement.GetProperty("strategy").GetString(),
+            "the strategy itself is still found behind the unreadable declaration");
+
+        using var plain = await GetParameters(host, "Plain.cs");
+        Assert.AreEqual(JsonValueKind.Null, plain.RootElement.GetProperty("capabilities").ValueKind,
+            "no strategy class: capabilities null, the settings stay enabled");
+    }
+
+    /// <summary>
+    /// The scorecard switch key is reserved: a strategy knob of that name is listed read-only with
+    /// the reserved reason, so the form never offers it and a request carrying it is refused.
+    /// </summary>
+    [Test]
+    public async Task ScoreCardSwitchKnobIsListedReadOnlyAsReserved()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-scorecard-knob");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Knob.cs"), StrategySource.Replace(
+            "            var fastPeriod = AddParameter(\"Fast\", 10, 5, 15, 1);\n",
+            "            var fastPeriod = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var knob = AddParameter(\"wl-scorecard\", 1, 0, 2, 1);\n"));
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Knob.cs");
+        var parameters = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("name").GetString()!, StringComparer.Ordinal);
+        Assert.IsTrue(parameters.ContainsKey("wl-scorecard"), "the knob is listed");
+        Assert.IsFalse(parameters["wl-scorecard"].GetProperty("editable").GetBoolean(),
+            "the reserved knob is not editable");
+        Assert.AreEqual(global::WLStyle.Studio.Editor.WorkspaceParameters.ReservedScoreCardReason,
+            parameters["wl-scorecard"].GetProperty("reason").GetString());
     }
 }

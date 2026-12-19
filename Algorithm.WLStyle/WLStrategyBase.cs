@@ -115,6 +115,9 @@ namespace QuantConnect.Algorithm.WLStyle
         public override void PostInitialize()
         {
             ApplyStudioOverrides();
+            // The Studio scorecard switch turns the opt-in ScoreCard on after Initialize, with the
+            // starting equity taken after Studio's own overrides were applied (wl-scorecard).
+            InitializeWLStudioScoreCard();
             // P5-F: validate chart parameters after overrides set the effective window,
             // before QCAlgorithm.PostInitialize starts warmup / locks settings.
             InitializeWLStudioCharts();

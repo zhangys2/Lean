@@ -179,18 +179,20 @@ public sealed class StudioSettingsStore
     /// null (the run proceeds without an id rather than overwriting the file silently). A source
     /// that no longer exists (renamed or deleted while the compile ran) yields null too: no
     /// settings file is created for a path that is not a strategy anymore, and the run has no id.
-    /// A path named by a rename record that could not be finished yields null as well: no new
-    /// settings file or id may appear at either path while the rename is pending.
+    /// While a rename record that could not be finished is on disk, no new settings file or id
+    /// may appear at a path it names — or at any path, when the record cannot be read and its
+    /// paths are unknown.
     /// </summary>
     public string? GetOrCreateId(string strategyPath)
     {
         lock (_workspace.Gate)
         {
             var pending = _workspace.FinishPendingRename();
-            if (pending != null && (string.Equals(strategyPath, pending.From, StringComparison.Ordinal)
+            if (pending != null && (!pending.PathsKnown
+                                    || string.Equals(strategyPath, pending.From, StringComparison.Ordinal)
                                     || string.Equals(strategyPath, pending.To, StringComparison.Ordinal)))
             {
-                return null; // mid-rename: no new settings file or id at either path
+                return null; // mid-rename: no new settings file or id while the record is pending
             }
             try
             {

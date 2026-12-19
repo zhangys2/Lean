@@ -6,6 +6,8 @@ import { clear, section, table, unavailable } from '../ui.js';
 import { selection } from '../selection.js';
 import { loadTrades, tradesLimit } from '../trade-data.js';
 import { isCurrentResult, resultGeneration } from '../result-generation.js';
+import { filterBySymbol } from '../symbolfilter.js';
+import { symbolLabels } from '../symbollabel.js';
 
 // MAE/MFE cells carry both the percentage of the entry price and the account-currency amount of the
 // same move, or the source's own reason when the run recorded neither. The row is the normalized
@@ -22,9 +24,18 @@ function excursionCell(trade, percentKey, amountKey, currency) {
 }
 
 /** Column layout of the closed-trade table, shared by the first render and every repaint. */
-function columns(currency) {
+function columns(currency, labels = new Map()) {
+  const symbolCell = (row) => {
+    const symbol = field(row, 'symbol', 'Symbol');
+    const entry = labels.get(symbol);
+    if (!entry) return text(symbol);
+    const span = document.createElement('span');
+    span.textContent = entry.label;
+    span.title = entry.title;
+    return span;
+  };
   return [
-    { label: 'Symbol', key: 'symbol', render: (row) => field(row, 'symbol', 'Symbol') },
+    { label: 'Symbol', key: 'symbol', render: symbolCell },
     { label: 'Entry (UTC)', key: 'entryTimeUtc', render: (row) => dateTime(field(row, 'entryTimeUtc', 'EntryTimeUtc')) },
     { label: 'Exit (UTC)', key: 'exitTimeUtc', render: (row) => dateTime(field(row, 'exitTimeUtc', 'ExitTimeUtc')) },
     { label: 'Qty', key: 'quantity', numeric: true, render: (row) => number(field(row, 'quantity', 'Quantity')) },
@@ -50,9 +61,15 @@ function columns(currency) {
  * @param {HTMLElement} panel the tab panel
  * @param {object} doc the imported result document
  * @param {string} id result id
- * @param {{onOpen?: (trade: object) => void}} [options] `onOpen` runs after the trade is selected
+ * @param {{onOpen?: (trade: object) => void, symbolFilter?: boolean|object, tickerLabels?: boolean}} [options]
+ *   `onOpen` runs after the trade is selected; `symbolFilter` adds the ticker filter box
+ *   (case-insensitive, "n of N") — the filter narrows only this table, the shared selection keeps
+ *   every trade of the run so the chart's "n of N" and its buttons still cover all trades;
+ *   `tickerLabels` shows the ticker with the full symbol id in the tooltip (only the workspace
+ *   page turns it on — without it the cell shows the full symbol id, as the old pages always did).
+ *   Without these options the tab behaves exactly as before.
  */
-export async function renderTrades(panel, doc, id, { onOpen } = {}) {
+export async function renderTrades(panel, doc, id, { onOpen, symbolFilter = false, tickerLabels = false } = {}) {
   // The read below belongs to this result: an answer that lands after the reader moved on describes
   // another run's trades and must not enter the shared store or paint into a replaced panel.
   const atRender = resultGeneration();
@@ -109,21 +126,66 @@ export async function renderTrades(panel, doc, id, { onOpen } = {}) {
   hint.className = 'chart-label';
   hint.textContent = 'Select a trade to open it on the chart.';
   const host = document.createElement('div');
-  host.append(table(trades, columns(currency), {
-    pageSize: 25,
-    rowSelect: {
-      keyOf: (trade) => trade.key,
-      isSelected: (trade) => {
-        const current = selection.get();
-        return Boolean(current) && current.trade.key === trade.key;
-      },
-      onSelect: (trade) => {
-        selection.selectKey(trade.key);
-        if (typeof onOpen === 'function') onOpen(selection.get()?.trade || trade);
+  // The ticker on screen with the full symbol id in the tooltip is an option only the workspace
+  // page turns on; without it the cell shows the full symbol id, as the old pages always did.
+  const labels = tickerLabels ? symbolLabels(trades.map((trade) => trade.symbol)) : new Map();
+
+  /** (Re)builds the table for the given rows; the paint subscription below reads the live DOM. */
+  function mountTable(rows) {
+    host.replaceChildren(table(rows, columns(currency, labels), {
+      pageSize: 25,
+      rowSelect: {
+        keyOf: (trade) => trade.key,
+        isSelected: (trade) => {
+          const current = selection.get();
+          return Boolean(current) && current.trade.key === trade.key;
+        },
+        onSelect: (trade) => {
+          selection.selectKey(trade.key);
+          if (typeof onOpen === 'function') onOpen(selection.get()?.trade || trade);
+        }
       }
+    }));
+    paint(selection.get());
+  }
+
+  if (symbolFilter) {
+    // The ticker filter: case-insensitive substring while typing, "n of N", and the filter
+    // narrows only this table — the shared selection keeps every trade of the run, so the
+    // chart's "n of N" and its buttons still cover all trades (B5). A filter set by a By Symbol
+    // row is exact (the whole symbol) until the reader edits the text, which turns it back into
+    // a substring search.
+    const filterRow = document.createElement('div');
+    filterRow.className = 'symbol-filter';
+    const label = document.createElement('label');
+    label.textContent = 'Symbol filter ';
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.setAttribute('aria-label', 'Symbol filter');
+    input.placeholder = 'ticker';
+    const count = document.createElement('span');
+    count.className = 'symbol-filter-count';
+    label.append(input);
+    filterRow.append(label, count);
+    card.append(hint, filterRow, host);
+    const exactQuery = typeof symbolFilter === 'object' && symbolFilter.exact === true
+      ? String(symbolFilter.query ?? '')
+      : null;
+    const applyFilter = () => {
+      const useExact = exactQuery !== null && input.value === exactQuery;
+      const result = filterBySymbol(trades, input.value, { exact: useExact });
+      count.textContent = `${result.matched} of ${result.total}`;
+      mountTable(result.trades);
+    };
+    input.addEventListener('input', applyFilter);
+    if (typeof symbolFilter === 'object' && typeof symbolFilter.query === 'string') {
+      input.value = symbolFilter.query;
     }
-  }));
-  card.append(hint, host);
+    applyFilter();
+  } else {
+    card.append(hint, host);
+    mountTable(trades);
+  }
 
   // A selection can also arrive from the equity chart or the trade inspector. The pager replaces the
   // tbody's rows, so the paint re-reads the live rows instead of the ones captured at first paint, and

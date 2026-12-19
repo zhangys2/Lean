@@ -118,8 +118,10 @@ public sealed class WorkspaceStrategyFiles
                     $"'{className}' is not a valid C# class name (identifier, not a keyword).");
             }
             var references = StrategySemantics.AnalysisReferences(_compile.RunAssemblyReferences);
+            // The clone analysis parses with the Release configuration symbols a workspace run
+            // build uses, so what the clone verifies is what a run would compile.
             var renamed = StrategySourceEditor.RenameStrategyClass(snapshot, fromPath, className,
-                    references, out var reason, _compile.Configuration)
+                    references, out var reason, WorkspaceBuildIdentity.Configuration)
                 ?? throw new EditorValidationException(
                     $"The strategy class in '{fromPath}' could not be renamed to '{className}': {reason}.");
             return Clone(fromPath, toPath, renamed);

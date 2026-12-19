@@ -77,7 +77,10 @@ public sealed class RunConfigWriter
         foreach (var (name, value) in (studioParameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
                      .OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
-            if ((!SettingKeys.IsEngineKey(name) && !ChartCaptureBudget.IsKey(name))
+            // The allowlist: the setting keys, the chart-capture keys, and the reserved ScoreCard
+            // switch Studio sends with every workspace run. Nothing else reaches Lean.
+            if ((!SettingKeys.IsEngineKey(name) && !ChartCaptureBudget.IsKey(name)
+                    && !string.Equals(name, SettingKeys.ScoreCard, StringComparison.Ordinal))
                 || value == null)
             {
                 throw new ArgumentException("An unrecognized Studio override reached the config writer.");

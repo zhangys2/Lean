@@ -39,7 +39,10 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             throw new EditorValidationException("Settings are required.");
         }
 
-        // Bad paths are client errors and surface before any compile or admission check.
+        // Bad paths are client errors and surface before any compile or admission check. A path
+        // named by a rename record that could not be finished is refused first, so a half-moved
+        // strategy is a 409 "rename-pending" rather than a 404 or a run without an id.
+        workspace.RefuseIfRenamePendingPath(request.Path);
         workspace.ValidateSourcePath(request.Path);
 
         // One run at a time: checked before compiling and again at admission.
@@ -147,10 +150,46 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             ParametersFromSourceScan = true
         };
 
+        // The scorecard switch is reserved: Studio sends it with every workspace run, so a strategy
+        // knob of this name would collide with the sent key and fail in the engine with a type parse
+        // error. Refuse the run here with a clear error instead.
+        if (parameterDescriptors.Any(parameter =>
+                string.Equals(parameter.Name, SettingKeys.ScoreCard, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new SettingsRejectedException(new[]
+            {
+                new ValidationError("parameters",
+                    $"A strategy parameter named '{SettingKeys.ScoreCard}' is reserved by Studio; rename the parameter.")
+            });
+        }
+
         // The compiled file defines the strategy; a request-carried strategy name is not
         // authoritative and is replaced with the type the build actually contains.
         var settings = request.Settings;
         settings.Strategy = typeName;
+
+        // Workspace runs capture chart data for their own symbols by default: when the request
+        // does not mention chart capture, capture is enabled for the run's symbols — the first
+        // 8 the engine's ticker grammar accepts, duplicates removed — and stays off when no
+        // symbol is known or capturable. Symbols are normalized (trimmed, upper-cased) before the
+        // check, as the run itself treats them, so a lower-case ticker the run trades (spy) is
+        // captured as SPY. The manifest records the capture actually requested, so
+        // the page can say which symbols were left out. An explicit captureCharts request wins.
+        // Capture only writes chart artifacts; it never changes trading results (proved by the
+        // real-engine test that runs the same strategy with and without it).
+        if (settings.CaptureCharts == null)
+        {
+            var capturable = (settings.Symbols ?? Array.Empty<string>())
+                .Select(BacktestValidation.NormalizeEngineSymbol)
+                .Where(BacktestValidation.IsEngineSymbol)
+                .Distinct(StringComparer.Ordinal)
+                .Take(ChartCaptureBudget.MaxSymbols)
+                .ToArray();
+            if (capturable.Length > 0)
+            {
+                settings.CaptureCharts = new ChartCaptureSettings { Enabled = true, Symbols = capturable };
+            }
+        }
 
         var build = new WorkspaceBuild(request.Path, compiled.AggregateHash,
             compiled.Sources.ToDictionary(pair => pair.Key, pair => SourceHash.Compute(pair.Value),

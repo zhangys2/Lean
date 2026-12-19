@@ -495,17 +495,20 @@ public sealed record RunView
     {
         if (capture == null || !capture.Enabled)
             return new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>());
-        var symbols = capture.Symbols ?? Array.Empty<string>();
-        var indicators = capture.Indicators ?? Array.Empty<string>();
         // Same ticker rule that admitted the request, so a manifest cannot show the reader a symbol
-        // the engine would have refused or hide one it accepted (a digit-leading ticker such as 2U).
+        // the engine would have refused or hide one it accepted (a digit-leading ticker such as 2U):
+        // symbols are normalized (trimmed, upper-cased) before the check, as admission does, and the
+        // normalized form is what the reader is shown.
+        var symbols = (capture.Symbols ?? Array.Empty<string>())
+            .Select(BacktestValidation.NormalizeEngineSymbol).ToArray();
+        var indicators = capture.Indicators ?? Array.Empty<string>();
         if (symbols.Length is < 1 or > 8 || symbols.Any(symbol => !BacktestValidation.IsEngineSymbol(symbol))
-            || symbols.Distinct(StringComparer.OrdinalIgnoreCase).Count() != symbols.Length
+            || symbols.Distinct(StringComparer.Ordinal).Count() != symbols.Length
             || indicators.Length > 6 || indicators.Any(indicator => indicator == null
                 || !BacktestValidation.ChartIndicators.Contains(indicator, StringComparer.Ordinal))
             || indicators.Distinct(StringComparer.Ordinal).Count() != indicators.Length)
             return new ChartCaptureRequest(false, Array.Empty<string>(), Array.Empty<string>());
-        return new ChartCaptureRequest(true, symbols.ToArray(), indicators.ToArray());
+        return new ChartCaptureRequest(true, symbols, indicators);
     }
 
     private static EffectiveSettings SafeEffective(EffectiveSettings effective, StrategyDescriptor descriptor)

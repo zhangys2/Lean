@@ -341,6 +341,54 @@ public sealed class StrategyCatalog
         return new Snapshot(stamp, Digest(bytes), typeNames, optIn);
     }
 
+    /// <summary>
+    /// Turns a strategy's declared opt-in keys into the setting capabilities, the one mapping
+    /// both the catalog and the workspace parameters endpoint use. Opt-in keys are applicable
+    /// only when a build-bound declaration names them; base keys are applicable when the engine
+    /// contract is known; resolution has no engine override key and is never applicable. When
+    /// the declaration cannot be read the caller passes null keys and the run check decides.
+    /// </summary>
+    public static IReadOnlyList<SettingCapability> MapCapabilities(
+        IReadOnlyList<string>? declaredOptInKeys, bool contractKnown,
+        IReadOnlyDictionary<string, string>? fixedValues)
+    {
+        return SettingKeys.All.Select(key =>
+        {
+            var isOptIn = SettingKeys.OptInKeys.Contains(key, StringComparer.Ordinal);
+            string? fixedValue = null;
+            var fixedKnown = fixedValues != null && fixedValues.TryGetValue(key, out fixedValue);
+            if (isOptIn)
+            {
+                // Opt-in keys are applicable only when a build-bound declaration names them; otherwise
+                // they keep the strategy's fixed default when one is published, or stay unknown.
+                if (declaredOptInKeys != null && declaredOptInKeys.Contains(key, StringComparer.Ordinal))
+                {
+                    return new SettingCapability(key, true, fixedKnown ? fixedValue : null, FixedByStrategy);
+                }
+                if (fixedKnown)
+                {
+                    return new SettingCapability(key, false, fixedValue, FixedByStrategy);
+                }
+                return new SettingCapability(key, false, null, UnknownCapability);
+            }
+            if (!contractKnown)
+            {
+                return new SettingCapability(key, false, null, UnknownCapability);
+            }
+            // Resolution has no engine override key: it stays read-only when published.
+            if (!SettingKeys.BaseKeys.Contains(key, StringComparer.Ordinal))
+            {
+                return new SettingCapability(key, false, fixedKnown ? fixedValue : null,
+                    fixedKnown ? FixedByStrategy : FixedValueUnpublished);
+            }
+            // Base keys are editable for every type the catalog already verified as a WLStrategyBase
+            // subclass via the metadata base-type walk (no Assembly.Load). Unpublished values stay
+            // blank on the form; the engine default applies when the field is omitted.
+            return new SettingCapability(key, true, fixedKnown ? fixedValue : null,
+                fixedKnown ? FixedByStrategy : StrategyDefaultUnpublished);
+        }).ToArray();
+    }
+
     private StrategyDescriptor Describe(string typeName, string digest, int contractVersion,
         string engineDigest, IReadOnlyDictionary<string, IReadOnlyList<string>> optInMap,
         bool nameKeyedTables = true)
@@ -375,41 +423,7 @@ public sealed class StrategyCatalog
         IReadOnlyList<string> optIn = optInMap != null && optInMap.TryGetValue(typeName, out var declaredKeys)
             ? declaredKeys : null;
         var contractKnown = contractVersion >= P5GContractVersion;
-        var capabilities = SettingKeys.All.Select(key =>
-        {
-            var isOptIn = SettingKeys.OptInKeys.Contains(key, StringComparer.Ordinal);
-            string fixedValue = null;
-            var fixedKnown = fixedValues != null && fixedValues.TryGetValue(key, out fixedValue);
-            if (isOptIn)
-            {
-                // Opt-in keys are applicable only when a build-bound declaration names them; otherwise
-                // they keep the strategy's fixed default when one is published, or stay unknown.
-                if (optIn != null && optIn.Contains(key))
-                {
-                    return new SettingCapability(key, true, fixedKnown ? fixedValue : null, FixedByStrategy);
-                }
-                if (fixedKnown)
-                {
-                    return new SettingCapability(key, false, fixedValue, FixedByStrategy);
-                }
-                return new SettingCapability(key, false, null, UnknownCapability);
-            }
-            if (!contractKnown)
-            {
-                return new SettingCapability(key, false, null, UnknownCapability);
-            }
-            // Resolution has no engine override key: it stays read-only when published.
-            if (!SettingKeys.BaseKeys.Contains(key, StringComparer.Ordinal))
-            {
-                return new SettingCapability(key, false, fixedKnown ? fixedValue : null,
-                    fixedKnown ? FixedByStrategy : FixedValueUnpublished);
-            }
-            // Base keys are editable for every type the catalog already verified as a WLStrategyBase
-            // subclass via the metadata base-type walk (no Assembly.Load). Unpublished values stay
-            // blank on the form; the engine default applies when the field is omitted.
-            return new SettingCapability(key, true, fixedKnown ? fixedValue : null,
-                fixedKnown ? FixedByStrategy : StrategyDefaultUnpublished);
-        }).ToArray();
+        var capabilities = MapCapabilities(optIn, contractKnown, fixedValues);
         // Opt-in keys never block a run. Base keys are applicable once the engine contract is known
         // and the type passed the metadata base-type walk that produced this catalog entry.
         // Resolution stays non-applicable; a published value is enforced by validation equality, and

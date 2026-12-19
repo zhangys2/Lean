@@ -67,21 +67,31 @@ public sealed class StrategyWorkspace
     /// Finishes a pending rename recorded at .studio/rename.json, if any. Every operation that
     /// takes the workspace lock calls this first, so no operation can slip between the two moves
     /// of a rename; the call is a cheap no-op when no record exists and safe against re-entry.
-    /// Returns the still-pending record when finishing failed, so the caller can refuse
-    /// operations that name the record's old or new path (<see cref="RefuseIfRenamePending"/>).
+    /// Returns the still-pending rename when a record is still on disk after the attempt — with
+    /// its paths when the record could be read (back), with unknown paths when it could not — so
+    /// the caller can refuse operations that might name a half-moved path
+    /// (<see cref="RefuseIfRenamePending"/>).
     /// </summary>
-    internal WorkspaceRenameRecord.Record? FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
+    internal WorkspaceRenameRecord.PendingRename? FinishPendingRename() => WorkspaceRenameRecord.FinishPending(this);
 
     /// <summary>
-    /// Refuses an operation that names the old or new path of a rename whose record could not be
-    /// finished: a half-moved strategy must not be read, written or given new settings. Other
-    /// paths, listing and snapshots are unaffected.
+    /// Refuses an operation that names a path of a rename whose record could not be finished: a
+    /// half-moved strategy must not be read, written or given new settings. When the record's
+    /// paths are known, only its old and new path are refused; when the record is on disk but
+    /// could not be read, its paths are unknown and no operation may name any path. Other
+    /// operations — listing, snapshots that name no single strategy — are unaffected.
     /// </summary>
-    internal void RefuseIfRenamePending(WorkspaceRenameRecord.Record? pending, string path)
+    internal void RefuseIfRenamePending(WorkspaceRenameRecord.PendingRename? pending, string path)
     {
         if (pending == null)
         {
             return;
+        }
+        if (!pending.PathsKnown)
+        {
+            throw new EditorRenamePendingException(
+                "rename-pending: a rename record is still on disk but could not be read; no" +
+                " operation may name a path until the record is removed or the rename finishes.");
         }
         if (string.Equals(path, pending.From, StringComparison.Ordinal)
             || string.Equals(path, pending.To, StringComparison.Ordinal))
@@ -93,7 +103,8 @@ public sealed class StrategyWorkspace
     }
 
     /// <summary>
-    /// Finishes a pending rename, then refuses the path when it is the record's old or new path
+    /// Finishes a pending rename, then refuses the path when the pending record names it (or when
+    /// the record is on disk but unreadable, so no path can be named)
     /// (<see cref="RefuseIfRenamePending"/>). Endpoints that check the source's existence before
     /// calling into the workspace use this first, so a half-moved path is a 409 "rename-pending"
     /// rather than a 404.

@@ -222,7 +222,13 @@ function makeShell() {
 
 /**
  * Mount the editor into a host element. Returns a controller with destroy().
- * Options: { apiBase, api, fixture, readOnly }.
+ * Options: { apiBase, api, fixture, readOnly, hideFiles, initialPath, onDirtyChange }.
+ * - hideFiles leaves file selection to the host, which passes a prefetched file to show().
+ * - initialPath loads that file at mount instead of the first listed file.
+ * - onDirtyChange(path, dirty) runs whenever a file's dirty state may have changed.
+ * The controller also exposes open(path), show(file), getText(path), savedText(path), isDirty(path),
+ * dirtyPaths(), saveActive(), saveFile(path, text), sourceHashOf(path), showDiagnostics(diagnostics),
+ * revealFirstError(), moveModel(), dropModel() and protect(path) for workspace operations.
  */
 export async function mountEditor(host, options = {}) {
   if (!host) throw new Error('mountEditor needs a host element.');
@@ -242,6 +248,12 @@ export async function mountEditor(host, options = {}) {
   const editingToggle = part('editing');
   const monacoHost = part('monaco');
   const newFileButton = part('new-file');
+
+  if (options.hideFiles === true) {
+    const sidebar = shell.querySelector('.studio-editor__files');
+    if (sidebar) sidebar.hidden = true;
+    newFileButton.hidden = true;
+  }
 
   const smallScreen = globalThis.matchMedia?.('(max-width: 700px)').matches ?? false;
   if (smallScreen) editingToggle.checked = false;
@@ -272,6 +284,15 @@ export async function mountEditor(host, options = {}) {
   const conflictsByPath = new Map();
   const state = { files: [], activePath: null, destroyed: false };
   const markersByPath = new Map();
+  let loadSequence = 0;
+  let protectedPath = null;
+
+  function applyReadOnly() {
+    editor.updateOptions({
+      readOnly: (protectedPath !== null && protectedPath === state.activePath)
+        || options.readOnly === true || !editingToggle.checked
+    });
+  }
 
   function say(message) {
     status.textContent = message || '';
@@ -292,11 +313,12 @@ export async function mountEditor(host, options = {}) {
   }
 
   function updateFileButton(path) {
+    const dirty = isDirty(path);
+    if (typeof options.onDirtyChange === 'function') options.onDirtyChange(path, dirty);
     const button = fileButtons.get(path);
     if (!button) return;
     const file = state.files.find((item) => item.path === path);
     if (!file) return;
-    const dirty = isDirty(path);
     button.textContent = `${file.label || file.path}${dirty ? ' *' : ''}`;
     button.dataset.dirty = dirty ? 'true' : 'false';
     button.setAttribute('aria-label', `${file.label || file.path}${dirty ? ', unsaved changes' : ''}`);
@@ -304,6 +326,51 @@ export async function mountEditor(host, options = {}) {
 
   function modelUri(path) {
     return monaco.Uri.parse(`inmemory://studio/${encodeURIComponent(path)}`);
+  }
+
+  /** Drops every per-path record of one file (its model included) so a later file at the same
+   *  path starts from the server text, never from this file's old text. */
+  function dropPath(path) {
+    const subscription = modelSubscriptions.get(path);
+    if (subscription) {
+      subscription.dispose();
+      modelSubscriptions.delete(path);
+    }
+    const model = models.get(path);
+    if (model) {
+      models.delete(path);
+      model.dispose();
+    }
+    savedTexts.delete(path);
+    baseSourceHashes.delete(path);
+    markersByPath.delete(path);
+    conflictsByPath.delete(path);
+    fileButtons.delete(path);
+    if (state.activePath === path) {
+      state.activePath = null;
+      editor.setModel(null);
+      setConflict('');
+    }
+  }
+
+  /** Moves one file's model and records to a new path (a rename): the unsaved text follows, the
+   *  saved baseline becomes the renamed file's server text, and the old path is dropped so a
+   *  later file created there never shows this file's old text. Returns false when the move was
+   *  refused: no model at the source, or a different file's unsaved edits sit at the target
+   *  path (a file created there while the rename was in flight) — those are never overwritten. */
+  function movePath(fromPath, toPath, savedText, sourceHash) {
+    if (!fromPath || !toPath || fromPath === toPath) return false;
+    const model = models.get(fromPath);
+    if (!model) return false;
+    if (models.has(toPath) && isDirty(toPath)) return false;
+    const text = model.getValue();
+    dropPath(fromPath);
+    const moved = modelFor(toPath, text);
+    if (moved.getValue() !== text) moved.setValue(text);
+    savedTexts.set(toPath, savedText ?? text);
+    if (sourceHash) baseSourceHashes.set(toPath, sourceHash);
+    updateFileButton(toPath);
+    return true;
   }
 
   function applyMarkers() {
@@ -327,9 +394,16 @@ export async function mountEditor(host, options = {}) {
   }
 
   async function loadFile(path, forceReload = false) {
+    const sequence = ++loadSequence;
     say('Loading…');
     const file = await api.getFile(path);
-    const loadedPath = file.path || path;
+    if (sequence !== loadSequence || state.destroyed) return false;
+    showFile(file, forceReload, path);
+    return true;
+  }
+
+  function showFile(file, forceReload = false, requestedPath = '') {
+    const loadedPath = file.path || requestedPath;
     const text = file.text || '';
     const existingModel = models.get(loadedPath);
     const model = modelFor(loadedPath, text);
@@ -347,6 +421,7 @@ export async function mountEditor(host, options = {}) {
     for (const node of filesList.querySelectorAll('button')) {
       node.classList.toggle('is-active', node.dataset.path === loadedPath);
     }
+    applyReadOnly();
     say(`Loaded ${loadedPath}`);
   }
 
@@ -384,7 +459,11 @@ export async function mountEditor(host, options = {}) {
       go();
       return;
     }
-    loadFile(target).then(go).catch((error) => say(`Could not open diagnostic file: ${error.message}`));
+    // Only jump when the load really applied: a load dropped as stale leaves another file
+    // active, and moving the cursor there would land on the wrong file.
+    loadFile(target).then((applied) => {
+      if (applied) go();
+    }).catch((error) => say(`Could not open diagnostic file: ${error.message}`));
   }
 
   function renderDiagnostics(diagnostics) {
@@ -405,12 +484,20 @@ export async function mountEditor(host, options = {}) {
     }
   }
 
-  async function save() {
-    const savePath = state.activePath;
-    if (!savePath) return say('Open a file first.');
+  /**
+   * Saves one file (the active one by default). Resolves with { ok: true, sourceHash } on
+   * success, { ok: false, conflict: true } on a save conflict (the local edits are kept and
+   * the conflict banner shows), or { ok: false, conflict: false, message } on any other failure.
+   * `text` is the exact text to send (a host that captured the code at a click passes it); when
+   * omitted the model's current text is sent. The sent text becomes the saved baseline, so text
+   * typed while the PUT is in flight stays in the model, marked dirty.
+   */
+  async function save(path = state.activePath, text = null) {
+    const savePath = path;
+    if (!savePath) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
     const model = models.get(savePath);
-    if (!model) return say('Open a file first.');
-    const submittedText = model.getValue();
+    if (!model) { say('Open a file first.'); return { ok: false, conflict: false, message: 'Open a file first.' }; }
+    const submittedText = text ?? model.getValue();
     try {
       say('Saving…');
       const result = await api.putFile(savePath, submittedText, baseSourceHashes.get(savePath));
@@ -422,6 +509,7 @@ export async function mountEditor(host, options = {}) {
         setConflict('');
         say('Saved.');
       }
+      return { ok: true, sourceHash: result.sourceHash };
     } catch (error) {
       if (error.status === 409) {
         const server = error.currentSourceHash
@@ -433,10 +521,38 @@ export async function mountEditor(host, options = {}) {
           setConflict(message);
           say('Save blocked: conflict.');
         }
-      } else if (state.activePath === savePath) {
+        return { ok: false, conflict: true, message };
+      }
+      if (state.activePath === savePath) {
         say(`Save failed: ${error.message}`);
       }
+      return { ok: false, conflict: false, message: error.message };
     }
+  }
+
+  /** Sets the compile markers and the diagnostics list from a diagnostics array. */
+  function applyDiagnostics(diagnostics) {
+    markersByPath.clear();
+    for (const diagnostic of diagnostics) {
+      const path = diagnostic.file;
+      if (!path) continue;
+      const line = Math.max(1, Number(diagnostic.line) || 1);
+      const column = Math.max(1, Number(diagnostic.column) || 1);
+      const endLine = Math.max(line, Number(diagnostic.endLine) || line);
+      const endColumn = Math.max(column, Number(diagnostic.endColumn) || column + 1);
+      const marker = {
+        severity: markerSeverity(monaco, diagnostic.severity),
+        message: `${diagnostic.code || ''} ${diagnostic.message || ''}`.trim(),
+        startLineNumber: line,
+        startColumn: column,
+        endLineNumber: endLine,
+        endColumn,
+      };
+      if (!markersByPath.has(path)) markersByPath.set(path, []);
+      markersByPath.get(path).push(marker);
+    }
+    applyMarkers();
+    renderDiagnostics(diagnostics);
   }
 
   async function compile() {
@@ -448,27 +564,7 @@ export async function mountEditor(host, options = {}) {
       say('Compiling…');
       const result = await api.compile();
       const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
-      markersByPath.clear();
-      for (const diagnostic of diagnostics) {
-        const path = diagnostic.file;
-        if (!path) continue;
-        const line = Math.max(1, Number(diagnostic.line) || 1);
-        const column = Math.max(1, Number(diagnostic.column) || 1);
-        const endLine = Math.max(line, Number(diagnostic.endLine) || line);
-        const endColumn = Math.max(column, Number(diagnostic.endColumn) || column + 1);
-        const marker = {
-          severity: markerSeverity(monaco, diagnostic.severity),
-          message: `${diagnostic.code || ''} ${diagnostic.message || ''}`.trim(),
-          startLineNumber: line,
-          startColumn: column,
-          endLineNumber: endLine,
-          endColumn,
-        };
-        if (!markersByPath.has(path)) markersByPath.set(path, []);
-        markersByPath.get(path).push(marker);
-      }
-      applyMarkers();
-      renderDiagnostics(diagnostics);
+      applyDiagnostics(diagnostics);
       say(
         result.success
           ? `Compile OK in ${Number(result.durationMs) || 0} ms (source ${result.sourceHash || 'unknown'}).`
@@ -512,15 +608,56 @@ export async function mountEditor(host, options = {}) {
     }
   });
   editingToggle.addEventListener('change', () => {
-    editor.updateOptions({ readOnly: !editingToggle.checked || options.readOnly === true });
+    applyReadOnly();
   });
 
   const files = await refreshFiles();
-  if (files.length) await loadFile(files[0].path);
+  const initialPath = typeof options.initialPath === 'string' && options.initialPath !== ''
+    ? options.initialPath
+    : (!options.hideFiles && files.length ? files[0].path : null);
+  if (initialPath) await loadFile(initialPath);
 
   return {
     editor,
     api,
+    /** Opens a file by path, retaining any unsaved text in its model. */
+    open: (path) => loadFile(path),
+    // The workspace already fetched this file alongside its settings. A second asynchronous GET
+    // here could select an old file after the host switched to a different strategy. The host's
+    // file object must carry its path.
+    show(file) {
+      ++loadSequence;
+      applyDiagnostics([]);
+      showFile(file);
+    },
+    /** The current editor text of a file, or undefined when it has no model. */
+    getText: (path) => models.get(path)?.getValue(),
+    /** The text the file was last loaded or saved with. */
+    savedText: (path) => savedTexts.get(path),
+    isDirty: (path) => isDirty(path),
+    dirtyPaths: () => [...models.keys()].filter((path) => isDirty(path)),
+    /** Saves the active file; resolves with the save result (see save()). */
+    saveActive: () => save(),
+    /** Saves one file by path without switching the active file; same result shape. */
+    saveFile: (path, text) => save(path, text),
+    /** Shows a diagnostics array (markers plus the clickable list) without compiling. */
+    showDiagnostics: (diagnostics) => applyDiagnostics(Array.isArray(diagnostics) ? diagnostics : []),
+    /** Opens the file of the first error diagnostic and jumps to its line. The first compile
+     *  error is the first marker with severity error, in the open file when it has one. */
+    revealFirstError: () => {
+      const all = [...markersByPath.entries()]
+        .flatMap(([path, markers]) => markers.map((marker) => ({ file: path, ...marker })));
+      const errors = all.filter((marker) => marker.severity === monaco.MarkerSeverity.Error);
+      const inOpenFile = errors.filter((marker) => marker.file === state.activePath);
+      const byPlace = (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
+        || a.startLineNumber - b.startLineNumber || a.startColumn - b.startColumn;
+      const first = (inOpenFile.length > 0 ? inOpenFile : errors).sort(byPlace)[0]
+        ?? all.sort(byPlace)[0];
+      if (first) {
+        jumpTo({ file: first.file, line: first.startLineNumber, column: first.startColumn });
+      }
+      return Boolean(first);
+    },
     refresh: async () => {
       await refreshFiles();
       if (state.activePath) await loadFile(state.activePath);
@@ -533,6 +670,17 @@ export async function mountEditor(host, options = {}) {
       host.replaceChildren();
     },
     getSourceHash: () => baseSourceHashes.get(state.activePath) || null,
+    /** The base source hash of one file, or null when it was never loaded. */
+    sourceHashOf: (path) => baseSourceHashes.get(path) || null,
+    /** Moves one file's model and records to a new path (a rename); see movePath(). Resolves with
+     *  false when the move was refused (no source model, or unsaved edits at the target). */
+    moveModel: (fromPath, toPath, savedText, sourceHash) => movePath(fromPath, toPath, savedText, sourceHash),
+    /** Drops one file's model and records so a later file at the same path starts clean. */
+    dropModel: (path) => dropPath(path),
+    protect(path) {
+      protectedPath = path;
+      applyReadOnly();
+    },
   };
 }
 
