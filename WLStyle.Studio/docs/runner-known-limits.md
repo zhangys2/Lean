@@ -14,7 +14,7 @@ Trusted local single-user tool. Not a sandbox for untrusted strategy code.
 
 ## Chart capture
 
-- Chart artifacts are opt-in from the Backtest form. The API accepts chart capture only for strategies discovered by the metadata catalog as `WLStrategyBase` subclasses; Studio validates at most eight unique uppercase engine-format symbols and the engine's six supported indicator names. Capture defaults off, so runs without the optional block receive exactly the previous parameter set. Chart data is bounded by the engine's per-symbol and per-run budgets; rejected, missing, or budget-exhausted artifacts may leave no bars to display. To get chart data, enable **Capture chart data** before starting the run.
+- Workspace runs capture chart data by default for their effective universe. Existing `/api/backtests` clients may opt in with `captureCharts`; the API accepts capture only for strategies discovered by the metadata catalog as `WLStrategyBase` subclasses, with at most eight unique uppercase engine-format symbols and the engine's six supported indicator names. That API defaults capture off, so requests without the optional block receive exactly the previous parameter set. Chart data is bounded by the engine's per-symbol and per-run budgets; rejected, missing, or budget-exhausted artifacts may leave no bars to display.
 
 ## Engine diagnostics
 

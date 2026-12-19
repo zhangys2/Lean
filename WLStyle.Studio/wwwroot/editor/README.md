@@ -40,10 +40,10 @@ editing.
 
 ## Local try-out
 
-For an isolated try-out, mount this module from a test host with `fixture: true`
-(or add `?fixture=1` to the host URL). The mock serves one C# file with a missing
-semicolon and returns a location-aware `CS1002` diagnostic until it is fixed. The
-former `/editor/index.html?fixture=1` URL now redirects to Workspace; it is not a
-mock-page route.
+For an isolated try-out, mount this module from a test host with `fixture: true`.
+The mock serves one C# file with a missing semicolon and returns a location-aware
+`CS1002` diagnostic until it is fixed. The former `/editor/index.html?fixture=1`
+URL now redirects to Workspace. Do not use `?fixture=1` on Workspace as a complete
+mock: its strategy and result APIs remain real.
 
 Monaco provenance is recorded in `../vendor/monaco/ORIGIN.md`.
