@@ -68,6 +68,14 @@ public static class WorkspaceParameters
     public const string BaseChainReason = StrategySemantics.UnresolvedBaseChainReason;
     public const string ScanFailedReason = "the source could not be analyzed";
 
+    /// <summary>
+    /// The Studio scorecard switch key (the engine's WLStrategyBase.StudioScoreCardKey). Reserved:
+    /// Studio sends it with every workspace run, so a strategy knob of this name can never be set
+    /// from a request — it is listed read-only with <see cref="ReservedScoreCardReason"/>.
+    /// </summary>
+    public const string ReservedScoreCardParameterName = "wl-scorecard";
+    public const string ReservedScoreCardReason = "reserved by Studio; sent with every workspace run";
+
     /// <summary>The metadata name of the engine's capability attribute type.</summary>
     public const string CapabilityAttributeMetadataName =
         "QuantConnect.Algorithm.WLStyle.WLStudioCapabilitiesAttribute";
@@ -256,6 +264,16 @@ public static class WorkspaceParameters
             if (grouped[i].Editable && caseColliding.Contains(grouped[i]))
             {
                 grouped[i] = grouped[i] with { Editable = false, Reason = CaseCollisionReason };
+            }
+        }
+
+        // The scorecard switch is reserved: Studio sends it with every workspace run, so a strategy
+        // knob of this name is listed read-only and a request carrying it is refused at the gate.
+        for (var i = 0; i < grouped.Count; i++)
+        {
+            if (string.Equals(grouped[i].Name, ReservedScoreCardParameterName, StringComparison.OrdinalIgnoreCase))
+            {
+                grouped[i] = grouped[i] with { Editable = false, Reason = ReservedScoreCardReason };
             }
         }
 

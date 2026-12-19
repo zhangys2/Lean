@@ -310,30 +310,6 @@ async function externalSave(path, appendText) {
   if (result !== 200) fail(`external save of ${path} returned ${result}`);
 }
 
-/**
- * Rewrites the saved source of a file through the editor API (another client would do the
- * same), replacing one exact snippet. The page keeps one editor model per path, so the
- * caller must reload the page before the run to make the editor read the saved text.
- */
-async function externalRewrite(path, find, replace) {
-  const result = await evaluate(`(async () => {
-    const csrf = document.cookie.split(';').map((c) => c.trim())
-      .find((c) => c.startsWith('studio-csrf='))?.slice('studio-csrf='.length);
-    const file = await (await fetch('/api/editor/files/${path}', { credentials: 'same-origin' })).json();
-    if (typeof file.text !== 'string' || !file.text.includes(${JSON.stringify(find)})) return -1;
-    const response = await fetch('/api/editor/files/${path}', {
-      method: 'PUT', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-      body: JSON.stringify({
-        text: file.text.replace(${JSON.stringify(find)}, ${JSON.stringify(replace)}),
-        baseSourceHash: file.sourceHash
-      })
-    });
-    return response.status;
-  })()`);
-  if (result !== 200) fail(`external rewrite of ${path} returned ${result}`);
-}
-
 function assertNoConsoleErrors() {
   if (consoleErrors.length > 0) fail(`console errors: ${consoleErrors.join(' | ')}`);
 }
@@ -1222,19 +1198,9 @@ if (scenario === 'page-flow') {
   await click('.workspace-ask-dialog button[type="submit"]');
   await waitFor('RealSma.cs open', `document.getElementById('strategy-name').textContent === 'RealSma.cs'`);
   await waitFor('the template parameters listed', `!!document.querySelector('[data-field="parameter:Fast"]')`);
-  // The template does not opt in to the WL scorecard (EnableWLScoreCard is opt-in), so a real
-  // run of it writes no scorecard artifacts and the summary bar honestly shows "not available".
-  // D4 compares real numbers, so opt the created strategy in through the editor API, as
-  // another client would, and reload the page: the editor keeps one model per path, so only
-  // a fresh load reads the saved text.
-  await externalRewrite('RealSma.cs', 'SetCash(100000);',
-    'SetCash(100000);\n            EnableWLScoreCard(new WLScoreCardOptions());');
-  await navigate(`${base}/workspace/?strategy=RealSma.cs`);
-  await waitFor('RealSma.cs reopened with the opted-in source', `(() => {
-    const name = document.getElementById('strategy-name').textContent === 'RealSma.cs';
-    const model = window.monaco?.editor?.getModels?.()?.[0];
-    return name && !!model && model.getValue().includes('EnableWLScoreCard');
-  })()`, 60);
+  // The template stays unchanged: Studio sends the reserved wl-scorecard switch with every
+  // workspace run, so the engine turns the opt-in ScoreCard on with default options after
+  // Initialize and the page shows the run's real figures without any source edit.
   await fillRequiredRunFields();
   await click('#strategy-run');
   await waitRunCompleted(600);

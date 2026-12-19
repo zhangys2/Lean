@@ -150,6 +150,19 @@ public sealed class WorkspaceRunService(StrategyWorkspace workspace, CompileServ
             ParametersFromSourceScan = true
         };
 
+        // The scorecard switch is reserved: Studio sends it with every workspace run, so a strategy
+        // knob of this name would collide with the sent key and fail in the engine with a type parse
+        // error. Refuse the run here with a clear error instead.
+        if (parameterDescriptors.Any(parameter =>
+                string.Equals(parameter.Name, SettingKeys.ScoreCard, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new SettingsRejectedException(new[]
+            {
+                new ValidationError("parameters",
+                    $"A strategy parameter named '{SettingKeys.ScoreCard}' is reserved by Studio; rename the parameter.")
+            });
+        }
+
         // The compiled file defines the strategy; a request-carried strategy name is not
         // authoritative and is replaced with the type the build actually contains.
         var settings = request.Settings;

@@ -615,6 +615,100 @@ public class WorkspaceRunApiTests
     }
 
     /// <summary>
+    /// Every workspace run carries the reserved scorecard switch: the Lean config of the run holds
+    /// wl-scorecard=true (the engine turns the opt-in ScoreCard on with default options unless the
+    /// strategy enabled it itself), the manifest records it as passed, a request-supplied value is
+    /// refused before any run exists, and a strategy declaring a knob of that name is refused.
+    /// </summary>
+    [Test]
+    public async Task WorkspaceRunsSendTheReservedScoreCardSwitchAndRefuseUserValues()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-scorecard-switch");
+        await using var host = await StartRealCompileHost(roots);
+
+        var created = await host.PostAsync("/api/workspace/strategies/create", new { path = "TemplateSma.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        var hash = await SourceHashOf(host, "TemplateSma.cs");
+
+        // A request-supplied value for the reserved key is refused before any run exists.
+        var refused = await PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity",
+            Parameters = new Dictionary<string, string> { ["wl-scorecard"] = "false" }
+        });
+        Assert.AreEqual(HttpStatusCode.BadRequest, refused.StatusCode,
+            await refused.Content.ReadAsStringAsync());
+        using var refusedDocument = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
+        Assert.IsTrue(refusedDocument.RootElement.GetProperty("errors").EnumerateArray().Any(item =>
+            item.GetProperty("field").GetString() == "parameters"
+            && item.GetProperty("message").GetString()!.Contains("reserved", StringComparison.Ordinal)),
+            "the reserved key is refused with its own message");
+        Assert.IsEmpty(await RunIds(host), "no run may start with a user-supplied reserved key");
+
+        // The admitted run carries the switch in its config and records it as passed.
+        var started = await PostRun(host, "TemplateSma.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode, await started.Content.ReadAsStringAsync());
+        using var startedDocument = JsonDocument.Parse(await started.Content.ReadAsStringAsync());
+        var runId = startedDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+        // The API projection filters the passed parameters to the setting keys, so read the
+        // on-disk manifest for the recorded switch.
+        using var manifestDocument = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(roots.Results, runId, "manifest.json")));
+        Assert.AreEqual("true", manifestDocument.RootElement.GetProperty("passedParameters")
+                .GetProperty(SettingKeys.ScoreCard).GetString(),
+            "the manifest records the switch among the passed parameters");
+        using var config = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(roots.Results, runId, "config", "lean.json")));
+        Assert.AreEqual("true", config.RootElement.GetProperty("parameters")
+                .GetProperty(SettingKeys.ScoreCard).GetString(),
+            "the Lean config of a workspace run carries the switch");
+
+        // A strategy declaring a knob of the reserved name is refused with a clear error, not a
+        // confusing engine type-parse failure.
+        File.WriteAllText(Path.Combine(roots.Strategy, "Knob.cs"),
+            "using QuantConnect;\n" +
+            "using QuantConnect.Algorithm.WLStyle;\n" +
+            "using QuantConnect.Data;\n" +
+            "namespace WorkspaceStrategies\n" +
+            "{\n" +
+            "    public sealed class KnobStrategy : WLStrategyBase\n" +
+            "    {\n" +
+            "        public override void Initialize()\n" +
+            "        {\n" +
+            "            SetStartDate(2013, 10, 7);\n" +
+            "            SetEndDate(2013, 10, 11);\n" +
+            "            SetCash(100000);\n" +
+            "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+            "        }\n" +
+            "        protected override void Initialize(BarHistory bars)\n" +
+            "        {\n" +
+            "            var knob = AddParameter(\"wl-scorecard\", 1, 0, 2, 1);\n" +
+            "        }\n" +
+            "        protected override void Execute(BarHistory bars, int idx)\n" +
+            "        {\n" +
+            "        }\n" +
+            "    }\n" +
+            "}\n");
+        var knobHash = await SourceHashOf(host, "Knob.cs");
+        var knob = await PostRun(host, "Knob.cs", knobHash, new BacktestSettings { Dataset = "local-lean" });
+        Assert.AreEqual(HttpStatusCode.BadRequest, knob.StatusCode, await knob.Content.ReadAsStringAsync());
+        using var knobDocument = JsonDocument.Parse(await knob.Content.ReadAsStringAsync());
+        Assert.IsTrue(knobDocument.RootElement.GetProperty("errors").EnumerateArray().Any(item =>
+            item.GetProperty("message").GetString()!.Contains("reserved", StringComparison.Ordinal)),
+            "a strategy knob of the reserved name is refused with a clear error");
+    }
+
+    /// <summary>
     /// GET /api/workspace/runs?path= lists a strategy's runs by the workspace path they recorded,
     /// for a strategy whose settings file is corrupt (its id is unreadable, so the id listing
     /// cannot find them). Bad paths are 400, a missing source 404, a rename-pending path 409.

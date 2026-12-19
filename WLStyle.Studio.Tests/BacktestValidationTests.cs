@@ -144,4 +144,32 @@ public class BacktestValidationTests
         var errors = Validate(catalog, resolver, settings);
         Assert.IsTrue(errors.Any(error => error.Field == "stratgy" && error.Message == "Unrecognized setting."));
     }
+
+    [Test]
+    public void ScoreCardSwitchIsSentForWorkspaceRunsOnlyAndReservedAgainstUserParameters()
+    {
+        var (catalog, resolver) = Build();
+        var settings = BacktestTestSupport.Settings();
+        var descriptor = catalog.Find(settings.Strategy);
+
+        // Built-in runs stay exactly as they are: no switch.
+        var builtIn = BacktestValidation.PassedParameters(settings, descriptor);
+        Assert.IsFalse(builtIn.ContainsKey(SettingKeys.ScoreCard),
+            "a built-in run does not send the scorecard switch");
+
+        // Every workspace run carries it.
+        var workspace = BacktestValidation.PassedParameters(settings, descriptor, workspaceRun: true);
+        Assert.AreEqual("true", workspace[SettingKeys.ScoreCard],
+            "a workspace run sends the scorecard switch");
+
+        // A request's own parameters can never set the reserved key, in either letter case.
+        foreach (var name in new[] { "wl-scorecard", "WL-ScoreCard" })
+        {
+            settings.Parameters = new Dictionary<string, string>(StringComparer.Ordinal) { [name] = "false" };
+            var errors = Validate(catalog, resolver, settings);
+            Assert.IsTrue(errors.Any(error => error.Field == "parameters"
+                    && error.Message.Contains("reserved", StringComparison.Ordinal)),
+                $"'{name}' is refused as reserved: {string.Join("; ", errors.Select(e => e.Message))}");
+        }
+    }
 }

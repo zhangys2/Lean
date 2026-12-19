@@ -531,4 +531,28 @@ public class WorkspaceParametersApiTests
         Assert.AreEqual(JsonValueKind.Null, plain.RootElement.GetProperty("capabilities").ValueKind,
             "no strategy class: capabilities null, the settings stay enabled");
     }
+
+    /// <summary>
+    /// The scorecard switch key is reserved: a strategy knob of that name is listed read-only with
+    /// the reserved reason, so the form never offers it and a request carrying it is refused.
+    /// </summary>
+    [Test]
+    public async Task ScoreCardSwitchKnobIsListedReadOnlyAsReserved()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-params-scorecard-knob");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Knob.cs"), StrategySource.Replace(
+            "            var fastPeriod = AddParameter(\"Fast\", 10, 5, 15, 1);\n",
+            "            var fastPeriod = AddParameter(\"Fast\", 10, 5, 15, 1);\n" +
+            "            var knob = AddParameter(\"wl-scorecard\", 1, 0, 2, 1);\n"));
+        await using var host = await StartHostWithRealReferences(roots);
+
+        using var document = await GetParameters(host, "Knob.cs");
+        var parameters = document.RootElement.GetProperty("parameters").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("name").GetString()!, StringComparer.Ordinal);
+        Assert.IsTrue(parameters.ContainsKey("wl-scorecard"), "the knob is listed");
+        Assert.IsFalse(parameters["wl-scorecard"].GetProperty("editable").GetBoolean(),
+            "the reserved knob is not editable");
+        Assert.AreEqual(global::WLStyle.Studio.Editor.WorkspaceParameters.ReservedScoreCardReason,
+            parameters["wl-scorecard"].GetProperty("reason").GetString());
+    }
 }

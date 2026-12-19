@@ -25,6 +25,15 @@ public static class SettingKeys
     public const string Commission = "wl-commission";
     public const string Slippage = "wl-slippage";
 
+    /// <summary>
+    /// The ScoreCard switch Studio sends with every workspace run: the engine turns the opt-in WL
+    /// ScoreCard on with default options after Initialize, unless the strategy enabled it itself
+    /// (Algorithm.WLStyle WLStrategyBase.StudioScoreCardKey). Reserved — a request's own parameters
+    /// can never set it. It is not a setting key: no form field, no capability row, and built-in
+    /// runs through POST /api/backtests do not send it.
+    /// </summary>
+    public const string ScoreCard = "wl-scorecard";
+
     public static readonly string[] All =
     {
         Symbols, Resolution, Start, End, Cash, Margin, Sizer, SizerAmount, Commission, Slippage
@@ -563,6 +572,15 @@ public static class BacktestValidation
         }
         foreach (var (name, value) in settings.Parameters ?? new Dictionary<string, string>(StringComparer.Ordinal))
         {
+            if (string.Equals(name, SettingKeys.ScoreCard, StringComparison.OrdinalIgnoreCase))
+            {
+                // Reserved: Studio sends this key itself with every workspace run, so a request's
+                // own parameters can never set it (a strategy knob of this name would otherwise
+                // reach the engine's parameter map and decide the switch).
+                errors.Add(new ValidationError("parameters",
+                    $"Parameter '{SettingKeys.ScoreCard}' is reserved by Studio and cannot be set."));
+                continue;
+            }
             var known = descriptor.Parameters.FirstOrDefault(parameter =>
                 string.Equals(parameter.Name, name, StringComparison.Ordinal));
             if (known == null)
@@ -739,8 +757,11 @@ public static class BacktestValidation
     /// The exact wl-* parameter set for one run. A declared key is sent only when its requested
     /// value differs from the strategy's published default, so an unchanged request keeps the
     /// engine's no-override behaviour. The sizer pair is sent together, and only on explicit opt-in.
+    /// <paramref name="workspaceRun"/> adds the reserved ScoreCard switch every workspace run
+    /// carries; built-in runs leave it out.
     /// </summary>
-    public static Dictionary<string, string> PassedParameters(BacktestSettings settings, StrategyDescriptor descriptor)
+    public static Dictionary<string, string> PassedParameters(BacktestSettings settings, StrategyDescriptor descriptor,
+        bool workspaceRun = false)
     {
         var passed = new Dictionary<string, string>(StringComparer.Ordinal);
         if (settings == null || descriptor == null)
@@ -813,6 +834,14 @@ public static class BacktestValidation
             // indicators and symbols asked for, so the artifact covers the whole bar range.
             foreach (var (key, value) in ChartCaptureBudget.Parameters(capture.Symbols.Length, capture.Indicators))
                 passed[key] = value;
+        }
+        if (workspaceRun)
+        {
+            // A normal workspace run must show results: the engine turns the opt-in ScoreCard on
+            // with default options after Initialize unless the strategy enabled it itself. The key
+            // is reserved (CheckParameters refuses a request-supplied value), and built-in runs
+            // through POST /api/backtests stay exactly as they are.
+            passed[SettingKeys.ScoreCard] = "true";
         }
         return passed;
     }
