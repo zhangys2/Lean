@@ -1,8 +1,9 @@
-// App-level test for the Equity tab's lifecycle: it now hands the page a controller, so leaving the
-// tab or changing the result must tear it down (two charts, their observers, the shade primitives and
-// its subscription) and returning must mount a fresh one.
+// App-level test for the workspace Results tab's Equity sub-tab lifecycle (PR4 port): the old
+// shell's app.js boot this drove is removed, so the test now drives the real
+// workspace/results-tab.js createResultsTab factory in a VM against a stubbed DOM. Leaving the
+// sub-tab or changing the shown run must tear the mounted equity view down (controller destroy)
+// and returning must mount a fresh one.
 // Run with: node --test WLStyle.Studio.Tests/TestData/equity-tab-lifecycle.test.mjs
-// It boots the real app.js in a VM against a stubbed DOM, the same way the Charts tab test does.
 
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -12,9 +13,13 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const testsDirectory = path.dirname(fileURLToPath(import.meta.url));
-import { createSelectionStore } from '../../WLStyle.Studio/wwwroot/js/selection.js';
+import {
+  beginResultLoad,
+  isCurrentResult,
+  resultGeneration
+} from '../../WLStyle.Studio/wwwroot/js/result-generation.js';
 
-const appPath = path.join(testsDirectory, '..', '..', 'WLStyle.Studio', 'wwwroot', 'js', 'app.js');
+const tabPath = path.join(testsDirectory, '..', '..', 'WLStyle.Studio', 'wwwroot', 'workspace', 'results-tab.js');
 
 class StubElement {
   constructor(id = '') {
@@ -27,88 +32,59 @@ class StubElement {
     this.listeners = {};
   }
 
-  set innerHTML(value) {
-    this._innerHTML = value;
-    if (value === '') this.children = [];
-  }
-
-  get innerHTML() { return this._innerHTML || ''; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(name, callback) { this.listeners[name] = callback; }
   append(...children) { this.children.push(...children); }
-  focus() {}
   replaceChildren(...children) { this.children = [...children]; }
+  getClientRects() { return [1]; }
+  focus() {}
 }
 
-const settle = () => new Promise((resolve) => setImmediate(resolve));
+const flush = async () => {
+  for (let index = 0; index < 20; index += 1) await new Promise((resolve) => setImmediate(resolve));
+};
 
 async function boot({ holdEquity = false } = {}) {
-  const source = (await readFile(appPath, 'utf8'))
-    .replace(/^import .*;[ \t]*\r?\n/gm, '') + '\nglobalThis.__appState = state;';
-  const elements = new Map();
-  const getElementById = (id) => {
-    if (!elements.has(id)) elements.set(id, new StubElement(id));
-    return elements.get(id);
-  };
-  const document = { getElementById, createElement: (tag) => new StubElement(tag) };
-  const window = {
-    location: { href: 'http://studio.local/#metrics', hash: '#metrics' },
-    history: {
-      replaceState(_state, _title, value) {
-        const next = new URL(value);
-        window.location.href = next.href;
-        window.location.hash = next.hash;
-      }
-    },
-    addEventListener() {}
-  };
+  const source = (await readFile(tabPath, 'utf8'))
+    .replace(/^import .*;[ \t]*\r?\n/gm, '')
+    .replace(/^export /gm, '') + '\nglobalThis.__createResultsTab = createResultsTab;';
+  const document = { createElement: (tag) => new StubElement(tag) };
   const equity = { mounts: 0, destroys: 0, ids: [], panel: null, holding: null };
-  let generation = 0;
   const context = {
     document,
-    window,
     URL,
     Map,
     Set,
-    captureSessionGeneration: () => 0,
-    isSessionCurrent: () => true,
-    isStaleSessionRequest: (error) => error?.name === 'StaleSessionRequestError',
-    beginResultLoad(id) { generation += 1; return generation; },
-    resultGeneration: () => generation,
-    isCurrentResult: (captured) => captured === generation,
-    getResult: async (id) => ({
-      run: { id: id || 'run-a', status: 'completed' },
-      configuration: {},
-      scoreCard: {}
-    }),
-    isFixtureMode: () => false,
-    listResults: async () => [{ id: 'run-a', label: 'Run A' }, { id: 'run-b', label: 'Run B' }],
-    login: async () => {},
-    selectedResultId: () => 'run-a',
-    dateTime: (value) => value || '',
+    Promise,
+    console,
+    beginResultLoad,
+    isCurrentResult,
+    resultGeneration,
+    getResult: async () => ({}),
+    edgeNumber: (value) => value,
+    metric: (value) => String(value),
+    number: (value) => String(value),
     pick: (object, camel, pascal) => object?.[camel] ?? object?.[pascal],
-    clear: (element) => { element.children = []; element.textContent = ''; element.innerHTML = ''; },
-    sourceSpan: () => new StubElement('source'),
+    text: (value) => String(value ?? ''),
+    clear: (element) => { element.children = []; element.textContent = ''; },
+    section: () => new StubElement('section'),
+    table: () => new StubElement('table'),
+    unavailable: () => new StubElement('unavailable'),
+    selection: { clear() {}, setTrades() {}, list: () => [], get: () => null },
+    loadTrades: async () => [],
+    tradesLimit: 100,
     renderMetrics() {},
-    renderTrades() {},
-    renderNsf() {},
+    renderTrades: async () => {},
     renderReturns() {},
-    mountOptimizer: async () => ({ destroy() {} }),
-    selection: createSelectionStore(),
-    forgetTrades() {},
-    forgetCharts() {},
-    retainTrades() {},
-    retainCharts() {},
-    forgetCurve() {},
-    retainCurve() {},
-    mountInspector: () => ({ destroy() {} }),
-    mountCharts: async () => ({ destroy() {} }),
+    bySymbol: () => [],
+    distribution: () => ({}),
+    DistributionMetrics: class {},
+    symbolLabels: () => ({}),
     renderEquity: async (panel, _doc, id) => {
       equity.mounts += 1;
       equity.ids.push(id);
       equity.panel = panel;
-      const chart = new StubElement('chart-stub');
-      panel.append(chart);
+      panel.append(new StubElement('chart-stub'));
       if (holdEquity && !equity.holding) {
         // A render that is still in flight: the test decides when it answers.
         await new Promise((resolve) => { equity.holding = resolve; });
@@ -121,91 +97,98 @@ async function boot({ holdEquity = false } = {}) {
       };
     }
   };
-  vm.runInNewContext(source, context, { filename: appPath });
-  await settle();
-  await settle();
-  return { equity, elements, context };
+  vm.runInNewContext(source, context, { filename: tabPath });
+  const subtabButtons = new Map();
+  const subpanels = new Map();
+  for (const name of ['metrics', 'equity', 'positions', 'returns', 'bysymbol', 'distributions']) {
+    subtabButtons.set(name, new StubElement(`subtab-${name}`));
+    subpanels.set(name, new StubElement(`subpanel-${name}`));
+  }
+  const controller = context.__createResultsTab(
+    { panel: new StubElement('panel-results'), subtabButtons, subpanels },
+    { isCurrent: () => true, onSubtabChange: () => {} });
+  return { equity, controller, subtabButtons, subpanels };
 }
 
-function click(tab, elements) {
-  elements.get(`tab-${tab}`).listeners.click();
+function click(subtabButtons, name) {
+  subtabButtons.get(name).listeners.click();
 }
 
-test('leaving the Equity tab destroys it, and returning mounts a fresh one', async () => {
-  const { equity, elements } = await boot();
-  assert.equal(equity.mounts, 0, 'the equity tab is not mounted at startup');
+test('leaving the Equity sub-tab destroys it, and returning mounts a fresh one', async () => {
+  const { equity, controller, subtabButtons } = await boot();
+  controller.show('run-a', { scoreCard: {} });
+  await flush();
+  assert.equal(equity.mounts, 0, 'the equity sub-tab is not mounted at startup');
 
-  click('equity', elements);
-  await settle();
+  click(subtabButtons, 'equity');
+  await flush();
   assert.equal(equity.mounts, 1);
   assert.equal(equity.destroys, 0);
   assert.equal(equity.panel.children.length, 1, 'the curves are in the panel');
 
-  click('metrics', elements);
-  await settle();
-  assert.equal(equity.destroys, 1, 'leaving the tab tears the equity view down');
+  click(subtabButtons, 'metrics');
+  await flush();
+  assert.equal(equity.destroys, 1, 'leaving the sub-tab tears the equity view down');
   assert.equal(equity.panel.children.length, 0, 'the destroy path empties the panel');
 
-  click('equity', elements);
-  await settle();
+  click(subtabButtons, 'equity');
+  await flush();
   assert.equal(equity.mounts, 2, 'coming back mounts a new view instead of reusing a stale one');
   assert.equal(equity.destroys, 1);
   assert.equal(equity.panel.children.length, 1);
 });
 
-test('changing the result destroys the equity view before the new run loads', async () => {
-  const { equity, elements } = await boot();
-  click('equity', elements);
-  await settle();
+test('changing the shown run destroys the equity view and remounts it for the new run', async () => {
+  const { equity, controller, subtabButtons } = await boot();
+  controller.show('run-a', { scoreCard: {} });
+  await flush();
+  click(subtabButtons, 'equity');
+  await flush();
   assert.deepEqual(equity.ids, ['run-a']);
 
-  const select = elements.get('result-select');
-  select.value = 'run-b';
-  select.listeners.change({ target: { value: 'run-b' } });
-  await settle();
-  await settle();
-
+  controller.show('run-b', { scoreCard: {} });
+  await flush();
   assert.equal(equity.destroys, 1, 'the previous run’s equity view is destroyed');
   assert.equal(equity.mounts, 2);
   assert.deepEqual(equity.ids, ['run-a', 'run-b']);
   assert.equal(equity.panel.children.length, 1);
 });
 
-test('a result change while another tab is open mounts no equity view', async () => {
-  const { equity, elements } = await boot();
-  click('equity', elements);
-  await settle();
-  click('trades', elements);
-  await settle();
+test('a result change while another sub-tab is open mounts no equity view', async () => {
+  const { equity, controller, subtabButtons } = await boot();
+  controller.show('run-a', { scoreCard: {} });
+  await flush();
+  click(subtabButtons, 'equity');
+  await flush();
+  click(subtabButtons, 'positions');
+  await flush();
   assert.equal(equity.destroys, 1);
 
-  const select = elements.get('result-select');
-  select.value = 'run-b';
-  select.listeners.change({ target: { value: 'run-b' } });
-  await settle();
-  await settle();
-
-  assert.equal(equity.mounts, 1, 'nothing is mounted while another tab is open');
+  controller.show('run-b', { scoreCard: {} });
+  await flush();
+  assert.equal(equity.mounts, 1, 'nothing is mounted while another sub-tab is open');
   assert.equal(equity.destroys, 1, 'and there is nothing left to destroy');
   assert.equal(equity.panel.children.length, 0);
 });
 
-test('a render abandoned by a tab switch is not remembered as drawn', async () => {
-  const { equity, elements } = await boot({ holdEquity: true });
-  click('equity', elements);
-  await settle();
+test('a render abandoned by a sub-tab switch is destroyed when it answers and not remembered', async () => {
+  const { equity, controller, subtabButtons } = await boot({ holdEquity: true });
+  controller.show('run-a', { scoreCard: {} });
+  await flush();
+  click(subtabButtons, 'equity');
+  await flush();
   assert.equal(equity.mounts, 1, 'the first visit is in flight');
 
-  // The reader leaves while the tab is still rendering.
-  click('metrics', elements);
-  await settle();
+  // The reader leaves while the sub-tab is still rendering.
+  click(subtabButtons, 'metrics');
+  await flush();
   equity.holding();
-  await settle();
+  await flush();
 
   assert.equal(equity.destroys, 1, 'an abandoned render is destroyed as soon as it answers');
 
-  click('equity', elements);
-  await settle();
+  click(subtabButtons, 'equity');
+  await flush();
   assert.equal(equity.mounts, 2, 'reopening builds the curves again rather than trusting the stale key');
   assert.equal(equity.panel.children.length, 1);
 });

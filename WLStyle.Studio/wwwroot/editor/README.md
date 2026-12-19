@@ -2,7 +2,7 @@
 
 Static ES module for the strategy editor. No build step, no framework, no CDN.
 
-## Mounting from the shell
+## Mounting from a host page
 
 ```html
 <link rel="stylesheet" href="/editor/editor.css">
@@ -40,8 +40,10 @@ editing.
 
 ## Local try-out
 
-Open `/editor/index.html?fixture=1` (or add `?fixture=1` when the shell mounts
-the module). The mock serves one C# file with a missing semicolon and returns a
-location-aware `CS1002` diagnostic until it is fixed.
+For an isolated try-out, mount this module from a test host with `fixture: true`
+(or add `?fixture=1` to the host URL). The mock serves one C# file with a missing
+semicolon and returns a location-aware `CS1002` diagnostic until it is fixed. The
+former `/editor/index.html?fixture=1` URL now redirects to Workspace; it is not a
+mock-page route.
 
 Monaco provenance is recorded in `../vendor/monaco/ORIGIN.md`.

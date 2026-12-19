@@ -246,7 +246,10 @@ internal sealed class BacktestHostFixture : IAsyncDisposable
         {
             return _csrf;
         }
-        var response = await Client.GetAsync("/");
+        // PR4: the root redirects to /workspace/; an auto-following client would not see the
+        // redirect response's Set-Cookie, so read the cookie from /api/health, which issues the
+        // same cookie without a redirect.
+        var response = await Client.GetAsync("/api/health");
         if (!response.Headers.TryGetValues("Set-Cookie", out var headers))
         {
             throw new InvalidOperationException("Host did not set a CSRF cookie.");

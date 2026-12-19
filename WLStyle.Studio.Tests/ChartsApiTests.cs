@@ -420,7 +420,6 @@ public class ChartsApiTests
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "charts-curve.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-render.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-readout.test.mjs"));
-        start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-tab-lifecycle.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-timezone.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "chart-link.test.mjs"));
         start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", "selection.test.mjs"));
@@ -524,25 +523,31 @@ public class ChartsApiTests
     }
 
     [Test]
-    public void IndexHtmlLoadsNoInlineScript()
+    public void ShippedPagesLoadNoInlineScript()
     {
-        var index = Path.GetFullPath(Path.Combine(
-            ResultsTestSupport.TestsDirectory, "..", "WLStyle.Studio", "wwwroot", "index.html"));
-        var html = File.ReadAllText(index);
-        // Every script must load from src= file; no inline bodies (CSP-friendly).
-        var scripts = Regex.Matches(html, @"<script\b[^>]*>.*?</script>",
-            RegexOptions.IgnoreCase | RegexOptions.Singleline);
-        Assert.Greater(scripts.Count, 0);
-        foreach (Match match in scripts)
+        // PR4: the old root shell is removed; the CSP-friendly rule now holds on every shipped
+        // page — workspace (home), history and the dedicated optimizer host.
+        var webRoot = Path.GetFullPath(Path.Combine(
+            ResultsTestSupport.TestsDirectory, "..", "WLStyle.Studio", "wwwroot"));
+        foreach (var page in new[] { "workspace/index.html", "history/index.html", "optimizer/index.html" })
         {
-            StringAssert.Contains("src=", match.Value);
-            var withoutTag = Regex.Replace(match.Value, @"^<script\b[^>]*>|</script>$", string.Empty,
-                RegexOptions.IgnoreCase);
-            Assert.IsTrue(string.IsNullOrWhiteSpace(withoutTag), match.Value);
+            var html = File.ReadAllText(Path.Combine(webRoot, page));
+            // Every script must load from src= file; no inline bodies (CSP-friendly).
+            var scripts = Regex.Matches(html, @"<script\b[^>]*>.*?</script>",
+                RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            Assert.Greater(scripts.Count, 0, page);
+            foreach (Match match in scripts)
+            {
+                StringAssert.Contains("src=", match.Value, page);
+                var withoutTag = Regex.Replace(match.Value, @"^<script\b[^>]*>|</script>$", string.Empty,
+                    RegexOptions.IgnoreCase);
+                Assert.IsTrue(string.IsNullOrWhiteSpace(withoutTag), match.Value);
+            }
         }
-        StringAssert.Contains("vendor/lightweight-charts/lightweight-charts.standalone.production.js", html);
-        var notice = Path.Combine(Path.GetDirectoryName(index)!, "vendor", "lightweight-charts", "NOTICE.md");
-        var license = Path.Combine(Path.GetDirectoryName(index)!, "vendor", "lightweight-charts", "LICENSE");
+        var workspace = File.ReadAllText(Path.Combine(webRoot, "workspace", "index.html"));
+        StringAssert.Contains("vendor/lightweight-charts/lightweight-charts.standalone.production.js", workspace);
+        var notice = Path.Combine(webRoot, "vendor", "lightweight-charts", "NOTICE.md");
+        var license = Path.Combine(webRoot, "vendor", "lightweight-charts", "LICENSE");
         Assert.IsTrue(File.Exists(notice), "keep lightweight-charts NOTICE");
         Assert.IsTrue(File.Exists(license), "keep lightweight-charts LICENSE");
     }

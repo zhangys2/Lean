@@ -14,49 +14,18 @@ namespace QuantConnect.WLStyle.Studio.Tests.Optimizations;
 public sealed class J2FixtureStartupTests
 {
     [Test]
-    public async Task FixtureModeLoadsSampleWithoutResultSelection()
+    public async Task RemovedFixtureUrlRedirectsToWorkspace()
     {
-        var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
-        { if (!File.Exists(chromium)) Assert.Inconclusive("chromium not found: set CHROME_BIN"); if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run in this host; the Node DOM-stub test covers the loader."); }
-
         var roots = BacktestTestSupport.NewScratch("j2-fixture-startup");
         await using var app = J2Round2TestHost.CreateApp(roots, new Dictionary<string, string>());
         await app.StartAsync();
-        var result = await DumpDom(chromium, app.Urls.First().TrimEnd('/') + "/?fixture=1");
-        Assert.That(result.ExitCode, Is.Zero, result.Stderr);
-        StringAssert.Contains("Fixture mode — reading fixtures/sample-result-v1.json", result.Stdout);
-    }
-
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> DumpDom(string chromium, string url)
-    {
-        var start = new ProcessStartInfo
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            FileName = chromium,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
+            BaseAddress = new Uri(app.Urls.First())
         };
-        start.ArgumentList.Add("--headless");
-        start.ArgumentList.Add("--no-sandbox");
-        start.ArgumentList.Add("--disable-gpu");
-        start.ArgumentList.Add("--virtual-time-budget=10000");
-        start.ArgumentList.Add("--dump-dom");
-        start.ArgumentList.Add(url);
-        using var browser = ChromiumProcessGroup.Start(start);
-        var stdout = browser.StandardOutput.ReadToEndAsync();
-        var stderr = browser.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        try
-        {
-            await browser.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            ChromiumProcessGroup.Kill(browser);
-            throw new AssertionException("Fixture startup Chromium exceeded its 20-second timeout.");
-        }
-        var output = ChromiumProcessGroup.ReadOutputAndErrorAfterExit(browser, stdout, stderr);
-        return (browser.ExitCode, output.Stdout, output.Stderr);
+        var response = await client.GetAsync("/?fixture=1");
+        Assert.AreEqual(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.AreEqual("/workspace/", response.Headers.Location?.OriginalString);
     }
 }
 
@@ -64,7 +33,7 @@ public sealed class J2FixtureStartupTests
 public sealed class J2RemoteOptimizerAuthTests
 {
     [Test]
-    public async Task OptimizerHashSurvivesSignInWithoutSelectedResult()
+    public async Task OptimizerPageMountsAfterSignIn()
     {
         if (!OperatingSystem.IsLinux()) Assert.Inconclusive("Remote Chromium smoke requires Linux.");
         var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
@@ -129,7 +98,7 @@ public sealed class J2RemoteOptimizerAuthTests
             };
             driver.ArgumentList.Add(Path.Combine(ResultsTestSupport.TestsDirectory, "J2RemoteOptimizerDriver.mjs"));
             driver.ArgumentList.Add(devtoolsPort);
-            { driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/"); driver.ArgumentList.Add("j2-populated-optimizer"); }
+            { driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/optimizer/"); driver.ArgumentList.Add("j2-populated-optimizer"); }
             driver.Environment["J2_STUDIO_CREDENTIAL"] = credential;
             using var node = Process.Start(driver) ?? throw new InvalidOperationException("Could not start Node driver.");
             var nodeStdout = node.StandardOutput.ReadToEndAsync();

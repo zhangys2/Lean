@@ -1,8 +1,21 @@
 # WLStyle Studio
 
-Local, single-user research host for WLStyle strategies: a read-only results viewer, a backtest
-runner, an optimizer viewer, a strategy editor and run history. It binds to loopback only and never
-loads a strategy assembly into the host process.
+Local, single-user research host for WLStyle strategies: a strategy workspace and runner, a
+dedicated read-only Optimizer viewer and run history. It binds to loopback only and never loads a
+strategy assembly into the host process.
+
+## Pages and navigation
+
+`/`, `/index.html`, `/?view=editor`, `/editor/`, `/editor/index.html`, `/backtest/` and
+`/backtest/index.html` answer **302** redirects to `/workspace/`; legacy query strings are dropped.
+The old root Results/Editor shell, standalone Editor entry and Backtest entry/assets are removed.
+Workspace, Optimizer and History link to one another. `/optimizer/` is a thin host that mounts the
+existing read-only `mountOptimizer` module with the shared login overlay; Optimizer logic and APIs
+are unchanged. History remains a separate page.
+
+Removing those pages does **not** remove their APIs. `/api/editor/files`, `/api/results`,
+`/api/backtests`, the Workspace APIs, Optimizer APIs and History APIs remain available to the new
+pages and existing API clients.
 
 ## Capability declaration (P5-G / form v3)
 
@@ -24,14 +37,14 @@ universe/resolution are known.
 The run view shows the **catalog universe, not manifest text**: symbols, traded symbols and the
 recorded `wl-symbols` value are projected only as the full admitting set (no subsets or duplicates).
 
-Backtest requests may opt into chart capture with `captureCharts: { enabled: true, symbols: [...], indicators: [...] }`.
-The catalog must verify the selected strategy as a `WLStrategyBase` subclass. Studio accepts 1–8 unique
-uppercase engine-format symbols and any unique subset of SMA, EMA, BB, RSI, MACD, and ATR. It writes
-`wl-charts=true`, `wl-charts-symbols`, and (when selected) `wl-charts-indicators`; omitted capture
-leaves the existing Lean parameters unchanged. The Backtest form seeds chart symbols from the catalog-published
-strategy universe, else from the symbols typed for the run, else it leaves the field empty: it never invents a
-ticker or keeps another strategy's, and an empty field must be filled before capture can be submitted. Chart
-capture is off unless explicitly checked and remains subject to the engine's bounded artifact budgets.
+Existing `/api/backtests` clients may opt into chart capture with
+`captureCharts: { enabled: true, symbols: [...], indicators: [...] }`. The catalog must verify the
+selected strategy as a `WLStrategyBase` subclass. Studio accepts 1–8 unique uppercase engine-format
+symbols and any unique subset of SMA, EMA, BB, RSI, MACD, and ATR. It writes `wl-charts=true`,
+`wl-charts-symbols`, and (when selected) `wl-charts-indicators`; omitted capture leaves the existing
+Lean parameters unchanged. Workspace runs instead use the effective-universe defaults documented
+below. The removed Backtest form is not another way to start either request shape. All capture
+remains subject to the engine's bounded artifact budgets.
 
 ### Limits of the declaration check
 
@@ -128,7 +141,9 @@ Studio's own files never count as sources. Files whose names start with `.`
 skipped the same way, so a stray dot-file breaks no listing, snapshot, compile,
 run or create. API paths with a segment starting with `.` are refused with
 **400** at any depth, which keeps `.studio/` (below) and `.git/` unreachable
-through the source API. Studio never runs git and works without a repo.
+through the source API. Studio never runs git and works without a repo. When the workspace is a git
+repository, Studio creates no commits and leaves `HEAD` and refs untouched; initializing the repository
+and committing its files are user operations.
 
 ## Parameters from source
 

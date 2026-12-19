@@ -612,8 +612,8 @@ async function loadArtifact(id, key) {
  * Mount the Charts tab for a selected result. Mirrors the Optimizer sub-tab lifecycle.
  * Options: `id` the result id; `tradeNav` (default true) shows the tab's own previous/next trade
  * buttons — a host page that owns its trade navigation (the workspace page) passes false so only
- * one set is shown; `notCapturedText(reason)` overrides the "not captured" message (a host page
- * that starts its own runs passes a message that fits it instead of pointing at the Backtest page).
+ * one set is shown; `notCapturedText(reason)` overrides the "not captured" message when a host
+ * page needs its own explanation.
  * @returns {{ destroy(): void }}
  */
 export async function mountCharts(panel, { id, tradeNav = true, notCapturedText = null } = {}) {
@@ -623,39 +623,46 @@ export async function mountCharts(panel, { id, tradeNav = true, notCapturedText 
   clear(panel);
   const card = section('Charts');
   panel.append(card);
+  function destroyCard() {
+    card.remove();
+    if (!panel.querySelector('.chart-fill-card')) {
+      panel.classList.remove('chart-fill');
+      panel.style.height = '';
+    }
+  }
   if (!id) {
     card.append(unavailable('Charts', 'Select a result to load.'));
-    return { destroy() { clear(panel); } };
+    return { destroy: destroyCard };
   }
   if (!chartAvailable()) {
     card.append(unavailable('Chart library (vendored Lightweight Charts file)', 'vendor/lightweight-charts'));
-    return { destroy() { clear(panel); } };
+    return { destroy: destroyCard };
   }
 
   let list;
   try {
     list = await loadList(id);
   } catch (error) {
-    if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
+    if (!isCurrentResult(atMount, id)) return { destroy: destroyCard };
     card.append(unavailable('Charts', reasonOf(error)));
-    return { destroy() { clear(panel); } };
+    return { destroy: destroyCard };
   }
-  if (!isCurrentResult(atMount, id)) return { destroy() { clear(panel); } };
+  if (!isCurrentResult(atMount, id)) return { destroy: destroyCard };
 
   if (!list || list.availability !== 'available') {
     const reason = text(list && list.reason, 'not available');
     card.append(unavailable('Charts', typeof notCapturedText === 'function'
       ? notCapturedText(reason)
-      : `${reason}. To enable chart data, select “Capture chart data” on the Backtest page before starting the run.`));
-    return { destroy() { clear(panel); } };
+      : `${reason}. Chart capture was not enabled for this run.`));
+    return { destroy: destroyCard };
   }
 
   const symbols = Array.isArray(list.symbols) ? list.symbols : [];
   if (symbols.length === 0) {
     card.append(unavailable('Charts', typeof notCapturedText === 'function'
       ? notCapturedText('')
-      : 'Chart data was not captured. Enable “Capture chart data” on the Backtest page before starting a run.'));
-    return { destroy() { clear(panel); } };
+      : 'Chart data was not captured for this run.'));
+    return { destroy: destroyCard };
   }
 
   panel.classList.add('chart-fill');
@@ -881,10 +888,8 @@ export async function mountCharts(panel, { id, tradeNav = true, notCapturedText 
       generation += 1;
       unsubscribe();
       window.removeEventListener('resize', fitPanel);
-      panel.classList.remove('chart-fill');
-      panel.style.height = '';
       dropChart();
-      clear(panel);
+      destroyCard();
     }
   };
 }

@@ -8,7 +8,7 @@ namespace QuantConnect.WLStyle.Studio.Tests;
 public sealed class EditorClientAuthTests
 {
     [Test]
-    public async Task EditorRetriesAfterLoginAndDoesNotUseQueryFixtureMode()
+    public async Task EditorAnnouncesAuthRequiredThenMountsAfterLoginWithoutQueryFixtureMode()
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -26,8 +26,10 @@ public sealed class EditorClientAuthTests
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        start.ArgumentList.Add(Path.Combine(testRoot, "editor-shell-auth-smoke.mjs"));
-        start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "js", "shell.js"));
+        // PR4: the old shell (js/shell.js) that retried the mount after login is removed; the
+        // smoke now drives the retained shared editor module directly, the way a host page
+        // mounts it.
+        start.ArgumentList.Add(Path.Combine(testRoot, "editor-mount-auth-smoke.mjs"));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "editor", "editor.js"));
         start.ArgumentList.Add(Path.Combine(studioRoot, "wwwroot", "js", "api.js"));
 

@@ -202,7 +202,7 @@ public class StudioHostTests
     }
 
     [Test]
-    public async Task LocalHostServesShellAndHealthWithoutWritingAnyCredential()
+    public async Task LocalHostRedirectsRootToWorkspaceAndServesHealthWithoutWritingAnyCredential()
     {
         await using var host = await HostFixture.StartAsync(remote: false);
         var before = Directory.GetFileSystemEntries(host.CredentialDirectory);
@@ -212,7 +212,16 @@ public class StudioHostTests
         var body = await health.Content.ReadAsStringAsync();
         Assert.AreEqual("{\"status\":\"ok\"}", body.Trim());
 
-        var page = await host.Client.GetAsync("/");
+        // PR4: the root is a temporary redirect to the workspace home page, not the old shell.
+        using var noRedirect = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = new Uri(host.BaseUrl)
+        };
+        var redirect = await noRedirect.GetAsync("/");
+        Assert.AreEqual(HttpStatusCode.Redirect, redirect.StatusCode);
+        Assert.AreEqual("/workspace/", redirect.Headers.Location?.OriginalString);
+
+        var page = await host.Client.GetAsync("/workspace/");
         Assert.AreEqual(HttpStatusCode.OK, page.StatusCode);
         StringAssert.Contains("<title>Studio", await page.Content.ReadAsStringAsync());
 
@@ -1068,7 +1077,9 @@ public class StudioHostTests
             }
         }
 
-        public async Task<string> CsrfAsync(string path = "/")
+        // PR4: the root now redirects, and an auto-following client would not see the
+        // redirect response's Set-Cookie; /api/health issues the same cookie without a redirect.
+        public async Task<string> CsrfAsync(string path = "/api/health")
         {
             var response = await Client.GetAsync(path);
             return Uri.UnescapeDataString(

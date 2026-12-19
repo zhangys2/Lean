@@ -1,8 +1,13 @@
+// PR4 migration of the editor auth smoke: the old shell (js/shell.js) that retried the editor
+// mount after login is removed, so this drives the retained shared module directly — the same
+// mountEditor call a host page makes. It proves: a 401 announces studio:auth-required, a fresh
+// mount after a successful login renders the file list, and an explicit fixture:false option
+// overrides a ?fixture=1 query flag (the real API is used, not the in-browser mock).
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
-const [shellModule, editorModule, apiModule] = process.argv.slice(2);
-if (!shellModule || !editorModule || !apiModule) throw new Error('Expected shell, editor, and API module paths.');
+const [editorModule, apiModule] = process.argv.slice(2);
+if (!editorModule || !apiModule) throw new Error('Expected editor and API module paths.');
 
 class Element {
   constructor(tag = 'div') {
@@ -50,7 +55,7 @@ class Element {
 }
 
 const listeners = new Map();
-const location = { href: 'http://127.0.0.1/?view=editor&fixture=1', search: '?view=editor&fixture=1', hostname: '127.0.0.1' };
+const location = { href: 'http://127.0.0.1/workspace/?fixture=1', search: '?fixture=1', hostname: '127.0.0.1' };
 const window = {
   location,
   history: { replaceState() {} },
@@ -66,17 +71,13 @@ const window = {
 globalThis.window = window;
 globalThis.location = location;
 const elements = new Map([
-  ['view-tab-results', new Element('button')],
-  ['view-tab-editor', new Element('button')],
-  ['view-results', new Element('section')],
-  ['view-editor', new Element('section')],
-  ['editor-view-status', new Element('span')],
   ['editor-root', new Element('div')],
 ]);
 globalThis.document = {
   cookie: '',
   createElement: (tag) => new Element(tag),
   getElementById: (id) => elements.get(id),
+  head: new Element('head'),
 };
 globalThis.require = { config() {} };
 globalThis.matchMedia = () => ({ matches: false });
@@ -110,6 +111,7 @@ globalThis.monaco = {
 };
 
 let listCalls = 0;
+const authRequired = [];
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(input, location.href);
   if (url.pathname === '/api/editor/files') {
@@ -134,15 +136,34 @@ globalThis.fetch = async (input, init = {}) => {
   throw new Error(`Unexpected request: ${init.method || 'GET'} ${url.pathname}`);
 };
 
-window.addEventListener('studio:auth-required', async () => {
-  const { login } = await import(pathToFileURL(apiModule).href);
+const { mountEditor } = await import(pathToFileURL(editorModule).href);
+const { login } = await import(pathToFileURL(apiModule).href);
+
+window.addEventListener('studio:auth-required', async (event) => {
+  authRequired.push(event.detail?.url ?? '');
   await login('test credential');
 });
-await import(pathToFileURL(shellModule).href);
-for (let attempt = 0; attempt < 100; attempt += 1) {
-  if (listCalls === 2 && elements.get('editor-root').children.length) break;
-  await new Promise((resolve) => setTimeout(resolve, 0));
+
+// First mount: the files list answers 401, the module announces it and the mount fails.
+let firstError = null;
+try {
+  await mountEditor(elements.get('editor-root'), { fixture: false });
+} catch (error) {
+  firstError = error;
 }
-assert.equal(listCalls, 2, 'the editor should retry its API load after successful authentication');
-assert.match(elements.get('editor-view-status').textContent, /^$/);
-console.log('Editor retried after real login API success and ignored the fixture query flag.');
+assert.equal(firstError?.status, 401, 'the first mount must fail with the 401');
+assert.equal(authRequired.length, 1, 'the 401 must announce studio:auth-required');
+assert.match(authRequired[0], /\/api\/editor\/files$/, 'the announcement names the refused url');
+
+// After the login the same mount call succeeds and renders the list from the real API.
+const controller = await mountEditor(elements.get('editor-root'), { fixture: false });
+assert.equal(listCalls, 2, 'the real API was used despite the ?fixture=1 query flag');
+// The stub's innerHTML setter parks data-role elements in the shell's roles map, so read the
+// rendered list and status through the mounted shell (editor-root's first child).
+const shell = elements.get('editor-root').children[0];
+const buttons = shell.querySelector('[data-role="files"]').querySelectorAll('button');
+assert.ok(buttons.some((button) => button.dataset.path === 'Alpha.cs'),
+  'the file list renders after login');
+assert.match(shell.querySelector('[data-role="status"]').textContent, /Loaded Alpha\.cs/);
+controller.destroy();
+console.log('Editor announced the 401, mounted after real login and ignored the fixture query flag.');

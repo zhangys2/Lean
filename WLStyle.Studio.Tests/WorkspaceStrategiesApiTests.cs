@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -185,6 +186,91 @@ public class WorkspaceStrategiesApiTests
         var statuses = new[] { (await first).StatusCode, (await second).StatusCode };
         Assert.AreEqual(1, statuses.Count(s => s == HttpStatusCode.Created));
         Assert.AreEqual(1, statuses.Count(s => s == HttpStatusCode.Conflict));
+    }
+
+    [Test]
+    public async Task GitRepositoryListingCreateEditAndRunNeverChangeHeadOrRefs()
+    {
+        var roots = BacktestTestSupport.NewScratch("ws-str-git-repo");
+        string Git(params string[] args)
+        {
+            var start = new ProcessStartInfo("git")
+            {
+                WorkingDirectory = roots.Strategy,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new AssertionException("could not start git");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            Assert.That(process.WaitForExit(30_000), Is.True, "git timed out: " + string.Join(' ', args));
+            Assert.That(process.ExitCode, Is.Zero, $"git {string.Join(' ', args)}: {error.Result}");
+            return output.Result.Trim();
+        }
+
+        Git("init", "--quiet");
+        Git("config", "user.email", "studio-tests@example.invalid");
+        Git("config", "user.name", "Studio Tests");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Seed.cs"), StrategyText);
+        Git("add", "--", "Seed.cs");
+        Git("commit", "--quiet", "-m", "fixture");
+        File.WriteAllText(Path.Combine(roots.Strategy, ".git", "Hidden.cs"), "this is not valid C#");
+        var head = Git("rev-parse", "HEAD");
+        var refs = Git("show-ref");
+        void AssertGitUnchanged()
+        {
+            Assert.AreEqual(head, Git("rev-parse", "HEAD"), "Studio changed git HEAD");
+            Assert.AreEqual(refs, Git("show-ref"), "Studio changed git refs");
+        }
+
+        await using var host = await StartRealCompileHost(roots);
+        var listing = await host.Client.GetAsync("/api/workspace/strategies");
+        Assert.AreEqual(HttpStatusCode.OK, listing.StatusCode);
+        using (var document = JsonDocument.Parse(await listing.Content.ReadAsStringAsync()))
+        {
+            var paths = document.RootElement.GetProperty("workspace").EnumerateArray()
+                .Select(item => item.GetProperty("path").GetString());
+            Assert.IsFalse(paths.Any(path => path.StartsWith(".git", StringComparison.Ordinal)));
+        }
+        var files = await host.Client.GetAsync("/api/editor/files");
+        Assert.AreEqual(HttpStatusCode.OK, files.StatusCode);
+        using (var document = JsonDocument.Parse(await files.Content.ReadAsStringAsync()))
+        {
+            var paths = document.RootElement.GetProperty("files").EnumerateArray().Select(item => item.GetString());
+            Assert.IsFalse(paths.Any(path => path.StartsWith(".git", StringComparison.Ordinal)));
+        }
+        AssertGitUnchanged();
+
+        var created = await Post(host, "/api/workspace/strategies/create", new { path = "GitStrategy.cs" });
+        Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+        AssertGitUnchanged();
+
+        var path = Path.Combine(roots.Strategy, "GitStrategy.cs");
+        var hash = await WorkspaceRunApiTests.SourceHashOf(host, "GitStrategy.cs");
+        var edited = await host.PutAsync("/api/editor/files/GitStrategy.cs", new
+        {
+            text = File.ReadAllText(path) + "\n// edited through Studio\n",
+            baseSourceHash = hash
+        });
+        Assert.AreEqual(HttpStatusCode.OK, edited.StatusCode, await edited.Content.ReadAsStringAsync());
+        AssertGitUnchanged();
+
+        hash = await WorkspaceRunApiTests.SourceHashOf(host, "GitStrategy.cs");
+        var started = await WorkspaceRunApiTests.PostRun(host, "GitStrategy.cs", hash, new BacktestSettings
+        {
+            Dataset = "local-lean",
+            Symbols = new[] { "SPY" },
+            Sizer = "Quantity"
+        });
+        Assert.AreEqual(HttpStatusCode.Accepted, started.StatusCode, await started.Content.ReadAsStringAsync());
+        using var startedDocument = JsonDocument.Parse(await started.Content.ReadAsStringAsync());
+        var runId = startedDocument.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
+        Assert.AreEqual(RunStatus.Completed, manifest.Status,
+            "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+        AssertGitUnchanged();
     }
 
     [Test]

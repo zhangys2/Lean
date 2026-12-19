@@ -49,7 +49,7 @@ public sealed class J2OptimizerShellTests
     }
 
     [Test]
-    public async Task OptimizerTabShowsEmptyReasonWithoutResultSelection()
+    public async Task OptimizerPageShowsEmptyReason()
     {
         var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
         if (!File.Exists(chromium)) Assert.Inconclusive("chromium not found: set CHROME_BIN");
@@ -65,7 +65,7 @@ public sealed class J2OptimizerShellTests
         psi.ArgumentList.Add("--disable-gpu");
         psi.ArgumentList.Add("--virtual-time-budget=10000");
         psi.ArgumentList.Add("--dump-dom");
-        psi.ArgumentList.Add(_app.Urls.First() + "/#optimizer");
+        psi.ArgumentList.Add(_app.Urls.First() + "/optimizer/");
         using var browser = ChromiumProcessGroup.Start(psi);
         var stdout = browser.StandardOutput.ReadToEndAsync();
         var stderr = browser.StandardError.ReadToEndAsync();
@@ -83,7 +83,7 @@ public sealed class J2OptimizerShellTests
         var dom = output.Stdout;
         var error = output.Stderr;
         Assert.That(browser.ExitCode, Is.Zero, error);
-        StringAssert.Contains("aria-selected=\"true\" data-tab=\"optimizer\"", dom);
+        StringAssert.Contains("id=\"nav-optimizer\" aria-current=\"page\"", dom);
         StringAssert.Contains("No optimizer output beneath the configured results root.", dom);
     }
 
@@ -105,6 +105,26 @@ public sealed class J2OptimizerShellTests
 public sealed class J2ChromiumDrainTests
 {
     private const string NoPublished = "QuantConnect.Algorithm.CSharp.WLStyle.WLPhase4HooksRegressionAlgorithm";
+
+    private static void RunFakeChromiumOnce()
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = Environment.GetEnvironmentVariable("CHROME_BIN"),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        using var process = ChromiumProcessGroup.Start(start);
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(60_000))
+        {
+            ChromiumProcessGroup.Kill(process);
+            Assert.Fail("fake Chromium did not exit within 60 seconds");
+        }
+        ChromiumProcessGroup.ReadOutputAfterExit(process, stdout, stderr);
+    }
 
     [Test]
     public void ChromiumOutputDrainIsBoundedAfterRootExit()
@@ -131,15 +151,12 @@ public sealed class J2ChromiumDrainTests
         {
             Environment.SetEnvironmentVariable("CHROME_BIN", script);
             Environment.SetEnvironmentVariable("FORM4_DRAIN_PID_FILE", pidFile);
-            var failure = Assert.Throws<AssertionException>(
-                new Form4RequiredSubmitTests().UnpublishedStrategyBlankBaseKeysSubmitWithoutOverrides);
-            {
-                StringAssert.Contains("Chromium output streams did not close", failure.Message);
-                Assert.That(File.Exists(pidFile), Is.True, "fake Chromium did not write the holder PID");
-                var childPid = int.Parse(File.ReadAllText(pidFile));
-                // Linux kills the process group; other platforms only guarantee the root process exits.
-                try { using var holder = Process.GetProcessById(childPid); Assert.That(holder.WaitForExit(1_000), Is.True, "process-group kill must stop the holder before fallback cleanup"); } catch (ArgumentException) { }
-            }
+            var failure = Assert.Throws<AssertionException>(RunFakeChromiumOnce);
+            StringAssert.Contains("Chromium output streams did not close", failure.Message);
+            Assert.That(File.Exists(pidFile), Is.True, "fake Chromium did not write the holder PID");
+            var childPid = int.Parse(File.ReadAllText(pidFile));
+            // Linux kills the process group; other platforms only guarantee the root process exits.
+            try { using var holder = Process.GetProcessById(childPid); Assert.That(holder.WaitForExit(1_000), Is.True, "process-group kill must stop the holder before fallback cleanup"); } catch (ArgumentException) { }
         }
         finally
         {

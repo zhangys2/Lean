@@ -107,4 +107,75 @@ public class StudioHomePageTests
         StringAssert.DoesNotContain("../index.html", history);
         StringAssert.DoesNotContain("../backtest/", history);
     }
+
+    private HttpClient NoRedirectClient() =>
+        new(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = _client.BaseAddress };
+
+    [Test]
+    public async Task OldPagesRedirectToWorkspace()
+    {
+        foreach (var path in new[]
+                 {
+                     "/", "/index.html", "/?view=editor", "/editor/", "/editor/index.html",
+                     "/backtest/", "/backtest/index.html"
+                 })
+        {
+            using var client = NoRedirectClient();
+            var response = await client.GetAsync(path);
+            Assert.AreEqual(HttpStatusCode.Redirect, response.StatusCode,
+                path + ": " + (int)response.StatusCode);
+            Assert.AreEqual("/workspace/", response.Headers.Location?.OriginalString,
+                path + " must redirect to /workspace/ with the legacy query string dropped");
+            // The security middleware still issues the CSRF cookie on the redirect response.
+            Assert.IsTrue(response.Headers.TryGetValues("Set-Cookie", out var cookies)
+                && cookies.Any(value => value.StartsWith("studio-csrf=", StringComparison.Ordinal)),
+                path + " must still set the studio-csrf cookie");
+        }
+    }
+
+    [Test]
+    public async Task KeptPagesAndApisAreUnchanged()
+    {
+        foreach (var page in new[] { "/workspace/", "/history/", "/optimizer/" })
+        {
+            Assert.AreEqual(HttpStatusCode.OK, (await _client.GetAsync(page)).StatusCode, page);
+        }
+
+        var health = await _client.GetAsync("/api/health");
+        Assert.AreEqual(HttpStatusCode.OK, health.StatusCode);
+        Assert.AreEqual("{\"status\":\"ok\"}", (await health.Content.ReadAsStringAsync()).Trim());
+
+        foreach (var api in new[]
+                 {
+                     "/api/results", "/api/runs", "/api/editor/files", "/api/workspace/strategies",
+                     "/api/optimizations", "/api/history"
+                 })
+        {
+            Assert.AreEqual(HttpStatusCode.OK, (await _client.GetAsync(api)).StatusCode, api);
+        }
+    }
+
+    [Test]
+    public async Task RemovedOldAssetsAreNotServedButSharedModulesStay()
+    {
+        using var client = NoRedirectClient();
+        foreach (var asset in new[]
+                 {
+                     "/js/app.js", "/js/shell.js", "/js/sections/nsf.js", "/js/sections/optimizer.js",
+                     "/backtest/backtest.js", "/backtest/backtest.css"
+                 })
+        {
+            Assert.AreEqual(HttpStatusCode.NotFound, (await client.GetAsync(asset)).StatusCode, asset);
+        }
+
+        // Shared modules and styles the workspace, history and optimizer pages reuse stay served.
+        foreach (var asset in new[]
+                 {
+                     "/editor/editor.js", "/editor/editor.css", "/js/api.js", "/js/auth-session.js",
+                     "/js/sections/metrics.js", "/optimizer/optimizer.js", "/css/studio.css"
+                 })
+        {
+            Assert.AreEqual(HttpStatusCode.OK, (await client.GetAsync(asset)).StatusCode, asset);
+        }
+    }
 }

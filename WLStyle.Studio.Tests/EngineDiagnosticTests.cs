@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.Security;
@@ -329,88 +330,27 @@ public async Task SilentChildHasNoDetail()
 }
 
 [Test]
-public void PageShowsEngineMessageImmediatelyAfterFailureCode()
+public void ShippedPageScriptsRenderTextOnlyWithoutInnerHtml()
 {
-    var scriptPath = Path.Combine(
-        BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js");
-    var script = File.ReadAllText(scriptPath);
-    Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal),
-        "the engine message must be rendered with textContent only");
-    var node = Environment.GetEnvironmentVariable("NODE_BIN") ?? "node";
-    var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        "tmp", "lean-p5", "j3-page-" + Guid.NewGuid().ToString("N"));
-    try
+    // PR4: the backtest page whose renderManifest this pinned is removed. The same XSS
+    // property now holds across the shipped page scripts that render run data (vendored
+    // libraries excluded): all text reaches the DOM as textContent, never an innerHTML
+    // assignment. editor/editor.js is excluded deliberately: its single innerHTML use is the
+    // fixed, interpolation-free shell template in makeShell(), not data rendering.
+    var webRoot = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot");
+    var scripts = Directory.GetFiles(webRoot, "*.js", SearchOption.AllDirectories)
+        .Where(path => !Path.GetRelativePath(webRoot, path)
+            .StartsWith("vendor", StringComparison.Ordinal))
+        .Where(path => !Path.GetRelativePath(webRoot, path)
+            .Equals(Path.Combine("editor", "editor.js"), StringComparison.Ordinal))
+        .ToArray();
+    Assert.IsNotEmpty(scripts);
+    foreach (var script in scripts)
     {
-        Directory.CreateDirectory(dir);
-        var harness = Path.Combine(dir, "harness.js");
-        File.WriteAllText(harness, PageHarness);
-        var psi = new ProcessStartInfo(node, $"\"{harness}\" \"{scriptPath}\"")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        Process proc;
-        try
-        {
-            proc = Process.Start(psi) ?? throw new System.ComponentModel.Win32Exception("Node did not start.");
-        }
-        catch (System.ComponentModel.Win32Exception exception)
-        {
-            Assert.Inconclusive($"Node is required for the page harness: {exception.Message}");
-            return;
-        }
-        using (proc)
-        {
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-            var stderrTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(30_000))
-            {
-                proc.Kill(entireProcessTree: true);
-                Assert.Fail("The page harness did not exit within 30 seconds.");
-            }
-            var stdout = stdoutTask.GetAwaiter().GetResult();
-            var stderr = stderrTask.GetAwaiter().GetResult();
-            Assert.AreEqual(0, proc.ExitCode, stderr + stdout);
-            Assert.AreEqual("present=engine message:boom,null=build digest:omitted,omitted=build digest:omitted", stdout.Trim());
-        }
-    }
-    finally
-    {
-        if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        Assert.IsFalse(Regex.IsMatch(File.ReadAllText(script), @"innerHTML\s*=(?!=)"),
+            "script must render with textContent only: " + script);
     }
 }
-
-private const string PageHarness = """
-    const fs = require('fs');
-    const elements = new Map();
-    function makeEl(id) {
-      return { id, textContent: '', value: '', disabled: false, children: [], dataset: {},
-        classList: { add() {}, remove() {} }, addEventListener() {},
-        append(...n) { this.children.push(...n); }, replaceChildren() { this.children = []; },
-        querySelectorAll() { return []; } };
-    }
-    function el(id) { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); }
-    global.document = { getElementById: el, createElement: (tag) => makeEl(tag),
-      querySelectorAll: () => [], cookie: '' };
-    global.fetch = async () => ({ ok: true, text: async () => '[]' });
-    global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
-    global.EventSource = class { addEventListener() {} close() {} };
-    eval(fs.readFileSync(process.argv[2], 'utf8'));
-    const out = [];
-    for (const [name, detail] of [['present', 'boom'], ['null', null], ['omitted', undefined]]) {
-      const manifest = { id: 'r', status: 'failed', phase: 'failed', failureCode: 'engine-error', buildDigest: 'digest' };
-      if (name !== 'omitted') manifest.failureDetail = detail;
-      renderManifest(manifest);
-      const rows = el('run-summary').children;
-      const failureIndex = rows.findIndex((row, index) => index % 2 === 0 && row.textContent === 'failure code');
-      const nextKey = rows[failureIndex + 2]?.textContent || 'missing';
-      const messageIndex = rows.findIndex((row, index) => index % 2 === 0 && row.textContent === 'engine message');
-      const message = messageIndex < 0 ? 'omitted' : rows[messageIndex + 1].textContent;
-      out.push(name + '=' + nextKey + ':' + message);
-    }
-    console.log(out.join(','));
-    """;
 
 private static void WriteOwnedManifest(BacktestRoots roots, string folder, string json)
 {

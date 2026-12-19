@@ -1,7 +1,7 @@
 /* The workspace page. Reuses the studio.css tokens and classes; only the layout the other
    pages do not have lives here. Desktop first; on a narrow screen the tree collapses into a
    drawer and the results remain readable. Everything here is scoped to this page (this file is
-   only loaded by workspace/index.html), so the old pages keep their look and behaviour. */
+   only loaded by workspace/index.html). */
 
 /* One rule for every element this page hides: a class display (flex, grid) must never beat the
    hidden attribute — the empty "Recorded source" dialog covered every page before this. */

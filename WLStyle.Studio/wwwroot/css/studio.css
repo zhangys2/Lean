@@ -46,7 +46,7 @@ body {
 .editor-view { padding: 14px 18px 32px; flex: 1 1 auto; min-height: 0; }
 /* The two top-level views carry a display of their own, which beats the UA rule for [hidden]. */
 .shell[hidden], .editor-view[hidden] { display: none; }
-.topbar-actions { display: flex; gap: 8px; align-items: center; }
+.topbar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .field-inline { color: var(--muted); }
 
 button, select {
