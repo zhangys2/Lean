@@ -709,6 +709,45 @@ public sealed class WorkspacePageBrowserTests
         await session.RunDriverAsync("bysymbol-exact", 420);
     }
 
+    [TestCase("editor-identity")]
+    [TestCase("delete-failure")]
+    [TestCase("reopen-save")]
+    [TestCase("boot-race")]
+    [TestCase("result-identity")]
+    public async Task WorkspaceTransitions(string scenario)
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-" + scenario);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py",
+            stageRuns: scenario == "result-identity");
+        await session.RunDriverAsync(scenario, 300);
+    }
+
+    [TestCase("renamed")]
+    [TestCase("reused")]
+    public async Task RunCompletionFollowsStrategyIdentity(string destination)
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-run-" + destination);
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        // Keep the page and its poll alive across both driver invocations. The launcher cannot
+        // finish until the rename (and, for the second case, creation at the old path) is done.
+        await session.RunDriverAsync("rename-active", 300, destination);
+        var run = Directory.GetDirectories(roots.Results).Single();
+        await BacktestTestSupport.WaitForFile(Path.Combine(run, "ready"), 15);
+        StageRichResult(run);
+        File.WriteAllText(Path.Combine(run, "parent-first"), "1");
+        File.WriteAllText(Path.Combine(run, "release"), "1");
+        await session.RunDriverAsync("after-rename", 120, destination);
+    }
+
     [Test]
     public async Task RunClickedBeforeASwitchIsSavedStartedAndTrackedForTheCapturedPath()
     {

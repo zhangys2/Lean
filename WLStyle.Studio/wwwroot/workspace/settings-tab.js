@@ -430,13 +430,19 @@ export function createSettingsTab(panel, options = {}) {
       problemNote.hidden = false;
       setEnabled(false);
     },
-    /** Renders the read-only notice for a built-in or a non-strategy file. */
+    /** Renders the read-only notice for a built-in, a failed open or nothing open. */
     showNotice(title, reason) {
       clearFieldErrors();
       problemNote.hidden = true;
       // A notice means no editable strategy is loaded: the form must not accept input that a
-      // later load would silently wipe.
+      // later load would silently wipe, and it must not keep a previous strategy's values in
+      // hidden inputs that a later save or run could read back.
       setEnabled(false);
+      renderParameters(null);
+      setFormValues(emptyValues());
+      savedValues = getValues();
+      values = getValues();
+      savedNote.textContent = '';
       noticeBox.replaceChildren();
       const heading = document.createElement('h2');
       heading.textContent = title;

@@ -223,14 +223,12 @@ function makeShell() {
 /**
  * Mount the editor into a host element. Returns a controller with destroy().
  * Options: { apiBase, api, fixture, readOnly, hideFiles, initialPath, onDirtyChange }.
- * - hideFiles hides the file sidebar and the new-file button (a host page that owns its own
- *   file tree, like the workspace page, passes its open file through open()).
+ * - hideFiles leaves file selection to the host, which passes a prefetched file to show().
  * - initialPath loads that file at mount instead of the first listed file.
  * - onDirtyChange(path, dirty) runs whenever a file's dirty state may have changed.
- * The controller also exposes open(path), getText(path), savedText(path), isDirty(path),
+ * The controller also exposes open(path), show(file), getText(path), savedText(path), isDirty(path),
  * dirtyPaths(), saveActive(), saveFile(path, text), sourceHashOf(path), showDiagnostics(diagnostics),
- * revealFirstError(), moveModel(from, to, savedText, sourceHash) and dropModel(path) so a host
- * page can drive the editor without copying it.
+ * revealFirstError(), moveModel(), dropModel() and protect(path) for workspace operations.
  */
 export async function mountEditor(host, options = {}) {
   if (!host) throw new Error('mountEditor needs a host element.');
@@ -286,6 +284,15 @@ export async function mountEditor(host, options = {}) {
   const conflictsByPath = new Map();
   const state = { files: [], activePath: null, destroyed: false };
   const markersByPath = new Map();
+  let loadSequence = 0;
+  let protectedPath = null;
+
+  function applyReadOnly() {
+    editor.updateOptions({
+      readOnly: (protectedPath !== null && protectedPath === state.activePath)
+        || options.readOnly === true || !editingToggle.checked
+    });
+  }
 
   function say(message) {
     status.textContent = message || '';
@@ -348,11 +355,14 @@ export async function mountEditor(host, options = {}) {
 
   /** Moves one file's model and records to a new path (a rename): the unsaved text follows, the
    *  saved baseline becomes the renamed file's server text, and the old path is dropped so a
-   *  later file created there never shows this file's old text. */
+   *  later file created there never shows this file's old text. Returns false when the move was
+   *  refused: no model at the source, or a different file's unsaved edits sit at the target
+   *  path (a file created there while the rename was in flight) — those are never overwritten. */
   function movePath(fromPath, toPath, savedText, sourceHash) {
-    if (!fromPath || !toPath || fromPath === toPath) return;
+    if (!fromPath || !toPath || fromPath === toPath) return false;
     const model = models.get(fromPath);
-    if (!model) return;
+    if (!model) return false;
+    if (models.has(toPath) && isDirty(toPath)) return false;
     const text = model.getValue();
     dropPath(fromPath);
     const moved = modelFor(toPath, text);
@@ -360,6 +370,7 @@ export async function mountEditor(host, options = {}) {
     savedTexts.set(toPath, savedText ?? text);
     if (sourceHash) baseSourceHashes.set(toPath, sourceHash);
     updateFileButton(toPath);
+    return true;
   }
 
   function applyMarkers() {
@@ -383,9 +394,16 @@ export async function mountEditor(host, options = {}) {
   }
 
   async function loadFile(path, forceReload = false) {
+    const sequence = ++loadSequence;
     say('Loading…');
     const file = await api.getFile(path);
-    const loadedPath = file.path || path;
+    if (sequence !== loadSequence || state.destroyed) return false;
+    showFile(file, forceReload);
+    return true;
+  }
+
+  function showFile(file, forceReload = false) {
+    const loadedPath = file.path;
     const text = file.text || '';
     const existingModel = models.get(loadedPath);
     const model = modelFor(loadedPath, text);
@@ -403,6 +421,7 @@ export async function mountEditor(host, options = {}) {
     for (const node of filesList.querySelectorAll('button')) {
       node.classList.toggle('is-active', node.dataset.path === loadedPath);
     }
+    applyReadOnly();
     say(`Loaded ${loadedPath}`);
   }
 
@@ -440,7 +459,11 @@ export async function mountEditor(host, options = {}) {
       go();
       return;
     }
-    loadFile(target).then(go).catch((error) => say(`Could not open diagnostic file: ${error.message}`));
+    // Only jump when the load really applied: a load dropped as stale leaves another file
+    // active, and moving the cursor there would land on the wrong file.
+    loadFile(target).then((applied) => {
+      if (applied) go();
+    }).catch((error) => say(`Could not open diagnostic file: ${error.message}`));
   }
 
   function renderDiagnostics(diagnostics) {
@@ -585,20 +608,27 @@ export async function mountEditor(host, options = {}) {
     }
   });
   editingToggle.addEventListener('change', () => {
-    editor.updateOptions({ readOnly: !editingToggle.checked || options.readOnly === true });
+    applyReadOnly();
   });
 
   const files = await refreshFiles();
   const initialPath = typeof options.initialPath === 'string' && options.initialPath !== ''
     ? options.initialPath
-    : (files.length ? files[0].path : null);
+    : (!options.hideFiles && files.length ? files[0].path : null);
   if (initialPath) await loadFile(initialPath);
 
   return {
     editor,
     api,
-    /** Opens a file in the editor (its model and any unsaved text are kept per path). */
+    /** Opens a file by path, retaining any unsaved text in its model. */
     open: (path) => loadFile(path),
+    // The workspace already fetched this file alongside its settings. A second asynchronous GET
+    // here could select an old file after the host switched to a different strategy.
+    show(file) {
+      ++loadSequence;
+      applyDiagnostics([]);
+      showFile(file);
+    },
     /** The current editor text of a file, or undefined when it has no model. */
     getText: (path) => models.get(path)?.getValue(),
     /** The text the file was last loaded or saved with. */
@@ -641,10 +671,15 @@ export async function mountEditor(host, options = {}) {
     getSourceHash: () => baseSourceHashes.get(state.activePath) || null,
     /** The base source hash of one file, or null when it was never loaded. */
     sourceHashOf: (path) => baseSourceHashes.get(path) || null,
-    /** Moves one file's model and records to a new path (a rename); see movePath(). */
+    /** Moves one file's model and records to a new path (a rename); see movePath(). Resolves with
+     *  false when the move was refused (no source model, or unsaved edits at the target). */
     moveModel: (fromPath, toPath, savedText, sourceHash) => movePath(fromPath, toPath, savedText, sourceHash),
     /** Drops one file's model and records so a later file at the same path starts clean. */
     dropModel: (path) => dropPath(path),
+    protect(path) {
+      protectedPath = path;
+      applyReadOnly();
+    },
   };
 }
 

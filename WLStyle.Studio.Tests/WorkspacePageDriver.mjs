@@ -407,6 +407,42 @@ async function externalSave(path, appendText) {
   if (result !== 200) fail(`external save of ${path} returned ${result}`);
 }
 
+async function openWorkspace() {
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `!!document.querySelector('#tree-groups button')`);
+}
+
+async function confirmDelete() {
+  await click('#tree-delete');
+  const confirm = '.workspace-ask-dialog .workspace-settings-actions button:first-child';
+  await waitFor('delete confirmation', `!!document.querySelector('${confirm}')`);
+  await click(confirm);
+}
+
+async function nameStrategy(action, path) {
+  await click(`#tree-${action}`);
+  await waitFor(`${action} dialog`, `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', path);
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor(`${path} loaded`, `document.getElementById('strategy-name').textContent === ${JSON.stringify(path)}
+    && !document.getElementById('strategy-save').disabled`);
+}
+
+// Wait for the held response to reach the page before inspecting the model or run bar.
+async function releaseResponse(request, body) {
+  const count = `performance.getEntriesByName(${JSON.stringify(request.request.url)}).length`;
+  const before = await evaluate(count);
+  if (body === undefined) {
+    await send('Fetch.continueRequest', { requestId: request.requestId });
+  } else {
+    await send('Fetch.fulfillRequest', { requestId: request.requestId, responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      body: Buffer.from(JSON.stringify(body)).toString('base64') });
+  }
+  await waitFor('held response delivered', `${count} > ${before}`);
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+}
+
 function assertNoConsoleErrors() {
   if (consoleErrors.length > 0) fail(`console errors: ${consoleErrors.join(' | ')}`);
 }
@@ -1109,12 +1145,13 @@ if (scenario === 'page-flow') {
       return !box.hidden && box.textContent.includes('corrupt');
     })()`, 60);
     await waitFor('the settings form disabled', `document.querySelector('[data-field="symbols"]').disabled`, 30);
-    await waitFor('the runs still listed by path', `document.getElementById('run-select').options.length === 2`, 60);
+    await waitFor('no runs are guessed from the path while the id is unreadable',
+      `document.getElementById('run-select').options.length === 1 && document.getElementById('run-select').disabled`, 60);
     await click('#tab-code');
     await waitEditorLoaded(60);
     const source = await readEditorText();
     if (!source.includes('WLStrategyBase')) fail('the code did not load for the corrupt-settings strategy');
-    step('a corrupt settings file still opens code and runs, with the problem shown and the form disabled');
+    step('corrupt settings open code with the form disabled; historical runs are not guessed by path');
   }
   assertNoConsoleErrors();
 } else if (scenario === 'capabilities') {
@@ -1276,7 +1313,20 @@ if (scenario === 'page-flow') {
       if (tab === 'results') {
         // The metrics tables (D2) and a wide table (positions) both get measured.
         await click('#subtab-metrics');
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await waitFor(`visible metric values at ${width}px`, `(() => {
+          const sections = [...document.querySelectorAll('#subpanel-metrics section')];
+          const expected = [['Lean statistics', 'Start Equity', '100000'], ['WL_* statistics', 'WL_NetProfit', '24.5']];
+          return expected.every(([title, key, amount]) => {
+            const section = sections.find(s => s.querySelector('h2')?.textContent.startsWith(title));
+            const row = [...(section?.querySelectorAll('tbody tr') ?? [])].find(r => r.cells[0]?.textContent.trim() === key);
+            const value = row?.cells[1];
+            if (!value || value.textContent.trim() !== amount) return false;
+            const rect = value.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0
+              && rect.left >= 0 && rect.right <= innerWidth && value.scrollWidth <= value.clientWidth + 1
+              && getComputedStyle(value).visibility === 'visible';
+          });
+        })()`);
         // D2: the Parsed column repeats the raw cell's tooltip and is hidden on this page.
         const parsedHeader = await evaluate(`(() => {
           const headers = [...document.querySelectorAll('#subpanel-metrics th')]
@@ -1353,6 +1403,8 @@ if (scenario === 'page-flow') {
       if (report.bodyScrollWidth > report.innerWidth + 1) {
         fail(`${width}px ${tab}: the body scrolls sideways (${report.bodyScrollWidth} > ${report.innerWidth})`);
       }
+      if (!report.panels.some(p => p.id === `panel-${tab}`)) fail(`missing visible ${tab} panel`);
+      if (tab === 'results' && !report.tables.some(t => t.panel === 'subpanel-metrics')) fail('no metric tables measured');
       const overflowingPanels = report.panels.filter((p) => p.over > 1);
       if (overflowingPanels.length > 0) {
         fail(`${width}px ${tab}: panels scroll sideways: ${JSON.stringify(overflowingPanels)}`);
@@ -1434,6 +1486,13 @@ if (scenario === 'page-flow') {
   }
   const netProfit = netRaw;
   const tradeCount = countRaw;
+  const leanRatio = doc.body.leanStatistics.values['Sharpe Ratio']?.rawValue;
+  if (pick(scoreCard, 'sharpeRatio', 'SharpeRatio') == null) {
+    const expectedSharpe = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 }).format(Number(leanRatio));
+    if (!leanRatio || await text('#bottom-sharpe span:nth-child(2)') !== `${expectedSharpe} (Lean statistics)`) {
+      fail(`real run: Lean Sharpe ${leanRatio} disagrees with ${await text('#bottom-sharpe')}`);
+    }
+  }
   // The same formatting the page uses, computed inside the page (same engine, same locale),
   // with the same account-currency fallback the bottom bar uses.
   const currency = pick(doc.body?.configuration ?? {}, 'accountCurrency', 'AccountCurrency') || 'USD';
@@ -1547,6 +1606,205 @@ if (scenario === 'page-flow') {
     step(`captured 20 screenshots from the real run into ${shotsDir}`);
   }
   assertNoConsoleErrors();
+} else if (scenario === 'editor-identity') {
+  await openWorkspace();
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*vs/loader.js' }, { urlPattern: '*api/editor/files/Alpha.cs' }] });
+  let phase = 'mount';
+  fetchHandler = (request) => {
+    if (request.request.url.endsWith('loader.js')) heldRequests.set('mount', request);
+    else if (phase === 'late') heldRequests.set('file', request);
+    else if (phase === 'fail') send('Fetch.failRequest', { requestId: request.requestId, errorReason: 'Failed' });
+    else send('Fetch.continueRequest', { requestId: request.requestId });
+  };
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitHeld('mount');
+  await clickLabel('#tree-groups button', 'Beta');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('mount').requestId });
+  await click('#tab-code');
+  await waitFor('Beta selected during editor mount', editorViewIncludes('class Beta'));
+  phase = 'late';
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitHeld('file');
+  await openFromTreeLoaded('Beta.cs');
+  await releaseResponse(heldRequests.get('file'));
+  await waitFor('Beta painted after the switch', editorViewIncludes('class Beta'));
+  const active = `window.monaco.editor.getEditors()[0].getModel()`;
+  if (!await evaluate(`${active}.uri.path.endsWith('/Beta.cs')`) || !await evaluate(editorViewIncludes('class Beta'))) {
+    fail('late Alpha response replaced Beta in the active editor');
+  }
+  const edited = '// saved in Beta\n' + await readEditorTextOf('Beta.cs');
+  await setEditorTextOf('Beta.cs', edited);
+  await click('#strategy-save');
+  await waitFor('Beta save complete', `!document.getElementById('strategy-save').disabled`);
+  if ((await apiJson('/api/editor/files/Beta.cs')).body.text !== edited) fail('visible Beta edit not saved');
+  heldRequests.delete('file');
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitHeld('file');
+  await click('.workspace-tree-builtins summary');
+  await click('.workspace-tree-builtins button');
+  await releaseResponse(heldRequests.get('file'));
+  if (!await evaluate(`document.getElementById('code-editor-root').hidden
+    && document.getElementById('code-notice').textContent.includes('read-only')
+    && document.getElementById('strategy-run').disabled && document.getElementById('strategy-save').disabled`)) {
+    fail('late strategy load exposed an editable file on a built-in');
+  }
+  phase = 'fail';
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitFor('failed open hides the previous file and disables actions', `
+    document.getElementById('code-editor-root').hidden && document.getElementById('code-notice').textContent.includes('Could not open')
+    && document.getElementById('strategy-save').disabled && document.getElementById('strategy-run').disabled
+    && document.querySelector('[data-field="startingCapital"]').disabled`);
+  phase = 'normal';
+  await openFromTreeLoaded('Alpha.cs');
+  await waitFor('Alpha opens after recovery', editorViewIncludes('class Alpha'));
+  await send('Fetch.disable');
+  assertNoConsoleErrors();
+} else if (scenario === 'delete-failure') {
+  await openWorkspace();
+  await openFromTree('Alpha.cs');
+  await click('#tab-code');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/strategies/delete*' }] });
+  fetchHandler = (request) => heldRequests.set('delete', request);
+  await confirmDelete();
+  await waitHeld('delete');
+  const locked = `window.monaco.editor.getEditors()[0].getOption(window.monaco.editor.EditorOption.readOnly)`;
+  const disabled = ['#strategy-save', '#strategy-run', '[data-field="startingCapital"]']
+    .map((selector) => `document.querySelector('${selector}').disabled`);
+  if (!await evaluate([locked, ...disabled].join(' && '))) fail('delete target can still be edited');
+  const creationBlocked = await evaluate(`(() => {
+    const buttons = ['tree-new', 'tree-clone', 'strategy-clone'].map(id => document.getElementById(id));
+    const disabled = buttons.every(button => button.disabled);
+    buttons.forEach(button => button.click());
+    return disabled && !document.querySelector('.workspace-ask-dialog');
+  })()`);
+  if (!creationBlocked) fail('a new file or clone can be started during delete');
+  await send('Fetch.failRequest', { requestId: heldRequests.get('delete').requestId, errorReason: 'Failed' });
+  await waitFor('failed delete restores editing', `document.getElementById('workspace-error').textContent.includes('Could not delete')
+    && !document.getElementById('tree-new').disabled
+    && !(${[locked, ...disabled].join(' || ')})`);
+  await send('Fetch.disable');
+  assertNoConsoleErrors();
+} else if (scenario === 'reopen-save') {
+  await openWorkspace();
+  await openFromTree('Alpha.cs');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/settings*' }] });
+  fetchHandler = (request) => {
+    if (request.request.method === 'PUT') heldRequests.set('save', request);
+    else send('Fetch.continueRequest', { requestId: request.requestId });
+  };
+  const capital = '[data-field="startingCapital"]';
+  await typeInto(capital, '22222');
+  await click('#strategy-save');
+  await waitHeld('save');
+  await typeInto(capital, '33333');
+  await openFromTree('Beta.cs');
+  await clickLabel('#tree-groups button', 'Alpha');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('save').requestId });
+  await send('Fetch.disable');
+  await waitFor('newer draft survives reopening', `!document.getElementById('strategy-save').disabled
+    && document.querySelector('${capital}').value === '33333' && document.getElementById('tree-groups').textContent.includes('•')`);
+  await click('#strategy-save');
+  await waitFor('second save finished', `!document.getElementById('strategy-save').disabled`);
+  const saved = await apiJson('/api/workspace/settings?path=Alpha.cs');
+  if (saved.body.settings.startingCapital !== 33333) fail(`stale revision: ${await text('#workspace-error')}`);
+  const conflictStatus = await evaluate(`(async () => {
+    const { csrfToken } = await import('/js/api.js');
+    const current = await (await fetch('/api/workspace/settings?path=Alpha.cs')).json();
+    const response = await fetch('/api/workspace/settings?path=Alpha.cs', { method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken() },
+      body: JSON.stringify({ baseRevision: current.revision,
+        settings: { ...current.settings, startingCapital: 55555 } }) });
+    return response.status;
+  })()`);
+  if (conflictStatus !== 200) fail(`could not set up the settings conflict: HTTP ${conflictStatus}`);
+  await typeInto(capital, '44444');
+  await click('#strategy-save');
+  await waitFor('settings conflict is shown without losing the draft', `document.getElementById('workspace-error').textContent.includes('Settings conflict')
+    && document.querySelector('${capital}').value === '44444'`);
+  assertNoConsoleErrors();
+} else if (scenario === 'boot-race') {
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*/api/runs' }] });
+  fetchHandler = (request) => heldRequests.set('boot', request);
+  await openWorkspace();
+  await waitHeld('boot');
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('new active run', `!document.getElementById('run-active').hidden`, 180);
+  const active = await text('#run-active');
+  await releaseResponse(heldRequests.get('boot'), [{ id: 'older-run', strategy: 'Alpha', status: 'running' }]);
+  if (await text('#run-active') !== active) fail('boot snapshot displaced the newly started run');
+  await send('Fetch.disable');
+  await click('#run-cancel');
+  await waitFor('new run cancelled', `document.getElementById('run-active').hidden`);
+  const runs = (await apiJson('/api/runs')).body;
+  if (runs.length !== 1 || runs[0].status !== 'cancelled') fail('Cancel did not reach the new run');
+  assertNoConsoleErrors();
+} else if (scenario === 'rename-active') {
+  await openWorkspace();
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('active run before rename', `!document.getElementById('run-active').hidden`, 180);
+  await waitFor('launcher running before rename', `(async () =>
+    (await (await fetch('/api/runs')).json()).some(r => r.status === 'running'))()`, 60);
+  await nameStrategy('rename', 'Moved.cs');
+  if (args[0] === 'reused') await nameStrategy('new', 'PageStrategy.cs');
+  if (await evaluate(`document.getElementById('run-active').hidden`)) fail('rename lost the active run');
+  assertNoConsoleErrors();
+} else if (scenario === 'after-rename') {
+  if (args[0] === 'reused') {
+    await waitFor('old path does not adopt finished run', `document.getElementById('workspace-error').textContent.includes('finished')`);
+    if ((await runOptions()).length || (await text('#bottom-status')).includes('completed')) fail('new file inherited old run');
+    await openFromTreeLoaded('Moved.cs');
+  }
+  await waitFor('renamed strategy shows its own completed run', `document.getElementById('run-select').value !== ''
+    && document.getElementById('bottom-profit').textContent.includes('24.5')`);
+  if (await text('#strategy-name') !== 'Moved.cs') fail('wrong strategy after completion');
+  assertNoConsoleErrors();
+} else if (scenario === 'result-identity') {
+  await openWorkspace();
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('staged result', `document.getElementById('bottom-profit').textContent.includes('24.5')`, 180);
+  const run = (await runOptions())[0];
+  const result = (await apiJson(`/api/results/${run}`)).body;
+  await send('Fetch.enable', { patterns: [{ urlPattern: `*/api/results/${run}` }] });
+  fetchHandler = (request) => heldRequests.set('result', request);
+  for (const [score, raw, expected] of [[1.5, '2', '1.5'], [0, '2', '0'], [null, '-44.943', '-44.943 (Lean statistics)'],
+    [null, '', null], [null, 'invalid', null]]) {
+    result.scoreCard.sharpeRatio = score;
+    result.leanStatistics.values['Sharpe Ratio'] = { rawValue: raw, parsedValue: null };
+    heldRequests.delete('result');
+    await openFromTreeLoaded('PageStrategy.cs');
+    await waitHeld('result');
+    await releaseResponse(heldRequests.get('result'), result);
+    await waitFor('result loaded', `document.getElementById('bottom-profit').textContent.includes('24.5')`);
+    const shown = await text('#bottom-sharpe span:nth-child(2)');
+    if (expected === null ? shown !== 'not available' || !(await text('#bottom-sharpe .workspace-bottom-na-reason')) : shown !== expected) {
+      fail(`unexpected summary Sharpe ${shown} for ScoreCard ${score}, Lean ${raw}`);
+    }
+  }
+  await send('Fetch.disable');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/results/*/trades*' }] });
+  fetchHandler = (request) => heldRequests.set('trades', request);
+  await click('#tab-results');
+  await click('#subtab-positions');
+  await waitHeld('trades');
+  await confirmDelete();
+  await waitFor('strategy closed', `document.getElementById('strategy-name').textContent === 'No strategy open'`);
+  await releaseResponse(heldRequests.get('trades'));
+  if (await evaluate(`!!document.querySelector('#subpanel-positions table')`)) fail('deleted trades painted after release');
+  for (const tab of ['positions', 'metrics', 'returns', 'equity', 'distributions', 'bysymbol']) {
+    await click(`#subtab-${tab}`);
+    if (!(await text(`#subpanel-${tab}`)).includes('No run shown') || await evaluate(`!!document.querySelector('#subpanel-${tab} table')`)) {
+      fail(`stale results after delete on ${tab}`);
+    }
+  }
+  if (await text('#trade-position') !== 'no trades') fail('stale trade count after delete');
+  await send('Fetch.disable');
+  assertNoConsoleErrors();
 } else if (scenario === 'held-run-switch') {
   // B1/B2 (E): hold the file PUT, the settings PUT and the run POST, switch strategy while they
   // are in flight, and release them one by one. Run and Save stay disabled from the click until
@@ -1559,9 +1817,11 @@ if (scenario === 'page-flow') {
     { urlPattern: '*api/workspace/runs*', requestStage: 'Request' }
   ] });
   let runPosts = 0;
+  const bodies = {};
   fetchHandler = (params) => {
     const method = params.request.method;
     const url = params.request.url;
+    if (method === 'PUT' || method === 'POST') bodies[new URL(url).pathname] = JSON.parse(params.request.postData);
     if (method === 'PUT' && url.includes('/api/editor/files/')) {
       heldRequests.set('file-put', params.requestId);
       step('held the file PUT');
@@ -1583,9 +1843,16 @@ if (scenario === 'page-flow') {
   await click('#tab-code');
   await waitEditorLoaded();
   const original = await readEditorText();
-  await setEditorText(`// captured at the click\n${original}`);
+  const captured = `// captured at the click\n${original}`;
+  const later = `// written after click\n${captured}`;
+  await setEditorText(captured);
+  await click('#tab-settings');
+  await typeInto('[data-field="parameter:Fast"]', '12');
   await click('#strategy-run');
   await waitHeld('file-put');
+  await typeInto('[data-field="parameter:Fast"]', '13');
+  await click('#tab-code');
+  await setEditorText(later);
   const duringFlight = await evaluate(`(() => ({
     run: document.getElementById('strategy-run').disabled,
     save: document.getElementById('strategy-save').disabled
@@ -1636,9 +1903,16 @@ if (scenario === 'page-flow') {
   step('the started run is tracked and polled for PageStrategy while Beta stays open; one run POST');
   // The saved code is exactly the text captured at the click.
   const savedFile = await apiJson('/api/editor/files/PageStrategy.cs');
-  if (!savedFile.body?.text?.includes('// captured at the click')) {
-    fail('the code saved for the run is not the text captured at the click');
+  const start = bodies['/api/workspace/runs'];
+  if (bodies['/api/editor/files/PageStrategy.cs']?.text !== captured || savedFile.body?.text !== captured
+    || start.path !== 'PageStrategy.cs' || start.sourceHash !== savedFile.body.sourceHash
+    || bodies['/api/workspace/settings']?.settings.parameters.Fast !== '12' || start.settings.parameters.Fast !== '12') {
+    fail(`the run did not use the click-time file and settings: ${JSON.stringify(start)}`);
   }
+  await openFromTreeLoaded('PageStrategy.cs');
+  if (await readEditorTextOf('PageStrategy.cs') !== later
+    || !await evaluate(`document.querySelector('[data-field="parameter:Fast"]').value === '13'
+      && document.getElementById('tree-groups').textContent.includes('•')`)) fail('post-click edits lost or marked saved');
   step('the file saved for the run is exactly the text captured at the click');
   await click('#run-cancel');
   await waitFor('the run cancelled', `document.getElementById('run-active').hidden`, 60);
@@ -1753,12 +2027,9 @@ if (scenario === 'page-flow') {
     fail(`the old Alpha model was not re-keyed: ${JSON.stringify(state.models)}`);
   }
   step('the code model moved to Gamma with its unsaved text while Beta stayed open');
-  // A tree refresh (any action that re-lists) shows Gamma; opening it restores the moved drafts.
-  await click('#tree-new');
-  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
-  await typeInto('.workspace-ask-dialog input', 'Delta.cs');
-  await click('.workspace-ask-dialog button[type="submit"]');
-  await waitFor('Delta.cs open', `document.getElementById('strategy-name').textContent === 'Delta.cs'`);
+  await waitFor('rename refreshed the tree without a second action', `!!document.querySelector('#tree-groups button[title="Gamma.cs"]')
+    && !document.querySelector('#tree-groups button[title="Alpha.cs"]')
+    && document.getElementById('strategy-name').textContent === 'Beta.cs'`);
   await openFromTree('Gamma.cs');
   await waitFor('the unsaved settings moved to Gamma',
     `document.querySelector('[data-field="startingCapital"]').value === '50000'`);
@@ -1815,6 +2086,11 @@ if (scenario === 'page-flow') {
   await click('.workspace-ask-dialog .workspace-settings-actions button:first-child');
   await waitHeld('delete-post');
   await openFromTreeLoaded('Beta.cs');
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitFor('the deleting file cannot be reopened', `document.getElementById('workspace-error').textContent.includes('being deleted')
+    && document.getElementById('strategy-name').textContent === 'Beta.cs'`);
+  await openFromTreeLoaded('Beta.cs');
+  await setEditorTextOf('Beta.cs', '// independent edit\n' + await readEditorTextOf('Beta.cs'));
   await send('Fetch.continueRequest', { requestId: heldRequests.get('delete-post') });
   await waitFor('the tree refreshed without Alpha', `(() => {
     const buttons = [...document.querySelectorAll('#tree-groups button')]
@@ -1830,6 +2106,7 @@ if (scenario === 'page-flow') {
     fail(`the delete answer painted over Beta: ${JSON.stringify(state)}`);
   }
   if (state.error) fail(`unexpected error box: ${state.error}`);
+  if (!(await readEditorTextOf('Beta.cs')).startsWith('// independent edit')) fail('delete discarded a different strategy draft');
   step('the delete dropped Alpha across the switch; Beta stayed open and untouched');
   // A new file at the old path never shows the deleted strategy's old text (the model was dropped).
   await click('#tree-new');

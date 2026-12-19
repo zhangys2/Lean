@@ -462,7 +462,8 @@ public class ChartsApiTests
 
     /// <summary>
     /// The pure modules of the workspace page (By Symbol, Distributions, the Positions symbol
-    /// filter, the Outdated comparison, the unsaved-state store) pass their node unit tests.
+    /// filter, the metric display rounding, the Outdated comparison, the unsaved-state store)
+    /// pass their node unit tests.
     /// </summary>
     [Test]
     public async Task NodeWorkspacePageModuleTestsPass()
@@ -485,7 +486,7 @@ public class ChartsApiTests
         foreach (var name in new[]
                  {
                      "bysymbol.test.mjs", "distributions.test.mjs", "symbolfilter.test.mjs",
-                     "symbollabel.test.mjs",
+                     "symbollabel.test.mjs", "metrics-rounding.test.mjs",
                      "outdated.test.mjs", "unsaved.test.mjs"
                  })
         {

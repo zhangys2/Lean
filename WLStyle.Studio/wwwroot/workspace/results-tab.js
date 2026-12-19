@@ -67,6 +67,17 @@ export function createResultsTab(elements, options = {}) {
     const name = state.active;
     const subpanel = subpanels.get(name);
     if (!subpanel) return;
+    if (!state.resultId) {
+      // No run shown: every sub-tab says so instead of running a renderer on a null document,
+      // which surfaced as a JavaScript error under the note (and By Symbol / Distributions
+      // claimed "the run has no closed trades" with no run at all).
+      clear(subpanel);
+      const note = document.createElement('p');
+      note.className = 'workspace-distribution-note';
+      note.textContent = 'No run shown. Run the strategy, or pick one of its earlier runs.';
+      subpanel.append(note);
+      return;
+    }
     const generation = resultGeneration();
     const resultId = state.resultId;
     const key = `${resultId}:${name}`;
@@ -471,14 +482,7 @@ export function createResultsTab(elements, options = {}) {
       state.resultId = resultId ?? '';
       state.doc = doc ?? null;
       if (!state.resultId) {
-        for (const subpanel of subpanels.values()) clear(subpanel);
-        const subpanel = subpanels.get(state.active);
-        if (subpanel) {
-          const note = document.createElement('p');
-          note.className = 'workspace-distribution-note';
-          note.textContent = 'No run shown. Run the strategy, or pick one of its earlier runs.';
-          subpanel.append(note);
-        }
+        renderActive();
         return;
       }
       activate(state.active);

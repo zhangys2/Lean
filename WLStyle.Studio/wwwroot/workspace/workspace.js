@@ -38,6 +38,10 @@ const state = {
   tab: 'settings',
   filter: '',
   loading: false,        // a strategy open is in flight: the form and Save/Run are disabled
+  openReady: false,      // the open completed: settings and code are loaded and usable
+  pendingDelete: '',     // a delete POST in flight for this path: the target is protected
+  pendingRename: null,   // { from, to } while a rename POST is in flight
+  saving: null,          // { path, promise } for same-path reopens
   settings: null,        // { id, revision, settings }
   settingsProblem: '',   // a corrupt settings file: the form stays visible but disabled
   parameters: null,      // parameters endpoint response
@@ -65,6 +69,11 @@ const elements = {};
 // late answer never paints or saves into a strategy the reader has since left. This token is
 // independent of the result generation, which showRun and the run poll bump on their own.
 let openSequence = 0;
+// Every setActiveRun call (a run became active or ended) takes the next number, so a run-list
+// answer that was already in flight when the active run changed can be recognized as stale.
+let activeRunSequence = 0;
+let runSelectionSequence = 0;
+let treeSequence = 0;
 
 function beginOpen() {
   openSequence += 1;
@@ -151,19 +160,18 @@ function readUrl() {
 
 async function refreshTree() {
   const sessionGeneration = captureSessionGeneration();
-  const sequence = openSequence;
+  const sequence = ++treeSequence;
+  const current = () => sequence === treeSequence && isSessionCurrent(sessionGeneration);
   try {
-    // loadTree only fetches; the answer is painted here, after the staleness check, so a late
-    // tree answer cannot repaint over a newer one.
     const { listing, trash } = await loadTree();
-    if (!isOpenCurrent(sequence, sessionGeneration)) return;
+    if (!current()) return;
     state.listing = listing;
     state.trash = trash?.entries ?? [];
     rerenderTree();
     const status = $('tree-status');
     if (status) status.textContent = '';
   } catch (error) {
-    if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
+    if (!current() || isStaleSessionRequest(error)) return;
     showError(`Could not load the strategy tree: ${error.message}`);
   }
 }
@@ -231,7 +239,6 @@ async function ensureEditor() {
   state.editorPromise = (async () => {
     const controller = await mountEditor($('code-editor-root'), {
       hideFiles: true,
-      initialPath: state.openPath || undefined,
       onDirtyChange: (path, dirty) => {
         // Mirror the editor's dirty state into the unsaved store (keyed by file path) so the
         // tree marking and the Outdated comparison see unsaved edits.
@@ -259,6 +266,16 @@ async function ensureEditor() {
 
 async function openStrategy(path, options = {}) {
   clearError();
+  // A delete or rename in flight protects its target: opening it now could create new edits
+  // that the completing operation would then drop, or models the move would overwrite.
+  if (path === state.pendingDelete) {
+    showError(`${path} is being deleted; wait for the delete to finish before opening it.`);
+    return;
+  }
+  if (state.pendingRename && (path === state.pendingRename.from || path === state.pendingRename.to)) {
+    showError(`A rename is in flight; wait for it to finish before opening ${path}.`);
+    return;
+  }
   setTreeDrawer(false);
   const sessionGeneration = captureSessionGeneration();
   const sequence = beginOpen();
@@ -270,6 +287,7 @@ async function openStrategy(path, options = {}) {
   state.openBuiltIn = '';
   state.builtInInfo = null;
   state.loading = true;
+  state.openReady = false;
   state.settings = null;
   state.settingsProblem = '';
   state.parameters = null;
@@ -291,7 +309,7 @@ async function openStrategy(path, options = {}) {
   renderRunSelect();
   updateOutdatedBadge();
   $('strategy-name').textContent = path;
-  hideCodeNotice();
+  showCodeNotice(`Loading ${path}…`);
   // While the strategy loads, its form and Save/Run are disabled (B3).
   state.settingsTab.setEnabled(false);
   updateRunButtons();
@@ -299,31 +317,29 @@ async function openStrategy(path, options = {}) {
   setUrl();
 
   try {
-    // The settings GET is allowed to fail with 422 (a corrupt settings file): the strategy still
-    // opens for code and runs, with the problem shown and the form disabled (B8).
-    const settingsPromise = workspaceApi.getSettings(path).catch((error) => {
-      if (error instanceof WorkspaceApiError && error.status === 422) return { corrupt: error };
-      throw error;
-    });
-    const [file, settingsResult, parameters] = await Promise.all([
+    // Reopen against the saved revision even when the file PUT precedes the settings PUT.
+    if (state.saving?.path === path) {
+      await state.saving.promise;
+      if (!stillHere()) return;
+    }
+    const [file, settingsResult, parameters, editor] = await Promise.all([
       workspaceApi.getFile(path),
-      settingsPromise,
-      workspaceApi.getParameters(path)
+      workspaceApi.getSettings(path).catch((error) => {
+        if (error instanceof WorkspaceApiError && error.status === 422) return { corrupt: error };
+        throw error;
+      }),
+      workspaceApi.getParameters(path),
+      ensureEditor()
     ]);
     if (!stillHere()) return;
-    void file;
     const corrupt = settingsResult && settingsResult.corrupt instanceof WorkspaceApiError
       ? settingsResult.corrupt : null;
     const settings = corrupt ? null : settingsResult;
     state.settings = settings;
     state.parameters = parameters;
 
-    // The editor keeps one model per path, so unsaved code survives switching; restore any
-    // unsaved text the store holds for this file.
-    const editor = await ensureEditor();
-    if (!stillHere()) return;
-    await editor.open(path);
-    if (!stillHere()) return;
+    editor.show(file);
+    hideCodeNotice();
     const stored = state.unsaved.codeText(path, path);
     if (typeof stored === 'string' && stored !== editor.getText(path)) {
       editor.editor.getModel()?.setValue(stored);
@@ -350,15 +366,14 @@ async function openStrategy(path, options = {}) {
       state.settingsTab.setEnabled(true);
     }
     state.loading = false;
+    state.openReady = true;
     updateRunButtons();
 
-    // Runs of this strategy: by its id when the settings are readable (a rename keeps them), by
-    // the recorded path when the settings file is corrupt.
+    // Runs belong to a stable strategy id. A path fallback could attach an old strategy's runs
+    // to a new file that reuses the path, so an unreadable id means no historical runs are shown.
     const runsResponse = settings?.id
       ? await workspaceApi.listRuns(settings.id).catch(() => null)
-      : corrupt
-        ? await workspaceApi.listRunsByPath(path).catch(() => null)
-        : null;
+      : null;
     if (!stillHere()) return;
     if (runsResponse) {
       state.runs = Array.isArray(runsResponse?.runs) ? runsResponse.runs : [];
@@ -386,8 +401,14 @@ async function openStrategy(path, options = {}) {
   } catch (error) {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
     state.loading = false;
+    if (!state.openReady) {
+      // The open failed before the strategy became usable. Nothing of a previous strategy may
+      // stay editable or saveable against it: the form is blanked behind the notice (showNotice
+      // clears the values), the editor is hidden until a strategy opens, and Save/Run stay off.
+      state.settingsTab.showNotice(path, `Could not open: ${error.message}`);
+      showCodeNotice(`Could not open ${path}: ${error.message}`);
+    }
     updateRunButtons();
-    state.settingsTab.showNotice(path, `Could not open: ${error.message}`);
     showError(`Could not open ${path}: ${error.message}`);
   }
 }
@@ -402,6 +423,7 @@ async function openBuiltIn(typeName) {
   state.openPath = '';
   state.openBuiltIn = typeName;
   state.loading = true;
+  state.openReady = false;
   state.settings = null;
   state.settingsProblem = '';
   state.parameters = null;
@@ -680,8 +702,17 @@ async function captureSaveIntention(path, sequence, sessionGeneration) {
  * stays in the editor and the form, marked unsaved against the sent baseline.
  */
 async function saveAll(captured, sessionGeneration) {
+  const promise = saveCaptured(captured, sessionGeneration);
+  state.saving = { path: captured.path, promise };
+  try {
+    return await promise;
+  } finally {
+    state.saving = null;
+  }
+}
+
+async function saveCaptured(captured, sessionGeneration) {
   const { path, editor, codeTexts, revision, values } = captured;
-  const stillHere = () => isOpenCurrent(captured.sequence, sessionGeneration) && state.openPath === path;
   let sourceHash = captured.sourceHash;
   for (const [filePath, text] of codeTexts) {
     const result = await editor.saveFile(filePath, text);
@@ -703,37 +734,38 @@ async function saveAll(captured, sessionGeneration) {
     if (!isSessionCurrent(sessionGeneration)) return null;
     sourceHash = file.sourceHash;
   }
-  // Settings are saved on the server; a 409 is shown, never silently overwritten.
+  let saved;
   try {
-    const saved = await workspaceApi.putSettings(path, revision, values);
-    if (!isSessionCurrent(sessionGeneration)) return null;
-    if (stillHere()) {
-      state.settings = saved;
-      // The saved baseline is the values that were sent, never the live form: text typed while
-      // the PUT was in flight stays and is marked unsaved against them (B2).
-      state.settingsTab.markSaved({ values, revision: saved?.revision ?? revision });
-    } else {
-      // Another strategy is open: the form is not touched. The captured path's baseline moves to
-      // the sent values; a draft typed meanwhile stays marked against them.
-      const draft = state.unsaved.settings(path);
-      state.unsaved.setSettings(path, draft ? draft.values : values, values);
-    }
+    saved = await workspaceApi.putSettings(path, revision, values);
   } catch (error) {
     if (!isSessionCurrent(sessionGeneration) || isStaleSessionRequest(error)) return null;
     if (error instanceof WorkspaceApiError && error.status === 409) {
       showError(`Settings conflict in ${path}: ${error.message}. The run was not started; reload the settings before saving again.`);
-      if (stillHere()) state.settingsTab.setSavedNote('Settings changed on the server; reload before saving.');
+      if (isOpenCurrent(captured.sequence, sessionGeneration) && state.openPath === path) {
+        state.settingsTab.setSavedNote('Settings changed on the server; reload before saving.');
+      }
     } else {
       showError(`Could not save settings of ${path}: ${error.message}. The run was not started.`);
     }
     return null;
+  }
+  if (!isSessionCurrent(sessionGeneration)) return null;
+  if (state.openPath === path && state.openReady) {
+    state.settings = saved;
+    state.settingsTab.markSaved({ values, revision: saved?.revision ?? revision });
+  } else {
+    // Another strategy is open (or this one is still loading): the form is not touched. The
+    // captured path's baseline moves to the sent values; a draft typed meanwhile stays marked
+    // against them.
+    const draft = state.unsaved.settings(path);
+    state.unsaved.setSettings(path, draft ? draft.values : values, values);
   }
   return sourceHash;
 }
 
 async function onSave() {
   const path = state.openPath;
-  if (!path || state.actionPending) return;
+  if (!state.openReady || state.actionPending || pathPending(path)) return;
   clearError();
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
@@ -759,7 +791,7 @@ async function onSave() {
 
 async function onRun() {
   const path = state.openPath;
-  if (!path || state.activeRun || state.actionPending) return;
+  if (!state.openReady || state.activeRun || state.actionPending || pathPending(path)) return;
   clearError();
   state.settingsTab.clearFieldErrors();
   const sessionGeneration = captureSessionGeneration();
@@ -828,6 +860,7 @@ async function onRun() {
 }
 
 function setActiveRun(active) {
+  activeRunSequence += 1;
   state.activeRun = active;
   const bar = $('run-active');
   const cancel = $('run-cancel');
@@ -847,27 +880,27 @@ function setActiveRun(active) {
   updateRunButtons();
 }
 
+function pathPending(path) {
+  return Boolean(path && (path === state.pendingDelete || path === state.pendingRename?.from || path === state.pendingRename?.to));
+}
+
 function updateRunButtons() {
   const run = $('strategy-run');
+  const fileBusy = Boolean(state.pendingRename || state.pendingDelete);
+  const busy = fileBusy || state.actionPending;
+  $('tree-rename').disabled = $('tree-delete').disabled = !state.openReady || busy;
+  $('tree-new').disabled = $('tree-clone').disabled = $('strategy-clone').disabled = fileBusy;
   const save = $('strategy-save');
-  const shared = state.openPath.startsWith('shared/');
-  const reason = state.loading
-    ? 'The strategy is still loading.'
-    : state.actionPending
-      ? 'A save or run is still in flight.'
-      : !state.openPath && !state.openBuiltIn
-        ? 'Open a strategy first.'
-        : state.openBuiltIn
-          ? 'Built-in strategies are read-only; clone to edit and run.'
-          : shared
-            ? 'Shared files are compiled with every strategy; select the strategy file to run.'
-            : state.activeRun
-              ? 'A run is active.'
-              : '';
+  save.disabled = !state.openReady || state.actionPending || pathPending(state.openPath);
+  let reason = '';
+  if (state.loading) reason = 'The strategy is still loading.';
+  else if (state.openBuiltIn) reason = 'Built-in strategies are read-only; clone to edit and run.';
+  else if (!state.openReady) reason = 'Open a strategy first.';
+  else if (save.disabled) reason = 'A file operation is still in flight.';
+  else if (state.openPath.startsWith('shared/')) reason = 'Shared files are compiled with every strategy; select the strategy file to run.';
+  else if (state.activeRun) reason = 'A run is active.';
   run.disabled = Boolean(reason);
   run.title = reason;
-  // While a strategy loads or a save/run is in flight, Save is disabled with the form (B3).
-  save.disabled = state.loading || state.actionPending || (!state.openPath && !state.openBuiltIn);
 }
 
 /**
@@ -881,7 +914,7 @@ async function pollActiveRun(runId) {
   const sessionGeneration = captureSessionGeneration();
   // What was on screen when the poll started: the run's result is shown only when its strategy
   // is still open and the reader has not picked another run since.
-  const context = { shownRunId: state.shownRun?.id ?? '' };
+  const selectionAtStart = runSelectionSequence;
   let failures = 0;
   const tick = async () => {
     if (!state.activeRun || state.activeRun.id !== runId) return;
@@ -914,16 +947,14 @@ async function pollActiveRun(runId) {
         runPath = row?.workspacePath ?? null;
       }
       if (!isSessionCurrent(sessionGeneration)) return;
-      const stillOpen = Boolean(runPath) && state.openPath === runPath;
-      const notPickedAnother = (state.shownRun?.id ?? '') === context.shownRunId;
-      if (stillOpen && notPickedAnother) {
-        // The run's strategy is still open and the reader has not picked another run: reload its
-        // runs and show the new result when it completed.
-        if (runs) {
-          state.runs = Array.isArray(runs.runs) ? runs.runs : [];
-          renderRunSelect();
-        }
-        if (status === 'completed') {
+      // Only the stable strategy id proves ownership. Neither a recorded path nor a corrupt
+      // settings file's path fallback may paint a result into a different strategy.
+      const stillOpen = state.openReady && Boolean(view?.strategyId)
+        && view.strategyId === state.settings?.id;
+      if (stillOpen && runs) {
+        state.runs = Array.isArray(runs.runs) ? runs.runs : [];
+        renderRunSelect();
+        if (status === 'completed' && selectionAtStart === runSelectionSequence) {
           await showRun(runId);
           return;
         }
@@ -959,10 +990,11 @@ async function onCancel() {
   const runId = state.activeRun.id;
   try {
     await workspaceApi.cancelRun(runId);
+    if (state.activeRun?.id !== runId) return;
     clearError();
     $('run-active').textContent = `Cancelling ${runId}…`;
   } catch (error) {
-    showError(`Could not cancel: ${error.message}`);
+    if (state.activeRun?.id === runId) showError(`Could not cancel: ${error.message}`);
   }
 }
 
@@ -1105,6 +1137,48 @@ function bottomItem(id, label, value, formatter, naReason = '') {
   el.append(valueSpan);
 }
 
+/**
+ * The same run's Lean "Sharpe Ratio" from the Lean statistics section, or null when it is not
+ * available: the section must be available, the entry must exist and the value must be finite.
+ * The parsed value wins; when the importer left it unparsed (it only parses % and $ values, so
+ * a plain ratio like "-44.943" arrives unparsed), a plain numeric raw text is read. Anything
+ * else — missing, unparseable, a formatted string — is null, never a guessed zero, and a
+ * percent or currency value is never read as the ratio.
+ */
+function leanSharpeRatio(doc) {
+  const lean = doc?.leanStatistics ?? doc?.LeanStatistics ?? null;
+  if (!lean || pick(lean, 'availability', 'Availability') !== 'available') return null;
+  const values = pick(lean, 'values', 'Values');
+  const entry = values && typeof values === 'object' ? values['Sharpe Ratio'] ?? null : null;
+  if (!entry) return null;
+  const unit = pick(entry, 'unit', 'Unit');
+  if (unit && unit !== 'ratio') return null;
+  const parsed = pick(entry, 'parsedValue', 'ParsedValue');
+  if (typeof parsed === 'number' && Number.isFinite(parsed)) return parsed;
+  const raw = pick(entry, 'rawValue', 'RawValue');
+  const text = typeof raw === 'number' ? String(raw) : (typeof raw === 'string' ? raw.trim() : '');
+  if (!/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The reason no Sharpe is shown when neither the ScoreCard nor the Lean statistics recorded a
+ * finite ratio: the load note, the scorecard's own reason, that the Lean statistics are
+ * unavailable, or that neither calculator recorded one — never a 0 or a guess.
+ */
+function sharpeNaReason() {
+  const doc = state.resultDoc;
+  if (state.resultNote) return state.resultNote;
+  const scoreReason = doc?.scoreCard ? pick(doc.scoreCard, 'reason', 'Reason') || '' : '';
+  if (scoreReason) return scoreReason;
+  const lean = doc?.leanStatistics ?? doc?.LeanStatistics ?? null;
+  if (lean && pick(lean, 'availability', 'Availability') !== 'available') {
+    return 'the Lean statistics of this run are unavailable';
+  }
+  return 'not recorded by the ScoreCard or the Lean statistics of this run';
+}
+
 function updateBottomBar() {
   const run = state.shownRun;
   bottomItem('bottom-status', 'Status', run ? (run.status ?? 'unknown') : null, String,
@@ -1130,10 +1204,19 @@ function updateBottomBar() {
     drawdown === null ? null : { value: drawdown, pct: drawdownPct },
     ({ value, pct }) => `${metric(value, currency)}${pct === null ? '' : ` (${metric(pct, 'percent')})`}`,
     drawdown === null ? naReason() : '');
-  const sharpe = scalar('sharpeRatio', 'SharpeRatio');
-  bottomItem('bottom-sharpe', 'Sharpe', sharpe,
-    (value) => metric(value, 'ratio'),
-    sharpe === null ? naReason() : '');
+  const scoreSharpe = scalar('sharpeRatio', 'SharpeRatio');
+  const sharpe = Number.isFinite(scoreSharpe) ? scoreSharpe : null;
+  // The ScoreCard's own ratio wins when the scorecard recorded one (zero included). Otherwise
+  // the same run's Lean "Sharpe Ratio" is used when it is finite and available, explicitly
+  // labelled with its source: the two are different calculators and are never conflated, and a
+  // missing value is never parsed as zero. When neither exists the reason is shown.
+  const leanSharpe = sharpe === null ? leanSharpeRatio(doc) : null;
+  bottomItem('bottom-sharpe', 'Sharpe',
+    sharpe ?? leanSharpe ?? null,
+    sharpe !== null
+      ? (value) => metric(value, 'ratio')
+      : (value) => `${metric(value, 'ratio')} (Lean statistics)`,
+    sharpe === null && leanSharpe === null ? sharpeNaReason() : '');
   const trades = scalar('tradeCount', 'TradeCount');
   bottomItem('bottom-trades', 'Trades', trades,
     (value) => String(value),
@@ -1144,6 +1227,10 @@ function updateBottomBar() {
 
 async function onClone() {
   clearError();
+  if (state.pendingRename || state.pendingDelete) {
+    showError('Wait for the rename or delete to finish before cloning.');
+    return;
+  }
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   if (state.openBuiltIn) {
@@ -1185,6 +1272,10 @@ async function onClone() {
 
 async function onNew() {
   clearError();
+  if (state.pendingRename || state.pendingDelete) {
+    showError('Wait for the rename or delete to finish before creating a file.');
+    return;
+  }
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   const target = await askText('New strategy', 'File path for the new strategy (the class name comes from the file name):', 'NewStrategy.cs');
@@ -1206,12 +1297,20 @@ async function onRename() {
     showError('Open a workspace strategy first (built-ins are read-only).');
     return;
   }
+  if (state.pendingRename || state.pendingDelete) {
+    showError('A rename or delete is already in flight; wait for it to finish.');
+    return;
+  }
   clearError();
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   const stillHere = () => isOpenCurrent(sequence, sessionGeneration) && state.openPath === path;
   const target = await askText('Rename or move', 'New path:', path);
   if (!target || target === path || !stillHere()) return;
+  // Both paths are protected while the rename is in flight: opening either could create edits
+  // the completing move would overwrite or drop (openStrategy refuses them).
+  state.pendingRename = { from: path, to: target };
+  updateRunButtons();
   try {
     const editor = await ensureEditor();
     if (!stillHere()) return;
@@ -1232,15 +1331,28 @@ async function onRename() {
     } catch {
       // Keep the old baseline (see above).
     }
-    editor.moveModel(path, moved.path, baselineText, baselineHash);
-    state.unsaved.move(path, moved.path);
-    if (!stillHere()) return;
+    if (!editor.moveModel(path, moved.path, baselineText, baselineHash)) {
+      // The move was refused: a different file's unsaved edits sit at the target path (a file
+      // created there while the rename was in flight). They are never overwritten, so the
+      // drafts stay at the old key too; the server side is renamed and the message says so.
+      showError(`Renamed on the server, but unsaved edits at ${moved.path} were kept in the editor; `
+        + 'save or discard them, then reopen the strategy.');
+    } else {
+      state.unsaved.move(path, moved.path);
+    }
+    // The tree is refreshed whatever strategy is open: a rename confirmed while another
+    // strategy is open must not leave a stale entry for the old path (it would open a 404).
+    // Only the re-open below depends on what is open; the tree repaint never touches it.
     await refreshTree();
     if (!stillHere()) return;
+    state.pendingRename = null;
     await openStrategy(moved.path);
   } catch (error) {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
     showError(`Could not rename: ${error.message}`);
+  } finally {
+    state.pendingRename = null;
+    updateRunButtons();
   }
 }
 
@@ -1248,6 +1360,10 @@ async function onDelete() {
   const path = state.openPath;
   if (!path) {
     showError('Open a workspace strategy first (built-ins are read-only).');
+    return;
+  }
+  if (state.pendingDelete || state.pendingRename) {
+    showError('A delete or rename is already in flight; wait for it to finish.');
     return;
   }
   clearError();
@@ -1269,12 +1385,17 @@ async function onDelete() {
     + ' Past runs are kept and the strategy can be restored from the trash.',
     'Move to trash');
   if (!ok || !isOpenCurrent(sequence, sessionGeneration)) return;
+  // While the POST is in flight the target is protected: the editor refuses new edits to the
+  // shown file, the settings form is disabled, opening the path is refused (openStrategy) and
+  // Save/Run are off — so a completing delete cannot drop edits made meanwhile. Any other
+  // strategy stays openable and editable.
+  const editor = state.editor;
+  state.pendingDelete = path;
+  editor.protect(path);
+  state.settingsTab.setEnabled(false);
+  updateRunButtons();
   try {
-    const editor = await ensureEditor();
-    if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return;
-    const hash = editor.sourceHashOf?.(path) ?? (await workspaceApi.getFile(path)).sourceHash;
-    if (!isOpenCurrent(sequence, sessionGeneration) || state.openPath !== path) return;
-    await workspaceApi.deleteStrategy({ path, sourceHash: hash });
+    await workspaceApi.deleteStrategy({ path, sourceHash: editor.sourceHashOf(path) });
     // The server confirmed the delete: the code model and the drafts of the captured path are
     // dropped whatever strategy is open by now (B3), so a new file created at the old path never
     // shows this strategy's old text. Unsaved shared/** edits are not touched (B4).
@@ -1285,6 +1406,7 @@ async function onDelete() {
     if (clearsOpen) {
       state.openPath = '';
       state.loading = false;
+      state.openReady = false;
       state.settings = null;
       state.settingsProblem = '';
       state.parameters = null;
@@ -1295,6 +1417,18 @@ async function onDelete() {
       state.resultId = '';
       state.resultNote = '';
       afterDelete = beginOpen();
+      // Invalidate every in-flight result read of the deleted run: its generation is stale now,
+      // so a late trades walk or chart answer cannot paint under the no-run note. The selection
+      // and the trade navigation are cleared with it, and every Results sub-tab keeps a useful
+      // no-run state (results-tab shows the note instead of rendering a null document).
+      beginResultLoad(`deleted:${path}`);
+      selection.clear();
+      selection.setTrades([]);
+      retainTrades('');
+      retainCharts('');
+      retainCurve('');
+      destroyCharts();
+      updateTradeNav();
     }
     await refreshTree();
     if (!clearsOpen) return;
@@ -1313,7 +1447,12 @@ async function onDelete() {
     rerenderTree();
   } catch (error) {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
+    if (!state.settingsProblem) state.settingsTab.setEnabled(true);
     showError(`Could not delete: ${error.message}`);
+  } finally {
+    state.pendingDelete = '';
+    editor.protect(null);
+    updateRunButtons();
   }
 }
 
@@ -1349,6 +1488,10 @@ async function onViewSource() {
 async function onRestoreRun() {
   if (!state.shownRun) return;
   clearError();
+  if (state.pendingRename || state.pendingDelete) {
+    showError('Wait for the rename or delete to finish before restoring a file.');
+    return;
+  }
   const sessionGeneration = captureSessionGeneration();
   const sequence = openSequence;
   const runId = state.shownRun.id;
@@ -1431,7 +1574,10 @@ function wireEvents() {
   $('run-restore').addEventListener('click', () => { void onRestoreRun(); });
   $('run-select').addEventListener('change', (event) => {
     const runId = event.target.value;
-    if (runId) void showRun(runId);
+    if (runId) {
+      runSelectionSequence++;
+      void showRun(runId);
+    }
   });
   $('source-dialog-close').addEventListener('click', closeSourceDialog);
 
@@ -1541,9 +1687,13 @@ async function boot() {
   }
   if (url.sub) state.resultsTab.activate(url.sub);
   // Reflect a run that is active (started here or elsewhere) so Cancel is available, and start
-  // polling it: after a reload the poll must run again and end with Run enabled (B5).
+  // polling it: after a reload the poll must run again and end with Run enabled (B5). The list
+  // answer is adopted only when no run became active or ended since the list began: a stale
+  // snapshot must never replace a newer active run or clear its Cancel.
+  const listSequence = activeRunSequence;
   try {
     const runs = await workspaceApi.listAllRuns();
+    if (activeRunSequence !== listSequence) return;
     const active = (Array.isArray(runs) ? runs : []).find((run) => !TerminalStatuses.has(run.status));
     if (active) {
       setActiveRun({ id: active.id, label: active.strategy ?? active.id });

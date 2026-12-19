@@ -180,6 +180,9 @@ namespace QuantConnect.Tests.Algorithm
         {
             // A real engine run of a strategy that never enables the ScoreCard itself: the switch
             // only samples and writes artifacts, so orders and closed trades must be identical.
+            // Both runs go through the real production PostInitialize, and the with-run must
+            // actually have the ScoreCard on — a switch that did nothing would pass a pure
+            // orders/trades comparison.
             var without = RunSmaCross(new Dictionary<string, string>());
             var with = RunSmaCross(new Dictionary<string, string>
             {
@@ -187,13 +190,35 @@ namespace QuantConnect.Tests.Algorithm
             });
 
             Assert.AreNotEqual(0, without.TradeCount, "the strategy trades on the sample data");
+            Assert.IsFalse(without.ScoreCardEnabled,
+                "without the parameter the production PostInitialize leaves the ScoreCard off");
+            Assert.IsTrue(with.ScoreCardEnabled,
+                "the production PostInitialize turned the ScoreCard on for the with-run");
             Assert.AreEqual(without.Orders, with.Orders,
                 "the switch must not change the orders");
             Assert.AreEqual(without.Trades, with.Trades,
                 "the switch must not change the closed trades");
         }
 
-        private static (string Orders, string Trades, int TradeCount) RunSmaCross(
+        [Test]
+        public void ProductionPostInitializeTakesTheStartingEquityAfterTheOverrides()
+        {
+            // The real engine run goes through WLStrategyBase.PostInitialize, which applies
+            // Studio's overrides before the switch reads the cash: the ScoreCard's starting
+            // equity is the overridden cash, not the strategy's own SetCash value.
+            var run = RunSmaCross(new Dictionary<string, string>
+            {
+                [WLStrategyBase.StudioScoreCardKey] = "true",
+                [WLStrategyBase.StudioCashKey] = "50000"
+            });
+
+            Assert.IsTrue(run.ScoreCardEnabled, "the switch turned the ScoreCard on");
+            Assert.AreEqual(50000m, run.ScoreCardStartingEquity,
+                "the starting equity is the cash after Studio's own overrides were applied");
+        }
+
+        private static (string Orders, string Trades, int TradeCount, bool ScoreCardEnabled,
+            decimal ScoreCardStartingEquity) RunSmaCross(
             Dictionary<string, string> parameters)
         {
             Config.Reset();
@@ -224,7 +249,15 @@ namespace QuantConnect.Tests.Algorithm
                     trade.Quantity, trade.EntryPrice, trade.ExitPrice, trade.ProfitLoss,
                     trade.TotalFees, trade.Direction))
                 .ToArray();
-            return (string.Join("\n", orders), string.Join("\n", trades), closedTrades.Count);
+            // The ScoreCard state the production PostInitialize left in the run algorithm.
+            var options = typeof(WLStrategyBase)
+                .GetField("_wlScoreCardOptions", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.GetValue(algorithm);
+            var startingEquity = typeof(WLStrategyBase)
+                .GetField("_wlScoreCardStartingEquity", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.GetValue(algorithm);
+            return (string.Join("\n", orders), string.Join("\n", trades), closedTrades.Count,
+                options != null, startingEquity is decimal equity ? equity : 0m);
         }
 
         private static DateTime Utc(int year, int month, int day) =>
@@ -239,8 +272,11 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         /// <summary>
-        /// A strategy that never enables the ScoreCard itself. FinishSetup runs the same two seams
-        /// PostInitialize runs, in the same order: Studio's overrides, then the switch.
+        /// A strategy that never enables the ScoreCard itself. FinishSetup runs the real
+        /// production PostInitialize (WLStrategyBase.PostInitialize): Studio's overrides, then
+        /// the switch, then the charts switch and the engine's own post-initialize — the same
+        /// code path a real run takes, so these tests do not pass behind a helper's duplicate
+        /// sequence.
         /// </summary>
         private class SwitchProbe : WLStrategyBase
         {
@@ -261,11 +297,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public WLBacktestReport Report => WLBacktestReport;
 
-            public void FinishSetup()
-            {
-                ApplyStudioOverrides();
-                InitializeWLStudioScoreCard();
-            }
+            public void FinishSetup() => PostInitialize();
 
             public void Complete() => OnEndOfAlgorithm();
 
@@ -286,6 +318,11 @@ namespace QuantConnect.Tests.Algorithm
             {
                 SetCash(100m);
                 SetTimeZone("America/Los_Angeles");
+                // The real PostInitialize refuses an end date before the start date, and a bare
+                // probe has no data feed to create the default benchmark security with.
+                SetStartDate(2024, 1, 1);
+                SetEndDate(2024, 12, 31);
+                SetBenchmark((_) => 100m);
             }
 
             protected override void Initialize(BarHistory bars)
