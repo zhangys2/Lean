@@ -37,6 +37,42 @@ public sealed class WorkspacePageBrowserTests
         "    }\n" +
         "}\n";
 
+    /// <summary>A minimal WLStrategyBase strategy that declares no Studio capabilities.</summary>
+    private const string PlainStrategySource = "using QuantConnect;\n" +
+        "using QuantConnect.Algorithm.WLStyle;\n" +
+        "using QuantConnect.Data;\n" +
+        "\n" +
+        "namespace WorkspaceStrategies\n" +
+        "{\n" +
+        "    public sealed class PlainStrategy : WLStrategyBase\n" +
+        "    {\n" +
+        "        public override void Initialize()\n" +
+        "        {\n" +
+        "            SetStartDate(2013, 10, 7);\n" +
+        "            SetEndDate(2013, 10, 11);\n" +
+        "            SetCash(100000);\n" +
+        "            AddEquity(\"SPY\", Resolution.Minute);\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Initialize(BarHistory bars)\n" +
+        "        {\n" +
+        "        }\n" +
+        "\n" +
+        "        protected override void Execute(BarHistory bars, int idx)\n" +
+        "        {\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+
+    /// <summary>Writes a strategy's settings file directly (the shape the store serves).</summary>
+    private static void WriteSettings(BacktestRoots roots, string path, string id, string settingsJson)
+    {
+        var directory = Path.Combine(roots.Strategy, ".studio", "strategies");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, path + ".json"),
+            "{\"id\": \"" + id + "\", \"settings\": " + settingsJson + "}");
+    }
+
     // The deterministic result tree the stager publishes into a held run folder: six closed
     // trades over three symbols (three wins, two losses, one flat; net 24.5), a seven-point
     // equity curve and one small valid SPY chart artifact.
@@ -192,6 +228,31 @@ public sealed class WorkspacePageBrowserTests
         return overrides;
     }
 
+    /// <summary>Overrides for a page session whose runs execute on the real local Lean engine
+    /// (the launcher and data of the checkout, as WorkspaceRunRealEngineTests uses).</summary>
+    private static Dictionary<string, string> RealPageOverrides(BacktestRoots roots, int port)
+    {
+        var dotnet = RealDotnet();
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Studio:Backtests:LauncherKind"] = "dotnet",
+            ["Studio:Backtests:LauncherConfig"] = "Launcher/config.json",
+            ["Studio:Backtests:LauncherAssembly"] = "Launcher/bin/Release/QuantConnect.Lean.Launcher.dll",
+            ["Studio:Backtests:AlgorithmAssembly"] = "Launcher/bin/Release/QuantConnect.Algorithm.CSharp.dll",
+            ["Studio:Backtests:WorkingDirectory"] = "Launcher/bin/Release",
+            ["Studio:Backtests:DotnetPath"] = dotnet,
+            ["Studio:Backtests:TimeoutSeconds"] = "300",
+            ["Studio:Editor:DotnetPath"] = dotnet,
+            // roots.Lean is the shared checkout for real-engine runs, so the build root comes
+            // from roots.Results (always in scratch), never from ScratchParent(roots).
+            ["Studio:Editor:BuildRoot"] = Path.Combine(
+                Directory.GetParent(Path.TrimEndingDirectorySeparator(roots.Results))!.FullName, "build"),
+            ["Studio:Editor:TimeoutSeconds"] = "300",
+            ["Studio:Port"] = port.ToString(),
+            ["Studio:AllowedOrigins:0"] = $"http://127.0.0.1:{port}"
+        };
+    }
+
     /// <summary>Publishes the staged result tree into a held run folder and releases the gate.</summary>
     private static void StageRichResult(string runDirectory)
     {
@@ -269,13 +330,20 @@ public sealed class WorkspacePageBrowserTests
         public string DevToolsPort { get; }
 
         public static async Task<PageSession> StartAsync(BacktestRoots roots, string chromium,
-            string launcher, bool stageRuns)
+            string launcher, bool stageRuns, bool realEngine = false)
         {
             var port = FreePort();
-            var overrides = PageOverrides(roots, port, launcher);
+            var overrides = realEngine
+                ? RealPageOverrides(roots, port)
+                : PageOverrides(roots, port, launcher);
             var app = J2Round2TestHost.CreateApp(roots, overrides);
             await app.StartAsync();
-            var profile = Path.Combine(WorkspaceRunApiTests.ScratchParent(roots), "chromium-profile");
+            // roots.Lean may be the shared checkout for real-engine runs, so derive the
+            // profile from roots.Results (always in scratch) and the unique port: a stale
+            // DevToolsActivePort from an earlier session can then never be picked up.
+            var profile = Path.Combine(
+                Directory.GetParent(Path.TrimEndingDirectorySeparator(roots.Results))!.FullName,
+                "chromium-profile-" + port);
             Directory.CreateDirectory(profile);
             var start = new ProcessStartInfo
             {
@@ -448,27 +516,187 @@ public sealed class WorkspacePageBrowserTests
     }
 
     [Test]
-    public async Task ScreenshotsEveryTabAtBothWidthsOnlyWhenRequested()
+    public async Task SettingsDraftSurvivesSwitchingAndSavePersistsIt()
     {
         var chromium = Chromium();
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
-        var roots = BacktestTestSupport.NewScratch("ws-page-shots");
+        var roots = BacktestTestSupport.NewScratch("ws-page-settings-draft");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("settings-draft", 180);
+    }
+
+    [Test]
+    public async Task LoadingDisablesTheFormSaveAndRun()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-loading");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("loading-disables", 180);
+    }
+
+    [Test]
+    public async Task LateFileAndParametersAnswersNeverPaint()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-late2");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        WriteSettings(roots, "Beta.cs", "fedcba9876543210fedcba9876543210", "{\"startingCapital\": 54321}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("late-answers-2", 180);
+    }
+
+    [Test]
+    public async Task RenameMovesDraftsAndDeleteDropsThem()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-rename-drafts");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        WriteSettings(roots, "Alpha.cs", "0123456789abcdef0123456789abcdef", "{\"startingCapital\": 11111}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("rename-delete-drafts", 240);
+    }
+
+    [Test]
+    public async Task ActiveRunIsTrackedAcrossSwitchesAndReload()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-run-tracking");
         File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
-        var shotsDir = Environment.GetEnvironmentVariable("STUDIO_SHOTS_DIR") ?? string.Empty;
+        File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
-        await session.RunDriverAsync("screenshots", 360, shotsDir);
+        await session.RunDriverAsync("run-tracking", 600);
+    }
+
+    [Test]
+    public async Task ChoosingARunClearsNumbersAndAFailedLoadKeepsTheReason()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-run-switch");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("run-switch-clears", 420);
+    }
+
+    [Test]
+    public async Task LeavingWithUnsavedEditsTriggersTheBrowserWarning()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-beforeunload");
+        File.WriteAllText(Path.Combine(roots.Strategy, "Alpha.cs"), AlphaSource);
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("beforeunload", 180);
+    }
+
+    [Test]
+    public async Task CorruptSettingsStillOpensCodeAndRuns()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-corrupt");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("corrupt-settings", 420, "before");
+        var settingsFile = Path.Combine(roots.Strategy, ".studio", "strategies", "PageStrategy.cs.json");
+        Assert.IsTrue(File.Exists(settingsFile), "the run created the settings file");
+        File.WriteAllText(settingsFile, "{ this is not json");
+        await session.RunDriverAsync("corrupt-settings", 180, "after");
+    }
+
+    [Test]
+    public async Task UnsupportedSettingsAreDisabledWithTheReasonAndNotSent()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-capabilities");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        File.WriteAllText(Path.Combine(roots.Strategy, "Plain.cs"), PlainStrategySource);
+        WriteSettings(roots, "Plain.cs", "0123456789abcdef0123456789abcdef",
+            "{\"symbols\": [\"SPY\"], \"startingCapital\": 7777}");
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("capabilities", 420);
+    }
+
+    [Test]
+    public async Task ChartTabNamesTheSymbolsLeftOutOfCapture()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-capture-left-out");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("capture-left-out", 420);
+    }
+
+    [Test]
+    public async Task BySymbolRowFiltersPositionsToExactlyThatSymbol()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-bysymbol-exact");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("bysymbol-exact", 420);
+    }
+
+    [Test]
+    public async Task LayoutFitsTheWindowAtBothWidthsOnEveryTab()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-layout");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("layout", 420);
+    }
+
+    [Test]
+    public async Task RealRunMatchesTheResultApiAndSavesScreenshotsOnlyWhenRequested()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var checkout = BacktestTestSupport.RepoRoot;
+        var launcher = Path.Combine(checkout, "Launcher", "bin", "Release", "QuantConnect.Lean.Launcher.dll");
+        var spyData = Path.Combine(checkout, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip");
+        if (!File.Exists(launcher) || !File.Exists(spyData) || !File.Exists(RealDotnet()))
+        {
+            Assert.Inconclusive("Release solution or SPY sample data not present");
+        }
+        var scratch = BacktestTestSupport.NewScratch("ws-page-real-run");
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        var shotsDir = Environment.GetEnvironmentVariable("STUDIO_SHOTS_DIR") ?? string.Empty;
+        await using var session = await PageSession.StartAsync(roots, chromium, string.Empty,
+            stageRuns: false, realEngine: true);
+        await session.RunDriverAsync("real-run", 900, shotsDir);
         if (shotsDir == string.Empty)
         {
             // Without STUDIO_SHOTS_DIR the driver captures nothing; nothing may appear on disk.
-            var scratch = WorkspaceRunApiTests.ScratchParent(roots);
-            Assert.IsEmpty(Directory.GetFiles(scratch, "*.png", SearchOption.AllDirectories),
+            // Scan the scratch tree only: roots.Lean is the shared checkout here, so
+            // ScratchParent(roots) would walk every worktree under the git parent.
+            var scratchRoot = Directory.GetParent(Path.TrimEndingDirectorySeparator(roots.Results))!.FullName;
+            Assert.IsEmpty(Directory.GetFiles(scratchRoot, "*.png", SearchOption.AllDirectories),
                 "without STUDIO_SHOTS_DIR the screenshot test must save nothing");
         }
         else
         {
-            // 4 tabs + 5 extra result sub-tabs, at two widths.
-            Assert.AreEqual(18, Directory.GetFiles(shotsDir, "*.png").Length,
-                "every tab and sub-tab at 1600px and 400px");
+            // 4 tabs + 6 result sub-tabs at two widths, the phone tree drawer, a selected trade.
+            Assert.AreEqual(20, Directory.GetFiles(shotsDir, "*.png").Length,
+                "every tab and sub-tab at 1600px and 400px, plus the drawer and a selected trade");
         }
     }
 }

@@ -103,17 +103,36 @@ async function navigate(url) {
   await waitFor(`load of ${url}`, 'document.readyState === "complete"');
 }
 
-/** Clicks the element through the DOM; refuses disabled or hidden ones. */
+/**
+ * Clicks the element through the DOM, but only when it is really clickable: present, not
+ * disabled, not inside a hidden subtree, visible, and not covered at its centre (the topmost
+ * element at the centre point must be the element or one of its descendants). This is what
+ * catches a dialog or overlay covering the page — a plain .click() would sail past it.
+ */
 async function click(selector) {
   const state = await evaluate(`(() => {
     const element = document.querySelector(${JSON.stringify(selector)});
     if (!element) return null;
     if (element.disabled || element.closest('[hidden]')) return 'unclickable';
+    const style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') return 'unclickable';
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return 'unclickable';
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+    const top = document.elementFromPoint(cx, cy);
+    if (!top || (top !== element && !element.contains(top))) {
+      return 'covered by ' + (top ? (top.id || top.className || top.tagName) : 'nothing');
+    }
     element.click();
     return 'clicked';
   })()`);
   if (!state) fail(`no element ${selector}`);
-  if (state === 'unclickable') fail(`${selector} is not clickable`);
+  if (state === 'unclickable') fail(`${selector} is not clickable (hidden or disabled)`);
+  if (state === 'offscreen') fail(`${selector} is offscreen`);
+  if (state.startsWith('covered')) fail(`${selector} is ${state}`);
 }
 
 /** Clicks the tree item (or other button) whose label text equals the given name. */
@@ -122,10 +141,22 @@ async function clickLabel(selector, name) {
     const element = [...document.querySelectorAll(${JSON.stringify(selector)})]
       .find((node) => node.firstChild && node.firstChild.textContent === ${JSON.stringify(name)});
     if (!element) return null;
+    if (element.disabled || element.closest('[hidden]')) return 'unclickable';
+    const style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') return 'unclickable';
+    element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return 'unclickable';
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+    const top = document.elementFromPoint(cx, cy);
+    if (!top || (top !== element && !element.contains(top))) return 'covered';
     element.click();
     return 'clicked';
   })()`);
   if (!state) fail(`no ${selector} labelled ${name}`);
+  if (state !== 'clicked') fail(`${selector} labelled ${name} is not clickable (${state})`);
 }
 
 /**
@@ -168,6 +199,36 @@ async function pressKey(key) {
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }))`);
 }
 
+/** Sets a select's value and fires the change event the page listens to. */
+async function selectOption(selector, value) {
+  const ok = await evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)});
+    if (!element) return false;
+    element.value = ${JSON.stringify(value)};
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  if (!ok) fail(`no element ${selector} to select in`);
+}
+
+/** Fetches JSON from the page's own API (same origin, with the session cookie). */
+async function apiJson(path) {
+  return evaluate(`(async () => {
+    const response = await fetch(${JSON.stringify(path)}, { credentials: 'same-origin' });
+    return { status: response.status, total: response.headers.get('X-Total-Count'),
+      body: await response.json() };
+  })()`);
+}
+
+/** The Monaco cursor position of the first editor, or null. */
+async function editorPosition() {
+  return evaluate(`(() => {
+    const editors = window.monaco?.editor?.getEditors?.() ?? [];
+    const position = editors[0]?.getPosition?.();
+    return position ? { line: position.lineNumber, column: position.column } : null;
+  })()`);
+}
+
 /**
  * A wait expression for text rendered in the Monaco view: Monaco writes spaces
  * as non-breaking spaces (U+00A0), so the rendered text is normalized before
@@ -192,6 +253,15 @@ async function openFromTree(path) {
     const notice = document.querySelector('#panel-settings > .card');
     return !!field && !field.disabled && (!notice || notice.hidden);
   })()`);
+}
+
+/** Opens a strategy from the tree and waits for the load to finish (Save enabled again),
+ *  without requiring the form to be enabled — a capability-disabled or corrupt-settings
+ *  strategy keeps fields disabled. */
+async function openFromTreeLoaded(path) {
+  await clickLabel('#tree-groups button', treeLabel(path));
+  await waitFor(`strategy ${path} open`, `document.getElementById('strategy-name').textContent === ${JSON.stringify(path)}`);
+  await waitFor(`strategy ${path} finished loading`, `!document.getElementById('strategy-save').disabled`);
 }
 
 /** Waits until the workspace shows a completed run in the bottom bar. */
@@ -240,6 +310,30 @@ async function externalSave(path, appendText) {
   if (result !== 200) fail(`external save of ${path} returned ${result}`);
 }
 
+/**
+ * Rewrites the saved source of a file through the editor API (another client would do the
+ * same), replacing one exact snippet. The page keeps one editor model per path, so the
+ * caller must reload the page before the run to make the editor read the saved text.
+ */
+async function externalRewrite(path, find, replace) {
+  const result = await evaluate(`(async () => {
+    const csrf = document.cookie.split(';').map((c) => c.trim())
+      .find((c) => c.startsWith('studio-csrf='))?.slice('studio-csrf='.length);
+    const file = await (await fetch('/api/editor/files/${path}', { credentials: 'same-origin' })).json();
+    if (typeof file.text !== 'string' || !file.text.includes(${JSON.stringify(find)})) return -1;
+    const response = await fetch('/api/editor/files/${path}', {
+      method: 'PUT', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+      body: JSON.stringify({
+        text: file.text.replace(${JSON.stringify(find)}, ${JSON.stringify(replace)}),
+        baseSourceHash: file.sourceHash
+      })
+    });
+    return response.status;
+  })()`);
+  if (result !== 200) fail(`external rewrite of ${path} returned ${result}`);
+}
+
 function assertNoConsoleErrors() {
   if (consoleErrors.length > 0) fail(`console errors: ${consoleErrors.join(' | ')}`);
 }
@@ -260,9 +354,9 @@ if (scenario === 'page-flow') {
   step('tree loaded');
 
   await click('#tree-new');
-  await waitFor('the New dialog', `!!document.querySelector('.workspace-dialog-card input')`);
-  await typeInto('.workspace-dialog-card input', 'Created.cs');
-  await click('.workspace-dialog-card button[type="submit"]');
+  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Created.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
   await waitFor('Created.cs open', `document.getElementById('strategy-name').textContent === 'Created.cs'`);
   await waitFor('the template parameters listed', `!!document.querySelector('[data-field="parameter:Fast"]')`);
   step('created Created.cs from the template');
@@ -453,6 +547,18 @@ if (scenario === 'page-flow') {
   }
   const runs = await runOptions();
   if (runs.length !== 0) fail('a compile error must not start a run');
+  // The editor really moved to the error line: the cursor sits on the line of the first error
+  // diagnostic, not just the list naming it (the diagnostic text names file:line:column).
+  const firstErrorLine = await evaluate(`(() => {
+    const button = document.querySelector('#code-editor-root [data-role="diagnostics"] button');
+    const match = button && button.textContent.match(/error\\s+\\S+\\s+\\S+:(\\d+):/);
+    return match ? Number(match[1]) : null;
+  })()`);
+  if (!firstErrorLine) fail('no error diagnostic line to compare the cursor against');
+  const position = await editorPosition();
+  if (!position || position.line !== firstErrorLine) {
+    fail(`the editor cursor is at ${JSON.stringify(position)}, not the first error line ${firstErrorLine}`);
+  }
   step(`compile error lands on the line: ${diagnostics.slice(0, 160)}`);
 
   assertNoConsoleErrors();
@@ -493,9 +599,9 @@ if (scenario === 'page-flow') {
   step('run completed before the rename');
 
   await click('#tree-rename');
-  await waitFor('the rename dialog', `!!document.querySelector('.workspace-dialog-card input')`);
-  await typeInto('.workspace-dialog-card input', 'Renamed.cs');
-  await click('.workspace-dialog-card button[type="submit"]');
+  await waitFor('the rename dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Renamed.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
   await waitFor('Renamed.cs open', `document.getElementById('strategy-name').textContent === 'Renamed.cs'`);
   await waitFor('the runs kept after the rename', `document.getElementById('run-select').options.length === 2`);
   await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -511,9 +617,9 @@ if (scenario === 'page-flow') {
   step('view source shows the recorded source');
 
   await click('#run-restore');
-  await waitFor('the restore dialog', `!!document.querySelector('.workspace-dialog-card input')`);
-  await typeInto('.workspace-dialog-card input', 'Restored.cs');
-  await click('.workspace-dialog-card button[type="submit"]');
+  await waitFor('the restore dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Restored.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
   await waitFor('Restored.cs open', `document.getElementById('strategy-name').textContent === 'Restored.cs'`);
   await waitFor('the restored file in the tree', `(() => {
     return [...document.querySelectorAll('#tree-groups button')]
@@ -587,17 +693,608 @@ if (scenario === 'page-flow') {
   step('the late answer never painted');
 
   assertNoConsoleErrors();
-} else if (scenario === 'screenshots') {
-  // Capture every tab and result sub-tab at 1600px and 400px. The shots directory is
-  // argv[0]; when it is empty nothing is captured and nothing is written.
-  const shotsDir = args[0] ?? '';
+} else if (scenario === 'settings-draft') {
+  // B1: unsaved settings survive switching, restored as a draft against the server baseline.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  await waitFor('Alpha settings loaded', `document.querySelector('[data-field="startingCapital"]').value === '11111'`);
+  await typeInto('[data-field="startingCapital"]', '50000');
+  await waitFor('Alpha marked dirty', `document.getElementById('tree-groups').textContent.includes('•')`);
+  step('Alpha settings edited and marked dirty');
+
+  await openFromTree('Beta.cs');
+  await openFromTree('Alpha.cs');
+  await waitFor('the draft restored', `document.querySelector('[data-field="startingCapital"]').value === '50000'`);
+  const dot = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('#tree-groups button')]
+      .find((node) => node.firstChild && node.firstChild.textContent === 'Alpha');
+    return !!button && button.textContent.includes('•');
+  })()`);
+  if (!dot) fail('Alpha lost its unsaved mark after the switch back');
+  step('switching back restores the settings draft, still marked unsaved');
+
+  await click('#strategy-save');
+  await waitFor('the draft saved', `!document.getElementById('tree-groups').textContent.includes('•')`);
+  const saved = await apiJson('/api/workspace/settings?path=Alpha.cs');
+  if (saved.body?.settings?.startingCapital !== 50000) {
+    fail(`the saved settings are ${JSON.stringify(saved.body?.settings)}`);
+  }
+  step('save persists the restored draft');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'loading-disables') {
+  // B3: while a strategy loads, its form and Save/Run are disabled.
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/settings*', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (params.request.url.includes('path=Beta.cs')) {
+      heldRequests.set('beta-settings', params.requestId);
+      step('held Beta settings response');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  await clickLabel('#tree-groups button', 'Beta');
+  await waitFor('Beta named open', `document.getElementById('strategy-name').textContent === 'Beta.cs'`);
+  await waitFor('the form and buttons disabled while loading', `(() => {
+    const field = document.querySelector('[data-field="symbols"]');
+    return !!field && field.disabled
+      && document.getElementById('strategy-save').disabled
+      && document.getElementById('strategy-run').disabled;
+  })()`);
+  step('form and Save/Run are disabled while Beta loads');
+  const held = heldRequests.get('beta-settings');
+  if (!held) fail('Beta settings request was never held');
+  await send('Fetch.continueRequest', { requestId: held });
+  await waitFor('the form enabled after the load', `(() => {
+    const field = document.querySelector('[data-field="symbols"]');
+    return !!field && !field.disabled && !document.getElementById('strategy-save').disabled;
+  })()`);
+  step('the form and Save are enabled once Beta has loaded');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'late-answers-2') {
+  // B2: late file and parameters answers from the previous strategy never paint over the current one.
+  await send('Fetch.enable', { patterns: [
+    { urlPattern: '*api/editor/files/Alpha.cs*', requestStage: 'Request' },
+    { urlPattern: '*api/workspace/parameters*', requestStage: 'Request' }
+  ] });
+  fetchHandler = (params) => {
+    if (params.request.url.includes('Alpha.cs')) {
+      const key = params.request.url.includes('parameters') ? 'alpha-parameters' : 'alpha-file';
+      heldRequests.set(key, params.requestId);
+      step(`held an Alpha answer (${key})`);
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await clickLabel('#tree-groups button', 'Alpha');
+  await waitFor('Alpha named open', `document.getElementById('strategy-name').textContent === 'Alpha.cs'`);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await clickLabel('#tree-groups button', 'Beta');
+  await waitFor('Beta open with its own settings', `(() => {
+    const field = document.querySelector('[data-field="startingCapital"]');
+    return document.getElementById('strategy-name').textContent === 'Beta.cs' && field && field.value === '54321';
+  })()`);
+  step('Beta open while Alpha answers are held');
+  for (const key of ['alpha-file', 'alpha-parameters']) {
+    const held = heldRequests.get(key);
+    if (held) await send('Fetch.continueRequest', { requestId: held });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const state = await evaluate(`(() => ({
+    name: document.getElementById('strategy-name').textContent,
+    capital: document.querySelector('[data-field="startingCapital"]')?.value,
+    betaText: (window.monaco?.editor?.getModels?.() ?? [])
+      .find((model) => model.uri.toString().includes('Beta.cs'))?.getValue?.() ?? '',
+    error: document.getElementById('workspace-error').hidden ? '' : document.getElementById('workspace-error').textContent
+  }))()`);
+  if (state.name !== 'Beta.cs' || state.capital !== '54321') {
+    fail(`the late Alpha answer painted over Beta: ${JSON.stringify(state)}`);
+  }
+  if (!state.betaText.includes('class Beta')) {
+    fail(`the editor does not show Beta's text: ${state.betaText.slice(0, 80)}`);
+  }
+  if (state.error) fail(`unexpected error box: ${state.error}`);
+  step('the late file and parameters answers never painted over Beta');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'rename-delete-drafts') {
+  // B4: rename moves the unsaved code and settings; delete warns and drops them; a new file at
+  // the old path never shows the old text.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  await click('#tab-code');
+  await waitFor('Monaco mounted', `!!document.querySelector('#code-editor-root .monaco-editor textarea')`);
+  await waitEditorLoaded();
+  const original = await readEditorText();
+  await setEditorText(`// unsaved edit of Alpha\n${original}`);
+  await typeInto('[data-field="startingCapital"]', '50000');
+  await waitFor('Alpha marked dirty', `document.getElementById('tree-groups').textContent.includes('•')`);
+  step('Alpha edited (code and settings) and marked dirty');
+
+  await click('#tree-rename');
+  await waitFor('the rename dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Gamma.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor('Gamma.cs open', `document.getElementById('strategy-name').textContent === 'Gamma.cs'`);
+  await waitEditorLoaded();
+  await waitFor('the unsaved code moved to Gamma', editorViewIncludes('// unsaved edit of Alpha'));
+  await waitFor('the unsaved settings moved to Gamma',
+    `document.querySelector('[data-field="startingCapital"]').value === '50000'`);
+  step('rename moved the unsaved code and settings to the new path');
+
+  await click('#tree-delete');
+  await waitFor('the delete dialog', `!!document.querySelector('.workspace-ask-dialog .workspace-dialog-card')`);
+  const message = await text('.workspace-ask-dialog .workspace-dialog-card');
+  if (!message.includes('unsaved')) fail(`the delete dialog does not warn about unsaved edits: ${message}`);
+  await click('.workspace-ask-dialog .workspace-settings-actions button:first-child');
+  await waitFor('nothing open after the delete',
+    `document.getElementById('strategy-name').textContent === 'No strategy open'`);
+  step('delete asked first, warned about the unsaved edits, and dropped them');
+
+  await click('#tree-new');
+  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'Gamma.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor('Gamma.cs open again', `document.getElementById('strategy-name').textContent === 'Gamma.cs'`);
+  await click('#tab-code');
+  await waitFor('the editor model of the new file', `(() => {
+    const models = window.monaco?.editor?.getModels?.() ?? [];
+    return models.some((model) => model.uri.toString().includes('Gamma.cs'));
+  })()`, 60);
+  const created = await evaluate(`(() => {
+    const model = (window.monaco?.editor?.getModels?.() ?? [])
+      .find((m) => m.uri.toString().includes('Gamma.cs'));
+    return model ? model.getValue() : null;
+  })()`);
+  if (!created) fail('no editor model for the new file');
+  if (!created.includes('WLStrategyBase')) fail('the new file did not load the template text');
+  if (created.includes('// unsaved edit of Alpha')) fail('the new file at the old path shows the old unsaved text');
+  const capital = await evaluate(`document.querySelector('[data-field="startingCapital"]').value`);
+  if (capital !== '') fail(`the new file inherited old settings: ${capital}`);
+  step('a new file at the old path shows clean text and settings');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'run-tracking') {
+  // B5: the active run is tracked independently of the open strategy and survives a reload.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('the run active bar', `!document.getElementById('run-active').hidden`, 240);
+  step('run started on PageStrategy');
+
+  await openFromTree('Beta.cs');
+  step('switched to Beta while the run is active');
+  await waitFor('the run finished server-side', `(async () => {
+    const runs = await (await fetch('/api/runs', { credentials: 'same-origin' })).json();
+    return runs.some((run) => ['completed', 'failed', 'cancelled'].includes(run.status));
+  })()`, 300);
+  await waitFor('the active bar cleared and Run enabled', `(() => {
+    return document.getElementById('run-active').hidden && !document.getElementById('strategy-run').disabled;
+  })()`, 60);
+  const state = await evaluate(`(() => ({
+    name: document.getElementById('strategy-name').textContent,
+    error: document.getElementById('workspace-error').hidden ? '' : document.getElementById('workspace-error').textContent,
+    status: document.getElementById('bottom-status').textContent
+  }))()`);
+  if (state.name !== 'Beta.cs') fail(`the finished run painted over Beta: ${JSON.stringify(state)}`);
+  if (!state.error.includes('finished')) fail(`the page does not say the run finished: ${JSON.stringify(state)}`);
+  if (state.status.includes('completed')) fail(`Beta's bottom bar shows the other strategy's run: ${state.status}`);
+  step('the finished run is only announced; Beta stays on screen with Run enabled');
+
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitFor('the second run active', `!document.getElementById('run-active').hidden`, 240);
+  await navigate(`${base}/workspace/?strategy=PageStrategy.cs`);
+  await waitFor('the active run reflected after reload', `!document.getElementById('run-active').hidden`, 60);
+  step('a reload during the run shows the active bar again');
+  await waitFor('the run completed after reload', `(() => {
+    return document.getElementById('run-select').options.length === 3
+      && document.getElementById('bottom-status').textContent.includes('completed');
+  })()`, 300);
+  await waitFor('Run enabled after the run', `!document.getElementById('strategy-run').disabled`, 60);
+  step('after the reload the poll ran to the end: the result is shown and Run is enabled');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'run-switch-clears') {
+  // B6: choosing a run clears the old numbers at once; a failed load leaves 'not available'
+  // with the reason; the Positions filter resets with the run.
   await navigate(`${base}/workspace/`);
   await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
   await openFromTree('PageStrategy.cs');
   await fillRequiredRunFields();
   await click('#strategy-run');
   await waitRunCompleted();
-  step('run completed for the screenshots');
+  await click('#strategy-run');
+  await waitFor('the second run completed', `document.getElementById('run-select').options.length === 3`, 300);
+  step('two completed runs');
+
+  await click('#tab-results');
+  await click('#subtab-positions');
+  await waitFor('six position rows', `document.querySelectorAll('#subpanel-positions tbody tr').length === 6`);
+  await typeInto('#subpanel-positions .symbol-filter input', 'SPY');
+  await waitFor('the filter applied',
+    `document.querySelector('#subpanel-positions .symbol-filter-count').textContent === '3 of 6'`);
+  step('positions filtered to SPY');
+
+  const runs = await runOptions();
+  const shown = await evaluate(`document.getElementById('run-select').value`);
+  const other = runs.find((id) => id !== shown);
+  if (!other) fail('no other run to pick');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/results/*', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    const path = new URL(params.request.url).pathname;
+    if (/\/api\/results\/[^/]+$/.test(path) && params.request.url.includes(other)) {
+      heldRequests.set('other-result', params.requestId);
+      step('held the other run result document');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await selectOption('#run-select', other);
+  await waitFor('the old numbers cleared at once', `(() => {
+    const profit = document.getElementById('bottom-profit').textContent;
+    return !profit.includes('24.5') && profit.includes('not available');
+  })()`);
+  step('choosing a run clears the previous numbers immediately');
+
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('other-result') });
+  await waitFor('the picked run loaded with the filter reset', `(() => {
+    const input = document.querySelector('#subpanel-positions .symbol-filter input');
+    return document.getElementById('bottom-profit').textContent.includes('24.5')
+      && !!input && input.value === ''
+      && document.querySelectorAll('#subpanel-positions tbody tr').length === 6;
+  })()`, 60);
+  step('the loaded run shows its own numbers and the Positions filter reset');
+
+  // Now fail a load: 'not available' with the reason, never the previous run's numbers.
+  const shownNow = await evaluate(`document.getElementById('run-select').value`);
+  const failing = runs.find((id) => id !== shownNow);
+  fetchHandler = (params) => {
+    const path = new URL(params.request.url).pathname;
+    if (/\/api\/results\/[^/]+$/.test(path) && params.request.url.includes(failing)) {
+      heldRequests.set('failing-result', params.requestId);
+      step('held the result document to fail');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await selectOption('#run-select', failing);
+  await waitFor('the numbers cleared again', `(() => {
+    const profit = document.getElementById('bottom-profit').textContent;
+    return !profit.includes('24.5') && profit.includes('not available');
+  })()`);
+  await send('Fetch.failRequest', { requestId: heldRequests.get('failing-result'), errorReason: 'Failed' });
+  await waitFor('the failed load leaves not available with the reason', `(() => {
+    const profit = document.getElementById('bottom-profit').textContent;
+    return profit.includes('not available') && profit.includes('could not be loaded') && !profit.includes('24.5');
+  })()`, 30);
+  step('a failed load leaves not available with the reason, never the previous numbers');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'beforeunload') {
+  // B7: leaving the page with unsaved edits triggers the browser's warning.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('Alpha.cs');
+  const clean = await evaluate(`(() => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  if (clean) fail('the beforeunload warning fires with no unsaved edits');
+  await click('#tab-code');
+  await waitFor('Monaco mounted', `!!document.querySelector('#code-editor-root .monaco-editor textarea')`);
+  await waitEditorLoaded();
+  const original = await readEditorText();
+  await setEditorText(`// unsaved\n${original}`);
+  await waitFor('Alpha marked dirty', `document.getElementById('tree-groups').textContent.includes('•')`);
+  const dirty = await evaluate(`(() => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  if (!dirty) fail('the beforeunload warning does not fire with unsaved edits');
+  step('the browser warning fires exactly when there are unsaved edits');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'corrupt-settings') {
+  // B8: a corrupt settings file still opens (code and runs), with the problem shown and the
+  // settings form disabled. Phase 'before' runs once; the C# fixture then corrupts the settings
+  // file; phase 'after' reloads and checks the open.
+  const phase = args[0] ?? 'before';
+  if (phase === 'before') {
+    await navigate(`${base}/workspace/`);
+    await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+    await openFromTree('PageStrategy.cs');
+    await fillRequiredRunFields();
+    await click('#strategy-run');
+    await waitRunCompleted();
+    step('run completed before the settings file is corrupted');
+  } else {
+    await navigate(`${base}/workspace/?strategy=PageStrategy.cs`);
+    await waitFor('PageStrategy.cs open despite the corrupt settings',
+      `document.getElementById('strategy-name').textContent === 'PageStrategy.cs'`, 60);
+    await waitFor('the corrupt settings problem shown', `(() => {
+      const box = document.getElementById('workspace-error');
+      return !box.hidden && box.textContent.includes('corrupt');
+    })()`, 60);
+    await waitFor('the settings form disabled', `document.querySelector('[data-field="symbols"]').disabled`, 30);
+    await waitFor('the runs still listed by path', `document.getElementById('run-select').options.length === 2`, 60);
+    await click('#tab-code');
+    await waitEditorLoaded(60);
+    const source = await readEditorText();
+    if (!source.includes('WLStrategyBase')) fail('the code did not load for the corrupt-settings strategy');
+    step('a corrupt settings file still opens code and runs, with the problem shown and the form disabled');
+  }
+  assertNoConsoleErrors();
+} else if (scenario === 'capabilities') {
+  // C1+C3: unsupported settings are disabled with the reason and not sent to the run; a saved
+  // value in them is shown as ignored; parameter defaults are placeholders, not values.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTreeLoaded('Plain.cs');
+  await waitFor('the unsupported settings disabled with the reason', `(() => {
+    const symbols = document.querySelector('[data-field="symbols"]');
+    const sizer = document.querySelector('[data-field="sizer"]');
+    const capital = document.querySelector('[data-field="startingCapital"]');
+    return !!symbols && symbols.disabled && !!sizer && sizer.disabled && !!capital && !capital.disabled
+      && document.getElementById('panel-settings').textContent.includes('Not sent to the run');
+  })()`);
+  const symbolsValue = await evaluate(`document.querySelector('[data-field="symbols"]').value`);
+  if (symbolsValue !== 'SPY') fail(`the saved value is not shown in the disabled field: ${symbolsValue}`);
+  const ignored = await evaluate(`document.getElementById('panel-settings').textContent.includes('saved value is ignored')`);
+  if (!ignored) fail('the disabled field with a saved value does not say it is ignored');
+  step('unsupported settings are disabled with the reason; the saved value is shown as ignored');
+
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/workspace/runs', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (params.request.method === 'POST') {
+      heldRequests.set('run-request', params.requestId);
+      heldRequests.set('run-body', params.request.postData ?? '');
+      step('held the run request');
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await click('#strategy-run');
+  const deadline = Date.now() + 120000;
+  while (!heldRequests.get('run-request') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const body = heldRequests.get('run-body');
+  if (!body) fail('the run request was never held');
+  const parsed = JSON.parse(body);
+  if ('symbols' in (parsed.settings ?? {})) fail(`the disabled symbols setting was sent: ${body}`);
+  if (parsed.settings?.startingCapital !== 7777) fail(`the enabled capital setting was not sent: ${body}`);
+  step('the disabled setting is not sent to the run; the enabled one is');
+  await send('Fetch.continueRequest', { requestId: heldRequests.get('run-request') });
+  await waitRunCompleted(300);
+  await send('Fetch.disable');
+  fetchHandler = null;
+
+  await openFromTree('PageStrategy.cs');
+  await waitFor('the template parameters listed', `!!document.querySelector('[data-field="parameter:Fast"]')`);
+  const fast = await evaluate(`(() => {
+    const input = document.querySelector('[data-field="parameter:Fast"]');
+    return { value: input.value, placeholder: input.placeholder };
+  })()`);
+  if (fast.value !== '') fail(`the parameter default was filled in as a value: ${JSON.stringify(fast)}`);
+  if (!fast.placeholder.includes('10')) fail(`the default is not shown as a placeholder: ${JSON.stringify(fast)}`);
+  await click('#strategy-save');
+  await waitFor('the settings saved',
+    `document.querySelector('#panel-settings .workspace-settings-actions').textContent.includes('Saved on the server')`);
+  const settings = await apiJson('/api/workspace/settings?path=PageStrategy.cs');
+  const parameters = settings.body?.settings?.parameters ?? {};
+  if (Object.keys(parameters).length !== 0) {
+    fail(`parameter defaults were saved as values: ${JSON.stringify(parameters)}`);
+  }
+  step('parameter defaults are placeholders; nothing was stored');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'capture-left-out') {
+  // C2+A9: the Chart tab names the symbols left out of capture and why, and shows one trade
+  // navigation set.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await typeInto('[data-field="symbols"]', 'SPY, QQQ, IWM, AAPL, MSFT, AMZN, NVDA, TSLA, META, GOOG');
+  await click('#strategy-run');
+  await waitRunCompleted(300);
+  step('run with ten symbols completed');
+
+  await click('#tab-chart');
+  await waitFor('the chart tab names the left-out symbols', `(() => {
+    const text = document.getElementById('chart-root').textContent;
+    return text.includes('META') && text.includes('GOOG') && text.includes('limit of 8');
+  })()`, 60);
+  const ownNav = await evaluate(`!!document.querySelector('#chart-root .chart-trade-nav')`);
+  if (ownNav) fail('the chart still shows its own previous/next set next to the page one');
+  step('the chart tab names the left-out symbols and why, with one trade navigation set');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'bysymbol-exact') {
+  // C7+A7: a By Symbol row filters Positions to exactly that symbol; the tables show the ticker
+  // with the full symbol id in the tooltip.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted();
+  await click('#tab-results');
+  await click('#subtab-bysymbol');
+  await waitFor('the by-symbol table', `document.querySelectorAll('#subpanel-bysymbol table tbody tr').length >= 3`);
+  const cell = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#subpanel-bysymbol table tbody tr')]
+      .find((r) => r.textContent.includes('SPY'));
+    const span = row ? row.querySelector('td span') : null;
+    return span ? { text: span.textContent, title: span.title } : null;
+  })()`);
+  if (!cell || cell.text !== 'SPY') fail(`the by-symbol cell does not show the ticker: ${JSON.stringify(cell)}`);
+  if (!cell.title.includes('R735QTJ8XC9X')) fail(`the full symbol id is not in the tooltip: ${JSON.stringify(cell)}`);
+  await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#subpanel-bysymbol table tbody tr')]
+      .find((r) => r.textContent.includes('SPY'));
+    row.click();
+  })()`);
+  await waitFor('positions filtered exactly', `(() => {
+    const input = document.querySelector('#subpanel-positions .symbol-filter input');
+    const count = document.querySelector('#subpanel-positions .symbol-filter-count');
+    return !!input && input.value === 'SPY R735QTJ8XC9X' && !!count && count.textContent === '3 of 6';
+  })()`);
+  const rows = await evaluate(`document.querySelectorAll('#subpanel-positions tbody tr').length`);
+  if (rows !== 3) fail(`the exact filter shows ${rows} rows, expected 3`);
+  step('a By Symbol row filters Positions to exactly that symbol; the ticker shows with the id in the tooltip');
+
+  assertNoConsoleErrors();
+} else if (scenario === 'layout') {
+  // D2: layout checks at 1600x900 and 400x900 on each tab.
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted();
+  for (const width of [1600, 400]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await new Promise((resolve) => setTimeout(resolve, 300)); // let the drawer transition settle
+    for (const tab of ['settings', 'code', 'results', 'chart']) {
+      await click(`#tab-${tab}`);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const report = await evaluate(`(() => {
+        const dialogs = [...document.querySelectorAll('.workspace-dialog')]
+          .filter((d) => getComputedStyle(d).display !== 'none');
+        const conflict = document.querySelector('#code-editor-root [data-role="conflict"]');
+        const bar = document.querySelector('.workspace-bottombar').getBoundingClientRect();
+        const run = document.getElementById('strategy-run').getBoundingClientRect();
+        const panel = document.getElementById('panel-code').getBoundingClientRect();
+        const monaco = document.querySelector('#code-editor-root .monaco-editor');
+        const monacoRect = monaco ? monaco.getBoundingClientRect() : null;
+        return {
+          dialogsOpen: dialogs.length,
+          conflictOpen: !!conflict && getComputedStyle(conflict).display !== 'none',
+          barTop: bar.top, barBottom: bar.bottom, runBottom: run.bottom, runRight: run.right,
+          innerHeight: window.innerHeight, innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          monacoWidth: monacoRect ? monacoRect.width : 0, panelWidth: panel.width
+        };
+      })()`);
+      if (report.dialogsOpen > 0) fail(`${width}px ${tab}: a dialog is open`);
+      if (report.conflictOpen) fail(`${width}px ${tab}: the editor conflict box is open`);
+      if (report.barBottom > report.innerHeight + 1 || report.barTop < 0) {
+        fail(`${width}px ${tab}: the summary bar is outside the window: ${JSON.stringify(report)}`);
+      }
+      if (report.runBottom > report.innerHeight + 1 || report.runRight > report.innerWidth + 1) {
+        fail(`${width}px ${tab}: Run is outside the window: ${JSON.stringify(report)}`);
+      }
+      if (report.scrollWidth > report.innerWidth + 1) {
+        fail(`${width}px ${tab}: the page scrolls sideways (${report.scrollWidth} > ${report.innerWidth})`);
+      }
+      if (width === 1600 && tab === 'code' && report.monacoWidth < 0.7 * report.panelWidth) {
+        fail(`desktop code editor is ${report.monacoWidth}px of a ${report.panelWidth}px panel (under 70%)`);
+      }
+      step(`layout ok at ${width}px on ${tab}`);
+    }
+  }
+  assertNoConsoleErrors();
+} else if (scenario === 'real-run') {
+  // D4+D5: one scenario on the result of a real local Lean run (the data and settings
+  // WorkspaceRunRealEngineTests uses), comparing summary, By Symbol and Positions with the
+  // result API. The screenshots come from this run.
+  const shotsDir = args[0] ?? '';
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await click('#tree-new');
+  await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+  await typeInto('.workspace-ask-dialog input', 'RealSma.cs');
+  await click('.workspace-ask-dialog button[type="submit"]');
+  await waitFor('RealSma.cs open', `document.getElementById('strategy-name').textContent === 'RealSma.cs'`);
+  await waitFor('the template parameters listed', `!!document.querySelector('[data-field="parameter:Fast"]')`);
+  // The template does not opt in to the WL scorecard (EnableWLScoreCard is opt-in), so a real
+  // run of it writes no scorecard artifacts and the summary bar honestly shows "not available".
+  // D4 compares real numbers, so opt the created strategy in through the editor API, as
+  // another client would, and reload the page: the editor keeps one model per path, so only
+  // a fresh load reads the saved text.
+  await externalRewrite('RealSma.cs', 'SetCash(100000);',
+    'SetCash(100000);\n            EnableWLScoreCard(new WLScoreCardOptions());');
+  await navigate(`${base}/workspace/?strategy=RealSma.cs`);
+  await waitFor('RealSma.cs reopened with the opted-in source', `(() => {
+    const name = document.getElementById('strategy-name').textContent === 'RealSma.cs';
+    const model = window.monaco?.editor?.getModels?.()?.[0];
+    return name && !!model && model.getValue().includes('EnableWLScoreCard');
+  })()`, 60);
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted(600);
+  // The bottom status flips to completed when the run is shown, before its result document
+  // has loaded (showRun clears the figures first, B6), so wait for the load to finish:
+  // a real run's document import is slow enough to lose that race otherwise.
+  await waitFor('the bottom bar finished loading the result',
+    `!document.getElementById('bottom-profit').textContent.includes('not available')`, 120);
+  step('the real local Lean run completed');
+
+  const runs = await apiJson('/api/runs');
+  const completed = (Array.isArray(runs.body) ? runs.body : []).filter((run) => run.status === 'completed');
+  if (completed.length !== 1) fail(`expected one completed real run, got ${completed.length}`);
+  const runId = completed[0].id;
+  const doc = await apiJson(`/api/results/${runId}`);
+  const scoreCard = doc.body?.scoreCard ?? doc.body?.ScoreCard ?? {};
+  const pick = (obj, camel, pascal) => obj[camel] ?? obj[pascal];
+  const netRaw = pick(scoreCard, 'netProfit', 'NetProfit');
+  const countRaw = pick(scoreCard, 'tradeCount', 'TradeCount');
+  // Number(null) is 0, so test the raw JSON types: an unavailable scorecard must fail here
+  // with its own message, not later as a "$0.00" mismatch in the bottom bar.
+  if (typeof netRaw !== 'number' || typeof countRaw !== 'number') {
+    fail(`the result API scorecard lacks numbers: ${JSON.stringify(scoreCard).slice(0, 200)}`);
+  }
+  const netProfit = netRaw;
+  const tradeCount = countRaw;
+  // The same formatting the page uses, computed inside the page (same engine, same locale),
+  // with the same account-currency fallback the bottom bar uses.
+  const currency = pick(doc.body?.configuration ?? {}, 'accountCurrency', 'AccountCurrency') || 'USD';
+  const expected = await evaluate(`(() => ({
+    currency: new Intl.NumberFormat(undefined, { style: 'currency', currency: ${JSON.stringify(currency)} }).format(${netProfit}),
+    count: String(${tradeCount})
+  }))()`);
+  const profit = await text('#bottom-profit');
+  if (!profit.includes(expected.currency)) {
+    fail(`bottom profit "${profit}" does not show the API net profit ${expected.currency}`);
+  }
+  const tradesText = await text('#bottom-trades');
+  if (!tradesText.includes(expected.count)) {
+    fail(`bottom trades "${tradesText}" does not show the API count ${expected.count}`);
+  }
+  step(`summary matches the result API (net profit ${expected.currency}, ${tradeCount} trades)`);
+
+  const tradesApi = await apiJson(`/api/results/${runId}/trades?offset=0&limit=200`);
+  const tradeRows = Array.isArray(tradesApi.body) ? tradesApi.body : (tradesApi.body?.rows ?? []);
+  const totalTrades = Number(tradesApi.total ?? tradeRows.length);
+  if (tradeRows.length === 0) fail('the trades API returned no closed trades');
+  await click('#tab-results');
+  await click('#subtab-positions');
+  await waitFor('the positions rows match the trades API',
+    `document.querySelectorAll('#subpanel-positions tbody tr').length === Math.min(${totalTrades}, 25)`, 60);
+  step(`positions rows match the trades API (${totalTrades} trades)`);
+  await click('#subtab-bysymbol');
+  // The by-symbol totals count every closed trade the page loaded (all pages), so compare
+  // with the API's total, not with the first page this scenario fetched.
+  await waitFor('the by-symbol totals match the trades API', `(() => {
+    const row = document.querySelector('#subpanel-bysymbol .workspace-totals-row');
+    return !!row && row.children[1] && row.children[1].textContent === '${totalTrades}';
+  })()`, 60);
+  step('by-symbol totals match the trades API');
 
   if (shotsDir === '') {
     step('no shots directory given; capturing nothing');
@@ -607,6 +1304,7 @@ if (scenario === 'page-flow') {
     const subtabs = ['metrics', 'equity', 'positions', 'returns', 'bysymbol', 'distributions'];
     for (const width of [1600, 400]) {
       await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      await new Promise((resolve) => setTimeout(resolve, 300)); // let the drawer transition settle
       for (const tab of tabs) {
         await click(`#tab-${tab}`);
         await new Promise((resolve) => setTimeout(resolve, 700));
@@ -623,7 +1321,30 @@ if (scenario === 'page-flow') {
         }
       }
     }
-    step(`captured tabs at 1600px and 400px into ${shotsDir}`);
+    // The tree drawer open on the phone.
+    await send('Emulation.setDeviceMetricsOverride', { width: 400, height: 900, deviceScaleFactor: 1, mobile: false });
+    await new Promise((resolve) => setTimeout(resolve, 300)); // let the drawer transition settle
+    await click('#tree-toggle');
+    await waitFor('the drawer open', `document.body.classList.contains('tree-open')`);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    let shot = await send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shotsDir, '400-tree-drawer.png'), Buffer.from(shot.data, 'base64'));
+    await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitFor('the drawer closed', `!document.body.classList.contains('tree-open')`);
+    // A trade selected on the chart.
+    await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+    await new Promise((resolve) => setTimeout(resolve, 300)); // let the drawer transition settle
+    await click('#tab-chart');
+    await waitFor('the chart mounted', `(() => {
+      return !!document.querySelector('#chart-root .chart-toolbar')
+        || !!document.querySelector('#chart-root .unavailable');
+    })()`, 60);
+    await click('#trade-next');
+    await waitFor('a trade selected', `document.getElementById('trade-position').textContent.includes('Trade 1 of')`, 30);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    shot = await send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shotsDir, '1600-chart-trade-selected.png'), Buffer.from(shot.data, 'base64'));
+    step(`captured 20 screenshots from the real run into ${shotsDir}`);
   }
   assertNoConsoleErrors();
 } else {

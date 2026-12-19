@@ -45,7 +45,7 @@ function openDialog(onCancel) {
   // The control that opened the dialog gets the focus back when it closes.
   const returnFocus = document.activeElement;
   const overlay = document.createElement('div');
-  overlay.className = 'workspace-dialog';
+  overlay.className = 'workspace-dialog workspace-ask-dialog';
   const card = document.createElement('div');
   card.className = 'workspace-dialog-card';
   card.setAttribute('role', 'dialog');
