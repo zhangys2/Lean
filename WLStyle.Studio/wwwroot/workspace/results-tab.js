@@ -66,7 +66,9 @@ export function createResultsTab(elements, options = {}) {
   async function renderActive() {
     const name = state.active;
     const subpanel = subpanels.get(name);
-    if (!subpanel) return;
+    // Hidden panels are rendered on activation, when text and SVG have a real layout. Caching a
+    // hidden render would preserve zero-width measurements and overlapping distribution labels.
+    if (!subpanel || subpanel.getClientRects().length === 0) return;
     if (!state.resultId) {
       // No run shown: every sub-tab says so instead of running a renderer on a null document,
       // which surfaced as a JavaScript error under the note (and By Symbol / Distributions

@@ -2311,8 +2311,6 @@ if (scenario === 'page-flow') {
   await waitRunCompleted(180);
   await click('#tab-results');
   await click('#subtab-distributions');
-  await waitFor('the distribution metric selector', `!!document.querySelector('select[aria-label="Distribution metric"]')`);
-  await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
   await waitFor('distribution axis labels', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
   const checkLabels = async () => {
     const labels = await evaluate(`[...document.querySelectorAll('#subpanel-distributions svg text[y="292"]')].map(node => {
@@ -2339,8 +2337,7 @@ if (scenario === 'page-flow') {
       && document.getElementById('run-select').options.length === 3
       && document.getElementById('bottom-status').textContent.includes('completed')`, 180);
   await click('#tab-results');
-  await waitFor('the reactivated distribution metric selector', `!!document.querySelector('select[aria-label="Distribution metric"]')`);
-  await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
+  // Check the paint made on activation before changing any control that could render it again.
   await waitFor('the visible distribution axis', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
   await checkLabels();
   assertNoConsoleErrors();

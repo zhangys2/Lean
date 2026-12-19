@@ -131,11 +131,11 @@ public sealed class WorkspacePageBrowserTests
         [
           { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:32:00Z",
             "ExitTimeUtc": "2013-10-07T13:34:00Z", "EntryPrice": 100.0, "ExitPrice": 110.0,
-            "EntryBasis": 100.0, "Quantity": 1, "NetProfit": {{minimum}}, "ReturnPercent": 0.0,
+            "EntryBasis": 100.0, "Quantity": 1, "NetProfit": {{minimum}}, "ReturnPercent": {{minimum}},
             "Fees": 0.0, "BarsHeld": 2 },
           { "Symbol": "SPY R735QTJ8XC9X", "Direction": "Long", "EntryTimeUtc": "2013-10-07T13:35:00Z",
             "ExitTimeUtc": "2013-10-07T13:38:00Z", "EntryPrice": 110.0, "ExitPrice": 105.0,
-            "EntryBasis": 110.0, "Quantity": 1, "NetProfit": 5.0, "ReturnPercent": 0.0,
+            "EntryBasis": 110.0, "Quantity": 1, "NetProfit": 5.0, "ReturnPercent": 5.0,
             "Fees": 0.0, "BarsHeld": 3 }
         ]
         """;
