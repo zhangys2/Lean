@@ -43,8 +43,6 @@ editing.
 For an isolated try-out, mount this module from a test host with `fixture: true`.
 The mock serves one C# file with a missing semicolon and returns a location-aware
 `CS1002` diagnostic until it is fixed. The former `/editor/index.html?fixture=1`
-URL now redirects to Workspace. Do not use `?fixture=1` on Workspace as a complete
-mock: editor, trades and curve reads use the in-browser sample while strategy and
-run-document calls can remain live, and the sample URL is relative to `/workspace/`.
+URL now redirects to Workspace; Workspace is not a complete mock host.
 
 Monaco provenance is recorded in `../vendor/monaco/ORIGIN.md`.
