@@ -485,8 +485,8 @@ public class ChartsApiTests
         start.ArgumentList.Add("--test");
         foreach (var name in new[]
                  {
-                     "bysymbol.test.mjs", "distributions.test.mjs", "symbolfilter.test.mjs",
-                     "symbollabel.test.mjs", "metrics-rounding.test.mjs",
+                     "bysymbol.test.mjs", "distributions.test.mjs", "format-edge.test.mjs",
+                     "symbolfilter.test.mjs", "symbollabel.test.mjs", "metrics-rounding.test.mjs",
                      "outdated.test.mjs", "unsaved.test.mjs"
                  })
         {

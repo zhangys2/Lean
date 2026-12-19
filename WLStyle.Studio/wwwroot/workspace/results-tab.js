@@ -5,7 +5,7 @@
 // the DOM as textContent.
 
 import { getResult } from '../js/api.js';
-import { metric, number, pick, text } from '../js/format.js';
+import { edgeNumber as formatEdge, metric, number, pick, text } from '../js/format.js';
 import { clear, section, table, unavailable } from '../js/ui.js';
 import { selection } from '../js/selection.js';
 import { loadTrades, tradesLimit } from '../js/trade-data.js';
@@ -435,16 +435,6 @@ export function createResultsTab(elements, options = {}) {
         + `${result.label} value and are not binned.`;
       host.append(note);
     }
-  }
-
-  function formatEdge(value) {
-    // Four fraction digits must not turn a small loss into "-0". Keep enough significant
-    // digits to distinguish it from a real zero; ordinary edges keep the compact display.
-    if (value === 0) return number(0, 4);
-    if (Math.abs(value) < 0.00005) {
-      return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 6 }).format(value);
-    }
-    return number(value, 4);
   }
 
   /** The same numbers as a table: one row per bin plus the stated no-value count. */

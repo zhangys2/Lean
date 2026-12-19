@@ -46,6 +46,14 @@ export function number(value, maximumFractionDigits = 6) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits }).format(n);
 }
 
+export function edgeNumber(value) {
+  if (value === 0) return number(0, 4);
+  if (Math.abs(value) < 0.00005) {
+    return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 6 }).format(value);
+  }
+  return number(value, 4);
+}
+
 export function metric(value, unit) {
   if (value === null || value === undefined) return '—';
   const n = typeof value === 'number' ? value : Number(value);

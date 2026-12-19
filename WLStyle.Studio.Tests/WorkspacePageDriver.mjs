@@ -3,11 +3,11 @@
 // the C# fixture (WorkspacePageBrowserTests) starts the host and Chromium and asserts on the
 // driver's exit code and stdout.
 //
-// Input note: the CDP Input domain (mouse, key, insertText) does not deliver events in this
-// headless Chromium environment, so clicks go through the DOM (the repo's J2 browser-driver
-// pattern) and text entry sets the field value and fires the input/change events the page
-// listens to; code edits write the Monaco model through the editor's own exposed monaco
-// global, whose change event drives the page's dirty tracking exactly as typing would.
+// Input note: clicks go through the DOM (the repo's J2 browser-driver pattern) and text entry
+// sets the field value and fires the input/change events the page listens to; code edits write
+// the Monaco model through the editor's own exposed monaco global, whose change event drives
+// the page's dirty tracking exactly as typing would. Tab and Shift+Tab use CDP Input, and the
+// layout scenario proves that they move focus in both directions.
 //
 // Usage: node WorkspacePageDriver.mjs <devtools-port> <base-url> <scenario> [args...]
 // Node >= 22 (built-in WebSocket and fetch); no packages.
@@ -2314,19 +2314,35 @@ if (scenario === 'page-flow') {
   await waitFor('the distribution metric selector', `!!document.querySelector('select[aria-label="Distribution metric"]')`);
   await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
   await waitFor('distribution axis labels', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
-  const labels = await evaluate(`[...document.querySelectorAll('#subpanel-distributions svg text[y="292"]')].map(node => {
-    const rect = node.getBoundingClientRect();
-    return { text: node.textContent, left: rect.left, right: rect.right, width: rect.width };
-  })`);
-  if (!labels.some(label => label.text === expectedLabel)) fail(`edge ${minimum} is hidden or rounded; expected ${expectedLabel}: ${JSON.stringify(labels)}`);
-  if (labels.some(label => label.text === '-0' || label.text === '−0')) fail(`negative zero is displayed: ${JSON.stringify(labels)}`);
-  for (let left = 0; left < labels.length; left += 1) {
-    for (let right = left + 1; right < labels.length; right += 1) {
-      const a = labels[left], b = labels[right];
-      if (a.left < b.right - 1 && a.right > b.left + 1) fail(`axis labels overlap: ${JSON.stringify([a, b])}`);
+  const checkLabels = async () => {
+    const labels = await evaluate(`[...document.querySelectorAll('#subpanel-distributions svg text[y="292"]')].map(node => {
+      const rect = node.getBoundingClientRect();
+      return { text: node.textContent, left: rect.left, right: rect.right, width: rect.width };
+    })`);
+    if (!labels.some(label => label.text === expectedLabel)) fail(`edge ${minimum} is hidden or rounded; expected ${expectedLabel}: ${JSON.stringify(labels)}`);
+    if (labels.some(label => label.text === '-0' || label.text === '−0')) fail(`negative zero is displayed: ${JSON.stringify(labels)}`);
+    for (let left = 0; left < labels.length; left += 1) {
+      for (let right = left + 1; right < labels.length; right += 1) {
+        const a = labels[left], b = labels[right];
+        if (a.left < b.right - 1 && a.right > b.left + 1) fail(`axis labels overlap: ${JSON.stringify([a, b])}`);
+      }
     }
-  }
-  step(`axis labels are distinct and preserve ${minimum} as ${expectedLabel}: ${JSON.stringify(labels)}`);
+    step(`axis labels are distinct and preserve ${minimum} as ${expectedLabel}: ${JSON.stringify(labels)}`);
+  };
+  await checkLabels();
+  // A completion can paint Results while its main panel is hidden. Activation must render the
+  // new result again with live measurements rather than cache zero-width axis labels.
+  await click('#tab-chart');
+  await click('#strategy-run');
+  await waitFor('the second run completed while Results was hidden',
+    `document.getElementById('panel-results').hidden
+      && document.getElementById('run-select').options.length === 3
+      && document.getElementById('bottom-status').textContent.includes('completed')`, 180);
+  await click('#tab-results');
+  await waitFor('the reactivated distribution metric selector', `!!document.querySelector('select[aria-label="Distribution metric"]')`);
+  await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
+  await waitFor('the visible distribution axis', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
+  await checkLabels();
   assertNoConsoleErrors();
 } else if (scenario === 'nothing-captured') {
   // C2 (E): a run with no capturable symbol shows the page's own "nothing was captured" message

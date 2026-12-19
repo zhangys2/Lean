@@ -854,7 +854,6 @@ public sealed class WorkspacePageBrowserTests
     [TestCase("-0.00003", "-0.00003")]
     [TestCase("-0.01", "-0.01")]
     [TestCase("-0.03", "-0.03")]
-    [TestCase("-0", "0")]
     public async Task DistributionAxisLabelsDoNotOverlapOrHideSmallLosses(string minimum, string expectedLabel)
     {
         var chromium = Chromium();
@@ -933,7 +932,8 @@ public sealed class WorkspacePageBrowserTests
         var shotsDir = Environment.GetEnvironmentVariable("STUDIO_SHOTS_DIR") ?? string.Empty;
         await using var session = await PageSession.StartAsync(roots, chromium, string.Empty,
             stageRuns: false, realEngine: true);
-        await session.RunDriverAsync("real-run", 900, shotsDir);
+        var output = await session.RunDriverAsync("real-run", 900, shotsDir);
+        StringAssert.Contains("real-run Sharpe checked against Lean statistics (ScoreCard value absent)", output);
         if (shotsDir == string.Empty)
         {
             // Without STUDIO_SHOTS_DIR the driver captures nothing; nothing may appear on disk.
