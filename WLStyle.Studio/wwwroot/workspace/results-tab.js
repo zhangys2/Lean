@@ -114,6 +114,13 @@ export function createResultsTab(elements, options = {}) {
         await renderDistributions(subpanel, resultId, generation);
       }
       if (!options.isCurrent?.() || resultGeneration() !== generation || state.active !== name) return;
+      // The panel may have been hidden while a renderer was awaiting data. Do not keep that
+      // layout-less paint or its cache entry; the next activation renders with real measurements.
+      if (subpanel.getClientRects().length === 0) {
+        if (name === 'equity') destroyEquity();
+        clear(subpanel);
+        return;
+      }
       state.rendered.add(key);
     } catch (error) {
       // A late error belongs to the run that was shown when the render started: it appears only

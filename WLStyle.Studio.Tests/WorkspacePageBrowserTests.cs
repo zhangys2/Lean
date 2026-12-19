@@ -723,6 +723,8 @@ public sealed class WorkspacePageBrowserTests
     }
 
     [TestCase("editor-identity")]
+    [TestCase("builtin-boot")]
+    [TestCase("empty-boot")]
     [TestCase("delete-failure")]
     [TestCase("reopen-save")]
     [TestCase("boot-race")]

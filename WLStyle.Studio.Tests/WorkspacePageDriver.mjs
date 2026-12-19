@@ -1632,6 +1632,19 @@ if (scenario === 'page-flow') {
     step(`captured 20 screenshots from the real run into ${shotsDir}`);
   }
   assertNoConsoleErrors();
+} else if (scenario === 'builtin-boot' || scenario === 'empty-boot') {
+  const builtIn = encodeURIComponent('QuantConnect.Algorithm.CSharp.WLStyle.SmaCrossWLStyle');
+  const query = scenario === 'builtin-boot' ? `builtIn=${builtIn}&tab=results` : 'tab=results';
+  await navigate(`${base}/workspace/?${query}`);
+  await waitFor(`${scenario} paints the no-run note`, `(() => {
+    const panel = document.getElementById('panel-results');
+    return !panel.hidden && document.getElementById('subpanel-metrics').textContent.includes('No run shown');
+  })()`, 10);
+  for (const tab of ['equity', 'positions', 'returns', 'bysymbol', 'distributions']) {
+    await click(`#subtab-${tab}`);
+    if (!(await text(`#subpanel-${tab}`)).includes('No run shown')) fail(`${scenario} left ${tab} blank`);
+  }
+  assertNoConsoleErrors();
 } else if (scenario === 'editor-identity') {
   await openWorkspace();
   await send('Fetch.enable', { patterns: [{ urlPattern: '*vs/loader.js' }, { urlPattern: '*api/editor/files/Alpha.cs' }] });
@@ -2328,18 +2341,42 @@ if (scenario === 'page-flow') {
     step(`axis labels are distinct and preserve ${minimum} as ${expectedLabel}: ${JSON.stringify(labels)}`);
   };
   await checkLabels();
+  const firstRun = await evaluate(`document.getElementById('run-select').value`);
   // A completion can paint Results while its main panel is hidden. Activation must render the
   // new result again with live measurements rather than cache zero-width axis labels.
   await click('#tab-chart');
   await click('#strategy-run');
   await waitFor('the second run completed while Results was hidden',
     `document.getElementById('panel-results').hidden
+      && document.getElementById('run-select').value !== ${JSON.stringify(firstRun)}
       && document.getElementById('run-select').options.length === 3
       && document.getElementById('bottom-status').textContent.includes('completed')`, 180);
+  const secondRun = await evaluate(`document.getElementById('run-select').value`);
+  await waitFor('the second result document reached the hidden page',
+    `performance.getEntriesByName(${JSON.stringify(`${base}/api/results/${secondRun}`)}).length > 0`, 60);
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
   await click('#tab-results');
   // Check the paint made on activation before changing any control that could render it again.
   await waitFor('the visible distribution axis', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
   await checkLabels();
+  // Hide while a new result's trades are still in flight. The post-await layout check must not
+  // cache the hidden paint; returning to Results must render it again with real measurements.
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/results/*/trades*' }] });
+  fetchHandler = (params) => {
+    if (new URL(params.request.url).pathname.includes('/trades')) heldRequests.set('inflight-trades', params);
+    else send('Fetch.continueRequest', { requestId: params.requestId });
+  };
+  await click('#strategy-run');
+  await waitHeld('inflight-trades');
+  await click('#tab-chart');
+  await releaseResponse(heldRequests.get('inflight-trades'));
+  await send('Fetch.disable');
+  fetchHandler = null;
+  await click('#tab-results');
+  await waitFor('the post-await distribution axis', `document.querySelectorAll('#subpanel-distributions svg text[y="292"]').length >= 2`, 60);
+  await checkLabels();
+  await selectOption('select[aria-label="Distribution metric"]', 'netProfit');
+  await waitFor('the metric control re-renders the histogram', `document.querySelector('#subpanel-distributions svg').getAttribute('aria-label').includes('Net profit')`);
   assertNoConsoleErrors();
 } else if (scenario === 'nothing-captured') {
   // C2 (E): a run with no capturable symbol shows the page's own "nothing was captured" message

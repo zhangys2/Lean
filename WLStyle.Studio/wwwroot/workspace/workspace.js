@@ -460,6 +460,7 @@ async function openBuiltIn(typeName) {
     state.loading = false;
     updateRunButtons();
     activateTab(state.tab, { render: false });
+    await renderActiveTab();
   } catch (error) {
     if (!isOpenCurrent(sequence, sessionGeneration) || isStaleSessionRequest(error)) return;
     state.loading = false;
@@ -1686,6 +1687,7 @@ async function boot() {
   } else {
     showCodeNotice('No strategy open. Open a strategy from the tree, or create one with New.');
     activateTab(url.tab, { render: false });
+    await renderActiveTab();
     setUrl();
   }
   if (url.sub) state.resultsTab.activate(url.sub);
