@@ -465,7 +465,7 @@ public class ChartsApiTests
     /// pass their node unit tests.
     /// </summary>
     [Test]
-    public async Task NodeWorkspacePageModuleTestsPass()
+    public async Task NodeWorkspaceAndOptimizerModuleTestsPass()
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -491,6 +491,7 @@ public class ChartsApiTests
         {
             start.ArgumentList.Add(Path.Combine(testsRoot, "TestData", name));
         }
+        start.ArgumentList.Add(Path.Combine(testsRoot, "Optimizations", "optimizer.behavior.test.mjs"));
 
         Process process;
         try
@@ -519,7 +520,7 @@ public class ChartsApiTests
         }
 
         Assert.That(process.ExitCode, Is.Zero,
-            $"Workspace module tests failed. stdout: {await stdout}; stderr: {await stderr}");
+            $"Workspace and Optimizer module tests failed. stdout: {await stdout}; stderr: {await stderr}");
     }
 
     [Test]

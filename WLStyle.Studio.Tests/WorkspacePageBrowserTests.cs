@@ -305,6 +305,19 @@ public sealed class WorkspacePageBrowserTests
         };
     }
 
+    private static void CopyFixtureDirectory(string source, string target)
+    {
+        Directory.CreateDirectory(target);
+        foreach (var file in Directory.GetFiles(source))
+        {
+            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (var directory in Directory.GetDirectories(source))
+        {
+            CopyFixtureDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
+        }
+    }
+
     /// <summary>Publishes the staged result tree into a held run folder and releases the gate.</summary>
     private static void StageRichResult(string runDirectory, string tradesJson = null, bool includeChartArtifact = true)
     {
@@ -938,7 +951,7 @@ public sealed class WorkspacePageBrowserTests
     public async Task ChartTabPendingMountsCannotPileUpAcrossRapidVisits()
     {
         // Ports the removed app-shell pending-mount and quiet-period cases to the real Workspace
-        // controller. One held chart-list response is shared by three rapid Chart visits.
+        // controller. One held chart-list response is shared by four rapid Chart visits.
         var chromium = Chromium();
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
         var roots = BacktestTestSupport.NewScratch("ws-page-chart-pending");
@@ -964,6 +977,9 @@ public sealed class WorkspacePageBrowserTests
         var chromium = Chromium();
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
         var roots = BacktestTestSupport.NewScratch("ws-page-navigation-surfaces");
+        var optimizerRun = Path.Combine(roots.Results, ResultsTestSupport.Optimizer);
+        CopyFixtureDirectory(Path.Combine(ResultsTestSupport.FixturesDirectory, "p4-scorecard"), optimizerRun);
+        CopyFixtureDirectory(Path.Combine(ResultsTestSupport.TestsDirectory, "TestData", "optimizer-run"), optimizerRun);
         var shotsDir = Environment.GetEnvironmentVariable("STUDIO_NAV_SHOTS_DIR") ?? string.Empty;
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
         await session.RunDriverAsync("navigation-surfaces", 180, shotsDir);

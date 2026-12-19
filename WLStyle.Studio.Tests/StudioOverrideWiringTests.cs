@@ -247,7 +247,8 @@ public class StudioOverrideWiringTests
     [Test]
     public void MarginFactor50PassesAnd51IsRefusedClientAndServer()
     {
-        // Client side: the Workspace settings form keeps the old form's max="50" cap.
+        // Client side: the bare Workspace input keeps the old max="50" validity hint; the server
+        // enforcement below is authoritative because this host is not a form submission.
         var form = File.ReadAllText(Path.Combine(
             BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "workspace", "settings-tab.js"));
         StringAssert.Contains("'wl-margin-factor': 'marginFactor'", form);

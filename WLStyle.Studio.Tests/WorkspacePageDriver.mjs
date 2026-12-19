@@ -1483,7 +1483,13 @@ if (scenario === 'page-flow') {
     const host = document.getElementById('chart-root');
     window.__chartMountStarts = 0;
     const append = host.append.bind(host);
-    host.append = (...nodes) => { window.__chartMountStarts += 1; return append(...nodes); };
+    host.append = (...nodes) => {
+      window.__chartMountStarts += 1;
+      for (const node of nodes) {
+        if (node.nodeType === 1) node.dataset.mount = String(window.__chartMountStarts);
+      }
+      return append(...nodes);
+    };
     window.__chartResizeListeners = new Set();
     const add = window.addEventListener.bind(window);
     const remove = window.removeEventListener.bind(window);
@@ -1508,10 +1514,15 @@ if (scenario === 'page-flow') {
   await waitFor('the shared chart list resolved', `document.querySelectorAll('#chart-root .chart-toolbar').length >= 1`, 60);
   await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
   const mounted = await evaluate(`document.querySelectorAll('#chart-root .chart-toolbar').length`);
-  if (mounted !== 1) fail(`three rapid visits piled up ${mounted} charts instead of one`);
+  if (mounted !== 1) fail(`four rapid visits piled up ${mounted} charts instead of one`);
+  const identity = await evaluate(`document.querySelector('#chart-root .chart-toolbar')?.closest('[data-mount]')?.dataset.mount`);
+  if (identity !== '4') fail(`the surviving panel belongs to mount ${identity}, not the latest mount 4`);
+  const listResponses = await evaluate(`performance.getEntriesByType('resource').filter((entry) =>
+    new URL(entry.name).pathname.endsWith('/charts')).length`);
+  if (listResponses !== 1) fail(`the four mounts used ${listResponses} chart-list responses instead of one shared response`);
   const listeners = await evaluate('window.__chartResizeListeners.size');
   if (listeners !== 1) fail(`discarded mounts left ${listeners} live resize listeners instead of one`);
-  step('three rapid visits sharing one pending mount leave one chart and one listener');
+  step('four rapid visits sharing one response leave the latest chart and one listener');
   await click('#tab-settings');
   await waitFor('leaving emptied every pending chart', `document.getElementById('chart-root').children.length === 0`);
   if (await evaluate('window.__chartResizeListeners.size') !== 0) fail('leaving the tab leaked a discarded chart listener');
@@ -1531,10 +1542,11 @@ if (scenario === 'page-flow') {
       if (page === 'workspace') {
         await waitFor('the Workspace tree mounted', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
       } else if (page === 'optimizer') {
-        await waitFor('the dedicated Optimizer module mounted', `document.querySelector('#optimizer-root select[aria-label="Optimizer run"]')
-          && document.querySelector('#optimizer-root .opt-body').textContent.includes('No optimizer output')`, 60);
+        await waitFor('the dedicated Optimizer table mounted', `document.querySelector('#optimizer-root select[aria-label="Optimizer run"]')?.value === 'optimizer-run'
+          && document.querySelectorAll('#optimizer-root tbody tr').length > 0`, 60);
       } else {
-        await waitFor('History loaded its run list', `document.getElementById('list-status').textContent.includes('imported run(s)')`, 60);
+        await waitFor('History loaded its populated run list', `document.getElementById('list-status').textContent.includes('imported run(s)')
+          && document.querySelectorAll('#run-table tbody tr').length > 0`, 60);
       }
       const navigation = await evaluate(`[...document.querySelectorAll('header a')].map((link) => ({
         label: link.textContent.trim(), path: new URL(link.href).pathname
@@ -1649,6 +1661,13 @@ if (scenario === 'page-flow') {
       && document.getElementById('outdated-badge').hidden`, 120);
     step('the parameter change was Outdated and the second real run cleared it');
 
+    await click('#tab-code');
+    await waitFor('the live editor model loaded', editorViewIncludes('// final-flow edited source'));
+    const liveText = await readEditorText();
+    await setEditorText(`${liveText}\n// live-only after the second run\n`);
+    await click('#strategy-save');
+    await waitFor('the live-only edit saved', `!document.getElementById('strategy-save').disabled
+      && !document.getElementById('tree-groups').textContent.includes('•')`, 60);
     await selectOption('#run-select', firstRunId);
     await waitFor('the first real run was selected again', `document.getElementById('run-select').value === ${JSON.stringify(firstRunId)}
       && !document.getElementById('bottom-profit').textContent.includes('not available')`, 120);
@@ -1663,10 +1682,15 @@ if (scenario === 'page-flow') {
     const settings = (await apiJson('/api/workspace/settings?path=FinalSma.cs')).body;
     const recorded = (await apiJson(`/api/runs/${firstRunId}/source`)).body;
     const recordedFile = recorded?.files?.find((file) => file.path === 'FinalSma.cs');
-    if (!createdFile.text.includes('// final-flow edited source') || !restoredFile.text.includes('// final-flow edited source')) {
-      fail('the edited source was not saved and restored');
+    if (!createdFile.text.includes('// final-flow edited source')
+      || !createdFile.text.includes('// live-only after the second run')) {
+      fail('the live source did not save both edits');
+    }
+    if (restoredFile.text !== recordedFile?.text || restoredFile.text.includes('// live-only after the second run')) {
+      fail('restore did not copy the first run snapshot instead of the live file');
     }
     if (!recordedFile?.text.includes('// final-flow edited source')) fail('the first run did not record the edited source');
+    if (String(settings.settings?.parameters?.Fast ?? '') !== '12') fail('Fast=12 was not saved before restart');
     const expectedState = {
       firstRunId,
       runIds: secondRuns.map((run) => run.id).sort(),
@@ -1678,11 +1702,13 @@ if (scenario === 'page-flow') {
     };
     const serialized = JSON.stringify(expectedState);
     await evaluate(`localStorage.setItem('__pr4FinalFlow', ${JSON.stringify(serialized)})`);
+    await evaluate('window.__pr4BeforeRestart = true');
     step('final-flow before restart complete');
     assertNoConsoleErrors();
   } else {
     await navigate(`${base}/`);
-    await waitFor('Workspace opened after the host restart', `location.pathname === '/workspace/'
+    await waitFor('a fresh Workspace document opened after the host restart', `location.pathname === '/workspace/'
+      && window.__pr4BeforeRestart === undefined
       && document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`, 60);
     const serialized = await evaluate(`localStorage.getItem('__pr4FinalFlow')`);
     if (!serialized) fail('the first phase left no expected state');
@@ -1705,7 +1731,8 @@ if (scenario === 'page-flow') {
 
     await openFromTree('FinalSma.cs');
     const settings = (await apiJson('/api/workspace/settings?path=FinalSma.cs')).body;
-    if (String(settings.settings?.parameters?.Fast ?? '') !== expectedState.fast
+    if (String(settings.settings?.parameters?.Fast ?? '') !== '12'
+      || String(settings.settings?.parameters?.Fast ?? '') !== expectedState.fast
       || JSON.stringify(settings.settings?.symbols ?? []) !== JSON.stringify(expectedState.symbols)) {
       fail('the created strategy settings did not persist');
     }

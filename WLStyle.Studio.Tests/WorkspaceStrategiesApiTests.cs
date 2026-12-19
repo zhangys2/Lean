@@ -231,14 +231,16 @@ public class WorkspaceStrategiesApiTests
         using (var document = JsonDocument.Parse(await listing.Content.ReadAsStringAsync()))
         {
             var paths = document.RootElement.GetProperty("workspace").EnumerateArray()
-                .Select(item => item.GetProperty("path").GetString());
+                .Select(item => item.GetProperty("path").GetString()).ToArray();
+            Assert.Contains("Seed.cs", paths);
             Assert.IsFalse(paths.Any(path => path.StartsWith(".git", StringComparison.Ordinal)));
         }
         var files = await host.Client.GetAsync("/api/editor/files");
         Assert.AreEqual(HttpStatusCode.OK, files.StatusCode);
         using (var document = JsonDocument.Parse(await files.Content.ReadAsStringAsync()))
         {
-            var paths = document.RootElement.GetProperty("files").EnumerateArray().Select(item => item.GetString());
+            var paths = document.RootElement.GetProperty("files").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Contains("Seed.cs", paths);
             Assert.IsFalse(paths.Any(path => path.StartsWith(".git", StringComparison.Ordinal)));
         }
         AssertGitUnchanged();
@@ -270,6 +272,15 @@ public class WorkspaceStrategiesApiTests
         var manifest = await BacktestTestSupport.WaitForTerminal(host, runId, 120);
         Assert.AreEqual(RunStatus.Completed, manifest.Status,
             "run failed: " + manifest.FailureCode + " " + manifest.FailureReason);
+        var source = await host.Client.GetAsync($"/api/runs/{runId}/source");
+        Assert.AreEqual(HttpStatusCode.OK, source.StatusCode, await source.Content.ReadAsStringAsync());
+        using (var document = JsonDocument.Parse(await source.Content.ReadAsStringAsync()))
+        {
+            var paths = document.RootElement.GetProperty("files").EnumerateArray()
+                .Select(item => item.GetProperty("path").GetString()).ToArray();
+            Assert.Contains("GitStrategy.cs", paths);
+            Assert.IsFalse(paths.Any(path => path.StartsWith(".git", StringComparison.Ordinal)));
+        }
         AssertGitUnchanged();
     }
 
