@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import copy
+import inspect
 import json
 import os
 import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError
 from urllib.request import HTTPHandler, HTTPRedirectHandler, ProxyHandler
 
@@ -14,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analytics import (
     ArtifactUnavailable,
-    Page,
     ResponseTooLarge,
     StudioAPIError,
     StudioClient,
@@ -72,6 +73,13 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(any(type(handler) is HTTPRedirectHandler for handler in director.handlers))
         redirect = next(handler for handler in director.handlers if type(handler).__name__ == "_NoRedirectHandler")
         self.assertIsNone(redirect.redirect_request(None, None, 302, None, None, "http://example.com"))
+
+    def test_client_exposes_no_mutation_methods(self):
+        methods = {
+            name for name, member in inspect.getmembers(StudioClient, inspect.isfunction)
+            if not name.startswith("_")
+        }
+        self.assertEqual(methods, {"list_runs", "get_result"})
 
     def test_run_ids_cannot_change_the_request_path(self):
         self.assertTrue(valid_run_id("run-20261220-015657-0aaefd7475f1"))
@@ -134,6 +142,18 @@ class ClientTests(unittest.TestCase):
 
 class ArtifactTests(unittest.TestCase):
     def result(self, curve_rows, trade_rows):
+        curve_rows = [
+            {"timeUtc": "2025-01-01T00:00:00Z", "equity": Decimal(0), "drawdown": Decimal(0), **row}
+            for row in curve_rows
+        ]
+        trade_rows = [
+            {
+                "symbol": "SPY", "entryTimeUtc": "2025-01-01T00:00:00Z", "exitTimeUtc": "2025-01-01T01:00:00Z",
+                "quantity": Decimal(1), "entryPrice": Decimal(1), "exitPrice": Decimal(1),
+                "fees": Decimal(0), "netProfit": Decimal(0), "barsHeld": 1, **row,
+            }
+            for row in trade_rows
+        ]
         return {
             "scoreCard": {
                 "availability": "available",
@@ -163,6 +183,12 @@ class ArtifactTests(unittest.TestCase):
         self.assertTrue(page.truncated)
         self.assertFalse(page.sampled)
 
+    def test_required_fields_are_checked_before_sampling(self):
+        result = self.result([{"n": 1}], [])
+        del result["scoreCard"]["equityAndDrawdownCurve"]["value"][0]["equity"]
+        with self.assertRaisesRegex(StudioError, "required fields"):
+            curve_page(result, max_points=1)
+
     def test_unavailable_and_malformed_artifacts_are_distinct(self):
         result = self.result([], [])
         result["scoreCard"]["equityAndDrawdownCurve"] = {"availability": "unavailable", "reason": "not recorded"}
@@ -170,7 +196,7 @@ class ArtifactTests(unittest.TestCase):
             curve_page(result)
         self.assertEqual(caught.exception.reason, "not recorded")
         result["scoreCard"]["closedTrades"]["value"] = None
-        with self.assertRaisesRegex(StudioError, "closedTrades"):
+        with self.assertRaisesRegex(StudioError, "trades"):
             trades_page(result)
         result["scoreCard"] = {"availability": "unavailable", "reason": "artifact missing"}
         with self.assertRaisesRegex(ArtifactUnavailable, "artifact missing"):
@@ -234,9 +260,10 @@ class ViewTests(unittest.TestCase):
 
 
 class FakeData:
-    def __init__(self, runs=None, result=None, error=None):
+    def __init__(self, runs=None, result=None, error=None, results=None):
         self.runs = runs or []
         self.result = result or {}
+        self.results = results or {}
         self.error = error
         self.run_calls = []
         self.result_calls = []
@@ -249,7 +276,7 @@ class FakeData:
 
     def get_result(self, run_id):
         self.result_calls.append(run_id)
-        return self.result
+        return self.results.get(run_id, self.result)
 
 
 def populated_data():
@@ -320,6 +347,9 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         self.assertGreaterEqual(len(app.dataframe), 1)
         self.assertEqual(data.result_calls, ["run-1"])
         self.assertTrue(any("$12.35 USD" in metric.value for metric in app.metric))
+        captions = "\n".join(item.value.replace("\\", "") for item in app.caption)
+        for expected in ("Dataset: local-lean", "Resolution: Minute", "derived", "Reported start equity: 100000 USD"):
+            self.assertIn(expected, captions)
 
     def test_dynamic_url_caption_is_not_corrupted(self):
         app = self.run_app(populated_data())
@@ -338,7 +368,7 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         messages = [item.value for item in app.info] + [item.value for item in app.warning]
         self.assertTrue(any("artifact missing" in message for message in messages))
         self.assertTrue(any("curve unavailable" in message for message in messages))
-        self.assertTrue(any("closedTrades unavailable" in message for message in messages))
+        self.assertTrue(any("trades unavailable" in message for message in messages))
 
     def test_selected_run_metadata_and_identity_are_checked(self):
         data = populated_data()
@@ -353,6 +383,35 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         data.result["run"]["id"] = "different-run"
         app = self.run_app(data)
         self.assertTrue(any("identity" in item.value for item in app.error))
+        del data.result["run"]["id"]
+        app = self.run_app(data)
+        self.assertTrue(any("identity" in item.value for item in app.error))
+
+    def test_selecting_a_non_first_run_loads_its_own_document(self):
+        data = populated_data()
+        other_run = dict(data.runs[0])
+        other_run.update(id="run-0", resultId="run-0", strategy="Other.Strategy", completedUtc="2024-01-01T00:00:00Z")
+        data.runs.append(other_run)
+        other_result = copy.deepcopy(data.result)
+        other_result["run"]["id"] = "run-0"
+        other_result["strategy"]["name"] = "Other"
+        other_result["scoreCard"]["netProfit"] = Decimal("99")
+        data.results["run-0"] = other_result
+        app = self.run_app(data)
+        app.selectbox[0].set_value("run-0").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(data.result_calls[-1], "run-0")
+        self.assertTrue(any("Other" in item.value for item in app.subheader))
+        self.assertTrue(any("$99.00 USD" in metric.value for metric in app.metric))
+
+    def test_empty_embedded_artifacts_have_explicit_states(self):
+        data = populated_data()
+        data.result["scoreCard"]["equityAndDrawdownCurve"]["value"] = []
+        data.result["scoreCard"]["closedTrades"]["value"] = []
+        app = self.run_app(data)
+        messages = [item.value for item in app.info]
+        self.assertTrue(any("No equity curve points" in message for message in messages))
+        self.assertTrue(any("No closed trades" in message for message in messages))
 
     def test_symbol_filter_updates_the_trade_table(self):
         app = self.run_app(populated_data())
@@ -363,13 +422,33 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         self.assertFalse(app.exception)
         self.assertEqual(len(app.dataframe[0].value), 1)
 
-    def test_refresh_reruns_the_data_load(self):
+    def test_refresh_clears_real_cached_loaders(self):
         data = populated_data()
-        app = self.run_app(data)
-        before = len(data.run_calls)
+        module = self.module_for(data)
+        app = self.run_script(f"""
+import sys
+import streamlit as st
+from app import render_dashboard
+fake = sys.modules["{module.__name__}"].data
+@st.cache_data(ttl=60)
+def load_runs():
+    return fake.list_runs()
+@st.cache_data(ttl=60)
+def load_result(run_id):
+    return fake.get_result(run_id)
+class Data:
+    def list_runs(self):
+        return load_runs()
+    def get_result(self, run_id):
+        return load_result(run_id)
+render_dashboard(Data(), "http://127.0.0.1:5080")
+""")
+        self.assertEqual(len(data.run_calls), 1)
+        app.selectbox[0].set_value("run-1").run()
+        self.assertEqual(len(data.run_calls), 1)
         app.button[0].click().run()
         self.assertFalse(app.exception)
-        self.assertGreater(len(data.run_calls), before)
+        self.assertEqual(len(data.run_calls), 2)
 
     def test_main_uses_environment_and_live_data_wiring(self):
         data = populated_data()
@@ -378,18 +457,38 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
 import sys
 import app
 fake = sys.modules["{module.__name__}"].data
+fake.base_urls = []
 def load_runs(base_url):
+    fake.base_urls.append(("runs", base_url))
     return fake.list_runs()
 def load_result(base_url, run_id):
+    fake.base_urls.append(("result", base_url))
     return fake.get_result(run_id)
 app._load_runs = load_runs
 app._load_result = load_result
 app.main()
 """
-        with patch.dict(os.environ, {"WLSTYLE_STUDIO_URL": "http://127.0.0.1:5080"}):
+        with patch.dict(os.environ, {"WLSTYLE_STUDIO_URL": "http://[::1]:5080"}):
             app = self.run_script(script)
         self.assertEqual(app.title[0].value, "WLStyle Analytics")
         self.assertEqual(data.result_calls, ["run-1"])
+        self.assertEqual(data.base_urls, [("runs", "http://[::1]:5080"), ("result", "http://[::1]:5080")])
+        captions = "\n".join(item.value.replace("\\", "") for item in app.caption)
+        self.assertIn("http://[::1]:5080", captions)
+
+    def test_loader_bodies_construct_clients_with_the_supplied_url(self):
+        import app
+        self.addCleanup(app.st.cache_data.clear)
+        app.st.cache_data.clear()
+        with patch("app.StudioClient") as client_type:
+            client_type.return_value.list_runs.return_value = []
+            client_type.return_value.get_result.return_value = {}
+            app._load_runs("http://127.0.0.1:5081")
+            app._load_result("http://127.0.0.1:5082", "run-1")
+        self.assertEqual(
+            client_type.call_args_list,
+            [call("http://127.0.0.1:5081"), call("http://127.0.0.1:5082")],
+        )
 
     def test_main_rejects_a_remote_environment_url(self):
         with patch.dict(os.environ, {"WLSTYLE_STUDIO_URL": "http://example.com"}):

@@ -49,7 +49,7 @@ def _mapping(value) -> dict:
 
 
 def _text(value) -> str:
-    return re.sub(r"([\\`*_\[\]()#|>])", r"\\\1", str(value))
+    return re.sub(r"([\\`*_\[\]()#|>$])", r"\\\1", str(value))
 
 
 def _source_value(value) -> str:
@@ -61,17 +61,18 @@ def _source_value(value) -> str:
 def _run_label(run: dict) -> str:
     strategy = str(run.get("strategy") or "Unknown strategy").split(".")[-1]
     raw = str(run.get("completedUtc") or run.get("createdUtc") or "")
-    completed = f"{raw[:19].replace('T', ' ')} UTC" if raw else "unknown time"
+    completed = raw.replace("T", " ") if raw else "unknown time"
     return f"{strategy} · {completed} · {run['resultId']}"
 
 
 def _page_caption(page: Page, loaded: int, noun: str, shown: int | None = None) -> str:
     shown = loaded if shown is None else shown
-    text = f"Showing {shown:,} {noun} · loaded {loaded:,} of {page.total:,}"
+    label = noun if shown == 1 else f"{noun}s"
+    text = f"Showing {shown:,} {label} · loaded {loaded:,} of {page.total:,}"
     if page.sampled:
         text += " · evenly spaced sample"
     elif page.truncated:
-        text += " · truncated"
+        text += " · first rows only"
     return text
 
 
@@ -97,7 +98,7 @@ def _render_dashboard(data, base_url: str) -> None:
     try:
         result = data.get_result(selected)
         run = _mapping(result.get("run"))
-        if run.get("id") not in (None, selected):
+        if run.get("id") != selected:
             raise StudioError("Result identity does not match the selected run.")
         rows = metric_rows(result)
         formatted_metrics = [(row["label"], format_metric(row)) for row in rows]
@@ -121,9 +122,12 @@ def _render_dashboard(data, base_url: str) -> None:
         f"Symbols: {symbol_text}{symbol_reason} · Currency: {configuration.get('accountCurrency') or 'not recorded'} · "
         f"Dataset: {_source_value(configuration.get('dataset'))} · Resolution: {_source_value(configuration.get('resolution'))}"
     ))
+    capital = _source_value(configuration.get("startingCapital"))
+    currency = configuration.get("accountCurrency") or ""
+    capital_text = f"{capital} {currency}".strip() if capital != "not recorded" else capital
     st.caption(_text(
         f"Window: {configuration.get('startDate') or 'not recorded'} → {configuration.get('endDate') or 'not recorded'} · "
-        f"Starting capital: {_source_value(configuration.get('startingCapital'))}"
+        f"Reported start equity: {capital_text}"
     ))
     parameters = strategy.get("parameters")
     if isinstance(parameters, dict) and parameters:
@@ -145,7 +149,7 @@ def _render_dashboard(data, base_url: str) -> None:
             st.info("No equity curve points are available for this run.")
         else:
             frame = curve_frame(curve.rows)
-            st.caption(_page_caption(curve, len(frame), "curve points"))
+            st.caption(_page_caption(curve, len(frame), "curve point"))
             equity_column, drawdown_column = st.columns(2)
             equity_column.line_chart(frame[["Equity"]])
             drawdown_name = "Drawdown %" if frame["Drawdown %"].notna().any() else "Drawdown"
@@ -165,7 +169,7 @@ def _render_dashboard(data, base_url: str) -> None:
             symbols = sorted(str(symbol) for symbol in frame["Symbol"].unique())
             selected_symbols = st.multiselect("Symbol filter", options=symbols, default=symbols)
             filtered = frame[frame["Symbol"].isin(selected_symbols)]
-            st.caption(_page_caption(trades, len(frame), "trade rows", len(filtered)))
+            st.caption(_page_caption(trades, len(frame), "trade row", len(filtered)))
             st.dataframe(filtered, hide_index=True)
     except ArtifactUnavailable as error:
         st.info(_text(error))

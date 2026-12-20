@@ -16,9 +16,10 @@ Studio URLs are restricted to literal loopback IP roots; hostnames including `lo
 
 ## Limits and availability
 
-- Run-list and result-document responses are each capped at 64 MiB, matching Studio's result-import ceiling. The result endpoint includes artifact arrays; a result above the cap is rejected whole with an explicit error. An oversized run list directs the operator to Workspace.
-- Curve charts use at most 2,000 points, selected at evenly spaced indices across the full series with first and last points preserved. The caption says `evenly spaced sample`.
-- Up to 10,000 closed trades are loaded from the embedded array. A cap is labeled `truncated`.
+- Run-list and result-document responses are each capped at 64 MiB. The result cap covers the document **plus embedded curve and trade arrays**; Studio applies separate per-file import budgets, so this is not the same ceiling. A larger result is rejected whole with a message directing the operator to Workspace's paged artifacts. An oversized run list also directs the operator to Workspace.
+- Curve charts use at most 2,000 points, selected at evenly spaced indices across the full series with first and last points preserved. Required fields are checked across the full embedded arrays before sampling. The caption says `evenly spaced sample`.
+- The first 10,000 closed trades are loaded from the embedded array. A cap is labeled `first rows only`, so later rows are not silently treated as searched or filtered.
+- Chart and grid numerics are converted to finite binary floats for display; this is an analytics view, not a decimal-exact accounting export.
 - Missing artifacts, empty datasets, malformed payloads and API failures are shown explicitly. Missing numbers are never converted to zero and monthly/annual series are not fabricated.
 - GET responses are cached for 15–60 seconds. Refresh clears that cache.
 
@@ -50,6 +51,6 @@ env -u PYTHONPATH TMPDIR="$HOME/tmp" \
   "$HOME/.venvs/wlstyle-analytics/bin/python" -m pytest -q test_analytics.py
 ```
 
-The suite covers IP/ID validation, proxy and redirect refusal, GET-only and bounded HTTP, decimal parsing, embedded-artifact availability and caps, true curve sampling, metric formatting, malformed rows, result identity, symbol filtering, Refresh, `main()` environment wiring, and Streamlit populated/empty/unavailable/error states. Browser verification against the real Studio API is also required before handoff.
+The suite covers IP/ID validation, proxy and redirect refusal, GET-only and bounded HTTP, decimal parsing, embedded-artifact availability and caps, true curve sampling, metric formatting, malformed rows, result identity, metadata, symbol filtering, real cache invalidation on Refresh, non-default/non-first selection, loader construction, `main()` environment wiring, and Streamlit populated/empty/unavailable/error states. Browser verification against the real Studio API is also required before handoff.
 
 No persistent analytics service is installed or enabled by these files.

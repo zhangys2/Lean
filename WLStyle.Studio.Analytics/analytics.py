@@ -163,7 +163,12 @@ class StudioClient:
 
     def get_result(self, run_id: str) -> dict[str, Any]:
         run_id = _require_run_id(run_id)
-        payload = self._get_json(f"/api/results/{quote(run_id, safe='')}", MAX_RESULT_BYTES)
+        try:
+            payload = self._get_json(f"/api/results/{quote(run_id, safe='')}", MAX_RESULT_BYTES)
+        except ResponseTooLarge as error:
+            raise StudioError(
+                f"Result {run_id} exceeds 64 MiB including embedded curve/trades; open Workspace for paged artifacts."
+            ) from error
         if not isinstance(payload, dict):
             raise StudioError("Studio API returned an invalid result document.")
         return payload
@@ -194,6 +199,12 @@ def _artifact_page(result: dict[str, Any], key: str, label: str, limit: int, sam
     rows = section.get("value")
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise StudioError(f"Invalid {label} payload.")
+    required = {
+        "equityAndDrawdownCurve": ("timeUtc", "equity", "drawdown"),
+        "closedTrades": ("symbol", "entryTimeUtc", "exitTimeUtc", "quantity", "entryPrice", "exitPrice", "fees", "netProfit", "barsHeld"),
+    }[key]
+    if any(any(field not in row for field in required) for row in rows):
+        raise StudioError(f"Invalid {label} payload: required fields are missing.")
     total = len(rows)
     if total <= limit:
         return Page(list(rows), total)
@@ -207,7 +218,7 @@ def curve_page(result: dict[str, Any], max_points: int = CURVE_SAMPLE_POINTS) ->
 
 
 def trades_page(result: dict[str, Any], max_rows: int = MAX_TRADE_ROWS) -> Page:
-    return _artifact_page(result, "closedTrades", "closedTrades", max_rows, sample=False)
+    return _artifact_page(result, "closedTrades", "trades", max_rows, sample=False)
 
 
 def _timestamp(value: Any) -> datetime:
