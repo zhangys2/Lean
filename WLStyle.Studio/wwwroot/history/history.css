@@ -4,6 +4,8 @@
   padding: 14px 18px 32px;
 }
 
+.history-shell > * { min-width: 0; }
+
 .filters {
   display: flex;
   flex-wrap: wrap;
@@ -16,7 +18,7 @@
   border: 1px solid var(--line); border-radius: 4px; padding: 4px 7px; }
 
 .hint { color: var(--muted); margin: 2px 0 10px; }
-.compare-actions { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+.compare-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 10px; }
 .comparison { display: grid; gap: 14px; }
 .comparison h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .warning { color: var(--bad); margin: 3px 0; overflow-wrap: anywhere; }

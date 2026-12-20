@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio — optimizer</title>
+  <link rel="stylesheet" href="../css/studio.css">
+  <link rel="stylesheet" href="optimizer.css">
+  <link rel="modulepreload" href="/optimizer/optimizer.js">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Studio</div>
+    <nav class="view-tabs" aria-label="Studio views">
+      <a class="view-tab-link" href="../workspace/" id="nav-workspace">Workspace</a>
+      <a class="view-tab-link" href="./" id="nav-optimizer" aria-current="page">Optimizer</a>
+      <a class="view-tab-link" href="../history/" id="nav-history">History</a>
+    </nav>
+  </header>
+
+  <main class="optimizer-shell">
+    <div id="optimizer-root"></div>
+    <p id="optimizer-error" class="error" role="alert" hidden></p>
+  </main>
+
+  <div id="login-overlay" class="login-overlay" hidden>
+    <form id="login-form" class="login-card">
+      <h2>Sign in to this Studio instance</h2>
+      <p id="login-message" class="login-message"></p>
+      <label for="login-credential">Credential</label>
+      <input id="login-credential" name="credential" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <script type="module" src="/optimizer/page.js"></script>
+</body>
+</html>

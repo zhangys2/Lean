@@ -219,19 +219,27 @@ public class Fix5SafetyTests
     }
 
     [Test]
-    public void ShellTopBarLinksToBacktest()
+    public void WorkspaceNavigationHasNoBacktestLink()
     {
-        var html = File.ReadAllText(Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "index.html"));
-        StringAssert.Contains("href=\"/backtest/\"", html);
-        StringAssert.Contains("Backtest", html);
+        // PR4: the old shell top bar this pinned is removed and /backtest/ now redirects to
+        // /workspace/ (covered by StudioHomePageTests); the kept pages must not link back to it.
+        foreach (var page in new[] { "workspace/index.html", "history/index.html", "optimizer/index.html" })
+        {
+            var html = File.ReadAllText(Path.Combine(BacktestTestSupport.RepoRoot,
+                "WLStyle.Studio", "wwwroot", page));
+            StringAssert.DoesNotContain("backtest", html.ToLowerInvariant(), page);
+        }
     }
 
     [Test]
-    public void PersistenceFaultIsASettledTerminalStatusInTheBacktestPage()
+    public void PersistenceFaultIsASettledTerminalStatusInTheWorkspacePage()
     {
-        var js = File.ReadAllText(Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js"));
+        // PR4: the backtest page this pinned is removed; the workspace home page keeps the same
+        // terminal-status set for its active-run poll.
+        var js = File.ReadAllText(Path.Combine(BacktestTestSupport.RepoRoot,
+            "WLStyle.Studio", "wwwroot", "workspace", "workspace.js"));
         StringAssert.Contains("persistence-fault", js);
-        StringAssert.IsMatch(@"terminal\s*=\s*new Set\([^)]*persistence-fault", js);
+        StringAssert.IsMatch(@"TerminalStatuses\s*=\s*new Set\([^)]*persistence-fault", js);
     }
 
     // ---- helpers -------------------------------------------------------------------------

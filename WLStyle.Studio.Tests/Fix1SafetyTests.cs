@@ -355,10 +355,15 @@ public class Fix1SafetyTests
     [Test]
     public void L1_FrontEndGuardsAgainstStalePolls()
     {
+        // PR4: the backtest page this pinned is removed. The workspace home page guards its
+        // active-run poll the same way: after every await it re-checks the session generation
+        // and the active run's identity, and a stale answer never paints (proven end-to-end by
+        // the late-answers and poll-failures browser scenarios).
         var script = File.ReadAllText(Path.Combine(BacktestTestSupport.RepoRoot,
-            "WLStyle.Studio", "wwwroot", "backtest", "backtest.js"));
-        StringAssert.Contains("mine !== generation", script);
-        StringAssert.Contains("controller.abort()", script);
+            "WLStyle.Studio", "wwwroot", "workspace", "workspace.js"));
+        StringAssert.Contains("isSessionCurrent(sessionGeneration)", script);
+        StringAssert.Contains("state.activeRun.id !== runId", script);
+        StringAssert.Contains("runSelectionSequence", script);
     }
 
     private static async Task<string> StartAsync(BacktestHostFixture host, object settings)

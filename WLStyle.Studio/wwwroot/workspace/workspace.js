@@ -74,6 +74,8 @@ let openSequence = 0;
 let activeRunSequence = 0;
 let runSelectionSequence = 0;
 let treeSequence = 0;
+// Cleanup invalidates every pending chart mount, including mounts whose DOM was already cleared.
+let chartMountSequence = 0;
 
 function beginOpen() {
   openSequence += 1;
@@ -1062,6 +1064,7 @@ function renderCaptureNote(host) {
 
 async function renderChartTab() {
   destroyCharts();
+  const mountSequence = chartMountSequence;
   const host = $('chart-root');
   clear(host);
   if (!state.resultId) {
@@ -1082,7 +1085,7 @@ async function renderChartTab() {
     tradeNav: false,
     notCapturedText: chartCaptureMessage
   });
-  if (resultGeneration() !== generation || state.tab !== 'chart') {
+  if (mountSequence !== chartMountSequence || resultGeneration() !== generation || state.tab !== 'chart') {
     controller.destroy();
     return;
   }
@@ -1092,6 +1095,7 @@ async function renderChartTab() {
 }
 
 function destroyCharts() {
+  chartMountSequence += 1;
   if (state.chartsController) {
     state.chartsController.destroy();
     state.chartsController = null;

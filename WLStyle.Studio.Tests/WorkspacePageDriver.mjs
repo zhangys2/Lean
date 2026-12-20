@@ -1462,6 +1462,295 @@ if (scenario === 'page-flow') {
     }
   }
   assertNoConsoleErrors();
+} else if (scenario === 'chart-pending') {
+  await navigate(`${base}/workspace/`);
+  await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted(300);
+  await waitFor('the result document finished loading', `document.getElementById('bottom-profit').textContent.includes('24.5')`, 60);
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*api/results/*/charts', requestStage: 'Request' }] });
+  fetchHandler = (params) => {
+    if (new URL(params.request.url).pathname.endsWith('/charts') && !heldRequests.has('chart-list')) {
+      heldRequests.set('chart-list', params);
+    } else {
+      send('Fetch.continueRequest', { requestId: params.requestId });
+    }
+  };
+  await evaluate(`(() => {
+    const host = document.getElementById('chart-root');
+    window.__chartMountStarts = 0;
+    const append = host.append.bind(host);
+    host.append = (...nodes) => {
+      window.__chartMountStarts += 1;
+      for (const node of nodes) {
+        if (node.nodeType === 1) node.dataset.mount = String(window.__chartMountStarts);
+      }
+      return append(...nodes);
+    };
+    window.__chartResizeListeners = new Set();
+    const add = window.addEventListener.bind(window);
+    const remove = window.removeEventListener.bind(window);
+    window.addEventListener = (type, listener, options) => {
+      if (type === 'resize') window.__chartResizeListeners.add(listener);
+      return add(type, listener, options);
+    };
+    window.removeEventListener = (type, listener, options) => {
+      if (type === 'resize') window.__chartResizeListeners.delete(listener);
+      return remove(type, listener, options);
+    };
+  })()`);
+  for (let visit = 0; visit < 3; visit += 1) {
+    await click('#tab-chart');
+    if (visit === 0) await waitHeld('chart-list');
+    await click('#tab-settings');
+  }
+  await click('#tab-chart');
+  const starts = await evaluate('window.__chartMountStarts');
+  if (starts !== 4) fail(`the scenario started ${starts} chart mounts instead of four`);
+  await releaseResponse(heldRequests.get('chart-list'));
+  await waitFor('the shared chart list resolved', `document.querySelectorAll('#chart-root .chart-toolbar').length >= 1`, 60);
+  await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  const mounted = await evaluate(`document.querySelectorAll('#chart-root .chart-toolbar').length`);
+  if (mounted !== 1) fail(`four rapid visits piled up ${mounted} charts instead of one`);
+  const identity = await evaluate(`document.querySelector('#chart-root .chart-toolbar')?.closest('[data-mount]')?.dataset.mount`);
+  if (identity !== '4') fail(`the surviving panel belongs to mount ${identity}, not the latest mount 4`);
+  const listResponses = await evaluate(`performance.getEntriesByType('resource').filter((entry) =>
+    new URL(entry.name).pathname.endsWith('/charts')).length`);
+  if (listResponses !== 1) fail(`the four mounts used ${listResponses} chart-list responses instead of one shared response`);
+  const listeners = await evaluate('window.__chartResizeListeners.size');
+  if (listeners !== 1) fail(`discarded mounts left ${listeners} live resize listeners instead of one`);
+  step('four rapid visits sharing one response leave the latest chart and one listener');
+  await click('#tab-settings');
+  await waitFor('leaving emptied every pending chart', `document.getElementById('chart-root').children.length === 0`);
+  if (await evaluate('window.__chartResizeListeners.size') !== 0) fail('leaving the tab leaked a discarded chart listener');
+  await click('#tab-chart');
+  await waitFor('returning still mounts exactly one chart', `document.querySelectorAll('#chart-root .chart-toolbar').length === 1`, 60);
+  step('the tab remains mountable after the discarded pending visits');
+  await send('Fetch.disable');
+  fetchHandler = null;
+  assertNoConsoleErrors();
+} else if (scenario === 'navigation-surfaces') {
+  const shotsDir = args[0] ?? '';
+  if (shotsDir) mkdirSync(shotsDir, { recursive: true });
+  for (const width of [1600, 400]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    for (const page of ['workspace', 'optimizer', 'history']) {
+      await navigate(`${base}/${page}/`);
+      if (page === 'workspace') {
+        await waitFor('the Workspace tree mounted', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+      } else if (page === 'optimizer') {
+        await waitFor('the dedicated Optimizer table mounted', `document.querySelector('#optimizer-root select[aria-label="Optimizer run"]')?.value === 'optimizer-run'
+          && document.querySelectorAll('#optimizer-root tbody tr').length > 0`, 60);
+      } else {
+        await waitFor('History loaded its populated run list', `document.getElementById('list-status').textContent.includes('imported run(s)')
+          && document.querySelectorAll('#run-table tbody tr').length > 0`, 60);
+      }
+      const navigation = await evaluate(`[...document.querySelectorAll('header a')].map((link) => ({
+        label: link.textContent.trim(), path: new URL(link.href).pathname
+      }))`);
+      for (const target of ['/workspace/', '/optimizer/', '/history/']) {
+        if (!navigation.some((link) => link.path === target)) {
+          fail(`${page} at ${width}px lacks navigation to ${target}: ${JSON.stringify(navigation)}`);
+        }
+      }
+      const overflow = await evaluate('document.documentElement.scrollWidth - innerWidth');
+      if (overflow > 1) {
+        const offenders = await evaluate(`[...document.querySelectorAll('body *')].filter((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.right > innerWidth + 1 && rect.width > 0;
+        }).slice(0, 12).map((element) => ({
+          tag: element.tagName, id: element.id, class: element.className,
+          right: Math.round(element.getBoundingClientRect().right), width: Math.round(element.getBoundingClientRect().width)
+        }))`);
+        fail(`${page} overflows the ${width}px viewport by ${overflow}px: ${JSON.stringify(offenders)}`);
+      }
+      if (shotsDir) {
+        const shot = await send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(shotsDir, `${width}-${page}.png`), Buffer.from(shot.data, 'base64'));
+      }
+      step(`${page} rendered with complete navigation at ${width}px`);
+    }
+  }
+  assertNoConsoleErrors();
+} else if (scenario === 'final-flow') {
+  const phase = args[0] ?? 'before';
+  const completedRuns = async () => {
+    const response = await apiJson('/api/runs');
+    return (Array.isArray(response.body) ? response.body : []).filter((run) => run.status === 'completed');
+  };
+  if (phase === 'before') {
+    await navigate(`${base}/`);
+    await waitFor('the root redirect opened Workspace', `location.pathname === '/workspace/'
+      && document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+    step('the root URL redirected to Workspace');
+
+    await click('#tree-new');
+    await waitFor('the New dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+    await typeInto('.workspace-ask-dialog input', 'FinalSma.cs');
+    await click('.workspace-ask-dialog button[type="submit"]');
+    await waitFor('FinalSma.cs open', `document.getElementById('strategy-name').textContent === 'FinalSma.cs'`);
+    await waitFor('the template parameters listed', `!!document.querySelector('[data-field="parameter:Fast"]')`);
+    await click('#tab-code');
+    await waitFor('Monaco mounted', `!!document.querySelector('#code-editor-root .monaco-editor textarea')`);
+    await waitEditorLoaded();
+    const original = await readEditorText();
+    if (!original?.includes('class FinalSma')) fail('the FinalSma template did not load');
+    await setEditorText(`// final-flow edited source\n${original}`);
+    step('created FinalSma.cs from the template and edited it');
+
+    await fillRequiredRunFields();
+    await click('#strategy-run');
+    await waitFor('the first real run completed', `(async () => {
+      const runs = await (await fetch('/api/runs', { credentials: 'same-origin' })).json();
+      return runs.filter((run) => run.status === 'completed').length === 1;
+    })()`, 600);
+    await waitFor('the first real result loaded', `document.getElementById('run-select').value !== ''
+      && !document.getElementById('bottom-profit').textContent.includes('not available')`, 120);
+    const firstRuns = await completedRuns();
+    if (firstRuns.length !== 1) fail(`expected one real run, got ${firstRuns.length}`);
+    const firstRunId = firstRuns[0].id;
+    const firstDoc = (await apiJson(`/api/results/${firstRunId}`)).body;
+    const scoreCard = firstDoc?.scoreCard ?? firstDoc?.ScoreCard ?? {};
+    const pick = (object, camel, pascal) => object?.[camel] ?? object?.[pascal];
+    const netProfit = pick(scoreCard, 'netProfit', 'NetProfit');
+    const tradeCount = pick(scoreCard, 'tradeCount', 'TradeCount');
+    if (typeof netProfit !== 'number' || typeof tradeCount !== 'number') {
+      fail(`the first real ScoreCard lacks numbers: ${JSON.stringify(scoreCard).slice(0, 200)}`);
+    }
+    const currency = pick(firstDoc?.configuration ?? {}, 'accountCurrency', 'AccountCurrency') || 'USD';
+    const expected = await evaluate(`(() => ({
+      profit: new Intl.NumberFormat(undefined, { style: 'currency', currency: ${JSON.stringify(currency)} }).format(${netProfit}),
+      trades: String(${tradeCount})
+    }))()`);
+    if (!(await text('#bottom-profit')).includes(expected.profit)
+      || !(await text('#bottom-trades')).includes(expected.trades)) {
+      fail(`the real summary disagrees with the API: ${JSON.stringify(expected)}`);
+    }
+    const tradesResponse = await apiJson(`/api/results/${firstRunId}/trades?offset=0&limit=200`);
+    const trades = Array.isArray(tradesResponse.body) ? tradesResponse.body : (tradesResponse.body?.rows ?? []);
+    const totalTrades = Number(tradesResponse.total ?? trades.length);
+    if (trades.length === 0) fail('the first real run returned no closed trades');
+    await click('#tab-results');
+    await click('#subtab-positions');
+    await waitFor('the real closed trades rendered', `document.querySelectorAll('#subpanel-positions tbody tr').length === Math.min(${totalTrades}, 25)`, 60);
+    await click('#tab-chart');
+    await waitFor('the real chart mounted', `!!document.querySelector('#chart-root .chart-toolbar')
+      && !!document.querySelector('#chart-root canvas')`, 120);
+    await waitFor('the chart received the real trades', `document.getElementById('trade-position').textContent.includes('of ${totalTrades}')`, 60);
+    step(`first real run showed API-matched summary, ${totalTrades} closed trades and a chart`);
+
+    await click('#tab-settings');
+    await typeInto('[data-field="parameter:Fast"]', '12');
+    await waitFor('the parameter change marked Outdated', `(() => {
+      const badge = document.getElementById('outdated-badge');
+      return !badge.hidden && badge.textContent.includes('settings changed');
+    })()`);
+    await click('#strategy-run');
+    await waitFor('the second real run completed', `(async () => {
+      const runs = await (await fetch('/api/runs', { credentials: 'same-origin' })).json();
+      return runs.filter((run) => run.status === 'completed').length === 2;
+    })()`, 600);
+    const secondRuns = await completedRuns();
+    const secondRunId = secondRuns.find((run) => run.id !== firstRunId)?.id;
+    if (!secondRunId) fail('the second real run id was not distinct');
+    await waitFor('the second real result loaded', `document.getElementById('run-select').value === ${JSON.stringify(secondRunId)}
+      && !document.getElementById('bottom-profit').textContent.includes('not available')
+      && document.getElementById('outdated-badge').hidden`, 120);
+    step('the parameter change was Outdated and the second real run cleared it');
+
+    await click('#tab-code');
+    await waitFor('the live editor model loaded', editorViewIncludes('// final-flow edited source'));
+    const liveText = await readEditorText();
+    await setEditorText(`${liveText}\n// live-only after the second run\n`);
+    await click('#strategy-save');
+    await waitFor('the live-only edit saved', `!document.getElementById('strategy-save').disabled
+      && !document.getElementById('tree-groups').textContent.includes('•')`, 60);
+    await selectOption('#run-select', firstRunId);
+    await waitFor('the first real run was selected again', `document.getElementById('run-select').value === ${JSON.stringify(firstRunId)}
+      && !document.getElementById('bottom-profit').textContent.includes('not available')`, 120);
+    await click('#run-restore');
+    await waitFor('the restore dialog', `!!document.querySelector('.workspace-ask-dialog input')`);
+    await typeInto('.workspace-ask-dialog input', 'FinalRestored.cs');
+    await click('.workspace-ask-dialog button[type="submit"]');
+    await waitFor('FinalRestored.cs open', `document.getElementById('strategy-name').textContent === 'FinalRestored.cs'`);
+
+    const createdFile = (await apiJson('/api/editor/files/FinalSma.cs')).body;
+    const restoredFile = (await apiJson('/api/editor/files/FinalRestored.cs')).body;
+    const settings = (await apiJson('/api/workspace/settings?path=FinalSma.cs')).body;
+    const recorded = (await apiJson(`/api/runs/${firstRunId}/source`)).body;
+    const recordedFile = recorded?.files?.find((file) => file.path === 'FinalSma.cs');
+    if (!createdFile.text.includes('// final-flow edited source')
+      || !createdFile.text.includes('// live-only after the second run')) {
+      fail('the live source did not save both edits');
+    }
+    if (restoredFile.text !== recordedFile?.text || restoredFile.text.includes('// live-only after the second run')) {
+      fail('restore did not copy the first run snapshot instead of the live file');
+    }
+    if (!recordedFile?.text.includes('// final-flow edited source')) fail('the first run did not record the edited source');
+    if (String(settings.settings?.parameters?.Fast ?? '') !== '12') fail('Fast=12 was not saved before restart');
+    const expectedState = {
+      firstRunId,
+      runIds: secondRuns.map((run) => run.id).sort(),
+      createdText: createdFile.text,
+      restoredText: restoredFile.text,
+      fast: String(settings.settings?.parameters?.Fast ?? ''),
+      symbols: settings.settings?.symbols ?? [],
+      recordedFile
+    };
+    const serialized = JSON.stringify(expectedState);
+    await evaluate(`localStorage.setItem('__pr4FinalFlow', ${JSON.stringify(serialized)})`);
+    await evaluate('window.__pr4BeforeRestart = true');
+    step('final-flow before restart complete');
+    assertNoConsoleErrors();
+  } else {
+    await navigate(`${base}/`);
+    await waitFor('a fresh Workspace document opened after the host restart', `location.pathname === '/workspace/'
+      && window.__pr4BeforeRestart === undefined
+      && document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`, 60);
+    const serialized = await evaluate(`localStorage.getItem('__pr4FinalFlow')`);
+    if (!serialized) fail('the first phase left no expected state');
+    const expectedState = JSON.parse(serialized);
+    const createdFile = (await apiJson('/api/editor/files/FinalSma.cs')).body;
+    const restoredFile = (await apiJson('/api/editor/files/FinalRestored.cs')).body;
+    if (createdFile.text !== expectedState.createdText || restoredFile.text !== expectedState.restoredText) {
+      fail('created or restored source changed across the host restart');
+    }
+    const runs = await completedRuns();
+    if (JSON.stringify(runs.map((run) => run.id).sort()) !== JSON.stringify(expectedState.runIds)) {
+      fail(`runs did not persist: ${JSON.stringify(runs.map((run) => run.id))}`);
+    }
+    const recorded = (await apiJson(`/api/runs/${expectedState.firstRunId}/source`)).body;
+    const expectedRecorded = expectedState.recordedFile;
+    const actualRecorded = recorded?.files?.find((file) => file.path === expectedRecorded.path);
+    if (actualRecorded?.text !== expectedRecorded.text || actualRecorded?.sourceHash !== expectedRecorded.sourceHash) {
+      fail('the recorded first-run source changed across the host restart');
+    }
+
+    await openFromTree('FinalSma.cs');
+    const settings = (await apiJson('/api/workspace/settings?path=FinalSma.cs')).body;
+    if (String(settings.settings?.parameters?.Fast ?? '') !== '12'
+      || String(settings.settings?.parameters?.Fast ?? '') !== expectedState.fast
+      || JSON.stringify(settings.settings?.symbols ?? []) !== JSON.stringify(expectedState.symbols)) {
+      fail('the created strategy settings did not persist');
+    }
+    const offered = await runOptions();
+    if (JSON.stringify([...offered].sort()) !== JSON.stringify(expectedState.runIds)) {
+      fail(`the run selector did not persist both runs: ${JSON.stringify(offered)}`);
+    }
+    for (const id of offered) {
+      await selectOption('#run-select', id);
+      await waitFor('a persisted run loaded', `document.getElementById('run-select').value === ${JSON.stringify(id)}
+        && document.getElementById('bottom-status').textContent.includes('completed')
+        && !document.getElementById('bottom-profit').textContent.includes('not available')`, 120);
+    }
+    await clickLabel('#tree-groups button', 'FinalRestored');
+    await waitFor('the restored file opened after restart', `document.getElementById('strategy-name').textContent === 'FinalRestored.cs'`);
+    step('final-flow after restart verified');
+    assertNoConsoleErrors();
+  }
 } else if (scenario === 'real-run') {
   // D4+D5: one scenario on the result of a real local Lean run (the data and settings
   // WorkspaceRunRealEngineTests uses), comparing summary, By Symbol and Positions with the
@@ -2460,32 +2749,122 @@ if (scenario === 'page-flow') {
   if (runs.length !== 0) fail('a compile error must not start a run');
   step(`the error behind a warning and in a second file opens that file at the error (line ${errorLine})`);
   assertNoConsoleErrors();
-} else if (scenario === 'old-page-symbols') {
-  // D1 (E): the old Results page shows the full symbol id again — the ticker display is an option
-  // only the workspace page turns on.
+} else if (scenario === 'workspace-symbols') {
+  // PR4 port of the old Results page check (D1): that page is removed; the workspace Positions
+  // list keeps the full symbol id in each row's tooltip while the cell text shows the ticker.
   await navigate(`${base}/workspace/`);
   await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
   await openFromTree('PageStrategy.cs');
   await fillRequiredRunFields();
   await click('#strategy-run');
   await waitRunCompleted(300);
-  const runs = await apiJson('/api/runs');
-  const completed = (Array.isArray(runs.body) ? runs.body : []).filter((run) => run.status === 'completed');
-  if (completed.length !== 1) fail(`expected one completed run, got ${completed.length}`);
-  const runId = completed[0].id;
-  await navigate(`${base}/index.html?result=${encodeURIComponent(runId)}`);
-  await waitFor('the old page loaded the result',
-    `document.getElementById('result-status').textContent.includes('Loaded')`, 60);
-  await click('#tab-trades');
-  await waitFor('the old page trades table', `document.querySelectorAll('#panel-trades tbody tr').length >= 3`, 60);
-  const cells = await evaluate(`[...document.querySelectorAll('#panel-trades tbody tr')]
-    .slice(0, 3).map((row) => row.cells[0].textContent.trim())`);
+  await click('#tab-results');
+  await click('#subtab-positions');
+  await waitFor('the positions rows', `document.querySelectorAll('#subpanel-positions tbody tr').length >= 3`, 60);
+  const cells = await evaluate(`[...document.querySelectorAll('#subpanel-positions tbody tr')]
+    .slice(0, 3).map((row) => {
+      const span = row.cells[0].querySelector('span');
+      return { text: row.cells[0].textContent.trim(), title: span ? span.title : '' };
+    })`);
   for (const cell of cells) {
-    if (!cell.includes('R735QTJ8XC9X')) {
-      fail(`the old page shows a ticker instead of the full symbol id: ${JSON.stringify(cells)}`);
+    if (!cell.title.includes('R735QTJ8XC9X')) {
+      fail(`the workspace positions row lost the full symbol id: ${JSON.stringify(cells)}`);
     }
   }
-  step(`the old Results page shows the full symbol id again: ${JSON.stringify(cells)}`);
+  step(`workspace positions keep the full symbol id in the tooltip: ${JSON.stringify(cells)}`);
+  assertNoConsoleErrors();
+} else if (scenario === 'chart-lifecycle') {
+  // PR4 port of the app.js Charts-tab VM lifecycle tests: the old shell is removed, so the
+  // chart tab lifecycle is proven on the real workspace page. Phases around the fixture's
+  // per-run staging: 'first' starts run 1 and waits for it to be allocated; 'second' (run 1
+  // staged with six trades) proves mount/teardown/remount and starts run 2; 'third' (run 2
+  // staged with two trades) proves the rebuild on a result change, distinguished by the
+  // chart's own trade count.
+  const phase = args[0] ?? 'first';
+  const chartMounted = `(() => {
+    const root = document.getElementById('chart-root');
+    return root.children.length > 0 && !!root.querySelector('.chart-toolbar');
+  })()`;
+  const chartEmptied = `document.getElementById('chart-root').children.length === 0`;
+  const tradeCount = (n) => `document.getElementById('trade-position').textContent.includes('of ${n}')`;
+  if (phase === 'first') {
+    await navigate(`${base}/workspace/`);
+    await waitFor('the strategy tree', `document.querySelectorAll('#tree-groups .workspace-tree-group').length > 0`);
+    await openFromTree('PageStrategy.cs');
+    await fillRequiredRunFields();
+    await click('#strategy-run');
+    const deadline = Date.now() + 240000;
+    let runs = [];
+    while (Date.now() < deadline) {
+      const listed = await apiJson('/api/runs');
+      runs = Array.isArray(listed.body) ? listed.body : (listed.body?.runs ?? []);
+      if (runs.length === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (runs.length !== 1) fail(`expected one allocated run, got ${runs.length}`);
+    step('first run allocated and held at the gate');
+  } else if (phase === 'second') {
+    await navigate(`${base}/workspace/?strategy=PageStrategy.cs`);
+    await waitFor('PageStrategy.cs open', `document.getElementById('strategy-name').textContent === 'PageStrategy.cs'`);
+    await waitRunCompleted(300);
+    await click('#tab-chart');
+    await waitFor('the chart mounted for the first run', chartMounted, 60);
+    await waitFor('the chart trade nav counts six trades', tradeCount(6), 30);
+    step('chart mounted for the first run (six trades)');
+    await click('#tab-settings');
+    await waitFor('leaving the tab emptied the chart root', chartEmptied, 30);
+    step('leaving the Chart tab tore the chart down');
+    await click('#tab-chart');
+    await waitFor('returning mounted a fresh chart', chartMounted, 60);
+    const toolbars = await evaluate(`document.querySelectorAll('#chart-root .chart-toolbar').length`);
+    if (toolbars !== 1) fail(`expected exactly one chart after returning, got ${toolbars}`);
+    step('returning mounted exactly one fresh chart');
+    await click('#strategy-run');
+    const deadline = Date.now() + 240000;
+    let runs = [];
+    while (Date.now() < deadline) {
+      const listed = await apiJson('/api/runs');
+      runs = Array.isArray(listed.body) ? listed.body : (listed.body?.runs ?? []);
+      if (runs.length === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (runs.length !== 2) fail(`expected two allocated runs, got ${runs.length}`);
+    step('second run allocated and held at the gate');
+  } else {
+    await navigate(`${base}/workspace/?strategy=PageStrategy.cs`);
+    await waitFor('PageStrategy.cs open', `document.getElementById('strategy-name').textContent === 'PageStrategy.cs'`);
+    await waitRunCompleted(300);
+    // The reload shows the latest completed run — the second one, staged with two trades.
+    await click('#tab-chart');
+    await waitFor('the chart mounted for the second run', chartMounted, 60);
+    await waitFor('the chart trade nav counts two trades', tradeCount(2), 30);
+    step('chart rebuilt for the second run (two trades)');
+    // Pick the first run while the Chart tab is open: the chart must rebuild for it.
+    const runs = await runOptions();
+    if (runs.length !== 2) fail(`expected two runs offered, got ${runs.length}`);
+    const shown = await evaluate(`document.getElementById('run-select').value`);
+    const first = runs.find((id) => id !== shown);
+    await selectOption('#run-select', first);
+    await waitFor('the chart rebuilt for the first run', tradeCount(6), 60);
+    await waitFor('the rebuilt chart mounted', chartMounted, 60);
+    const toolbars = await evaluate(`document.querySelectorAll('#chart-root .chart-toolbar').length`);
+    if (toolbars !== 1) fail(`expected exactly one chart after the run change, got ${toolbars}`);
+    step('picking the first run rebuilt the chart (six trades, still exactly one chart)');
+    // A run change while another tab is open must mount nothing.
+    await click('#tab-settings');
+    await waitFor('leaving the tab emptied the chart root', chartEmptied, 30);
+    const other = runs.find((id) => id !== first);
+    await selectOption('#run-select', other);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const stillEmpty = await evaluate(chartEmptied);
+    if (!stillEmpty) fail('a run change while another tab is open mounted a chart');
+    step('a run change while another tab is open mounted nothing');
+    await click('#tab-chart');
+    await waitFor('the chart mounted again', chartMounted, 60);
+    const finalToolbars = await evaluate(`document.querySelectorAll('#chart-root .chart-toolbar').length`);
+    if (finalToolbars !== 1) fail(`expected exactly one chart at the end, got ${finalToolbars}`);
+    step('no pile-up: exactly one chart after every switch');
+  }
   assertNoConsoleErrors();
 } else {
   fail(`unknown scenario ${scenario}`);

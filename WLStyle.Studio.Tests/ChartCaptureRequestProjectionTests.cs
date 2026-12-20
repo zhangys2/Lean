@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.Security;
@@ -102,13 +103,15 @@ public sealed class ChartCaptureRequestProjectionTests
     }
 
     [Test]
-    public void RunPageUsesTextNodesForCaptureSummary()
+    public void WorkspaceChartCaptureNoteUsesTextNodes()
     {
-        var scriptPath = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "backtest.js");
+        // PR4: the backtest run page this pinned is removed; the workspace chart tab renders
+        // the same capture summary ("No chart was captured for: ...") with textContent only.
+        var scriptPath = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "workspace", "workspace.js");
         var script = File.ReadAllText(scriptPath);
-        StringAssert.Contains("'chart capture': manifest.requested?.chartCapture?.enabled", script);
-        StringAssert.Contains("dd.textContent = String(value ?? 'unknown')", script);
-        Assert.IsFalse(script.Contains("innerHTML", StringComparison.Ordinal));
+        StringAssert.Contains("note.textContent = 'No chart was captured for: '", script);
+        Assert.IsFalse(Regex.IsMatch(script, @"innerHTML\s*=(?!=)"),
+            "the capture note must be rendered with textContent only");
     }
 
     private static RunView LoadAndProject(string? capture, int schemaVersion = RunStore.CurrentSchema, string requested = "{}")

@@ -10,6 +10,15 @@ The New File action creates an empty `.cs` file through PUT with an empty base h
 A conflict reload explicitly replaces the active buffer and its base hash with the
 server version; ordinary file switches preserve unsaved edits.
 
+## Host page and navigation
+
+The standalone `/editor/` page is removed. `/editor/` and `/editor/index.html` answer **302**
+redirects to `/workspace/`, which hosts this shared editor module in its Code tab. Workspace,
+Optimizer and History link to one another; `/optimizer/` is a dedicated host for the unchanged
+read-only Optimizer module. The editor JavaScript, styles and every API below are retained.
+A workspace may be a git repository: dot-directories are excluded as described below, and Studio
+never creates commits or changes `HEAD` or refs.
+
 ## HTTP API
 
 | Method | Path | Body | Response |

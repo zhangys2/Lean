@@ -75,6 +75,17 @@ public static class StudioHost
         app.UseRouting();
         app.UseDefaultFiles();
         app.UseStaticFiles();
+        // M3 PR4: the workspace page is the home page. The removed old pages answer with a
+        // temporary redirect (legacy query strings are dropped); the kept pages, shared assets
+        // and every API route stay exactly as they were. The old files are deleted, so the
+        // default-files and static-file middleware never answer these paths first.
+        foreach (var oldPath in new[]
+                 {
+                     "/", "/index.html", "/editor/", "/editor/index.html", "/backtest/", "/backtest/index.html"
+                 })
+        {
+            app.MapGet(oldPath, () => Results.Redirect("/workspace/", permanent: false));
+        }
         app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
         app.MapResultsEndpoints();
         app.MapHistoryEndpoints();

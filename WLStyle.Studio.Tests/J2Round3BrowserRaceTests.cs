@@ -12,12 +12,9 @@ namespace QuantConnect.WLStyle.Studio.Tests.Optimizations;
 [TestFixture, NonParallelizable]
 public sealed class J2Round3BrowserRaceTests
 {
-    [TestCase(false, "login")]
-    [TestCase(true, "login")]
-    [TestCase(false, "late-auth")]
-    [TestCase(false, "tab-refresh")]
-    [TestCase(false, "overlap-refresh")]
-    public async Task RemoteOptimizerRequestRacesAreOrdered(bool populated, string scenario)
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task RemoteOptimizerLoginMountsSelectedRun(bool populated)
     {
         if (!OperatingSystem.IsLinux()) Assert.Inconclusive("Remote Chromium smoke requires Linux.");
         var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
@@ -84,9 +81,9 @@ public sealed class J2Round3BrowserRaceTests
             };
             driver.ArgumentList.Add(Path.Combine(ResultsTestSupport.TestsDirectory, "J2RemoteOptimizerDriver.mjs"));
             driver.ArgumentList.Add(devtoolsPort);
-            driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/");
+            driver.ArgumentList.Add(app.Urls.First().TrimEnd('/') + "/optimizer/");
             driver.ArgumentList.Add(populated ? "j2-populated-optimizer" : "");
-            driver.ArgumentList.Add(scenario);
+            driver.ArgumentList.Add("login");
             driver.Environment["J2_STUDIO_CREDENTIAL"] = credential;
             using var node = Process.Start(driver) ?? throw new InvalidOperationException("Could not start Node driver.");
             var nodeStdout = node.StandardOutput.ReadToEndAsync();
@@ -100,12 +97,12 @@ public sealed class J2Round3BrowserRaceTests
             {
                 node.Kill(entireProcessTree: true);
                 await node.WaitForExitAsync();
-                throw new AssertionException($"Remote Chromium scenario '{scenario}' exceeded its 45-second timeout.");
+                throw new AssertionException("Remote Optimizer login exceeded its 45-second timeout.");
             }
             var stdout = await nodeStdout;
             var stderr = await nodeStderr;
-            Assert.That(node.ExitCode, Is.Zero, $"Node driver failed for {scenario}.\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            StringAssert.Contains($"remote optimizer scenario passed: {scenario}", stdout);
+            Assert.That(node.ExitCode, Is.Zero, $"Node driver failed for login.\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            StringAssert.Contains("remote optimizer scenario passed: login", stdout);
         }
         finally
         {

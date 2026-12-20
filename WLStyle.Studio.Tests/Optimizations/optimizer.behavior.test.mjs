@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { markAuthenticated } from '../../WLStyle.Studio/wwwroot/js/auth-session.js';
 
 class Element {
   constructor(tagName) {
@@ -267,6 +268,51 @@ test('failed run selection invalidates a pending page from the prior view', asyn
   assert.doesNotMatch(descendantText(host), /late-run-a-row/);
 });
 
+test('overlapping run selections keep only the newest table', async () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((resolvePromise) => { resolve = resolvePromise; });
+    return { promise, resolve };
+  };
+  const gets = new Map();
+  const tables = new Map();
+  const api = {
+    list: async () => [],
+    get: (id) => {
+      const pending = deferred();
+      gets.set(id, pending);
+      return pending.promise;
+    },
+    table: (id) => {
+      const pending = deferred();
+      tables.set(id, pending);
+      return pending.promise;
+    },
+  };
+  const host = new Element('div');
+  const controller = await mountOptimizer(host, { api });
+  const first = controller.choose('run-a');
+  gets.get('run-a').resolve({ id: 'run-a', numericAxes: [], walkForwardWindows: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = controller.choose('run-b');
+  gets.get('run-b').resolve({ id: 'run-b', numericAxes: [], walkForwardWindows: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  tables.get('run-b').resolve({ rows: [{
+    rank: 1, displayOrder: 1, status: 'completed',
+    parameters: { source: 'newest-run' }, metrics: {}, objectiveValue: 2,
+  }], total: 1 });
+  await second;
+  tables.get('run-a').resolve({ rows: [{
+    rank: 1, displayOrder: 1, status: 'completed',
+    parameters: { source: 'older-run' }, metrics: {}, objectiveValue: 1,
+  }], total: 1 });
+  await first;
+
+  assert.equal(runSelect(host).value, 'run-b');
+  assert.match(descendantText(host), /newest-run/);
+  assert.doesNotMatch(descendantText(host), /older-run/);
+});
+
 test('sorts the first objective view according to maximize metadata', async () => {
   const api = {
     list: async () => [{ id: 'run', availability: 'available' }],
@@ -350,6 +396,37 @@ test('dispatches the shared authentication event on optimizer 401', async () => 
     assert.equal(events.length, 1);
     assert.equal(events[0].type, 'studio:auth-required');
     assert.deepEqual(events[0].detail, { url: '/api/optimizations/run' });
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+    if (previousCustomEvent === undefined) delete globalThis.CustomEvent;
+    else globalThis.CustomEvent = previousCustomEvent;
+  }
+});
+
+test('a pre-login 401 is silent after the session changes', async () => {
+  const previousFetch = globalThis.fetch;
+  const previousWindow = globalThis.window;
+  const previousCustomEvent = globalThis.CustomEvent;
+  const events = [];
+  let releaseFetch;
+  globalThis.window = { dispatchEvent: (event) => events.push(event) };
+  globalThis.CustomEvent = class {
+    constructor(type, options) { this.type = type; this.detail = options?.detail; }
+  };
+  globalThis.fetch = () => new Promise((resolve) => { releaseFetch = resolve; });
+  try {
+    const request = createOptimizerApi().get('run');
+    await new Promise((resolve) => setImmediate(resolve));
+    markAuthenticated();
+    releaseFetch({
+      status: 401,
+      ok: false,
+      json: async () => ({ error: 'authentication required' }),
+    });
+    await assert.rejects(request, (error) => error.name === 'StaleSessionRequestError');
+    assert.equal(events.filter((event) => event.type === 'studio:auth-required').length, 0);
   } finally {
     globalThis.fetch = previousFetch;
     if (previousWindow === undefined) delete globalThis.window;

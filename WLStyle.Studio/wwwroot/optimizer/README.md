@@ -13,7 +13,8 @@ Read-only front-end for existing optimizer output. It never launches an optimiza
 </script>
 ```
 
-The shell's Optimizer tab should call `mountOptimizer` once and keep the returned controller.
+The dedicated `/optimizer/` host in `index.html` and `page.js` mounts the module on startup and
+mounts it again after login.
 The module uses only:
 
 - `GET /api/optimizations`

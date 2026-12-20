@@ -247,11 +247,13 @@ public class StudioOverrideWiringTests
     [Test]
     public void MarginFactor50PassesAnd51IsRefusedClientAndServer()
     {
-        // Client side: the shipped form caps the margin factor at 50.
+        // Client side: the bare Workspace input keeps the old max="50" validity hint; the server
+        // enforcement below is authoritative because this host is not a form submission.
         var form = File.ReadAllText(Path.Combine(
-            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest", "index.html"));
-        StringAssert.Contains("id=\"marginFactor\"", form);
-        StringAssert.Contains("max=\"50\"", form);
+            BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "workspace", "settings-tab.js"));
+        StringAssert.Contains("'wl-margin-factor': 'marginFactor'", form);
+        StringAssert.Contains("addField(sizing, 'marginFactor'", form);
+        StringAssert.Contains("marginInput.max = '50'", form);
 
         // Server side: use the real catalog descriptor (not a hand-built applicable:true fixture).
         var roots = BacktestTestSupport.NewScratch("wiring2-margin50");

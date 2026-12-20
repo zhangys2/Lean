@@ -305,6 +305,19 @@ public sealed class WorkspacePageBrowserTests
         };
     }
 
+    private static void CopyFixtureDirectory(string source, string target)
+    {
+        Directory.CreateDirectory(target);
+        foreach (var file in Directory.GetFiles(source))
+        {
+            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (var directory in Directory.GetDirectories(source))
+        {
+            CopyFixtureDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
+        }
+    }
+
     /// <summary>Publishes the staged result tree into a held run folder and releases the gate.</summary>
     private static void StageRichResult(string runDirectory, string tradesJson = null, bool includeChartArtifact = true)
     {
@@ -896,14 +909,55 @@ public sealed class WorkspacePageBrowserTests
     }
 
     [Test]
-    public async Task OldResultsPageShowsTheFullSymbolIdAgain()
+    public async Task WorkspacePositionsKeepTheFullSymbolIdInTheTooltip()
     {
+        // PR4 port of the old Results page check: that page is removed; the workspace Positions
+        // list keeps the full symbol id in each row's tooltip while the cell shows the ticker.
         var chromium = Chromium();
         if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
-        var roots = BacktestTestSupport.NewScratch("ws-page-old-symbols");
+        var roots = BacktestTestSupport.NewScratch("ws-page-workspace-symbols");
         File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
-        await session.RunDriverAsync("old-page-symbols", 420);
+        await session.RunDriverAsync("workspace-symbols", 420);
+    }
+
+    [Test]
+    public async Task ChartTabLifecycleTearsDownAndRebuildsOnTheWorkspacePage()
+    {
+        // PR4 port of the removed shell's chart-tab VM lifecycle tests, proven on the real
+        // workspace page. No stager: the fixture stages each run between driver phases, so the
+        // two runs carry different trade counts and a chart rebuild is observable.
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-chart-lifecycle");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("chart-lifecycle", 420, "first");
+        var firstRun = Directory.GetDirectories(roots.Results).Single();
+        await BacktestTestSupport.WaitForFile(Path.Combine(firstRun, "ready"), 15);
+        StageRichResult(firstRun);
+        File.WriteAllText(Path.Combine(firstRun, "parent-first"), "1");
+        File.WriteAllText(Path.Combine(firstRun, "release"), "1");
+        await session.RunDriverAsync("chart-lifecycle", 420, "second");
+        var secondRun = Directory.GetDirectories(roots.Results).Single(directory => directory != firstRun);
+        await BacktestTestSupport.WaitForFile(Path.Combine(secondRun, "ready"), 15);
+        StageRichResult(secondRun, TinyDistributionTrades("0.5"));
+        File.WriteAllText(Path.Combine(secondRun, "parent-first"), "1");
+        File.WriteAllText(Path.Combine(secondRun, "release"), "1");
+        await session.RunDriverAsync("chart-lifecycle", 420, "third");
+    }
+
+    [Test]
+    public async Task ChartTabPendingMountsCannotPileUpAcrossRapidVisits()
+    {
+        // Ports the removed app-shell pending-mount and quiet-period cases to the real Workspace
+        // controller. One held chart-list response is shared by four rapid Chart visits.
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-chart-pending");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("chart-pending", 420);
     }
 
     [Test]
@@ -915,6 +969,48 @@ public sealed class WorkspacePageBrowserTests
         File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
         await session.RunDriverAsync("layout", 420);
+    }
+
+    [Test]
+    public async Task NavigationSurfacesRenderAtDesktopAndPhoneWidths()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-navigation-surfaces");
+        var optimizerRun = Path.Combine(roots.Results, ResultsTestSupport.Optimizer);
+        CopyFixtureDirectory(Path.Combine(ResultsTestSupport.FixturesDirectory, "p4-scorecard"), optimizerRun);
+        CopyFixtureDirectory(Path.Combine(ResultsTestSupport.TestsDirectory, "TestData", "optimizer-run"), optimizerRun);
+        var shotsDir = Environment.GetEnvironmentVariable("STUDIO_NAV_SHOTS_DIR") ?? string.Empty;
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: false);
+        await session.RunDriverAsync("navigation-surfaces", 180, shotsDir);
+        if (shotsDir != string.Empty)
+        {
+            Assert.AreEqual(6, Directory.GetFiles(shotsDir, "*.png").Length,
+                "Workspace, Optimizer and History at desktop and phone widths");
+        }
+    }
+
+    [Test]
+    public async Task RealEngineFinalFlowSurvivesRestart()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var checkout = BacktestTestSupport.RepoRoot;
+        var launcher = Path.Combine(checkout, "Launcher", "bin", "Release", "QuantConnect.Lean.Launcher.dll");
+        var spyData = Path.Combine(checkout, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip");
+        if (!File.Exists(launcher) || !File.Exists(spyData) || !File.Exists(RealDotnet()))
+        {
+            Assert.Inconclusive("Release solution or SPY sample data not present");
+        }
+        var scratch = BacktestTestSupport.NewScratch("ws-page-final-flow");
+        var roots = scratch with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
+        await using var session = await PageSession.StartAsync(roots, chromium, string.Empty,
+            stageRuns: false, realEngine: true);
+        var before = await session.RunDriverAsync("final-flow", 900, "before");
+        StringAssert.Contains("final-flow before restart complete", before);
+        await session.RestartAppAsync();
+        var after = await session.RunDriverAsync("final-flow", 300, "after");
+        StringAssert.Contains("final-flow after restart verified", after);
     }
 
     [Test]

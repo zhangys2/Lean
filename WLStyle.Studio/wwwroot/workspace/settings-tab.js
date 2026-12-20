@@ -133,6 +133,7 @@ export function createSettingsTab(panel, options = {}) {
   const marginInput = document.createElement('input');
   marginInput.type = 'number';
   marginInput.step = 'any';
+  marginInput.max = '50';
   addField(sizing, 'marginFactor', 'Margin factor', marginInput, 'Empty means no override.');
 
   const commissionInput = document.createElement('input');

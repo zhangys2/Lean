@@ -101,21 +101,17 @@ public class Fix2SafetyTests
     // ---- N3: no URL- or smoke-triggered mutations in shipped assets ----------------------
 
     [Test]
-    public void N3_ShippedBacktestAssetsHaveNoNavigationOrSmokeTriggers()
+    public void N3_RemovedBacktestAssetsStayRemovedAndPagesHaveNoSmokeTriggers()
     {
-        var folder = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot", "backtest");
-        foreach (var file in Directory.GetFiles(folder))
+        var webRoot = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio", "wwwroot");
+        Assert.IsFalse(Directory.Exists(Path.Combine(webRoot, "backtest")),
+            "the removed Backtest directory must not be shipped");
+        foreach (var page in new[] { "workspace", "optimizer", "history" })
         {
-            var text = File.ReadAllText(file);
-            foreach (var trigger in new[]
-                     {
-                         "smoke", "URLSearchParams", "location.search", "location.hash", "dispatchEvent",
-                         ".click()", "requestSubmit", ".submit()"
-                     })
-            {
-                Assert.IsFalse(text.Contains(trigger, StringComparison.Ordinal),
-                    $"{Path.GetFileName(file)} ships a programmatic trigger: {trigger}");
-            }
+            var text = File.ReadAllText(Path.Combine(webRoot, page, "index.html"));
+            Assert.IsFalse(text.Contains("smoke", StringComparison.OrdinalIgnoreCase), page);
+            Assert.IsFalse(text.Contains("backtest", StringComparison.OrdinalIgnoreCase), page);
+            Assert.IsFalse(text.Contains("view=editor", StringComparison.Ordinal), page);
         }
     }
 
