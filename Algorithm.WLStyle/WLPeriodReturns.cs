@@ -20,6 +20,8 @@ using System.Collections.Generic;
 using System.Linq;
 using NodaTime;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("QuantConnect.Tests")]
+
 namespace QuantConnect.Algorithm.WLStyle
 {
     public sealed record WLPeriodReturnInput(
@@ -89,7 +91,8 @@ namespace QuantConnect.Algorithm.WLStyle
         DateTimeOffset? ObservedEndTimeUtc,
         WLPeriodRatioOptions RatioOptions,
         WLPeriodSamplingDiagnostics Diagnostics,
-        WLPeriodSeries Monthly);
+        WLPeriodSeries Monthly,
+        WLPeriodSeries Annual);
 
     /// <summary>Calculates strict algorithm-local period returns without changing legacy ScoreCard ratios.</summary>
     public static class WLPeriodReturns
@@ -98,82 +101,56 @@ namespace QuantConnect.Algorithm.WLStyle
         {
             ValidateInput(input);
             var unavailableReason = GetUnavailableReason(input);
-            var firstMonth = new DateOnly(input.Run.ConfiguredStartLocal.Year, input.Run.ConfiguredStartLocal.Month, 1);
-            var lastMonth = new DateOnly(input.Run.ConfiguredEndLocal.Year, input.Run.ConfiguredEndLocal.Month, 1);
-            var rows = new List<WLPeriodReturnRow>();
-            DateTimeOffset? previousTime = input.StartingEquityTimeUtc;
-            decimal? previousEquity = input.StartingEquity;
-
+            var months = new List<WLPeriodReturnRow>();
+            var years = new List<WLPeriodReturnRow>();
+            var start = DateOnly.FromDateTime(input.Run.ConfiguredStartLocal);
+            var end = DateOnly.FromDateTime(input.Run.ConfiguredEndLocal);
+            WLScoreCardEquityPoint? first = null, last = null;
             if (unavailableReason == null)
             {
-                var closes = new Dictionary<(int Year, int Month), WLScoreCardEquityPoint>();
+                var monthlyCloses = new Dictionary<(int Year, int Month), WLScoreCardEquityPoint>();
+                var annualCloses = new Dictionary<int, WLScoreCardEquityPoint>();
                 foreach (var point in input.EquityPoints)
                 {
                     var local = ToAlgorithmLocal(point.TimeUtc, input.Run.TimeZone);
-                    closes[(local.Year, local.Month)] = point;
+                    var date = new DateOnly(local.Year, local.Month, local.Day);
+                    if (date < start || date > end)
+                    {
+                        continue;
+                    }
+                    first ??= point;
+                    last = point;
+                    monthlyCloses[(local.Year, local.Month)] = point;
+                    annualCloses[local.Year] = point;
                 }
-                for (var month = firstMonth; month <= lastMonth; month = month.AddMonths(1))
+
+                for (var year = start.Year; year <= end.Year; year++)
                 {
-                    closes.TryGetValue((month.Year, month.Month), out var close);
-                    DateTimeOffset? closeTime = close == null ? null : AsDateTimeOffset(close.TimeUtc);
-                    decimal? closeEquity = close?.Equity;
-                    decimal? periodReturn = null;
-                    string? reason;
-                    if (close == null)
+                    var firstIndex = months.Count;
+                    var firstMonth = year == start.Year ? start.Month : 1;
+                    var lastMonth = year == end.Year ? end.Month : 12;
+                    for (var month = firstMonth; month <= lastMonth; month++)
                     {
-                        reason = "missing-current-close";
+                        monthlyCloses.TryGetValue((year, month), out var close);
+                        AddRow(months, new DateOnly(year, month, 1),
+                            new DateOnly(year, month, DateTime.DaysInMonth(year, month)), close);
                     }
-                    else if (!previousEquity.HasValue)
-                    {
-                        reason = "missing-previous-close";
-                    }
-                    else if (previousEquity.Value <= 0m)
-                    {
-                        reason = "non-positive-previous-equity";
-                    }
-                    else
-                    {
-                        try
-                        {
-                            periodReturn = close.Equity / previousEquity.Value - 1m;
-                        }
-                        catch (OverflowException)
-                        {
-                            throw new ArgumentOutOfRangeException(nameof(input), close.Equity, "Period return is outside the decimal range.");
-                        }
-                        reason = null;
-                    }
-                    rows.Add(new WLPeriodReturnRow(
-                        month,
-                        new DateOnly(month.Year, month.Month, DateTime.DaysInMonth(month.Year, month.Month)),
-                        periodReturn,
-                        reason,
-                        previousTime,
-                        previousEquity,
-                        closeTime,
-                        closeEquity,
-                        false,
-                        Array.Empty<string>()));
-                    previousTime = closeTime;
-                    previousEquity = closeEquity;
-                    if (month == lastMonth)
-                    {
-                        break;
-                    }
+                    annualCloses.TryGetValue(year, out var annualClose);
+                    AddRow(years, new DateOnly(year, 1, 1), new DateOnly(year, 12, 31), annualClose,
+                        AnnualWarnings(months, firstIndex));
+                }
+                if (first == null)
+                {
+                    unavailableReason = "no-eligible-observations";
                 }
             }
-
-            var numericRows = rows.Count(row => row.Return.HasValue);
-            var seriesReason = unavailableReason;
-            if (seriesReason == null && numericRows == 0)
+            else if (unavailableReason != "ambiguous-timestamps" && input.EquityPoints.Count > 0)
             {
-                seriesReason = input.EquityPoints.Count == 0 ? "no-eligible-observations" : "no-numeric-period-returns";
+                first = input.EquityPoints[0];
+                last = input.EquityPoints[^1];
             }
-            var availability = seriesReason != null
-                ? "unavailable"
-                : numericRows == rows.Count ? "available" : "partial";
 
-            return new WLPeriodArtifact(
+            var artifact = new WLPeriodArtifact(
                 1,
                 input.Run.AlgorithmId,
                 input.Run.StudioRunId,
@@ -185,11 +162,119 @@ namespace QuantConnect.Algorithm.WLStyle
                 input.Run.ConfiguredEndLocal,
                 input.StartingEquity,
                 input.StartingEquityTimeUtc,
-                input.EquityPoints.Count == 0 || unavailableReason == "ambiguous-timestamps" ? null : AsDateTimeOffset(input.EquityPoints[0].TimeUtc),
-                input.EquityPoints.Count == 0 || unavailableReason == "ambiguous-timestamps" ? null : AsDateTimeOffset(input.EquityPoints[input.EquityPoints.Count - 1].TimeUtc),
+                first == null ? null : AsDateTimeOffset(first.TimeUtc),
+                last == null ? null : AsDateTimeOffset(last.TimeUtc),
                 input.RatioOptions,
                 input.Run.Diagnostics,
-                new WLPeriodSeries(availability, seriesReason, "fraction", rows));
+                Series(months),
+                Series(years));
+            return unavailableReason == null && last != null ? Reconcile(artifact, last.Equity) : artifact;
+
+            void AddRow(List<WLPeriodReturnRow> rows, DateOnly periodStart, DateOnly periodEnd,
+                WLScoreCardEquityPoint? close, IReadOnlyList<string>? warnings = null)
+            {
+                var previousTime = rows.Count == 0 ? input.StartingEquityTimeUtc : rows[^1].CloseTimeUtc;
+                var previousEquity = rows.Count == 0 ? input.StartingEquity : rows[^1].CloseEquity;
+                var reason = close == null ? "missing-current-close"
+                    : previousEquity == null ? "missing-previous-close"
+                    : previousEquity <= 0m ? "non-positive-previous-equity" : null;
+                decimal? periodReturn = null;
+                if (reason == null)
+                {
+                    try
+                    {
+                        periodReturn = close?.Equity / previousEquity - 1m;
+                    }
+                    catch (OverflowException)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(input), close?.Equity, "Period return is outside the decimal range.");
+                    }
+                }
+                rows.Add(new WLPeriodReturnRow(periodStart, periodEnd, periodReturn, reason, previousTime, previousEquity,
+                    close == null ? null : AsDateTimeOffset(close.TimeUtc), close?.Equity,
+                    start > periodStart || end < periodEnd, warnings ?? (reason == null ? [] : ["reconciliation-exception"])));
+            }
+
+            WLPeriodSeries Series(List<WLPeriodReturnRow> rows)
+            {
+                if (unavailableReason != null || !rows.Any(row => row.Return.HasValue))
+                {
+                    return new WLPeriodSeries("unavailable", unavailableReason ?? "no-numeric-period-returns", "fraction", rows);
+                }
+                var partial = rows.Any(row => !row.Return.HasValue || row.IsPartial || row.Warnings.Count != 0);
+                return new WLPeriodSeries(partial ? "partial" : "available", null, "fraction", rows);
+            }
+        }
+
+        private static IReadOnlyList<string> AnnualWarnings(List<WLPeriodReturnRow> months, int first)
+        {
+            var missingBoundary = months[first].PreviousCloseEquity == null || months[first].CloseEquity == null ||
+                months[^1].CloseEquity == null;
+            var gap = false;
+            var nonPositive = false;
+            for (var i = first; i < months.Count; i++)
+            {
+                gap |= i > first && i < months.Count - 1 && months[i].CloseEquity == null;
+                nonPositive |= months[i].PreviousCloseEquity <= 0m;
+            }
+            if (!missingBoundary && !gap && !nonPositive)
+            {
+                return [];
+            }
+            var warnings = new List<string>();
+            if (missingBoundary)
+            {
+                warnings.Add("missing-monthly-boundary");
+            }
+            if (gap)
+            {
+                warnings.Add("interior-gap");
+            }
+            if (nonPositive)
+            {
+                warnings.Add("non-positive-monthly-denominator");
+            }
+            warnings.Add("reconciliation-exception");
+            return warnings;
+        }
+
+        internal static WLPeriodArtifact Reconcile(WLPeriodArtifact artifact, decimal endingEquity)
+        {
+            var months = artifact.Monthly.Rows;
+            var index = 0;
+            decimal? overallGrowth = 1m;
+            try
+            {
+                foreach (var year in artifact.Annual.Rows)
+                {
+                    decimal? yearGrowth = 1m;
+                    while (index < months.Count && months[index].PeriodStart.Year == year.PeriodStart.Year)
+                    {
+                        var growth = 1m + months[index++].Return;
+                        yearGrowth *= growth;
+                        overallGrowth *= growth;
+                    }
+                    if (yearGrowth.HasValue && year.Return.HasValue && !Matches(yearGrowth.Value - 1m, year.Return.Value))
+                    {
+                        return Failed();
+                    }
+                }
+                return overallGrowth.HasValue && !Matches(overallGrowth.Value - 1m, endingEquity / artifact.StartingEquity - 1m)
+                    ? Failed() : artifact;
+            }
+            catch (OverflowException)
+            {
+                return Failed();
+            }
+
+            static bool Matches(decimal actual, decimal expected) =>
+                Math.Abs(actual - expected) <= 1e-24m * Math.Max(1m, Math.Abs(expected));
+
+            WLPeriodArtifact Failed()
+            {
+                var failed = new WLPeriodSeries("unavailable", "reconciliation-failed", "fraction", []);
+                return artifact with { Monthly = failed, Annual = failed };
+            }
         }
 
         private static void ValidateInput(WLPeriodReturnInput input)
