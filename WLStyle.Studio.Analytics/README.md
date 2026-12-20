@@ -46,9 +46,15 @@ Open <http://127.0.0.1:8501>. The explicit flags keep the bind and protections i
 
 The workstation runs this app as `wlstyle-analytics.service`, enabled on boot and bound only to `127.0.0.1:8501`. Stop it with `systemctl --user disable --now wlstyle-analytics.service`.
 
-Authenticated remote access is provided by Tailscale Serve at <https://yuan-alienm15.tail57168e.ts.net>. Serve listens on the Tailscale interface at port 443 and proxies to the loopback Streamlit port. Funnel is disabled, so this is not a public Internet endpoint. Tailscale ACLs authenticate the user/device; Serve removes client-supplied identity headers and adds the authenticated `Tailscale-User-*` identity headers to the backend request. There is no separate Streamlit password prompt: every identity permitted by the tailnet ACL can access the dashboard. Direct access to port 8501 remains loopback-only.
+For access from another tailnet device, configure Tailscale Serve rather than binding Streamlit to a non-loopback address:
 
-The pre-analytics Serve configuration was empty. On this host, `sudo tailscale serve reset` removes the proxy configuration and restores that empty state; preserve any later Serve entries before using this rollback. Certificate issuance and renewal are managed by `tailscaled`.
+```bash
+sudo tailscale serve --bg --https 443 http://127.0.0.1:8501
+```
+
+Open `https://<host>.<tailnet>.ts.net` from a device and identity permitted by the tailnet ACL. Serve listens on the Tailscale interface at port 443 and proxies to the loopback Streamlit port. Keep Funnel disabled unless public Internet access is explicitly intended. Tailscale ACLs authenticate the user/device; Serve removes client-supplied identity headers and adds the authenticated `Tailscale-User-*` identity headers to the backend request. There is no separate Streamlit password prompt: every identity permitted by the tailnet ACL can access the dashboard. Direct access to port 8501 remains loopback-only.
+
+Certificate issuance and renewal are managed by `tailscaled`. To remove this proxy, run `sudo tailscale serve reset`; preserve any Serve entries added later before using that rollback.
 
 ## Tests
 
