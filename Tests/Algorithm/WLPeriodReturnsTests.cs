@@ -47,7 +47,6 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 20))));
             Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 3, 1))));
             Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(3));
-            Assert.That(artifact.Monthly.Rows.Select(row => row.IsPartial), Is.EqualTo(new[] { true, false, true }));
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("partial"));
             Assert.That(artifact.Annual.Availability, Is.EqualTo("partial"));
             var year = artifact.Annual.Rows.Single();
@@ -71,6 +70,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(february.Return, Is.EqualTo(0.1m));
 
             var march = artifact.Monthly.Rows[2];
+            Assert.That((january.IsPartial, february.IsPartial, march.IsPartial), Is.EqualTo((true, false, true)));
             Assert.That(march.CloseEquity, Is.EqualTo(126m));
             Assert.That(march.PreviousCloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 2, 15))));
             Assert.That(march.PreviousCloseEquity, Is.EqualTo(132m));
@@ -107,7 +107,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("partial"));
             Assert.That(artifact.Annual.Availability, Is.EqualTo("partial"));
             Assert.That(artifact.Annual.Rows.Single().Return, Is.EqualTo(0.331m));
-            Assert.That(artifact.Annual.Rows.Single().Warnings, Is.EqualTo(new[] { "interior-gap", "reconciliation-exception" }));
+            AssertWarnings(artifact.Annual.Rows.Single(), "interior-gap", "reconciliation-exception");
         }
 
         [TestCase(2023, 28)]
@@ -153,8 +153,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(rows[4].PreviousCloseEquity, Is.EqualTo(10m));
             Assert.That(rows[4].Return, Is.EqualTo(1m));
             Assert.That(artifact.Annual.Rows.Single().Return, Is.EqualTo(-0.8m));
-            Assert.That(artifact.Annual.Rows.Single().Warnings,
-                Is.EqualTo(new[] { "non-positive-monthly-denominator", "reconciliation-exception" }));
+            AssertWarnings(artifact.Annual.Rows.Single(), "non-positive-monthly-denominator", "reconciliation-exception");
         }
 
         [Test]
@@ -189,6 +188,8 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(artifact.Annual.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Annual.Reason, Is.EqualTo("no-eligible-observations"));
             Assert.That(artifact.Annual.Rows.Single().Reason, Is.EqualTo("missing-current-close"));
+            var empty = artifact with { Monthly = artifact.Monthly with { Rows = [] }, StartingEquity = 0m };
+            Assert.That(WLPeriodReturns.Reconcile(empty, 110m).Annual.Reason, Is.EqualTo("no-eligible-observations"));
             Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(2));
             Assert.That(artifact.Monthly.Rows.All(row => row.Return == null && row.Reason == "missing-current-close"), Is.True);
             Assert.That(artifact.ObservedStartTimeUtc, Is.Null);
@@ -221,6 +222,7 @@ namespace QuantConnect.Tests.Algorithm
 
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Monthly.Reason, Is.EqualTo("ambiguous-configured-boundary"));
+            Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(artifact.ObservedEndTimeUtc).And.Not.Null);
             Assert.That(artifact.Monthly.Rows, Is.Empty);
             Assert.That(artifact.Annual.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Annual.Reason, Is.EqualTo(artifact.Monthly.Reason));
@@ -308,6 +310,7 @@ namespace QuantConnect.Tests.Algorithm
 
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Monthly.Reason, Is.EqualTo("timezone-changed-after-enablement"));
+            Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 31))));
             Assert.That(artifact.Monthly.Rows, Is.Empty);
             Assert.That(artifact.Annual.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Annual.Reason, Is.EqualTo(artifact.Monthly.Reason));
@@ -372,6 +375,9 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(row.CloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 11, 3).AddHours(6).AddMinutes(30))));
             Assert.That(row.CloseEquity, Is.EqualTo(120m));
             Assert.That(row.Return, Is.EqualTo(0.2m));
+            Assert.That(artifact.Annual.Availability, Is.EqualTo("partial"));
+            Assert.That(artifact.Annual.Rows.Single().IsPartial, Is.True);
+            Assert.That(artifact.Annual.Rows.Single().Return, Is.EqualTo(0.2m));
         }
 
         [Test]
@@ -669,6 +675,51 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
+        public void CalendarClosesAndObservedBoundsAreNotClippedToConfiguredDates()
+        {
+            var input = CreateInput(new DateTime(2024, 11, 15), new DateTime(2024, 12, 20),
+                new[] { Point(2024, 11, 10, 110m), Point(2024, 12, 25, 132m) });
+            var artifact = WLPeriodReturns.Calculate(input);
+            Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 11, 10))));
+            Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 12, 25))));
+            Assert.That(artifact.Monthly.Rows[0].CloseEquity, Is.EqualTo(110m));
+            Assert.That(artifact.Monthly.Rows[1].CloseEquity, Is.EqualTo(132m));
+            Assert.That(artifact.Annual.Rows.Single().CloseEquity, Is.EqualTo(132m));
+
+            var later = WLPeriodReturns.Calculate(input with { EquityPoints = [.. input.EquityPoints, Point(2025, 1, 1, 150m)] });
+            Assert.That(later.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2025, 1, 1))));
+            Assert.That(later.Annual.Rows.Single().Return, Is.EqualTo(0.32m));
+            var november = WLPeriodReturns.Calculate(input with { Run = input.Run with { ConfiguredEndLocal = new DateTime(2024, 11, 30) } });
+            Assert.That(november.Monthly.Rows.Single().CloseEquity, Is.EqualTo(110m));
+            Assert.That(november.Annual.Rows.Single().CloseEquity, Is.EqualTo(132m));
+            AssertWarnings(november.Annual.Rows.Single(), "missing-monthly-boundary", "reconciliation-exception");
+        }
+
+        [TestCase("America/Juneau", 1867, 10, 19, 0, true)]
+        [TestCase("Pacific/Kwajalein", 1969, 9, 30, 12, false)]
+        public void OnlyBackwardCalendarDatesInvalidateOrderedInstants(string zone, int year, int month, int day, int hour, bool backwards)
+        {
+            var time = Utc(year, month, day).AddHours(hour);
+            var start = new DateTime(year, month, 1);
+            var artifact = WLPeriodReturns.Calculate(CreateInput(start, start.AddMonths(1).AddDays(-1),
+                new[] { PointAt(time, 110m), PointAt(time.AddHours(1), 120m) }, DateTimeZoneProviders.Tzdb[zone],
+                startingEquityTimeUtc: new DateTimeOffset(time)));
+            if (!backwards)
+            {
+                Assert.That(artifact.Monthly.Rows.Single().Return, Is.EqualTo(0.2m));
+                Assert.That(artifact.Annual.Rows.Single().Return, Is.EqualTo(0.2m));
+                return;
+            }
+            Assert.That(artifact.ObservedStartTimeUtc, Is.Null);
+            Assert.That(artifact.ObservedEndTimeUtc, Is.Null);
+            foreach (var series in new[] { artifact.Monthly, artifact.Annual })
+            {
+                Assert.That(series.Reason, Is.EqualTo("ambiguous-timestamps"));
+                Assert.That(series.Rows, Is.Empty);
+            }
+        }
+
+        [Test]
         public void YearClosesUseLocalMidnightAndActualEnablementAcrossLeapYear()
         {
             var midnight = Utc(2025, 1, 1).AddHours(8);
@@ -723,6 +774,13 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(years.Rows[3].PreviousCloseTimeUtc, Is.Null);
             Assert.That(years.Rows[3].PreviousCloseEquity, Is.Null);
             Assert.That(years.Rows[4].PreviousCloseEquity, Is.EqualTo(80m));
+            AssertWarnings(years.Rows[2], "missing-monthly-boundary", "interior-gap", "reconciliation-exception");
+            var missing = WLPeriodReturns.Calculate(CreateInput(new DateTime(2024, 1, 1), new DateTime(2025, 1, 31),
+                new[] { Point(2025, 1, 31, 100m) })).Annual.Rows;
+            Assert.That(missing[0].Reason, Is.EqualTo("missing-current-close"));
+            AssertWarnings(missing[0], "missing-monthly-boundary", "interior-gap", "reconciliation-exception");
+            Assert.That(missing[1].Reason, Is.EqualTo("missing-previous-close"));
+            AssertWarnings(missing[1], "missing-monthly-boundary", "reconciliation-exception");
         }
 
         [TestCase(0)]
@@ -736,7 +794,7 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(years[1].Return, Is.Null);
             Assert.That(years[1].PreviousCloseEquity, Is.EqualTo(equity));
             Assert.That(years[1].Reason, Is.EqualTo("non-positive-previous-equity"));
-            Assert.That(years[1].Warnings, Does.Contain("reconciliation-exception"));
+            AssertWarnings(years[1], "non-positive-monthly-denominator", "reconciliation-exception");
         }
 
         [Test]
@@ -746,10 +804,11 @@ namespace QuantConnect.Tests.Algorithm
                 new DateTime(2024, 11, 1), new DateTime(2025, 1, 31),
                 new[] { Point(2024, 11, 29, 120m), Point(2025, 1, 31, 132m) }));
 
-            Assert.That(artifact.Annual.Rows.Select(row => row.Return), Is.EqualTo(new[] { 0.2m, 0.1m }));
+            Assert.That(artifact.Annual.Rows[0].Return, Is.EqualTo(0.2m));
+            Assert.That(artifact.Annual.Rows[1].Return, Is.EqualTo(0.1m));
             foreach (var year in artifact.Annual.Rows)
             {
-                Assert.That(year.Warnings, Is.EqualTo(new[] { "missing-monthly-boundary", "reconciliation-exception" }));
+                AssertWarnings(year, "missing-monthly-boundary", "reconciliation-exception");
             }
         }
 
@@ -757,12 +816,15 @@ namespace QuantConnect.Tests.Algorithm
         public void GapWarningAloneMakesFullYearPartialWithoutWaivingOtherYears()
         {
             var artifact = WLPeriodReturns.Calculate(CreateInput(
-                new DateTime(2024, 1, 1), new DateTime(2024, 12, 31),
-                new[] { Point(2024, 1, 31, 110m), Point(2024, 12, 31, 120m) }));
-            var year = artifact.Annual.Rows.Single();
+                new DateTime(2024, 1, 1), new DateTime(2025, 12, 31),
+                [Point(2024, 1, 31, 110m), Point(2024, 12, 31, 120m),
+                    .. Enumerable.Range(1, 12).Select(month => Point(2025, month, 20, 120m + month))]));
+            var year = artifact.Annual.Rows[0];
+            Assert.That(artifact.Annual.Rows[1].Return, Is.EqualTo(0.1m));
+            Assert.That(artifact.Annual.Rows[1].Warnings, Is.Empty);
             Assert.That(year.IsPartial, Is.False);
             Assert.That(year.Return, Is.EqualTo(0.2m));
-            Assert.That(year.Warnings, Is.EqualTo(new[] { "interior-gap", "reconciliation-exception" }));
+            AssertWarnings(year, "interior-gap", "reconciliation-exception");
             Assert.That(artifact.Annual.Availability, Is.EqualTo("partial"));
 
             var nextYear = WLPeriodReturns.Calculate(CreateInput(
@@ -808,8 +870,14 @@ namespace QuantConnect.Tests.Algorithm
             years[1] = years[1] with { Return = 0.25m };
 
             AssertReconciliationFailed(WLPeriodReturns.Reconcile(artifact with { Annual = artifact.Annual with { Rows = years } }, 150m));
+            years[0] = artifact.Annual.Rows[0];
+            AssertReconciliationFailed(WLPeriodReturns.Reconcile(artifact with { Annual = artifact.Annual with { Rows = years } }, 150m));
             AssertReconciliationFailed(WLPeriodReturns.Reconcile(artifact, 151m));
+            Assert.That(WLPeriodReturns.Reconcile(artifact with { StartingEquity = 0m }, 150m).Annual.Availability, Is.EqualTo("partial"));
         }
+
+        private static void AssertWarnings(WLPeriodReturnRow row, params string[] expected) =>
+            Assert.That(row.Warnings, Is.EqualTo(expected));
 
         private static void AssertReconciliationFailed(WLPeriodArtifact artifact)
         {

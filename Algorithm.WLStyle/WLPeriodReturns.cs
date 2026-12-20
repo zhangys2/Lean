@@ -105,26 +105,26 @@ namespace QuantConnect.Algorithm.WLStyle
             var years = new List<WLPeriodReturnRow>();
             var start = DateOnly.FromDateTime(input.Run.ConfiguredStartLocal);
             var end = DateOnly.FromDateTime(input.Run.ConfiguredEndLocal);
-            WLScoreCardEquityPoint? first = null, last = null;
+            decimal? endingEquity = null;
             if (unavailableReason == null)
             {
                 var monthlyCloses = new Dictionary<(int Year, int Month), WLScoreCardEquityPoint>();
                 var annualCloses = new Dictionary<int, WLScoreCardEquityPoint>();
+                LocalDate? previousDate = null;
                 foreach (var point in input.EquityPoints)
                 {
                     var local = ToAlgorithmLocal(point.TimeUtc, input.Run.TimeZone);
-                    var date = new DateOnly(local.Year, local.Month, local.Day);
-                    if (date < start || date > end)
+                    if (local.Date < previousDate)
                     {
-                        continue;
+                        unavailableReason = "ambiguous-timestamps";
+                        break;
                     }
-                    first ??= point;
-                    last = point;
+                    previousDate = local.Date;
                     monthlyCloses[(local.Year, local.Month)] = point;
                     annualCloses[local.Year] = point;
                 }
 
-                for (var year = start.Year; year <= end.Year; year++)
+                for (var year = start.Year; unavailableReason == null && year <= end.Year; year++)
                 {
                     var firstIndex = months.Count;
                     var firstMonth = year == start.Year ? start.Month : 1;
@@ -132,23 +132,16 @@ namespace QuantConnect.Algorithm.WLStyle
                     for (var month = firstMonth; month <= lastMonth; month++)
                     {
                         monthlyCloses.TryGetValue((year, month), out var close);
+                        endingEquity = close?.Equity ?? endingEquity;
                         AddRow(months, new DateOnly(year, month, 1),
                             new DateOnly(year, month, DateTime.DaysInMonth(year, month)), close);
                     }
                     annualCloses.TryGetValue(year, out var annualClose);
                     AddRow(years, new DateOnly(year, 1, 1), new DateOnly(year, 12, 31), annualClose,
-                        AnnualWarnings(months, firstIndex));
-                }
-                if (first == null)
-                {
-                    unavailableReason = "no-eligible-observations";
+                        AnnualWarnings(months, firstIndex, months.Count - 1, annualClose));
                 }
             }
-            else if (unavailableReason != "ambiguous-timestamps" && input.EquityPoints.Count > 0)
-            {
-                first = input.EquityPoints[0];
-                last = input.EquityPoints[^1];
-            }
+            var observed = input.EquityPoints.Count > 0 && unavailableReason != "ambiguous-timestamps";
 
             var artifact = new WLPeriodArtifact(
                 1,
@@ -162,13 +155,13 @@ namespace QuantConnect.Algorithm.WLStyle
                 input.Run.ConfiguredEndLocal,
                 input.StartingEquity,
                 input.StartingEquityTimeUtc,
-                first == null ? null : AsDateTimeOffset(first.TimeUtc),
-                last == null ? null : AsDateTimeOffset(last.TimeUtc),
+                observed ? AsDateTimeOffset(input.EquityPoints[0].TimeUtc) : null,
+                observed ? AsDateTimeOffset(input.EquityPoints[^1].TimeUtc) : null,
                 input.RatioOptions,
                 input.Run.Diagnostics,
                 Series(months),
                 Series(years));
-            return unavailableReason == null && last != null ? Reconcile(artifact, last.Equity) : artifact;
+            return endingEquity.HasValue ? Reconcile(artifact, endingEquity.Value) : artifact;
 
             void AddRow(List<WLPeriodReturnRow> rows, DateOnly periodStart, DateOnly periodEnd,
                 WLScoreCardEquityPoint? close, IReadOnlyList<string>? warnings = null)
@@ -199,22 +192,23 @@ namespace QuantConnect.Algorithm.WLStyle
             {
                 if (unavailableReason != null || !rows.Any(row => row.Return.HasValue))
                 {
-                    return new WLPeriodSeries("unavailable", unavailableReason ?? "no-numeric-period-returns", "fraction", rows);
+                    var reason = input.EquityPoints.Count == 0 ? "no-eligible-observations" : "no-numeric-period-returns";
+                    return new WLPeriodSeries("unavailable", unavailableReason ?? reason, "fraction", rows);
                 }
                 var partial = rows.Any(row => !row.Return.HasValue || row.IsPartial || row.Warnings.Count != 0);
                 return new WLPeriodSeries(partial ? "partial" : "available", null, "fraction", rows);
             }
         }
 
-        private static IReadOnlyList<string> AnnualWarnings(List<WLPeriodReturnRow> months, int first)
+        private static List<string> AnnualWarnings(List<WLPeriodReturnRow> months, int first, int endIndex, WLScoreCardEquityPoint? annualClose)
         {
             var missingBoundary = months[first].PreviousCloseEquity == null || months[first].CloseEquity == null ||
-                months[^1].CloseEquity == null;
+                months[endIndex].CloseTimeUtc == null || months[endIndex].CloseTimeUtc?.UtcDateTime != annualClose?.TimeUtc;
             var gap = false;
             var nonPositive = false;
-            for (var i = first; i < months.Count; i++)
+            for (var i = first; i <= endIndex; i++)
             {
-                gap |= i > first && i < months.Count - 1 && months[i].CloseEquity == null;
+                gap |= i > first && i < endIndex && months[i].CloseEquity == null;
                 nonPositive |= months[i].PreviousCloseEquity <= 0m;
             }
             if (!missingBoundary && !gap && !nonPositive)
@@ -241,8 +235,12 @@ namespace QuantConnect.Algorithm.WLStyle
         internal static WLPeriodArtifact Reconcile(WLPeriodArtifact artifact, decimal endingEquity)
         {
             var months = artifact.Monthly.Rows;
+            if (months.Count == 0)
+            {
+                return artifact;
+            }
             var index = 0;
-            decimal? overallGrowth = 1m;
+            decimal? overallGrowth = artifact.StartingEquity > 0m ? 1m : null;
             try
             {
                 foreach (var year in artifact.Annual.Rows)
@@ -254,7 +252,9 @@ namespace QuantConnect.Algorithm.WLStyle
                         yearGrowth *= growth;
                         overallGrowth *= growth;
                     }
-                    if (yearGrowth.HasValue && year.Return.HasValue && !Matches(yearGrowth.Value - 1m, year.Return.Value))
+                    // A partial year can close in a later calendar month than the last generated month.
+                    if (yearGrowth.HasValue && year.Return.HasValue && index > 0 &&
+                        months[index - 1].CloseTimeUtc == year.CloseTimeUtc && !Matches(yearGrowth.Value - 1m, year.Return.Value))
                     {
                         return Failed();
                     }
