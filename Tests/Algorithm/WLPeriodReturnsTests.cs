@@ -1,0 +1,494 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq;
+using NodaTime;
+using NUnit.Framework;
+using QuantConnect.Algorithm.WLStyle;
+
+namespace QuantConnect.Tests.Algorithm
+{
+    [TestFixture]
+    [SuppressMessage("Design", "CA1515", Justification = "NUnit test fixture discovery requires a public fixture.")]
+    public class WLPeriodReturnsTests
+    {
+        [Test]
+        public void CalculateUsesLastObservationInEachMonthAndPreviousCalendarClose()
+        {
+            var input = CreateInput(
+                new DateTime(2024, 1, 15),
+                new DateTime(2024, 3, 20, 23, 59, 59),
+                new[]
+                {
+                    Point(2024, 1, 20, 110m),
+                    Point(2024, 1, 31, 120m),
+                    Point(2024, 2, 15, 132m),
+                    Point(2024, 3, 1, 126m)
+                });
+
+            var artifact = WLPeriodReturns.Calculate(input);
+
+            Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(3));
+            var january = artifact.Monthly.Rows[0];
+            Assert.That(january.PeriodStart, Is.EqualTo(new DateOnly(2024, 1, 1)));
+            Assert.That(january.PeriodEnd, Is.EqualTo(new DateOnly(2024, 1, 31)));
+            Assert.That(january.CloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 31))));
+            Assert.That(january.CloseEquity, Is.EqualTo(120m));
+            Assert.That(january.PreviousCloseEquity, Is.EqualTo(100m));
+            Assert.That(january.PreviousCloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 15))));
+            Assert.That(january.Return, Is.EqualTo(0.2m));
+            Assert.That(january.Reason, Is.Null);
+
+            var february = artifact.Monthly.Rows[1];
+            Assert.That(february.CloseEquity, Is.EqualTo(132m));
+            Assert.That(february.PreviousCloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 31))));
+            Assert.That(february.PreviousCloseEquity, Is.EqualTo(120m));
+            Assert.That(february.Return, Is.EqualTo(0.1m));
+
+            var march = artifact.Monthly.Rows[2];
+            Assert.That(march.CloseEquity, Is.EqualTo(126m));
+            Assert.That(march.PreviousCloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 2, 15))));
+            Assert.That(march.PreviousCloseEquity, Is.EqualTo(132m));
+            Assert.That(march.Return, Is.EqualTo(126m / 132m - 1m));
+        }
+
+        [Test]
+        public void CalculateMarksMissingMonthsWithoutChainingAcrossGaps()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 5, 31, 23, 59, 59),
+                new[]
+                {
+                    Point(2024, 1, 31, 110m),
+                    Point(2024, 4, 30, 121m),
+                    Point(2024, 5, 31, 133.1m)
+                }));
+
+            var rows = artifact.Monthly.Rows;
+            Assert.That(rows.Count, Is.EqualTo(5));
+            Assert.That(rows[0].Return, Is.EqualTo(0.1m));
+            Assert.That(rows[1].Return, Is.Null);
+            Assert.That(rows[1].Reason, Is.EqualTo("missing-current-close"));
+            Assert.That(rows[2].Return, Is.Null);
+            Assert.That(rows[2].Reason, Is.EqualTo("missing-current-close"),
+                "missing current close takes precedence when both closes are absent");
+            Assert.That(rows[3].Return, Is.Null);
+            Assert.That(rows[3].Reason, Is.EqualTo("missing-previous-close"));
+            Assert.That(rows[3].PreviousCloseEquity, Is.Null);
+            Assert.That(rows[3].CloseEquity, Is.EqualTo(121m));
+            Assert.That(rows[4].PreviousCloseEquity, Is.EqualTo(121m));
+            Assert.That(rows[4].Return, Is.EqualTo(0.1m));
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("partial"));
+        }
+
+        [Test]
+        public void CalculateUsesNonPositivePreviousEquityAsNaAndAdvancesDenominator()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 5, 31, 23, 59, 59),
+                new[]
+                {
+                    Point(2024, 1, 31, -10m),
+                    Point(2024, 2, 28, 20m),
+                    Point(2024, 3, 31, 0m),
+                    Point(2024, 4, 30, 10m),
+                    Point(2024, 5, 31, 20m)
+                }));
+
+            var rows = artifact.Monthly.Rows;
+            Assert.That(rows[0].Return, Is.EqualTo(-1.1m), "a negative current close is representable");
+            Assert.That(rows[1].Reason, Is.EqualTo("non-positive-previous-equity"));
+            Assert.That(rows[1].PreviousCloseEquity, Is.EqualTo(-10m));
+            Assert.That(rows[1].CloseEquity, Is.EqualTo(20m));
+            Assert.That(rows[2].PreviousCloseEquity, Is.EqualTo(20m));
+            Assert.That(rows[2].Return, Is.EqualTo(-1m), "a zero current close is representable");
+            Assert.That(rows[3].Reason, Is.EqualTo("non-positive-previous-equity"));
+            Assert.That(rows[3].PreviousCloseEquity, Is.EqualTo(0m));
+            Assert.That(rows[3].CloseEquity, Is.EqualTo(10m));
+            Assert.That(rows[4].PreviousCloseEquity, Is.EqualTo(10m));
+            Assert.That(rows[4].Return, Is.EqualTo(1m));
+        }
+
+        [Test]
+        public void CalculateZeroStartingEquityMakesOnlyFirstRowNa()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                new[]
+                {
+                    Point(2024, 1, 31, 110m),
+                    Point(2024, 2, 28, 121m)
+                },
+                startingEquity: 0m));
+
+            Assert.That(artifact.Monthly.Rows[0].Return, Is.Null);
+            Assert.That(artifact.Monthly.Rows[0].Reason, Is.EqualTo("non-positive-previous-equity"));
+            Assert.That(artifact.Monthly.Rows[1].PreviousCloseEquity, Is.EqualTo(110m));
+            Assert.That(artifact.Monthly.Rows[1].Return, Is.EqualTo(0.1m));
+        }
+
+        [Test]
+        public void CalculateEmptyEquityInputIsExplicitlyUnavailable()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                Array.Empty<WLScoreCardEquityPoint>()));
+
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("no-eligible-observations"));
+            Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(2));
+            Assert.That(artifact.Monthly.Rows.All(row => row.Return == null && row.Reason == "missing-current-close"), Is.True);
+            Assert.That(artifact.ObservedStartTimeUtc, Is.Null);
+            Assert.That(artifact.ObservedEndTimeUtc, Is.Null);
+        }
+
+        [Test]
+        public void CalculateRejectsConfiguredStartAfterEnd()
+        {
+            var input = CreateInput(
+                new DateTime(2024, 2, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 15, 110m) });
+
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(input));
+        }
+
+        [TestCase(2024, 3, 10, 2, 30)]
+        [TestCase(2024, 11, 3, 1, 30)]
+        public void CalculateMarksAmbiguousConfiguredLocalBoundsUnavailable(
+            int year, int month, int day, int hour, int minute)
+        {
+            var start = new DateTime(year, month, day, hour, minute, 0);
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                start,
+                start.Date.AddDays(2).AddTicks(-1),
+                new[] { Point(year, month, day + 1, 110m) },
+                DateTimeZoneProviders.Tzdb["America/New_York"]));
+
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("ambiguous-configured-boundary"));
+            Assert.That(artifact.Monthly.Rows, Is.Empty);
+        }
+
+        [TestCase(0)]
+        [TestCase(1)]
+        public void CalculateMarksDuplicateOrOutOfOrderTimestampsUnavailable(int scenario)
+        {
+            var first = Point(2024, 1, 31, 110m);
+            var second = scenario == 0 ? Point(2024, 1, 31, 120m) : Point(2024, 1, 30, 120m);
+
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                new[] { first, second }));
+
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("ambiguous-timestamps"));
+            Assert.That(artifact.Monthly.Rows, Is.Empty);
+        }
+
+        [Test]
+        public void CalculateRejectsNullCallerContracts()
+        {
+            var valid = CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) });
+
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(null));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = null }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { EquityPoints = null }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { RatioOptions = null }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { TimeZone = null } }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { Diagnostics = null } }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with
+            {
+                RatioOptions = valid.RatioOptions with { MonthlyRiskFreeReturns = null }
+            }));
+        }
+
+        [Test]
+        public void CalculateRejectsNegativeStartingEquityAndZonedLocalBounds()
+        {
+            var points = new[] { Point(2024, 1, 31, 110m) };
+            Assert.Throws<ArgumentOutOfRangeException>(() => WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                points,
+                startingEquity: -1m)));
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(CreateInput(
+                Utc(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                points)));
+        }
+
+        [Test]
+        public void CalculateTimezoneChangeAfterEnablementIsUnavailable()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) },
+                enablementTimeZoneId: "America/New_York"));
+
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("timezone-changed-after-enablement"));
+            Assert.That(artifact.Monthly.Rows, Is.Empty);
+        }
+
+        [Test]
+        public void CalculateUsesAlgorithmLocalMonthsAndPreservesRatioInputs()
+        {
+            var zone = DateTimeZoneProviders.Tzdb["America/Los_Angeles"];
+            var riskFree = new Dictionary<DateTime, decimal>
+            {
+                [new DateTime(2024, 1, 1)] = 0.01m,
+                [new DateTime(2024, 2, 1)] = 0.02m
+            };
+            var options = new WLPeriodRatioOptions(0.005m, riskFree);
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                new[]
+                {
+                    PointAt(Utc(2024, 2, 1).AddMinutes(30), 110m),
+                    PointAt(Utc(2024, 2, 1).AddHours(2), 115m),
+                    PointAt(Utc(2024, 2, 1).AddHours(8), 120m),
+                    PointAt(Utc(2024, 2, 29).AddHours(23).AddMinutes(30), 132m)
+                },
+                zone,
+                ratioOptions: options));
+
+            var rows = artifact.Monthly.Rows;
+            Assert.That(rows.Count, Is.EqualTo(2));
+            Assert.That(rows[0].CloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 2, 1).AddHours(2))));
+            Assert.That(rows[0].CloseEquity, Is.EqualTo(115m));
+            Assert.That(rows[0].Return, Is.EqualTo(0.15m));
+            Assert.That(rows[1].PreviousCloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 2, 1).AddHours(2))));
+            Assert.That(rows[1].PreviousCloseEquity, Is.EqualTo(115m));
+            Assert.That(rows[1].CloseEquity, Is.EqualTo(132m));
+            Assert.That(rows[1].Return, Is.EqualTo(132m / 115m - 1m));
+            Assert.That(artifact.RatioOptions.MonthlyMinimumAcceptableReturn, Is.EqualTo(0.005m));
+            Assert.That(artifact.RatioOptions.MonthlyRiskFreeReturns[new DateTime(2024, 1, 1)], Is.EqualTo(0.01m));
+            Assert.That(artifact.RatioOptions.MonthlyRiskFreeReturns[new DateTime(2024, 2, 1)], Is.EqualTo(0.02m));
+        }
+
+        [Test]
+        public void CalculateAllowsRepeatedLocalTimeWhenUtcOrderIsStrict()
+        {
+            var zone = DateTimeZoneProviders.Tzdb["America/New_York"];
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 11, 1),
+                new DateTime(2024, 11, 3, 23, 59, 59),
+                new[]
+                {
+                    PointAt(Utc(2024, 11, 1).AddHours(12), 105m),
+                    PointAt(Utc(2024, 11, 3).AddHours(5).AddMinutes(30), 110m),
+                    PointAt(Utc(2024, 11, 3).AddHours(6).AddMinutes(30), 120m)
+                },
+                zone));
+
+            var row = artifact.Monthly.Rows.Single();
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("available"));
+            Assert.That(row.CloseTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 11, 3).AddHours(6).AddMinutes(30))));
+            Assert.That(row.CloseEquity, Is.EqualTo(120m));
+            Assert.That(row.Return, Is.EqualTo(0.2m));
+        }
+
+        [Test]
+        public void CalculateRealOracleMonthlyRowsReproducePublishedRatioInputs()
+        {
+            // EVD-018: compact month closes from the verified CutoverSmoke curve. Lean Start Equity
+            // is an oracle assumption only; missing enablement metadata makes that run ineligible for backfill.
+            var points = new[]
+            {
+                PointAt(Utc(2023, 12, 29).AddHours(21), 99966.213463991m),
+                PointAt(Utc(2024, 1, 31).AddHours(21), 99703.842893513m),
+                PointAt(Utc(2024, 2, 29).AddHours(21), 99434.74257983700m),
+                PointAt(Utc(2024, 3, 28).AddHours(20), 99152.7426021720m),
+                PointAt(Utc(2024, 4, 30).AddHours(20), 98821.2384825160m),
+                PointAt(Utc(2024, 5, 31).AddHours(20), 98501.76437665700m),
+                PointAt(Utc(2024, 6, 28).AddHours(20), 98239.93161184750m),
+                PointAt(Utc(2024, 7, 31).AddHours(20), 97946.7662244195m),
+                PointAt(Utc(2024, 8, 30).AddHours(20), 97607.17627486350m),
+                PointAt(Utc(2024, 9, 30).AddHours(20), 97356.53382145200m),
+                PointAt(Utc(2024, 10, 31).AddHours(20), 97033.1977322040m),
+                PointAt(Utc(2024, 11, 29).AddHours(18), 96797.3589994520m),
+                PointAt(Utc(2024, 12, 30).AddHours(21), 96510.9129188810m)
+            };
+            var zone = DateTimeZoneProviders.Tzdb["America/New_York"];
+
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2023, 12, 28),
+                new DateTime(2024, 12, 30, 23, 59, 59),
+                points,
+                zone,
+                startingEquity: 100000m,
+                startingEquityTimeUtc: new DateTimeOffset(Utc(2023, 12, 28))));
+
+            Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(13));
+            Assert.That(artifact.Monthly.Rows.All(row => row.Return.HasValue), Is.True);
+            Assert.That(artifact.Monthly.Rows[0].Return, Is.EqualTo(-0.00033786536009m));
+            Assert.That(artifact.Monthly.Rows[^1].Return.Value,
+                Is.EqualTo(-0.002959234461888796578480153167m).Within(1e-24m));
+            AssertPublishedRatios(artifact.Monthly.Rows);
+
+            var legacy = WLScoreCard.Calculate(new WLScoreCardInput(
+                100000m,
+                points,
+                Array.Empty<WLScoreCardTrade>(),
+                AlgorithmTimeZone: zone));
+            Assert.That((double)legacy.SharpeRatio.Value, Is.EqualTo(-11.9482359214714).Within(1e-12));
+            Assert.That((double)legacy.SortinoRatio.Value, Is.EqualTo(-3.33705709806385).Within(1e-12));
+        }
+
+        private static void AssertPublishedRatios(IReadOnlyList<WLPeriodReturnRow> rows)
+        {
+            var values = rows.Select(row => row.Return.Value).ToArray();
+            var mean = values.Average();
+            var variance = values.Sum(value => (value - mean) * (value - mean)) / (values.Length - 1);
+            var sharpe = (double)(12m * mean / (decimal)Math.Sqrt((double)variance * 12d));
+            var downside = Math.Sqrt((double)values.Where(value => value < 0m).Average(value => value * value));
+            var sortino = Math.Sqrt(12d) * (double)mean / downside;
+            Assert.That(sharpe, Is.EqualTo(-11.9482359214714).Within(1e-12));
+            Assert.That(sortino, Is.EqualTo(-3.33705709806385).Within(1e-12));
+        }
+
+        [Test]
+        public void CalculateCarriesIdentityBoundsAndDiagnostics()
+        {
+            var diagnostics = new WLPeriodSamplingDiagnostics
+            {
+                EligiblePointCount = 2,
+                WarmupSliceCount = 3,
+                MissingBarSliceCount = 4,
+                FillForwardOnlySliceCount = 5,
+                NonIncreasingTimestampCount = 1,
+                RejectedTimestamps = new[]
+                {
+                    new WLPeriodRejectedTimestamp(Utc(2024, 1, 19), "out-of-order")
+                }
+            };
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 15),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[]
+                {
+                    Point(2024, 1, 20, 110m),
+                    Point(2024, 1, 31, 120m)
+                },
+                diagnostics: diagnostics));
+
+            Assert.That(artifact.SchemaVersion, Is.EqualTo(1));
+            Assert.That(artifact.AlgorithmId, Is.EqualTo("algorithm-id"));
+            Assert.That(artifact.StudioRunId, Is.EqualTo("studio-run-id"));
+            Assert.That(artifact.Provenance, Is.EqualTo("ScoreCard"));
+            Assert.That(artifact.TimeZoneId, Is.EqualTo("UTC"));
+            Assert.That(artifact.EnablementTimeZoneId, Is.EqualTo("UTC"));
+            Assert.That(artifact.TzdbVersion, Is.EqualTo("test-tzdb"));
+            Assert.That(artifact.ConfiguredStartLocal, Is.EqualTo(new DateTime(2024, 1, 15)));
+            Assert.That(artifact.ConfiguredEndLocal, Is.EqualTo(new DateTime(2024, 1, 31, 23, 59, 59)));
+            Assert.That(artifact.StartingEquity, Is.EqualTo(100m));
+            Assert.That(artifact.StartingEquityTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 15))));
+            Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 20))));
+            Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 31))));
+            Assert.That(artifact.Diagnostics, Is.SameAs(diagnostics));
+            Assert.That(artifact.Monthly.Unit, Is.EqualTo("fraction"));
+        }
+
+        [Test]
+        public void CalculateTimezoneFixtureChangesMonthlyRatioAvailability()
+        {
+            var points = new[]
+            {
+                PointAt(Utc(2024, 2, 1).AddMinutes(30), 110m),
+                PointAt(Utc(2024, 2, 1).AddHours(2), 110m),
+                PointAt(Utc(2024, 2, 1).AddHours(18), 120m)
+            };
+            var losAngeles = DateTimeZoneProviders.Tzdb["America/Los_Angeles"];
+
+            var utcArtifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 2, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                points));
+            var localArtifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 2, 29, 23, 59, 59),
+                points,
+                losAngeles));
+
+            Assert.That(utcArtifact.Monthly.Rows.Count, Is.EqualTo(1));
+            Assert.That(localArtifact.Monthly.Rows.Count, Is.EqualTo(2));
+            Assert.That(localArtifact.Monthly.Rows[0].Return, Is.EqualTo(0.1m));
+            Assert.That(localArtifact.Monthly.Rows[1].Return, Is.EqualTo(120m / 110m - 1m));
+            var utcLegacy = WLScoreCard.Calculate(new WLScoreCardInput(
+                100m, points, Array.Empty<WLScoreCardTrade>(), AlgorithmTimeZone: DateTimeZone.Utc));
+            var localLegacy = WLScoreCard.Calculate(new WLScoreCardInput(
+                100m, points, Array.Empty<WLScoreCardTrade>(), AlgorithmTimeZone: losAngeles));
+            Assert.That(utcLegacy.SharpeRatio, Is.Null);
+            Assert.That(localLegacy.SharpeRatio, Is.Not.Null);
+        }
+
+        private static WLPeriodReturnInput CreateInput(
+            DateTime configuredStart,
+            DateTime configuredEnd,
+            IReadOnlyList<WLScoreCardEquityPoint> points,
+            DateTimeZone timeZone = null,
+            decimal startingEquity = 100m,
+            string enablementTimeZoneId = null,
+            WLPeriodRatioOptions ratioOptions = null,
+            DateTimeOffset? startingEquityTimeUtc = null,
+            WLPeriodSamplingDiagnostics diagnostics = null)
+        {
+            timeZone ??= DateTimeZone.Utc;
+            return new WLPeriodReturnInput(
+                new WLPeriodRunMetadata(
+                    "algorithm-id",
+                    "studio-run-id",
+                    configuredStart,
+                    configuredEnd,
+                    timeZone,
+                    enablementTimeZoneId ?? timeZone.Id,
+                    "test-tzdb",
+                    diagnostics ?? new WLPeriodSamplingDiagnostics()),
+                startingEquity,
+                startingEquityTimeUtc ?? new DateTimeOffset(2024, 1, 15, 0, 0, 0, TimeSpan.Zero),
+                points,
+                ratioOptions ?? new WLPeriodRatioOptions(0m, new Dictionary<DateTime, decimal>()));
+        }
+
+        private static WLScoreCardEquityPoint Point(int year, int month, int day, decimal equity)
+        {
+            return PointAt(Utc(year, month, day), equity);
+        }
+
+        private static WLScoreCardEquityPoint PointAt(DateTime timeUtc, decimal equity)
+        {
+            return new WLScoreCardEquityPoint(timeUtc, equity, true);
+        }
+
+        private static DateTime Utc(int year, int month, int day)
+        {
+            return new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc);
+        }
+    }
+}
