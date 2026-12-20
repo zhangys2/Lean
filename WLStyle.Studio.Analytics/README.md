@@ -40,7 +40,15 @@ env -u PYTHONPATH WLSTYLE_STUDIO_URL=http://127.0.0.1:5080 \
 
 Open <http://127.0.0.1:8501>. The explicit flags keep the bind and protections independent of the working directory. `.streamlit/config.toml` provides the same defaults when running from this directory. `env -u PYTHONPATH` prevents this workstation's Lean Python path from leaking into the analytics environment.
 
-`WLSTYLE_STUDIO_URL` defaults to `http://127.0.0.1:5080`. This iteration intentionally supports only loopback Studio IPs; remote access needs a separate authentication and deployment design.
+`WLSTYLE_STUDIO_URL` defaults to `http://127.0.0.1:5080`. The Studio API remains loopback-only; remote users reach the analytics app through the authenticated Tailscale Serve configuration below.
+
+## Persistent deployment and Tailscale access
+
+The workstation runs this app as `wlstyle-analytics.service`, enabled on boot and bound only to `127.0.0.1:8501`. Stop it with `systemctl --user disable --now wlstyle-analytics.service`.
+
+Authenticated remote access is provided by Tailscale Serve at <https://yuan-alienm15.tail57168e.ts.net>. Serve listens on the Tailscale interface at port 443 and proxies to the loopback Streamlit port. Funnel is disabled, so this is not a public Internet endpoint. Tailscale ACLs authenticate the user/device; Serve removes client-supplied identity headers and adds the authenticated `Tailscale-User-*` identity headers to the backend request. There is no separate Streamlit password prompt: every identity permitted by the tailnet ACL can access the dashboard. Direct access to port 8501 remains loopback-only.
+
+The pre-analytics Serve configuration was empty. On this host, `sudo tailscale serve reset` removes the proxy configuration and restores that empty state; preserve any later Serve entries before using this rollback. Certificate issuance and renewal are managed by `tailscaled`.
 
 ## Tests
 
@@ -52,5 +60,3 @@ env -u PYTHONPATH TMPDIR="$HOME/tmp" \
 ```
 
 The suite covers IP/ID validation, proxy and redirect refusal, GET-only and bounded HTTP, decimal parsing, embedded-artifact availability and caps, true curve sampling, metric formatting, malformed rows, result identity, metadata, symbol filtering, real cache invalidation on Refresh, non-default/non-first selection, loader construction, `main()` environment wiring, and Streamlit populated/empty/unavailable/error states. Browser verification against the real Studio API is also required before handoff.
-
-No persistent analytics service is installed or enabled by these files.
