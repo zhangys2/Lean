@@ -198,20 +198,27 @@ namespace QuantConnect.Algorithm.WLStyle
             ArgumentNullException.ThrowIfNull(input.Run);
             ArgumentNullException.ThrowIfNull(input.EquityPoints);
             ArgumentNullException.ThrowIfNull(input.RatioOptions);
-            ArgumentNullException.ThrowIfNull(input.Run.AlgorithmId);
+            ArgumentException.ThrowIfNullOrWhiteSpace(input.Run.AlgorithmId);
             ArgumentNullException.ThrowIfNull(input.Run.TimeZone);
-            ArgumentNullException.ThrowIfNull(input.Run.EnablementTimeZoneId);
-            ArgumentNullException.ThrowIfNull(input.Run.TzdbVersion);
-            ArgumentNullException.ThrowIfNull(input.Run.Diagnostics);
+            ArgumentException.ThrowIfNullOrWhiteSpace(input.Run.EnablementTimeZoneId);
+            ArgumentException.ThrowIfNullOrWhiteSpace(input.Run.TzdbVersion);
             ArgumentNullException.ThrowIfNull(input.RatioOptions.MonthlyRiskFreeReturns);
-            ArgumentNullException.ThrowIfNull(input.Run.Diagnostics.RejectedTimestamps);
+            var diagnostics = input.Run.Diagnostics;
+            ArgumentNullException.ThrowIfNull(diagnostics);
+            ArgumentNullException.ThrowIfNull(diagnostics.RejectedTimestamps);
+            ArgumentOutOfRangeException.ThrowIfNegative(diagnostics.EligiblePointCount);
+            ArgumentOutOfRangeException.ThrowIfNegative(diagnostics.WarmupSliceCount);
+            ArgumentOutOfRangeException.ThrowIfNegative(diagnostics.MissingBarSliceCount);
+            ArgumentOutOfRangeException.ThrowIfNegative(diagnostics.FillForwardOnlySliceCount);
+            ArgumentOutOfRangeException.ThrowIfNegative(diagnostics.NonIncreasingTimestampCount);
             if (input.EquityPoints.Any(point => point == null))
             {
                 throw new ArgumentException("Equity points must be non-null.", nameof(input));
             }
-            if (input.Run.Diagnostics.RejectedTimestamps.Any(row => row == null))
+            if (diagnostics.RejectedTimestamps.Any(row =>
+                row == null || row.TimeUtc.Kind != DateTimeKind.Utc || string.IsNullOrWhiteSpace(row.Reason)))
             {
-                throw new ArgumentException("Rejected timestamp rows must be non-null.", nameof(input));
+                throw new ArgumentException("Each rejected timestamp requires a UTC time and a non-blank reason.", nameof(input));
             }
             if (input.StartingEquityTimeUtc.Offset != TimeSpan.Zero)
             {
@@ -250,6 +257,10 @@ namespace QuantConnect.Algorithm.WLStyle
                 HasAmbiguousBoundary(input.Run.ConfiguredEndLocal, input.Run.TimeZone))
             {
                 return "ambiguous-configured-boundary";
+            }
+            if (input.Run.Diagnostics.NonIncreasingTimestampCount > 0 || input.Run.Diagnostics.RejectedTimestamps.Count > 0)
+            {
+                return "ambiguous-timestamps";
             }
             for (var index = 1; index < input.EquityPoints.Count; index++)
             {

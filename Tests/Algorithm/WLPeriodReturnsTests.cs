@@ -39,10 +39,13 @@ namespace QuantConnect.Tests.Algorithm
                     Point(2024, 1, 31, 120m),
                     Point(2024, 2, 15, 132m),
                     Point(2024, 3, 1, 126m)
-                });
+                },
+                diagnostics: new WLPeriodSamplingDiagnostics { EligiblePointCount = 4, WarmupSliceCount = 3, MissingBarSliceCount = 4, FillForwardOnlySliceCount = 5 });
 
             var artifact = WLPeriodReturns.Calculate(input);
 
+            Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 20))));
+            Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 3, 1))));
             Assert.That(artifact.Monthly.Rows.Count, Is.EqualTo(3));
             var january = artifact.Monthly.Rows[0];
             Assert.That(january.PeriodStart, Is.EqualTo(new DateOnly(2024, 1, 1)));
@@ -95,6 +98,21 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(rows[4].PreviousCloseEquity, Is.EqualTo(121m));
             Assert.That(rows[4].Return, Is.EqualTo(0.1m));
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("partial"));
+        }
+
+        [TestCase(2023, 28)]
+        [TestCase(2024, 29)]
+        public void CalculateMissingFebruaryCloseTakesPrecedenceOverNegativeJanuaryClose(int year, int lastDay)
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(year, 1, 1), new DateTime(year, 2, lastDay),
+                new[] { Point(year, 1, 31, -10m) }, startingEquityTimeUtc: new DateTimeOffset(Utc(year, 1, 1))));
+
+            var february = artifact.Monthly.Rows[1];
+            Assert.That(february.PeriodEnd, Is.EqualTo(new DateOnly(year, 2, lastDay)));
+            Assert.That(february.PreviousCloseEquity, Is.EqualTo(-10m));
+            Assert.That(february.Return, Is.Null);
+            Assert.That(february.Reason, Is.EqualTo("missing-current-close"));
         }
 
         [Test]
@@ -172,16 +190,17 @@ namespace QuantConnect.Tests.Algorithm
             Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(input));
         }
 
-        [TestCase(2024, 3, 10, 2, 30)]
-        [TestCase(2024, 11, 3, 1, 30)]
+        [TestCase(2024, 3, 10, 2, 30, false)]
+        [TestCase(2024, 11, 3, 1, 30, false)]
+        [TestCase(2024, 11, 3, 1, 30, true)]
         public void CalculateMarksAmbiguousConfiguredLocalBoundsUnavailable(
-            int year, int month, int day, int hour, int minute)
+            int year, int month, int day, int hour, int minute, bool atEnd)
         {
-            var start = new DateTime(year, month, day, hour, minute, 0);
+            var boundary = new DateTime(year, month, day, hour, minute, 0);
             var artifact = WLPeriodReturns.Calculate(CreateInput(
-                start,
-                start.Date.AddDays(2).AddTicks(-1),
-                new[] { Point(year, month, day + 1, 110m) },
+                atEnd ? boundary.Date.AddDays(-1) : boundary,
+                atEnd ? boundary : boundary.Date.AddDays(2).AddTicks(-1),
+                new[] { Point(year, month, atEnd ? day : day + 1, 110m) },
                 DateTimeZoneProviders.Tzdb["America/New_York"]));
 
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
@@ -229,6 +248,16 @@ namespace QuantConnect.Tests.Algorithm
             Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { AlgorithmId = null } }));
             Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { EnablementTimeZoneId = null } }));
             Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { TzdbVersion = null } }));
+        }
+
+        [TestCase("")]
+        [TestCase(" \t")]
+        public void CalculateRejectsBlankRunMetadata(string value)
+        {
+            var valid = CreateInput(new DateTime(2024, 1, 1), new DateTime(2024, 1, 31), new[] { Point(2024, 1, 31, 110m) });
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { AlgorithmId = value } }));
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { EnablementTimeZoneId = value } }));
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { TzdbVersion = value } }));
         }
 
         [Test]
@@ -378,8 +407,10 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(sortino, Is.EqualTo(-3.33705709806385).Within(1e-12));
         }
 
-        [Test]
-        public void CalculateCarriesIdentityBoundsAndDiagnostics()
+        [TestCase(1, true)]
+        [TestCase(1, false)]
+        [TestCase(0, true)]
+        public void CalculateCarriesIdentityBoundsAndDiagnostics(int nonIncreasingCount, bool includeRejectedRow)
         {
             var diagnostics = new WLPeriodSamplingDiagnostics
             {
@@ -387,11 +418,10 @@ namespace QuantConnect.Tests.Algorithm
                 WarmupSliceCount = 3,
                 MissingBarSliceCount = 4,
                 FillForwardOnlySliceCount = 5,
-                NonIncreasingTimestampCount = 1,
-                RejectedTimestamps = new[]
-                {
-                    new WLPeriodRejectedTimestamp(Utc(2024, 1, 19), "out-of-order")
-                }
+                NonIncreasingTimestampCount = nonIncreasingCount,
+                RejectedTimestamps = includeRejectedRow
+                    ? new[] { new WLPeriodRejectedTimestamp(Utc(2024, 1, 19), "out-of-order") }
+                    : Array.Empty<WLPeriodRejectedTimestamp>()
             };
             var artifact = WLPeriodReturns.Calculate(CreateInput(
                 new DateTime(2024, 1, 15),
@@ -414,8 +444,11 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(artifact.ConfiguredEndLocal, Is.EqualTo(new DateTime(2024, 1, 31, 23, 59, 59)));
             Assert.That(artifact.StartingEquity, Is.EqualTo(100m));
             Assert.That(artifact.StartingEquityTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 15))));
-            Assert.That(artifact.ObservedStartTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 20))));
-            Assert.That(artifact.ObservedEndTimeUtc, Is.EqualTo(new DateTimeOffset(Utc(2024, 1, 31))));
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("ambiguous-timestamps"));
+            Assert.That(artifact.Monthly.Rows, Is.Empty);
+            Assert.That(artifact.ObservedStartTimeUtc, Is.Null);
+            Assert.That(artifact.ObservedEndTimeUtc, Is.Null);
             Assert.That(artifact.Diagnostics, Is.SameAs(diagnostics));
             Assert.That(artifact.Monthly.Unit, Is.EqualTo("fraction"));
         }
@@ -518,6 +551,44 @@ namespace QuantConnect.Tests.Algorithm
             {
                 StartingEquityTimeUtc = new DateTimeOffset(2024, 1, 15, 0, 0, 0, TimeSpan.FromHours(14))
             }));
+        }
+
+        [TestCase(DateTimeKind.Local, "out-of-order")]
+        [TestCase(DateTimeKind.Unspecified, "out-of-order")]
+        [TestCase(DateTimeKind.Utc, null)]
+        [TestCase(DateTimeKind.Utc, "")]
+        [TestCase(DateTimeKind.Utc, " \t")]
+        public void CalculateRejectsInvalidRejectedTimestamps(DateTimeKind kind, string reason)
+        {
+            var diagnostics = new WLPeriodSamplingDiagnostics
+            {
+                EligiblePointCount = 1,
+                NonIncreasingTimestampCount = 2,
+                RejectedTimestamps = new[]
+                {
+                    new WLPeriodRejectedTimestamp(Utc(2024, 1, 19), "out-of-order"),
+                    new WLPeriodRejectedTimestamp(DateTime.SpecifyKind(Utc(2024, 1, 18), kind), reason)
+                }
+            };
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1), new DateTime(2024, 1, 31), new[] { Point(2024, 1, 31, 110m) },
+                diagnostics: diagnostics)));
+        }
+
+        [Test]
+        public void CalculateRejectsNegativeDiagnosticCounters()
+        {
+            var valid = CreateInput(new DateTime(2024, 1, 1), new DateTime(2024, 1, 31), new[] { Point(2024, 1, 31, 110m) });
+            void AssertRejected(WLPeriodSamplingDiagnostics diagnostics) =>
+                Assert.Throws<ArgumentOutOfRangeException>(() => WLPeriodReturns.Calculate(
+                    valid with { Run = valid.Run with { Diagnostics = diagnostics } }));
+
+            var counts = new WLPeriodSamplingDiagnostics { EligiblePointCount = 1 };
+            AssertRejected(counts with { EligiblePointCount = -1 });
+            AssertRejected(counts with { WarmupSliceCount = -1 });
+            AssertRejected(counts with { MissingBarSliceCount = -1 });
+            AssertRejected(counts with { FillForwardOnlySliceCount = -1 });
+            AssertRejected(counts with { NonIncreasingTimestampCount = -1 });
         }
 
         [Test]
