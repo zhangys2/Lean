@@ -13,6 +13,8 @@
  * limitations under the License.
  */
 
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -71,25 +73,23 @@ namespace QuantConnect.Algorithm.WLStyle
         string Unit,
         IReadOnlyList<WLPeriodReturnRow> Rows);
 
-    public sealed record WLPeriodArtifact
-    {
-        public int SchemaVersion { get; init; } = 1;
-        public string AlgorithmId { get; init; }
-        public string? StudioRunId { get; init; }
-        public string Provenance { get; init; } = "ScoreCard";
-        public string TimeZoneId { get; init; }
-        public string EnablementTimeZoneId { get; init; }
-        public string TzdbVersion { get; init; }
-        public DateTime ConfiguredStartLocal { get; init; }
-        public DateTime ConfiguredEndLocal { get; init; }
-        public decimal StartingEquity { get; init; }
-        public DateTimeOffset StartingEquityTimeUtc { get; init; }
-        public DateTimeOffset? ObservedStartTimeUtc { get; init; }
-        public DateTimeOffset? ObservedEndTimeUtc { get; init; }
-        public WLPeriodRatioOptions RatioOptions { get; init; }
-        public WLPeriodSamplingDiagnostics Diagnostics { get; init; }
-        public WLPeriodSeries Monthly { get; init; }
-    }
+    public sealed record WLPeriodArtifact(
+        int SchemaVersion,
+        string AlgorithmId,
+        string? StudioRunId,
+        string Provenance,
+        string TimeZoneId,
+        string EnablementTimeZoneId,
+        string TzdbVersion,
+        DateTime ConfiguredStartLocal,
+        DateTime ConfiguredEndLocal,
+        decimal StartingEquity,
+        DateTimeOffset StartingEquityTimeUtc,
+        DateTimeOffset? ObservedStartTimeUtc,
+        DateTimeOffset? ObservedEndTimeUtc,
+        WLPeriodRatioOptions RatioOptions,
+        WLPeriodSamplingDiagnostics Diagnostics,
+        WLPeriodSeries Monthly);
 
     /// <summary>Calculates strict algorithm-local period returns without changing legacy ScoreCard ratios.</summary>
     public static class WLPeriodReturns
@@ -109,7 +109,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 var closes = new Dictionary<(int Year, int Month), WLScoreCardEquityPoint>();
                 foreach (var point in input.EquityPoints)
                 {
-                    var local = LocalDateTime(point.TimeUtc, input.Run.TimeZone);
+                    var local = ToAlgorithmLocal(point.TimeUtc, input.Run.TimeZone);
                     closes[(local.Year, local.Month)] = point;
                 }
                 for (var month = firstMonth; month <= lastMonth; month = month.AddMonths(1))
@@ -118,7 +118,7 @@ namespace QuantConnect.Algorithm.WLStyle
                     DateTimeOffset? closeTime = close == null ? null : AsDateTimeOffset(close.TimeUtc);
                     decimal? closeEquity = close?.Equity;
                     decimal? periodReturn = null;
-                    string reason;
+                    string? reason;
                     if (close == null)
                     {
                         reason = "missing-current-close";
@@ -133,12 +133,19 @@ namespace QuantConnect.Algorithm.WLStyle
                     }
                     else
                     {
-                        periodReturn = close.Equity / previousEquity.Value - 1m;
+                        try
+                        {
+                            periodReturn = close.Equity / previousEquity.Value - 1m;
+                        }
+                        catch (OverflowException)
+                        {
+                            throw new ArgumentOutOfRangeException(nameof(input), close.Equity, "Period return is outside the decimal range.");
+                        }
                         reason = null;
                     }
                     rows.Add(new WLPeriodReturnRow(
                         month,
-                        month.AddMonths(1).AddDays(-1),
+                        new DateOnly(month.Year, month.Month, DateTime.DaysInMonth(month.Year, month.Month)),
                         periodReturn,
                         reason,
                         previousTime,
@@ -149,6 +156,10 @@ namespace QuantConnect.Algorithm.WLStyle
                         Array.Empty<string>()));
                     previousTime = closeTime;
                     previousEquity = closeEquity;
+                    if (month == lastMonth)
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -162,23 +173,23 @@ namespace QuantConnect.Algorithm.WLStyle
                 ? "unavailable"
                 : numericRows == rows.Count ? "available" : "partial";
 
-            return new WLPeriodArtifact
-            {
-                AlgorithmId = input.Run.AlgorithmId,
-                StudioRunId = input.Run.StudioRunId,
-                TimeZoneId = input.Run.TimeZone.Id,
-                EnablementTimeZoneId = input.Run.EnablementTimeZoneId,
-                TzdbVersion = input.Run.TzdbVersion,
-                ConfiguredStartLocal = input.Run.ConfiguredStartLocal,
-                ConfiguredEndLocal = input.Run.ConfiguredEndLocal,
-                StartingEquity = input.StartingEquity,
-                StartingEquityTimeUtc = input.StartingEquityTimeUtc,
-                ObservedStartTimeUtc = input.EquityPoints.Count == 0 ? null : AsDateTimeOffset(input.EquityPoints[0].TimeUtc),
-                ObservedEndTimeUtc = input.EquityPoints.Count == 0 ? null : AsDateTimeOffset(input.EquityPoints[input.EquityPoints.Count - 1].TimeUtc),
-                RatioOptions = input.RatioOptions,
-                Diagnostics = input.Run.Diagnostics,
-                Monthly = new WLPeriodSeries(availability, seriesReason, "fraction", rows)
-            };
+            return new WLPeriodArtifact(
+                1,
+                input.Run.AlgorithmId,
+                input.Run.StudioRunId,
+                "ScoreCard",
+                input.Run.TimeZone.Id,
+                input.Run.EnablementTimeZoneId,
+                input.Run.TzdbVersion,
+                input.Run.ConfiguredStartLocal,
+                input.Run.ConfiguredEndLocal,
+                input.StartingEquity,
+                input.StartingEquityTimeUtc,
+                input.EquityPoints.Count == 0 || unavailableReason == "ambiguous-timestamps" ? null : AsDateTimeOffset(input.EquityPoints[0].TimeUtc),
+                input.EquityPoints.Count == 0 || unavailableReason == "ambiguous-timestamps" ? null : AsDateTimeOffset(input.EquityPoints[input.EquityPoints.Count - 1].TimeUtc),
+                input.RatioOptions,
+                input.Run.Diagnostics,
+                new WLPeriodSeries(availability, seriesReason, "fraction", rows));
         }
 
         private static void ValidateInput(WLPeriodReturnInput input)
@@ -193,6 +204,27 @@ namespace QuantConnect.Algorithm.WLStyle
             ArgumentNullException.ThrowIfNull(input.Run.TzdbVersion);
             ArgumentNullException.ThrowIfNull(input.Run.Diagnostics);
             ArgumentNullException.ThrowIfNull(input.RatioOptions.MonthlyRiskFreeReturns);
+            ArgumentNullException.ThrowIfNull(input.Run.Diagnostics.RejectedTimestamps);
+            if (input.EquityPoints.Any(point => point == null))
+            {
+                throw new ArgumentException("Equity points must be non-null.", nameof(input));
+            }
+            if (input.Run.Diagnostics.RejectedTimestamps.Any(row => row == null))
+            {
+                throw new ArgumentException("Rejected timestamp rows must be non-null.", nameof(input));
+            }
+            if (input.StartingEquityTimeUtc.Offset != TimeSpan.Zero)
+            {
+                throw new ArgumentException("Starting equity time must have a zero UTC offset.", nameof(input));
+            }
+            if (input.EquityPoints.Any(point => point.TimeUtc.Kind != DateTimeKind.Utc))
+            {
+                throw new ArgumentException("Equity point timestamps must have DateTimeKind.Utc.", nameof(input));
+            }
+            if (input.EquityPoints.Count > 0 && input.StartingEquityTimeUtc > AsDateTimeOffset(input.EquityPoints[0].TimeUtc))
+            {
+                throw new ArgumentException("Starting equity time must not be after the first observation.", nameof(input));
+            }
             if (input.StartingEquity < 0m)
             {
                 throw new ArgumentOutOfRangeException(nameof(input), "Starting equity cannot be negative.");
@@ -208,7 +240,7 @@ namespace QuantConnect.Algorithm.WLStyle
             }
         }
 
-        private static string GetUnavailableReason(WLPeriodReturnInput input)
+        private static string? GetUnavailableReason(WLPeriodReturnInput input)
         {
             if (input.Run.TimeZone.Id != input.Run.EnablementTimeZoneId)
             {
@@ -231,10 +263,10 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private static bool HasAmbiguousBoundary(DateTime local, DateTimeZone timeZone)
         {
-            return timeZone.MapLocal(NodaTime.LocalDateTime.FromDateTime(local)).Count != 1;
+            return timeZone.MapLocal(LocalDateTime.FromDateTime(local)).Count != 1;
         }
 
-        private static LocalDateTime LocalDateTime(DateTime timeUtc, DateTimeZone timeZone)
+        private static LocalDateTime ToAlgorithmLocal(DateTime timeUtc, DateTimeZone timeZone)
         {
             return Instant.FromDateTimeUtc(DateTime.SpecifyKind(timeUtc, DateTimeKind.Utc)).InZone(timeZone).LocalDateTime;
         }

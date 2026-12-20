@@ -204,6 +204,8 @@ namespace QuantConnect.Tests.Algorithm
             Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
             Assert.That(artifact.Monthly.Reason, Is.EqualTo("ambiguous-timestamps"));
             Assert.That(artifact.Monthly.Rows, Is.Empty);
+            Assert.That(artifact.ObservedStartTimeUtc, Is.Null);
+            Assert.That(artifact.ObservedEndTimeUtc, Is.Null);
         }
 
         [Test]
@@ -224,6 +226,9 @@ namespace QuantConnect.Tests.Algorithm
             {
                 RatioOptions = valid.RatioOptions with { MonthlyRiskFreeReturns = null }
             }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { AlgorithmId = null } }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { EnablementTimeZoneId = null } }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with { Run = valid.Run with { TzdbVersion = null } }));
         }
 
         [Test]
@@ -446,6 +451,111 @@ namespace QuantConnect.Tests.Algorithm
                 100m, points, Array.Empty<WLScoreCardTrade>(), AlgorithmTimeZone: losAngeles));
             Assert.That(utcLegacy.SharpeRatio, Is.Null);
             Assert.That(localLegacy.SharpeRatio, Is.Not.Null);
+        }
+
+        [Test]
+        public void CalculateNoNumericRowsUsesDocumentedSeriesReason()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) },
+                startingEquity: 0m));
+
+            Assert.That(artifact.Monthly.Availability, Is.EqualTo("unavailable"));
+            Assert.That(artifact.Monthly.Reason, Is.EqualTo("no-numeric-period-returns"));
+            Assert.That(artifact.Monthly.Rows.Single().Reason, Is.EqualTo("non-positive-previous-equity"));
+        }
+
+        [Test]
+        public void CalculateRejectsNullCollectionElements()
+        {
+            var valid = CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) });
+
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with
+            {
+                EquityPoints = new WLScoreCardEquityPoint[] { null }
+            }));
+            Assert.Throws<ArgumentNullException>(() => WLPeriodReturns.Calculate(valid with
+            {
+                Run = valid.Run with
+                {
+                    Diagnostics = valid.Run.Diagnostics with { RejectedTimestamps = null }
+                }
+            }));
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with
+            {
+                Run = valid.Run with
+                {
+                    Diagnostics = valid.Run.Diagnostics with
+                    {
+                        RejectedTimestamps = new WLPeriodRejectedTimestamp[] { null }
+                    }
+                }
+            }));
+        }
+
+        [Test]
+        public void CalculateRejectsNonUtcKindsAndStartingOffsets()
+        {
+            var local = new WLScoreCardEquityPoint(
+                DateTime.SpecifyKind(Utc(2024, 1, 31), DateTimeKind.Local), 110m, true);
+            var unspecified = new WLScoreCardEquityPoint(
+                DateTime.SpecifyKind(Utc(2024, 1, 31), DateTimeKind.Unspecified), 110m, true);
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1), new DateTime(2024, 1, 31, 23, 59, 59), new[] { local })));
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(2024, 1, 1), new DateTime(2024, 1, 31, 23, 59, 59), new[] { unspecified })));
+
+            var valid = CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) });
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(valid with
+            {
+                StartingEquityTimeUtc = new DateTimeOffset(2024, 1, 15, 0, 0, 0, TimeSpan.FromHours(14))
+            }));
+        }
+
+        [Test]
+        public void CalculateRejectsEnablementAfterFirstObservation()
+        {
+            var input = CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, 110m) },
+                startingEquityTimeUtc: new DateTimeOffset(Utc(2024, 2, 1)));
+
+            Assert.Throws<ArgumentException>(() => WLPeriodReturns.Calculate(input));
+        }
+
+        [Test]
+        public void CalculateDecimalOverflowIsCallerContractError()
+        {
+            var input = CreateInput(
+                new DateTime(2024, 1, 1),
+                new DateTime(2024, 1, 31, 23, 59, 59),
+                new[] { Point(2024, 1, 31, decimal.MaxValue) },
+                startingEquity: 1e-28m);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => WLPeriodReturns.Calculate(input));
+        }
+
+        [Test]
+        public void CalculateHandlesTerminalCalendarMonth()
+        {
+            var artifact = WLPeriodReturns.Calculate(CreateInput(
+                new DateTime(9999, 12, 1),
+                DateTime.MaxValue,
+                new[] { PointAt(Utc(9999, 12, 31).AddHours(23), 110m) }));
+
+            var row = artifact.Monthly.Rows.Single();
+            Assert.That(row.PeriodStart, Is.EqualTo(new DateOnly(9999, 12, 1)));
+            Assert.That(row.PeriodEnd, Is.EqualTo(new DateOnly(9999, 12, 31)));
+            Assert.That(row.Return, Is.EqualTo(0.1m));
         }
 
         private static WLPeriodReturnInput CreateInput(
