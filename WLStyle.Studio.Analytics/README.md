@@ -4,21 +4,23 @@ Separate, read-only analytics for completed WLStyle Studio runs. Workspace remai
 
 ## Behavior
 
-- Select a completed run from `GET /api/runs`.
-- Display run metadata and available ScoreCard metrics. Missing values remain `not recorded`.
-- Render equity and drawdown from `GET /api/results/{id}/curve`.
-- Render a symbol-filterable closed-trade table from `GET /api/results/{id}/trades`.
+- Select a completed run from `GET /api/runs`. Imported result folders without a run manifest are not listed.
+- Fetch `GET /api/results/{id}` for the selected run and display its metadata, recorded parameters and available ScoreCard metrics. Missing values remain `not recorded`.
+- Render equity and drawdown from the result document's embedded `equityAndDrawdownCurve` array.
+- Render a symbol-filterable closed-trade table from its embedded `closedTrades` array.
 - Refresh only clears this app's local Streamlit cache.
 
-The client issue **GET requests only**. It does not read strategy/result files directly and has no run, cancel, compile, strategy, settings or result mutation methods. Studio URLs are restricted to literal loopback HTTP(S) roots; credentials, paths, query strings and remote hosts are rejected. Run IDs are allowlisted before being inserted into URLs.
+Using the embedded arrays avoids redundant artifact requests and allows a true evenly spaced sample of the full curve. The client issues **GET requests only**. It does not read strategy/result files directly and has no run, cancel, compile, strategy, settings or result mutation methods.
+
+Studio URLs are restricted to literal loopback IP roots; hostnames including `localhost`, credentials, paths, query strings and remote hosts are rejected. Run IDs are allowlisted before being inserted into URLs. The default HTTP opener ignores proxy environment variables and refuses redirects, so requests cannot be diverted away from the validated loopback destination.
 
 ## Limits and availability
 
-- Result document responses are capped at 32 MiB; artifact pages at 4 MiB. The current result endpoint includes artifact arrays, so a large result can be rejected explicitly rather than loaded without bound.
-- Curve charts use at most 2,000 points. Large series are sampled from evenly spaced pages across the full time range and labeled `evenly spaced sample`; overlapping pages are deduplicated.
-- Up to 10,000 closed trades are loaded sequentially. A cap is labeled `truncated`.
+- Run-list and result-document responses are each capped at 64 MiB, matching Studio's result-import ceiling. The result endpoint includes artifact arrays; a result above the cap is rejected whole with an explicit error. An oversized run list directs the operator to Workspace.
+- Curve charts use at most 2,000 points, selected at evenly spaced indices across the full series with first and last points preserved. The caption says `evenly spaced sample`.
+- Up to 10,000 closed trades are loaded from the embedded array. A cap is labeled `truncated`.
 - Missing artifacts, empty datasets, malformed payloads and API failures are shown explicitly. Missing numbers are never converted to zero and monthly/annual series are not fabricated.
-- GET responses are cached for 15–60 seconds. Refresh bypasses that cache.
+- GET responses are cached for 15–60 seconds. Refresh clears that cache.
 
 ## Install and run
 
@@ -29,12 +31,15 @@ cd WLStyle.Studio.Analytics
 uv venv --python 3.11 "$HOME/.venvs/wlstyle-analytics"
 uv pip install --python "$HOME/.venvs/wlstyle-analytics/bin/python" -r requirements.txt
 env -u PYTHONPATH WLSTYLE_STUDIO_URL=http://127.0.0.1:5080 \
-  "$HOME/.venvs/wlstyle-analytics/bin/streamlit" run app.py
+  "$HOME/.venvs/wlstyle-analytics/bin/streamlit" run app.py \
+  --server.address 127.0.0.1 --server.port 8501 --server.headless true \
+  --server.enableCORS true --server.enableXsrfProtection true \
+  --browser.gatherUsageStats false
 ```
 
-Open <http://127.0.0.1:8501>. `.streamlit/config.toml` binds to `127.0.0.1:8501`, disables usage-stat collection and keeps CORS/XSRF protection enabled. Run from this directory so Streamlit loads that configuration. `env -u PYTHONPATH` prevents this workstation's Lean Python path from leaking into the analytics environment.
+Open <http://127.0.0.1:8501>. The explicit flags keep the bind and protections independent of the working directory. `.streamlit/config.toml` provides the same defaults when running from this directory. `env -u PYTHONPATH` prevents this workstation's Lean Python path from leaking into the analytics environment.
 
-`WLSTYLE_STUDIO_URL` defaults to `http://127.0.0.1:5080`. This iteration intentionally supports only loopback Studio URLs; remote access needs a separate authentication and deployment design.
+`WLSTYLE_STUDIO_URL` defaults to `http://127.0.0.1:5080`. This iteration intentionally supports only loopback Studio IPs; remote access needs a separate authentication and deployment design.
 
 ## Tests
 
@@ -45,6 +50,6 @@ env -u PYTHONPATH TMPDIR="$HOME/tmp" \
   "$HOME/.venvs/wlstyle-analytics/bin/python" -m pytest -q test_analytics.py
 ```
 
-The suite covers URL/ID validation, GET-only and bounded HTTP, pagination headers, stalls and changing totals, curve sampling/deduplication, metric formatting, malformed rows, and Streamlit `AppTest` populated/empty/unavailable/error states. Browser verification against the real Studio API is also required before handoff.
+The suite covers IP/ID validation, proxy and redirect refusal, GET-only and bounded HTTP, decimal parsing, embedded-artifact availability and caps, true curve sampling, metric formatting, malformed rows, result identity, symbol filtering, Refresh, `main()` environment wiring, and Streamlit populated/empty/unavailable/error states. Browser verification against the real Studio API is also required before handoff.
 
 No persistent analytics service is installed or enabled by these files.
