@@ -169,13 +169,27 @@
   },
   "monthlyReturns": {
     "availability": "unavailable",
-    "unit": "percentage points",
-    "values": []
+    "unit": "percent",
+    "values": [],
+    "reason": "period metadata not recorded; historical reconstruction deferred",
+    "timeZoneId": null,
+    "enablementTimeZoneId": null,
+    "tzdbVersion": null,
+    "provenance": null,
+    "coverage": null,
+    "periods": []
   },
   "annualReturns": {
     "availability": "unavailable",
-    "unit": "percentage points",
-    "values": []
+    "unit": "percent",
+    "values": [],
+    "reason": "period metadata not recorded; historical reconstruction deferred",
+    "timeZoneId": null,
+    "enablementTimeZoneId": null,
+    "tzdbVersion": null,
+    "provenance": null,
+    "coverage": null,
+    "periods": []
   },
   "optimizer": {
     "availability": "provisional",

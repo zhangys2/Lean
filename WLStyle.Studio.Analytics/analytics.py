@@ -167,7 +167,7 @@ class StudioClient:
             payload = self._get_json(f"/api/results/{quote(run_id, safe='')}", MAX_RESULT_BYTES)
         except ResponseTooLarge as error:
             raise StudioError(
-                f"Result {run_id} exceeds 64 MiB including embedded curve/trades; open Workspace for paged artifacts."
+                f"Result {run_id} exceeds 64 MiB including embedded curve, trades, and period rows; open Workspace for paged artifacts."
             ) from error
         if not isinstance(payload, dict):
             raise StudioError("Studio API returned an invalid result document.")
@@ -321,6 +321,108 @@ def curve_frame(rows: list[dict[str, Any]]):
         raise ValueError("Invalid curve payload") from error
     frame.index.name = "Time (UTC)"
     return frame.sort_index()
+
+
+def _check_utc(record: dict, *fields: str) -> None:
+    for field in fields:
+        value = record.get(field)
+        if value is not None and (
+            not isinstance(value, str) or "T" not in value or not value.endswith(("Z", "+00:00"))
+            or datetime.fromisoformat(value).tzinfo != timezone.utc
+        ):
+            raise ValueError(f"{field} must be UTC")
+
+
+def _period_number(value: Any, field: str) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field} is not numeric")
+    number = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not number.is_finite():
+        raise ValueError(f"{field} is not finite")
+    return number
+
+
+def period_frame(section: dict[str, Any], *, annual: bool = False):
+    import pandas as pd
+
+    try:
+        if not isinstance(section, dict):
+            raise ValueError("section is not an object")
+        availability = section.get("availability")
+        unit = section.get("unit")
+        if availability not in {"available", "partial", "unavailable"} or unit not in {"fraction", "percent"}:
+            raise ValueError("invalid availability or unit")
+        coverage = section.get("coverage") or {}
+        _check_utc(coverage, "observedStartTimeUtc", "observedEndTimeUtc", "startingEquityTimeUtc")
+        diagnostics = coverage.get("diagnostics") or {}
+        for rejected in diagnostics.get("rejectedTimestamps", []):
+            _check_utc(rejected, "timeUtc")
+
+        periods = section.get("periods", [])
+        if not isinstance(periods, list):
+            raise ValueError("periods must be an array")
+        values = section.get("values", [])
+        if not isinstance(values, list) or (availability == "unavailable" and values):
+            raise ValueError("invalid values for series availability")
+        rows = periods or values
+        required = ("periodStart", "return")
+        if periods:
+            required += (
+                "periodEnd", "reason", "previousCloseTimeUtc", "previousCloseEquity",
+                "closeTimeUtc", "closeEquity", "isPartial", "warnings",
+            )
+
+        records = []
+        has_numeric = False
+        partial = False
+        for row in rows:
+            if not isinstance(row, dict) or any(key not in row for key in required):
+                raise ValueError("required row fields are missing")
+            period = datetime.strptime(row["periodStart"], "%Y-%m-%d").date()
+            end = datetime.strptime(row.get("periodEnd", row["periodStart"]), "%Y-%m-%d").date()
+            if period.isoformat() != row["periodStart"] or end.isoformat() != row.get("periodEnd", row["periodStart"]):
+                raise ValueError("period dates must use ISO format")
+            if end < period:
+                raise ValueError("period bounds are reversed")
+            value = _period_number(row["return"], "return")
+            if value is not None:
+                if not math.isfinite(float(value) * (100 if unit == "fraction" else 1)):
+                    raise ValueError("return is not a finite display percentage")
+                has_numeric = True
+            elif not periods:
+                raise ValueError("legacy return is null")
+            reason = row.get("reason")
+            if value is None and (not isinstance(reason, str) or not reason.strip()):
+                raise ValueError("N/A return requires a reason")
+            if value is not None and reason is not None:
+                raise ValueError("numeric return cannot have a reason")
+            if periods:
+                if not isinstance(row["isPartial"], bool) or not isinstance(row["warnings"], list):
+                    raise ValueError("partial/warnings fields are invalid")
+                if any(not isinstance(warning, str) or not warning.strip() for warning in row["warnings"]):
+                    raise ValueError("warnings are invalid")
+                partial |= value is None or row["isPartial"] or bool(row["warnings"])
+                _check_utc(row, "previousCloseTimeUtc", "closeTimeUtc")
+            records.append({
+                "Period": row["periodStart"][:4 if annual else 7], "Return": value, "Reason": reason,
+                "Period end": end, "Partial": row.get("isPartial", False), "Warnings": ", ".join(row.get("warnings", [])),
+                "Close (UTC)": row.get("closeTimeUtc"),
+                "Close equity": _period_number(row.get("closeEquity"), "closeEquity"),
+                "Previous close (UTC)": row.get("previousCloseTimeUtc"),
+                "Previous equity": _period_number(row.get("previousCloseEquity"), "previousCloseEquity"),
+            })
+        if periods:
+            expected = "unavailable" if not has_numeric else "partial" if partial else "available"
+            if availability != expected:
+                raise ValueError(f"series availability does not match rows (expected {expected})")
+        return pd.DataFrame(records, dtype=object, columns=[
+            "Period", "Return", "Reason", "Period end", "Partial", "Warnings", "Close (UTC)",
+            "Close equity", "Previous close (UTC)", "Previous equity",
+        ])
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError) as error:
+        raise StudioError(f"Period data-quality error: {error}") from error
 
 
 def _bars_held(value: Any) -> int:

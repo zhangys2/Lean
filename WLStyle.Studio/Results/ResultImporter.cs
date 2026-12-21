@@ -55,6 +55,9 @@ public sealed class ResultImporter
     /// <summary>Key used in additionalStatistics when the source status casing was normalized.</summary>
     public const string StatusRawKey = "state.status (raw)";
 
+    private const string PeriodFile = "period-returns.json";
+    private const long MaxManifestBytes = 64 * 1024;
+
     private static readonly Dictionary<string, string> CanonicalStatuses = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Completed"] = "Completed",
@@ -171,7 +174,6 @@ public sealed class ResultImporter
             return false;
         }
         var runDirectory = Path.Combine(_resultsRoot, id);
-        const long MaxManifestBytes = 64 * 1024;
         var sentinel = Path.Combine(runDirectory, ".run-owned");
         var manifestPath = Path.Combine(runDirectory, "manifest.json");
         if (!File.Exists(sentinel) || !File.Exists(manifestPath))
@@ -374,7 +376,8 @@ public sealed class ResultImporter
         }
         var additional = new VerbatimMetricDictionary<string>(additionalStatistics);
         var scoreCard = ReadScoreCard(id, runDirectory, statistics, runtime, reads, out var scoreCardArtifacts);
-        var artifacts = BuildArtifacts(id, runDirectory, summaryPath, resultPath, scoreCardArtifacts, reads);
+        var periods = ReadPeriods(id, runDirectory, reads);
+        var artifacts = BuildArtifacts(id, runDirectory, summaryPath, resultPath, scoreCardArtifacts, reads, periods);
 
         // A read that failed for an I/O reason leaves the document honest for this call but unfit to
         // pin: the failure is not a property of the file stats the fingerprint compares.
@@ -390,8 +393,8 @@ public sealed class ResultImporter
             wl,
             additional,
             scoreCard,
-            new Contract.ReturnSeriesSection("unavailable", "percent", Array.Empty<Contract.ReturnPoint>()),
-            new Contract.ReturnSeriesSection("unavailable", "percent", Array.Empty<Contract.ReturnPoint>()),
+            periods.Monthly,
+            periods.Annual,
             new Contract.OptimizerSection(
                 "unavailable", ProvisionalOptimizer, null, null,
                 Array.Empty<Contract.OptimizerCandidate>(), Array.Empty<Contract.WalkForwardWindow>()),
@@ -402,11 +405,9 @@ public sealed class ResultImporter
 
     /// <summary>
     /// Identity of the files one import reads: the run folder's own entries, the scorecard storage,
-    /// and the chart folder whose presence decides the price-bars reference. Comparing it costs a
-    /// directory scan and stats; re-reading the artifacts costs their full parse. Null when the
-    /// folder cannot be scanned, which disables caching for that call.
+    /// and the chart folder. Period rows and their attribution also depend on content, not just stats.
     /// </summary>
-    private static string Fingerprint(string runDirectory)
+    private string Fingerprint(string runDirectory)
     {
         try
         {
@@ -418,8 +419,18 @@ public sealed class ResultImporter
             var storage = Path.Combine(runDirectory, "storage");
             if (!ResultFileAccess.IsLink(storage))
             {
-                AppendFingerprint(
-                    builder, Path.Combine(storage, "wl-scorecard"), "wl-scorecard/");
+                var scorecard = Path.Combine(storage, "wl-scorecard");
+                AppendFingerprint(builder, scorecard, "wl-scorecard/");
+                var path = Path.Combine(scorecard, PeriodFile);
+                if (!ResultFileAccess.IsLink(scorecard) && File.Exists(path))
+                {
+                    if (ResultFileAccess.IsLink(path) || new FileInfo(path).Length > _options.MaxArtifactBytes) return null;
+                    var hash = History.HistoryArtifactHash.ComputeFileHash(path, scorecard, _options.MaxArtifactBytes);
+                    var identity = History.HistoryArtifactHash.ComputeFileHash(
+                        Path.Combine(runDirectory, "manifest.json"), runDirectory, MaxManifestBytes);
+                    if (hash == null || identity == null) return null;
+                    builder.Append(hash).Append(identity);
+                }
                 AppendFingerprint(
                     builder, Path.Combine(storage, StudioChartReader.FolderName),
                     StudioChartReader.FolderName + "/");
@@ -535,6 +546,7 @@ public sealed class ResultImporter
     private JsonDocument LoadJson(string id, string path, long byteLimit, string label, string root = null)
     {
         var limitMessage = $"{label} exceeds the {byteLimit} byte limit for result '{id}'.";
+        var maxDepth = _options.MaxJsonDepth == 0 ? ResultImportOptions.DefaultMaxJsonDepth : _options.MaxJsonDepth;
         try
         {
             using var stream = ResultFileAccess.OpenRead(path, root ?? _resultsRoot);
@@ -549,7 +561,7 @@ public sealed class ResultImporter
                 // The wrapper, not the pre-check, is the enforcement point: the parser can never
                 // consume more than the budget even if the file grows after the length check.
                 using var bounded = new BoundedReadStream(source, byteLimit, limitMessage);
-                return JsonDocument.Parse(bounded, new JsonDocumentOptions { MaxDepth = _options.MaxJsonDepth });
+                return JsonDocument.Parse(bounded, new JsonDocumentOptions { MaxDepth = maxDepth });
             }
             finally
             {
@@ -559,12 +571,12 @@ public sealed class ResultImporter
                 }
             }
         }
-        catch (JsonException exception) when (exception.Message.Contains("depth", StringComparison.OrdinalIgnoreCase)
-                                               || exception.Message.Contains("exceed", StringComparison.OrdinalIgnoreCase)
-                                               || exception.Message.Contains("maximum", StringComparison.OrdinalIgnoreCase))
+        // JsonException has no depth error code. Only the .NET 10 overflow diagnostic names the configured limit.
+        catch (JsonException exception) when (exception.Message.StartsWith(
+            $"The maximum configured depth of {maxDepth} has been exceeded.", StringComparison.Ordinal))
         {
             throw new ResultLimitException(
-                $"{label} exceeds the JSON depth limit of {_options.MaxJsonDepth} for result '{id}'.", exception);
+                $"{label} exceeds the JSON depth limit of {maxDepth} for result '{id}'.", exception);
         }
         catch (JsonException exception)
         {
@@ -852,9 +864,170 @@ public sealed class ResultImporter
         }
     }
 
+    private sealed record PeriodArtifact(int SchemaVersion, string Provenance, string TimeZoneId,
+        string EnablementTimeZoneId, string TzdbVersion, DateTime ConfiguredStartLocal, DateTime ConfiguredEndLocal,
+        decimal StartingEquity, DateTimeOffset StartingEquityTimeUtc, DateTimeOffset? ObservedStartTimeUtc,
+        DateTimeOffset? ObservedEndTimeUtc, Contract.PeriodRatioOptions RatioOptions, Contract.PeriodDiagnostics Diagnostics,
+        PeriodSeries Monthly, PeriodSeries Annual, string StudioRunId = null, string AlgorithmId = null);
+
+    private sealed record PeriodSeries(string Availability, string Reason, string Unit, Contract.PeriodReturnRow[] Rows);
+    private sealed record ManifestIdentity(string Strategy = null, string BuiltType = null, string Id = null);
+
+    private static readonly JsonSerializerOptions IdentityJson = new() { PropertyNameCaseInsensitive = true, AllowDuplicateProperties = false };
+    private static readonly JsonSerializerOptions PeriodJson = new(JsonSerializerDefaults.Strict)
+    {
+        AllowDuplicateProperties = false,
+        PropertyNameCaseInsensitive = true, Converters = { new UtcBoundaryConverter() }
+    };
+
+    private sealed class UtcBoundaryConverter : System.Text.Json.Serialization.JsonConverter<DateTimeOffset>
+    {
+        public override DateTimeOffset Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+        {
+            var instant = reader.GetDateTimeOffset();
+            if (instant.Offset != TimeSpan.Zero || (!reader.ValueSpan.EndsWith("Z"u8)
+                && !reader.GetString().EndsWith("+00:00", StringComparison.Ordinal))) throw new JsonException();
+            return instant;
+        }
+        public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(value);
+    }
+
+    private (Contract.ReturnSeriesSection Monthly, Contract.ReturnSeriesSection Annual) ReadPeriods(
+        string id, string runDirectory, TransientReadTracker reads)
+    {
+        static (Contract.ReturnSeriesSection, Contract.ReturnSeriesSection) Unavailable(string reason, string unit = "fraction")
+        {
+            var section = new Contract.ReturnSeriesSection("unavailable", unit, []) { Reason = reason };
+            return (section, section);
+        }
+
+        var storage = Path.Combine(runDirectory, "storage");
+        var folder = Path.Combine(storage, "wl-scorecard");
+        var file = Path.Combine(folder, PeriodFile);
+        var manifest = Path.Combine(runDirectory, "manifest.json");
+        try
+        {
+            if (ResultFileAccess.IsLink(storage) || ResultFileAccess.IsLink(folder) || ResultFileAccess.IsLink(file))
+                return Unavailable(NotAttributable);
+            if (!File.Exists(file))
+                return Unavailable("period metadata not recorded; historical reconstruction deferred", "percent");
+            if (ResultFileAccess.IsLink(manifest) || !File.Exists(manifest)) return Unavailable(NotAttributable);
+            using var document = LoadJson(id, file, _options.MaxArtifactBytes, PeriodFile, folder);
+            var root = document.RootElement;
+            long Count(string group, string field)
+            {
+                try
+                {
+                    var array = GetProperty(GetObject(root, group), field);
+                    return array.ValueKind == JsonValueKind.Array ? array.GetArrayLength() : 0;
+                }
+                catch (InvalidOperationException invalidName) { throw new JsonException(null, invalidName); }
+            }
+            if (Count("Monthly", "Rows") + Count("Annual", "Rows") + Count("Diagnostics", "RejectedTimestamps") > _options.MaxRows)
+                throw new ResultLimitException($"{PeriodFile} exceeds the {_options.MaxRows} row limit.");
+            var data = root.Deserialize<PeriodArtifact>(PeriodJson) ?? throw new JsonException();
+            ManifestIdentity owner;
+            try
+            {
+                using var source = LoadJson(id, manifest, MaxManifestBytes, "manifest.json", runDirectory);
+                owner = source.RootElement.Deserialize<ManifestIdentity>(IdentityJson);
+            }
+            catch (Exception error) when (error is JsonException or (ResultImportException and not ResultLimitException))
+            {
+                return Unavailable("malformed artifact: manifest.json");
+            }
+            if (data.StudioRunId != id || string.IsNullOrWhiteSpace(data.AlgorithmId) || owner == null
+                || owner.Id != null && owner.Id != id || (owner.Strategy ?? owner.BuiltType) != data.AlgorithmId
+                || owner.BuiltType != null && owner.BuiltType != data.AlgorithmId)
+                return Unavailable(NotAttributable);
+            ValidateCoverage(data);
+            return (ProjectPeriods(data, data.Monthly, false), ProjectPeriods(data, data.Annual, true));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            reads.Occurred = true;
+            return Unavailable(ScoreCardReadFailedReason);
+        }
+        catch (ResultLimitException limit) { return Unavailable(limit.Message); }
+        catch (Exception error) when (error is JsonException or ResultImportException)
+        {
+            return Unavailable($"malformed artifact: {PeriodFile}");
+        }
+    }
+
+    private static void ValidateCoverage(PeriodArtifact data)
+    {
+        var d = data.Diagnostics;
+        if (data.SchemaVersion != 1 || data.Provenance != "ScoreCard" || string.IsNullOrWhiteSpace(data.TimeZoneId)
+            || string.IsNullOrWhiteSpace(data.EnablementTimeZoneId) || string.IsNullOrWhiteSpace(data.TzdbVersion)
+            || data.ConfiguredStartLocal.Kind != DateTimeKind.Unspecified || data.ConfiguredEndLocal.Kind != DateTimeKind.Unspecified
+            || data.ConfiguredStartLocal > data.ConfiguredEndLocal || data.StartingEquity < 0
+            || data.StartingEquityTimeUtc > data.ObservedStartTimeUtc || data.ObservedStartTimeUtc > data.ObservedEndTimeUtc
+            || data.ObservedStartTimeUtc.HasValue != data.ObservedEndTimeUtc.HasValue
+            || data.RatioOptions?.MonthlyRiskFreeReturns == null || d?.RejectedTimestamps == null
+            || d.EligiblePointCount < 0 || d.WarmupSliceCount < 0 || d.MissingBarSliceCount < 0 || d.FillForwardOnlySliceCount < 0
+            || d.EligiblePointCount == 0 && data.ObservedStartTimeUtc.HasValue
+            || d.EligiblePointCount > 0 && !data.ObservedStartTimeUtc.HasValue && data.Monthly?.Reason != "ambiguous-timestamps"
+            || d.NonIncreasingTimestampCount != d.RejectedTimestamps.Count
+            || d.RejectedTimestamps.Any(r => string.IsNullOrWhiteSpace(r?.Reason)))
+            throw new JsonException();
+    }
+
+    private static Contract.ReturnSeriesSection ProjectPeriods(PeriodArtifact data, PeriodSeries series, bool annual)
+    {
+        if (series?.Rows == null || series.Unit != "fraction") throw new JsonException();
+        var rows = series.Rows;
+        var values = new List<Contract.ReturnPoint>();
+        var start = DateOnly.FromDateTime(data.ConfiguredStartLocal);
+        var end = DateOnly.FromDateTime(data.ConfiguredEndLocal);
+        var expected = new DateOnly(start.Year, annual ? 1 : start.Month, 1);
+        decimal? previous = data.StartingEquity;
+        DateTimeOffset? time = data.StartingEquityTimeUtc;
+        DateTimeOffset? lastClose = null;
+        var partial = false;
+        foreach (var row in rows)
+        {
+            if (row == null || row.PeriodStart != expected || expected > end || row.Warnings == null
+                || row.Warnings.Any(string.IsNullOrWhiteSpace) || row.PreviousCloseEquity != previous
+                || row.PreviousCloseTimeUtc != time || row.CloseTimeUtc.HasValue != row.CloseEquity.HasValue
+                || row.CloseTimeUtc <= lastClose || row.CloseTimeUtc < data.ObservedStartTimeUtc || row.CloseTimeUtc > data.ObservedEndTimeUtc)
+                throw new JsonException();
+            var last = annual ? new DateOnly(expected.Year, 12, 31)
+                : new DateOnly(expected.Year, expected.Month, DateTime.DaysInMonth(expected.Year, expected.Month));
+            var reason = row.CloseEquity == null ? "missing-current-close" : previous == null ? "missing-previous-close"
+                : previous <= 0 ? "non-positive-previous-equity" : null;
+            if (row.PeriodEnd != last || row.IsPartial != (start > expected || end < last)
+                || row.Reason != reason || row.Return.HasValue != (reason == null)
+                || row.CloseTimeUtc.HasValue && !data.ObservedStartTimeUtc.HasValue)
+                throw new JsonException();
+            if (row.Return is decimal value) values.Add(new Contract.ReturnPoint(expected, value));
+            partial |= row.IsPartial || row.Warnings.Count > 0 || reason != null;
+            previous = row.CloseEquity;
+            time = row.CloseTimeUtc;
+            lastClose = time ?? lastClose;
+            expected = last == DateOnly.MaxValue ? last : last.AddDays(1);
+        }
+        var status = values.Count == 0 ? "unavailable" : partial ? "partial" : "available";
+        if (series.Availability != status || (status == "unavailable" ? string.IsNullOrWhiteSpace(series.Reason)
+            : status == "available" && series.Reason != null) || rows.Length > 0 && rows[^1].PeriodEnd < end
+            || rows.Length > 0 && (lastClose != data.ObservedEndTimeUtc || data.TimeZoneId != data.EnablementTimeZoneId
+                || data.Diagnostics.NonIncreasingTimestampCount > 0))
+            throw new JsonException();
+        var warnings = rows.SelectMany(row => row.Warnings).Distinct(StringComparer.Ordinal).ToArray();
+        return new Contract.ReturnSeriesSection(status, series.Unit, values)
+        {
+            Reason = series.Reason, TimeZoneId = data.TimeZoneId, EnablementTimeZoneId = data.EnablementTimeZoneId,
+            TzdbVersion = data.TzdbVersion, Provenance = data.Provenance, Periods = rows,
+            Coverage = new Contract.PeriodCoverage(data.ConfiguredStartLocal, data.ConfiguredEndLocal, data.ObservedStartTimeUtc,
+                data.ObservedEndTimeUtc, data.StartingEquity, data.StartingEquityTimeUtc, data.Diagnostics, data.RatioOptions, warnings)
+        };
+    }
+
     private IReadOnlyList<Contract.ArtifactReference> BuildArtifacts(
         string id, string runDirectory, string summaryPath, string resultPath,
-        IReadOnlyList<Contract.ArtifactReference> scoreCardArtifacts, TransientReadTracker reads)
+        IReadOnlyList<Contract.ArtifactReference> scoreCardArtifacts, TransientReadTracker reads,
+        (Contract.ReturnSeriesSection Monthly, Contract.ReturnSeriesSection Annual) periods)
     {
         var artifacts = new List<Contract.ArtifactReference>(scoreCardArtifacts);
         foreach (var (kind, path, mediaType) in CandidateArtifacts(id, summaryPath, resultPath, runDirectory))
@@ -874,12 +1047,10 @@ public sealed class ResultImporter
             "walk-forward-summary", "wl-walk-forward-summary.json", "object-store-key", "unavailable",
             "PR #9 walk-forward output is not a stable import contract", "application/json"));
         artifacts.Add(PriceChartReference(runDirectory, reads));
-        artifacts.Add(new Contract.ArtifactReference(
-            "monthly-returns", "monthly-returns", "unavailable", "unavailable",
-            "WLBacktestReport does not expose a monthly return series", null));
-        artifacts.Add(new Contract.ArtifactReference(
-            "annual-returns", "annual-returns", "unavailable", "unavailable",
-            "WLBacktestReport does not expose an annual return series", null));
+        void AddPeriod(string kind, Contract.ReturnSeriesSection series) => artifacts.Add(new Contract.ArtifactReference(
+            kind, $"wl-scorecard/{PeriodFile}", "object-store-key", series.Availability, series.Reason, "application/json"));
+        AddPeriod("monthly-returns", periods.Monthly);
+        AddPeriod("annual-returns", periods.Annual);
         return artifacts;
     }
 

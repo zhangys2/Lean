@@ -140,7 +140,33 @@ public sealed record NsfPosition(
 public sealed record ReturnSeriesSection(
     string Availability,
     string Unit,
-    IReadOnlyList<ReturnPoint> Values);
+    IReadOnlyList<ReturnPoint> Values)
+{
+    public string? Reason { get; init; }
+    public string? TimeZoneId { get; init; }
+    public string? EnablementTimeZoneId { get; init; }
+    public string? TzdbVersion { get; init; }
+    public string? Provenance { get; init; }
+    public PeriodCoverage? Coverage { get; init; }
+    public IReadOnlyList<PeriodReturnRow> Periods { get; init; } = [];
+}
+
+public sealed record PeriodReturnRow(DateOnly PeriodStart, DateOnly PeriodEnd, decimal? Return, string? Reason,
+    DateTimeOffset? PreviousCloseTimeUtc, decimal? PreviousCloseEquity, DateTimeOffset? CloseTimeUtc,
+    decimal? CloseEquity, bool IsPartial, IReadOnlyList<string> Warnings);
+
+public sealed record PeriodCoverage(DateTime ConfiguredStartLocal, DateTime ConfiguredEndLocal,
+    DateTimeOffset? ObservedStartTimeUtc, DateTimeOffset? ObservedEndTimeUtc, decimal StartingEquity,
+    DateTimeOffset StartingEquityTimeUtc, PeriodDiagnostics Diagnostics, PeriodRatioOptions RatioOptions,
+    IReadOnlyList<string> Warnings);
+
+public sealed record PeriodDiagnostics(int EligiblePointCount, int WarmupSliceCount, int MissingBarSliceCount,
+    int FillForwardOnlySliceCount, int NonIncreasingTimestampCount, IReadOnlyList<RejectedTimestamp> RejectedTimestamps);
+
+public sealed record RejectedTimestamp(DateTimeOffset TimeUtc, string Reason);
+
+public sealed record PeriodRatioOptions(decimal MonthlyMinimumAcceptableReturn,
+    IReadOnlyDictionary<DateTime, decimal> MonthlyRiskFreeReturns);
 
 public sealed record ReturnPoint(DateOnly PeriodStart, decimal Return);
 

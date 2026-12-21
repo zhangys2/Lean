@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio.Backtests;
@@ -656,6 +657,56 @@ public sealed class WorkspacePageBrowserTests
         File.WriteAllText(Path.Combine(roots.Strategy, "Beta.cs"), BetaSource);
         await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
         await session.RunDriverAsync("run-tracking", 600);
+    }
+
+    [Test]
+    public async Task PeriodReturnsStayWithTheSelectedRunAndScrollInsideEachTable()
+    {
+        var chromium = Chromium();
+        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
+        var roots = BacktestTestSupport.NewScratch("ws-page-periods");
+        File.WriteAllText(Path.Combine(roots.Strategy, "PageStrategy.cs"), StrategyTemplate.Create("PageStrategy"));
+        await using var session = await PageSession.StartAsync(roots, chromium, "fixtures/gate-launcher.py", stageRuns: true);
+        await session.RunDriverAsync("period-runs", 420);
+        var runs = Directory.GetDirectories(roots.Results);
+        Assert.AreEqual(2, runs.Length);
+        foreach (var run in runs)
+        {
+            var artifact = JsonNode.Parse(ResultsImportTests.PeriodJson(Path.GetFileName(run)));
+            artifact["AlgorithmId"] = StrategyTemplate.Namespace + ".PageStrategy";
+            var months = artifact["Monthly"]["Rows"].AsArray();
+            var year = artifact["Annual"]["Rows"][0];
+            if (run == runs[0])
+            {
+                months[0]["Return"] = 0.25m;
+                months[0]["CloseEquity"] = 125;
+                months[1]["PreviousCloseEquity"] = 125;
+                year["Return"] = 0.25m;
+                year["CloseEquity"] = 125;
+            }
+            else
+            {
+                artifact["TzdbVersion"] = "2025b";
+                artifact["ConfiguredEndLocal"] = "2024-04-30T23:59:59.9999999";
+                artifact["ObservedEndTimeUtc"] = "2024-04-30T20:00:00Z";
+                year["CloseTimeUtc"] = "2024-04-30T20:00:00Z";
+                artifact["Diagnostics"]["EligiblePointCount"] = 3;
+                year["CloseEquity"] = 90;
+                year["Return"] = -0.1m;
+                months.Add(JsonNode.Parse("""
+                    {"PeriodStart":"2024-03-01","PeriodEnd":"2024-03-31","Return":null,"Reason":"missing-previous-close",
+                     "PreviousCloseTimeUtc":null,"PreviousCloseEquity":null,"CloseTimeUtc":"2024-03-29T20:00:00Z",
+                     "CloseEquity":100,"IsPartial":false,"Warnings":["reconciliation-exception"]}
+                    """));
+                months.Add(JsonNode.Parse("""
+                    {"PeriodStart":"2024-04-01","PeriodEnd":"2024-04-30","Return":-0.1,"Reason":null,
+                     "PreviousCloseTimeUtc":"2024-03-29T20:00:00Z","PreviousCloseEquity":100,
+                     "CloseTimeUtc":"2024-04-30T20:00:00Z","CloseEquity":90,"IsPartial":false,"Warnings":[]}
+                    """));
+            }
+            File.WriteAllText(Path.Combine(run, "storage", "wl-scorecard", "period-returns.json"), artifact.ToJsonString());
+        }
+        TestContext.WriteLine(await session.RunDriverAsync("period-returns", 120, runs.Select(Path.GetFileName).ToArray()));
     }
 
     [Test]

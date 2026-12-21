@@ -46,9 +46,13 @@ Sources: `Algorithm.WLStyle/WLScoreCard.cs` (`WLBacktestReport`, trade/curve/NSF
 
 ## Monthly and annual returns
 
-Both sections remain explicitly unavailable when there is no real series artifact. P4 calculates monthly returns internally for Sharpe/Sortino but does not expose the series in `WLBacktestReport`; APR and annual-yield inputs are not annual-return series.
+`monthlyReturns` and `annualReturns` share one v1 ScoreCard artifact, `storage/wl-scorecard/period-returns.json`. Studio checks the folder ID against `StudioRunId` and `AlgorithmId` against the manifest's strategy and/or built type. It does not search custom prefixes, reconstruct history, or use APR as an annual return. Missing legacy sections retain `unit: "percent"` and empty `values`. Artifact-backed sections use `unit: "fraction"`: display `0.01` as `1%`.
 
-Source: `Algorithm.WLStyle/WLScoreCard.cs` (`BuildMonthlyReturns`, public report shape).
+`periods` contains every reported calendar row in order. `periodStart` and `periodEnd` are inclusive algorithm-local dates. `previousCloseTimeUtc`/`previousCloseEquity` and `closeTimeUtc`/`closeEquity` are actual boundaries, not interpolated dates. A null `return` has a `reason` instead of a number. `isPartial` describes the configured window; `warnings` describe gaps or reconciliation exceptions. `values` contains only numeric `{periodStart, return}` pairs.
+
+`available` means all rows are numeric and complete; `partial` means some are numeric but the series includes partial periods, warnings or N/A rows. `unavailable` has no numeric values; check `reason` and retain any N/A rows. Invalid or foreign artifacts never supply rows. Old JSON defaults `periods` to empty and the remaining additions to null: `reason`, `timeZoneId`, `enablementTimeZoneId`, `tzdbVersion`, `provenance` (`ScoreCard`) and `coverage`.
+
+`coverage` includes configured local bounds, observed UTC bounds, `startingEquity` and `startingEquityTimeUtc` at ScoreCard enablement (not Lean summary starting capital), sampling `diagnostics`, `ratioOptions` and distinct row `warnings`. The byte and combined row limits apply to the artifact; the analytics client's 64 MiB limit applies to the whole response including periods, curve and trades.
 
 ## Optimizer and walk-forward (provisional)
 

@@ -20,6 +20,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using NodaTime;
+using NodaTime.TimeZones;
 using QuantConnect.Data;
 using QuantConnect.Orders;
 using QuantConnect.Securities;
@@ -33,7 +34,7 @@ namespace QuantConnect.Algorithm.WLStyle
         /// <summary>Whether to count a market-exit bar as a full held bar.</summary>
         public bool CountMarketExitAsFullBar { get; init; }
 
-        /// <summary>Object-store key prefix for the equity, trade, and NSF artifacts.</summary>
+        /// <summary>Object-store key prefix for ScoreCard artifacts.</summary>
         public string ArtifactKeyPrefix { get; init; } = "wl-scorecard";
 
         /// <summary>Monthly minimum acceptable return used for Sortino.</summary>
@@ -55,6 +56,12 @@ namespace QuantConnect.Algorithm.WLStyle
         private WLScoreCardOptions _wlScoreCardOptions;
         private Func<WLScoreCardNsfSnapshot> _wlScoreCardNsf;
         private decimal _wlScoreCardStartingEquity;
+        private DateTimeOffset _wlScoreCardStartingTimeUtc;
+        private string _wlScoreCardEnablementZone;
+        private int _wlWarmupSlices;
+        private int _wlMissingBarSlices;
+        private int _wlFillForwardOnlySlices;
+        private readonly List<WLPeriodRejectedTimestamp> _wlRejectedTimestamps = new();
         private WLBacktestReport _wlBacktestReport;
         private bool _wlScoreCardFinalized;
 
@@ -86,20 +93,38 @@ namespace QuantConnect.Algorithm.WLStyle
             };
             _wlScoreCardNsf = nsf;
             _wlScoreCardStartingEquity = Portfolio.TotalPortfolioValue;
+            _wlScoreCardStartingTimeUtc = DateTime.SpecifyKind(UtcTime, DateTimeKind.Utc);
+            _wlScoreCardEnablementZone = TimeZone.Id;
         }
 
         /// <summary>Samples account state after the final transaction scan for an eligible real-data slice.</summary>
         partial void SampleWLScoreCard(Slice slice)
         {
-            if (_wlScoreCardOptions == null || IsWarmingUp || slice?.Bars == null ||
-                !slice.Bars.Any(bar => !bar.Value.IsFillForward))
+            if (_wlScoreCardOptions == null)
             {
+                return;
+            }
+            if (IsWarmingUp)
+            {
+                _wlWarmupSlices++;
+                return;
+            }
+            if (slice?.Bars == null || slice.Bars.Count == 0)
+            {
+                _wlMissingBarSlices++;
+                return;
+            }
+            if (!slice.Bars.Any(bar => !bar.Value.IsFillForward))
+            {
+                _wlFillForwardOnlySlices++;
                 return;
             }
 
             var timeUtc = DateTime.SpecifyKind(slice.UtcTime, DateTimeKind.Utc);
             if (_wlScoreCardEquityPoints.Count > 0 && timeUtc <= _wlScoreCardEquityPoints[^1].TimeUtc)
             {
+                _wlRejectedTimestamps.Add(new WLPeriodRejectedTimestamp(timeUtc,
+                    timeUtc == _wlScoreCardEquityPoints[^1].TimeUtc ? "duplicate-timestamp" : "out-of-order"));
                 return;
             }
 
@@ -127,9 +152,10 @@ namespace QuantConnect.Algorithm.WLStyle
                 pair => pair.Key,
                 pair => new WLFutureMarginSnapshot(pair.Value.Quantity, pair.Value.Margin));
             var trades = TradeBuilder.ClosedTrades.Select(trade => GetOrConvertTrade(trade, allocation)).ToArray();
+            var points = _wlScoreCardEquityPoints.ToArray();
             var input = new WLScoreCardInput(
                 _wlScoreCardStartingEquity,
-                _wlScoreCardEquityPoints.ToArray(),
+                points,
                 trades,
                 _wlScoreCardNsf?.Invoke(),
                 _wlScoreCardOptions.MonthlyMinimumAcceptableReturn,
@@ -137,7 +163,7 @@ namespace QuantConnect.Algorithm.WLStyle
                 TimeZone);
             _wlBacktestReport = WLScoreCard.Calculate(input);
             AddSummaryMetrics(_wlBacktestReport);
-            SaveArtifacts(_wlBacktestReport);
+            SaveArtifacts(_wlBacktestReport, points);
         }
 
         private void ConvertNewClosedTrades()
@@ -567,13 +593,15 @@ namespace QuantConnect.Algorithm.WLStyle
 
         private sealed record WLFutureMarginSnapshot(decimal Quantity, decimal Margin);
 
-        private void SaveArtifacts(WLBacktestReport report)
+        private void SaveArtifacts(WLBacktestReport report, WLScoreCardEquityPoint[] points)
         {
+            var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
+            var periodKey = $"{prefix}/period-returns.json";
             if (ObjectStore == null)
             {
+                Log($"Unable to save WL ScoreCard artifact '{periodKey}': no object store.");
                 return;
             }
-            var prefix = _wlScoreCardOptions.ArtifactKeyPrefix.TrimEnd('/');
             SaveArtifact($"{prefix}/equity-drawdown.json", report.EquityAndDrawdownCurve);
             // The artifact adds two fields the calculator row derives from the producer: the side of the
             // fills-derived trade, and the excursions. With a security, the entry and exit fills always
@@ -602,6 +630,53 @@ namespace QuantConnect.Algorithm.WLStyle
             }).ToArray();
             SaveArtifact($"{prefix}/closed-trades.json", tradeRows);
             SaveArtifact($"{prefix}/nsf-positions.json", report.NsfPositions);
+
+            var periods = BuildPeriodArtifact(points);
+            try
+            {
+                SaveArtifact(periodKey, periods);
+            }
+            catch (IOException error)
+            {
+                Log($"Unable to save WL ScoreCard artifact '{periodKey}': {error.Message}");
+            }
+        }
+
+        private WLPeriodArtifact BuildPeriodArtifact(WLScoreCardEquityPoint[] points)
+        {
+            // Keep the full legacy snapshot. Only the producer restricts eligible observations
+            // to the configured window; the calculator uses whole calendar periods.
+            var first = 0;
+            var end = points.Length;
+            while (first < end && (points[first].TimeUtc < _wlScoreCardStartingTimeUtc.UtcDateTime || LocalTimeAt(first) < StartDate))
+            {
+                first++;
+            }
+            while (end > first && LocalTimeAt(end - 1) > EndDate)
+            {
+                end--;
+            }
+            var eligible = new ArraySegment<WLScoreCardEquityPoint>(points, first, end - first);
+            var diagnostics = new WLPeriodSamplingDiagnostics
+            {
+                EligiblePointCount = eligible.Count,
+                WarmupSliceCount = _wlWarmupSlices,
+                MissingBarSliceCount = _wlMissingBarSlices,
+                FillForwardOnlySliceCount = _wlFillForwardOnlySlices,
+                NonIncreasingTimestampCount = _wlRejectedTimestamps.Count,
+                RejectedTimestamps = _wlRejectedTimestamps
+            };
+            var runId = Environment.GetEnvironmentVariable("STUDIO_RUN_ID");
+            var run = new WLPeriodRunMetadata(AlgorithmId, string.IsNullOrEmpty(runId) ? null : runId,
+                DateTime.SpecifyKind(StartDate, DateTimeKind.Unspecified), DateTime.SpecifyKind(EndDate, DateTimeKind.Unspecified),
+                TimeZone, _wlScoreCardEnablementZone, TzdbDateTimeZoneSource.Default.TzdbVersion, diagnostics);
+            var options = new WLPeriodRatioOptions(_wlScoreCardOptions.MonthlyMinimumAcceptableReturn,
+                _wlScoreCardOptions.MonthlyRiskFreeReturns ?? new Dictionary<DateTime, decimal>());
+            return WLPeriodReturns.Calculate(new WLPeriodReturnInput(run, _wlScoreCardStartingEquity,
+                _wlScoreCardStartingTimeUtc, eligible, options));
+
+            DateTime LocalTimeAt(int index) =>
+                Instant.FromDateTimeUtc(points[index].TimeUtc).InZone(TimeZone).LocalDateTime.ToDateTimeUnspecified();
         }
 
         private void SaveArtifact<T>(string key, T value)

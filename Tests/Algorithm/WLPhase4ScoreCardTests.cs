@@ -996,7 +996,7 @@ namespace QuantConnect.Tests.Algorithm
         }
 
         [Test]
-        public void ScoreCardWritesTheThreeArtifactsOnlyAtCompletion()
+        public void ScoreCardWritesTheFourArtifactsOnlyAtCompletion()
         {
             var algorithm = new ScoreCardSamplingProbe();
             algorithm.Initialize();
@@ -1030,10 +1030,11 @@ namespace QuantConnect.Tests.Algorithm
             Assert.AreEqual(1, algorithm.TradeBuilder.ClosedTrades.Count, "probe closed trade is present before completion");
             algorithm.Complete();
             Assert.AreEqual(1, algorithm.Report.TradeCount, "final report includes the probe closed trade");
-            Assert.AreEqual(3, store.Saves);
+            Assert.AreEqual(4, store.Saves);
             Assert.IsTrue(store.ContainsKey("wl-scorecard/equity-drawdown.json"));
             Assert.IsTrue(store.ContainsKey("wl-scorecard/closed-trades.json"));
             Assert.IsTrue(store.ContainsKey("wl-scorecard/nsf-positions.json"));
+            Assert.IsTrue(store.ContainsKey("wl-scorecard/period-returns.json"));
             var tradesJson = System.Text.Encoding.UTF8.GetString(store.ReadBytes("wl-scorecard/closed-trades.json"));
             StringAssert.Contains("\"Direction\"", tradesJson, "the exported trade rows carry the side");
             Assert.IsNotNull(algorithm.Report);
@@ -1294,6 +1295,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public override void Initialize()
             {
+                SetAlgorithmId(nameof(ScoreCardSamplingProbe));
                 SetCash(100m);
                 SetTimeZone("America/Los_Angeles");
                 EnableWLScoreCard(new WLScoreCardOptions());
@@ -1362,6 +1364,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public override void Initialize()
             {
+                SetAlgorithmId(nameof(ExcursionProbe));
                 SetCash(10000m);
                 SubscriptionManager.SetDataManager(new DataManagerStub(this));
                 AddEquity("SPY", Resolution.Daily);

@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using NUnit.Framework;
 using QuantConnect.WLStyle.Studio;
 using QuantConnect.WLStyle.Studio.Api;
+using QuantConnect.WLStyle.Studio.Backtests;
 using QuantConnect.WLStyle.Studio.ResultImport;
 using QuantConnect.WLStyle.Studio.Security;
 
@@ -49,6 +50,79 @@ public class ResultsApiTests
         Assert.AreEqual("unavailable", root.GetProperty("priceChart").GetProperty("availability").GetString());
         Assert.AreEqual("unavailable", root.GetProperty("optimizer").GetProperty("availability").GetString());
         Assert.AreEqual(JsonValueKind.Object, root.GetProperty("additionalStatistics").ValueKind);
+        var id = ResultsTestSupport.Populated;
+        var folder = Path.Combine(host.Scratch.Results, id);
+        File.WriteAllText(Path.Combine(folder, "manifest.json"), JsonSerializer.Serialize(new { strategy = BacktestTestSupport.Strategy }));
+        File.WriteAllText(Path.Combine(folder, "storage", "wl-scorecard", "period-returns.json"), ResultsImportTests.PeriodJson(id));
+        var updated = await host.Client.GetByteArrayAsync("/api/results/" + id);
+        using var current = JsonDocument.Parse(updated);
+        var monthly = current.RootElement.GetProperty("monthlyReturns");
+        Assert.AreEqual("fraction", monthly.GetProperty("unit").GetString());
+        Assert.AreEqual("ScoreCard", monthly.GetProperty("provenance").GetString());
+        Assert.AreEqual(100m, monthly.GetProperty("coverage").GetProperty("startingEquity").GetDecimal());
+        Assert.AreEqual(0.1m, monthly.GetProperty("values").EnumerateArray().Single().GetProperty("return").GetDecimal());
+        Assert.AreEqual("missing-current-close", monthly.GetProperty("periods")[1].GetProperty("reason").GetString());
+        Assert.AreEqual(JsonValueKind.Null, monthly.GetProperty("periods")[1].GetProperty("return").ValueKind);
+        Assert.AreEqual("partial", current.RootElement.GetProperty("annualReturns").GetProperty("availability").GetString());
+        var section = monthly.Deserialize<global::WLStyle.Studio.Contracts.ReturnSeriesSection>(JsonSerializerOptions.Web);
+        Assert.AreEqual(monthly.GetRawText(), JsonSerializer.Serialize(section, JsonSerializerOptions.Web));
+    }
+
+    [TestCase("valid"), TestCase("missing"), TestCase("malformed")]
+    public async Task CoordinatorImportsPeriodsBeforePublication(string input)
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("periods"));
+        var runner = host.Services.GetRequiredService<RunCoordinator>();
+        var importer = host.Services.GetRequiredService<ResultImporter>();
+        var imports = 0;
+        global::WLStyle.Studio.Contracts.ReturnSeriesSection before = null;
+        runner.Gate = phase =>
+        {
+            if (phase is not ("preimport" or "precommit")) return Task.CompletedTask;
+            var folder = Directory.GetDirectories(host.Roots.Results, "run-*").Single();
+            var id = Path.GetFileName(folder);
+            if (phase == "preimport")
+            {
+                ResultsTestSupport.SetImporterSeam(importer, "FilesEnumeratedHook", (Action)(() => imports++));
+                if (input != "missing") File.WriteAllText(Path.Combine(folder, "storage", "wl-scorecard", "period-returns.json"),
+                    input == "valid" ? ResultsImportTests.PeriodJson(id) : "{");
+            }
+            else if (imports == 1 && !importer.IsPublishedResult(id))
+                before = importer.Import(id).MonthlyReturns;
+            return Task.CompletedTask;
+        };
+        var run = await runner.StartAsync(BacktestTestSupport.Settings());
+        Assert.AreEqual(RunStatus.Completed, (await BacktestTestSupport.WaitForTerminal(host, run.Id)).Status);
+        Assert.AreEqual(1, imports);
+        if (input == "valid") Assert.AreEqual("partial", before.Availability);
+        else StringAssert.Contains(input == "missing" ? "not recorded" : "period-returns.json", before.Reason);
+    }
+
+    [Test]
+    public async Task EmbeddedPeriodsTriggerTheAggregateClientLimit()
+    {
+        var id = ResultsTestSupport.Populated;
+        await using var host = await HostFixture.StartAsync(id);
+        var limit = (await host.Client.GetByteArrayAsync("/api/results/" + id)).Length;
+        var folder = Path.Combine(host.Scratch.Results, id);
+        File.WriteAllText(Path.Combine(folder, "manifest.json"), JsonSerializer.Serialize(new { strategy = BacktestTestSupport.Strategy }));
+        File.WriteAllText(Path.Combine(folder, "storage", "wl-scorecard", "period-returns.json"), ResultsImportTests.PeriodJson(id));
+        var start = new System.Diagnostics.ProcessStartInfo("python3")
+        {
+            WorkingDirectory = Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio.Analytics"),
+            ArgumentList = { "-B", "-E", "-c", """
+                import analytics, sys
+                analytics.MAX_RESULT_BYTES = int(sys.argv[2])
+                try: analytics.StudioClient(sys.argv[1]).get_result(sys.argv[3])
+                except analytics.StudioError as error:
+                    if 'exceeds' in str(error) and 'Workspace' in str(error): sys.exit(0)
+                    raise
+                sys.exit('aggregate response was not rejected')
+                """, host.Client.BaseAddress.ToString(), limit.ToString(CultureInfo.InvariantCulture), id }
+        };
+        using var process = System.Diagnostics.Process.Start(start);
+        await process.WaitForExitAsync();
+        Assert.AreEqual(0, process.ExitCode);
     }
 
     [Test]
@@ -233,9 +307,10 @@ public class ResultsApiTests
                 $"traversal id '{id}' returned {response.StatusCode}");
         }
         var malformed = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Malformed);
-        Assert.AreEqual(HttpStatusCode.NotFound, malformed.StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode);
         using var body = JsonDocument.Parse(await malformed.Content.ReadAsStringAsync());
-        Assert.AreEqual("unavailable", body.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("Unable to import result.", body.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("import failed", body.RootElement.GetProperty("reason").GetString());
     }
 
     [Test]
