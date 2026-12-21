@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import datetime
+from html import escape
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from analytics import (
     CURVE_SAMPLE_POINTS,
@@ -82,16 +85,102 @@ def _clear_analytics_caches() -> None:
     _load_result.clear()
 
 
-def _display_return_frame(frame, unit: str):
-    if unit != "fraction":
-        return frame
-    return frame.style.format(
-        {"Return": lambda value: "N/A" if value is None else f"{float(value * 100):,.2f}%"},
-        na_rep="N/A",
+_TABLE_STYLE = """
+<style>
+  :root { color-scheme: light dark; font: 14px/20px system-ui, sans-serif; }
+  body { margin: 0; }
+  .table-scroll { overflow-x: auto; max-width: 100%; max-height: 100vh; }
+  table { width: 100%; border-spacing: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid #8886; }
+  th { position: sticky; top: 0; background: Canvas; padding: 0; }
+  button { background: transparent; color: inherit; border: 0; font: inherit; font-weight: 600;
+           padding: 10px; width: 100%; text-align: left; cursor: pointer; }
+  button:hover { background: #8882; }
+  button:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+  button::after { content: " ↕"; }
+  [aria-sort=ascending] button::after { content: " ↑"; }
+  [aria-sort=descending] button::after { content: " ↓"; }
+</style>
+"""
+
+_TABLE_SORT = """
+<script>
+  const table = document.querySelector('table');
+  const body = table.tBodies[0];
+  for (const header of table.tHead.rows[0].cells) {
+    header.querySelector('button').addEventListener('click', () => {
+      const ascending = header.getAttribute('aria-sort') !== 'ascending';
+      table.querySelector('th[aria-sort]')?.removeAttribute('aria-sort');
+      header.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+      const rank = row => row.cells[header.cellIndex].dataset.rank;
+      const rows = Array.from(body.rows);
+      rows.sort((a, b) => {
+        const x = rank(a), y = rank(b);
+        if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
+        return ascending ? x - y : y - x;
+      });
+      body.replaceChildren(...rows);
+    });
+  }
+</script>
+"""
+
+
+def _return_table(frame, unit: str, name: str) -> str:
+    # Rank typed values before formatting; JS numbers cannot distinguish every Studio Decimal.
+    ranks = {}
+    for column, series in frame.items():
+        values = {value for value in series if value is not None and value != ""}
+        key = datetime.fromisoformat if column.endswith("(UTC)") else None
+        ranks[column] = {value: rank for rank, value in enumerate(sorted(values, key=key))}
+
+    def cell(column, value):
+        if value is None or value == "":
+            return "<td>N/A</td>"
+        text = str(value)
+        if column == "Return":
+            text = f"{value:,.2%}" if unit == "fraction" else f"{value:,.2f}%"
+        return f'<td data-rank="{ranks[column][value]}">{escape(text)}</td>'
+
+    headers = "".join(
+        f'<th scope="col"><button type="button" tabindex="0">{escape(column)}</button></th>'
+        for column in frame.columns
+    )
+    rows = "".join(
+        "<tr>" + "".join(cell(column, value) for column, value in zip(frame.columns, row)) + "</tr>"
+        for row in frame.itertuples(index=False, name=None)
+    )
+    return (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{escape(name)}</title>'
+        f'{_TABLE_STYLE}</head><body><div class="table-scroll" tabindex="0">'
+        f'<table aria-label="{escape(name)}"><thead><tr>{headers}</tr></thead><tbody>{rows}</tbody>'
+        f'</table></div>{_TABLE_SORT}</body></html>'
     )
 
 
-def _render_period_section(name: str, section, noun: str) -> None:
+def _coverage_details(coverage: dict):
+    for key, value in coverage.items():
+        if value is None or value == "":
+            continue
+        if key == "monthlyRiskFreeReturns" and isinstance(value, (dict, list)):
+            yield f"{key}: {len(value)} entries"
+        elif isinstance(value, dict):
+            yield f"{key}: " + "; ".join(_coverage_details(value))
+        elif key == "rejectedTimestamps" and isinstance(value, list):
+            yield f"{key}: {len(value)}"
+            for rejected in value[:5]:
+                yield ", ".join(_coverage_details(_mapping(rejected)))
+            if len(value) > 5:
+                yield f"{len(value) - 5} more rejected timestamps"
+        elif isinstance(value, list):
+            yield f"{key}: " + ", ".join(value) if all(isinstance(v, str) for v in value) else f"{key}: {len(value)} entries"
+        else:
+            yield f"{key}: {value}"
+
+
+def _render_period_section(section, *, annual: bool) -> None:
+    noun = "annual return" if annual else "monthly return"
+    name = noun.capitalize() + "s"
     st.header(name)
     if section is None:
         st.info(f"{name} unavailable: not recorded.")
@@ -99,35 +188,24 @@ def _render_period_section(name: str, section, noun: str) -> None:
     if not isinstance(section, dict):
         st.error(f"{name} data-quality error: section is malformed.")
         return
-    coverage = _mapping(section.get("coverage"))
-    metadata = (
-        section.get("timeZoneId"), section.get("enablementTimeZoneId"), section.get("tzdbVersion"),
-        section.get("provenance"),
-    )
-    detail = [str(value) for value in metadata if value not in (None, "")]
-    detail.extend(
-        f"{key}: {value}" for key, value in coverage.items()
-        if key != "warnings" and value not in (None, "")
-    )
-    warnings = coverage.get("warnings")
-    if isinstance(warnings, list):
-        detail.extend(str(value) for value in warnings)
-    if section.get("reason"):
-        detail.append(str(section["reason"]))
-    if detail:
-        st.caption(_text(" · ".join(detail)))
     if section.get("availability") == "unavailable":
         st.info(_text(f"{name} unavailable: {section.get('reason') or 'not recorded'}"))
-        return
     try:
-        frame = period_frame(section)
+        frame = period_frame(section, annual=annual)
     except StudioError as error:
         st.error(_text(error))
         return
+    detail = [
+        f"{key}: {section[key]}" for key in
+        ("unit", "timeZoneId", "enablementTimeZoneId", "tzdbVersion", "provenance", "reason")
+        if section.get(key) not in (None, "")
+    ]
+    detail.extend(_coverage_details(_mapping(section.get("coverage"))))
+    st.caption(_text(" · ".join(detail)))
     if frame.empty:
         st.info(f"No {noun} rows are available for this run.")
         return
-    st.dataframe(_display_return_frame(frame, section["unit"]), hide_index=True, width="stretch")
+    components.html(_return_table(frame, section["unit"], name), height=64 + 35 * min(len(frame), 12), tab_index=0)
 
 
 def _render_dashboard(data, base_url: str) -> None:
@@ -230,15 +308,8 @@ def _render_dashboard(data, base_url: str) -> None:
     except (StudioError, ValueError) as error:
         st.error(_text(f"Unable to load closed trades: {error}"))
 
-
-    _render_period_section(
-        "Monthly returns", result.get("monthlyReturns", {"availability": "unavailable", "unit": "percent"}),
-        "monthly return",
-    )
-    _render_period_section(
-        "Annual returns", result.get("annualReturns", {"availability": "unavailable", "unit": "percent"}),
-        "annual return",
-    )
+    _render_period_section(result.get("monthlyReturns"), annual=False)
+    _render_period_section(result.get("annualReturns"), annual=True)
 
 
 def render_dashboard(data, base_url: str) -> None:

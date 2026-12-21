@@ -210,28 +210,68 @@ class ArtifactTests(unittest.TestCase):
             trades_page(result)
 
 
+NA_ROW = {
+    "periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": None,
+    "reason": "missing-current-close", "previousCloseTimeUtc": None,
+    "previousCloseEquity": None, "closeTimeUtc": None, "closeEquity": None,
+    "isPartial": False, "warnings": [],
+}
+
+
 class PeriodFrameTests(unittest.TestCase):
-    def test_period_rows_preserve_reasons_and_sort_na_last(self):
-        blank = {"previousCloseTimeUtc": None, "previousCloseEquity": None, "closeTimeUtc": None, "closeEquity": None}
+    def test_period_rows_preserve_calendar_order_reasons_and_decimals(self):
+        numeric = dict(NA_ROW, reason=None, **{"return": Decimal("0.125")})
         frame = period_frame({
             "availability": "partial", "unit": "fraction",
-            "periods": [
-                {**blank, "periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": None, "reason": "missing-current-close", "isPartial": False, "warnings": []},
-                {**blank, "periodStart": "2024-02-01", "periodEnd": "2024-02-29", "return": Decimal("0.125"), "reason": None, "isPartial": False, "warnings": []},
-            ],
+            "periods": [numeric, dict(NA_ROW, periodStart="2024-02-01", periodEnd="2024-02-29"),
+                        dict(numeric, periodStart="2024-03-01", periodEnd="2024-03-31")],
         })
-        self.assertEqual(frame["Return"].tolist(), [Decimal("0.125"), None])
-        self.assertIsNone(frame["Reason"].iloc[0])
-        self.assertEqual(frame["Reason"].iloc[1], "missing-current-close")
-        self.assertEqual(frame["Period"].tolist(), ["2024-02", "2024-01"])
+        self.assertEqual(frame["Return"].tolist(), [Decimal("0.125"), None, Decimal("0.125")])
+        self.assertIsInstance(frame["Return"].iloc[0], Decimal)
+        self.assertEqual(frame["Reason"].tolist(), [None, "missing-current-close", None])
+        self.assertEqual(frame["Period"].tolist(), ["2024-01", "2024-02", "2024-03"])
+
+    def test_unavailable_retains_annual_rows_and_validates_each_one(self):
+        section = {"availability": "unavailable", "unit": "fraction", "reason": "no-numeric-period-returns",
+                   "periods": [dict(NA_ROW, periodEnd="2024-12-31")], "values": []}
+        frame = period_frame(section, annual=True)
+        self.assertEqual(frame["Period"].tolist(), ["2024"])
+        self.assertEqual(frame["Return"].tolist(), [None])
+        self.assertEqual(frame["Reason"].tolist(), ["missing-current-close"])
+        for bad in (None, dict(NA_ROW, reason=None), dict(NA_ROW, reason="  \t"),
+                    {**NA_ROW, "return": False, "reason": None}, dict(NA_ROW, warnings=[" "])):
+            with self.subTest(row=bad), self.assertRaisesRegex(StudioError, "Period data-quality"):
+                period_frame({**section, "periods": [NA_ROW, bad]})
+
+    def test_availability_matches_period_content(self):
+        numeric = {**NA_ROW, "return": Decimal("0.12"), "reason": None}
+        for status, row in (("available", NA_ROW), ("available", dict(numeric, isPartial=True)),
+                            ("available", dict(numeric, warnings=["gap"])), ("unavailable", numeric),
+                            ("partial", NA_ROW), ("partial", numeric)):
+            with self.subTest(status=status, row=row), self.assertRaisesRegex(StudioError, "availability"):
+                period_frame({"availability": status, "unit": "fraction", "periods": [row]})
+
+    def test_only_utc_period_and_coverage_timestamps_are_accepted(self):
+        section = {"availability": "unavailable", "unit": "fraction", "periods": [NA_ROW]}
+        for field in ("previousCloseTimeUtc", "closeTimeUtc"):
+            for suffix in ("Z", "+00:00", "+05:00", "-04:00", ""):
+                value = "2024-01-31T19:00:00" + suffix
+                payload = {**section, "periods": [{**NA_ROW, field: value}]}
+                with self.subTest(field=field, suffix=suffix):
+                    if suffix in ("Z", "+00:00"):
+                        column = "Close (UTC)" if field == "closeTimeUtc" else "Previous close (UTC)"
+                        self.assertEqual(period_frame(payload)[column].iloc[0], value)
+                    else:
+                        with self.assertRaisesRegex(StudioError, field):
+                            period_frame(payload)
+        bad = "2024-01-01T12:00:00+01:00"
+        for coverage in ({"observedStartTimeUtc": bad}, {"observedEndTimeUtc": bad},
+                         {"startingEquityTimeUtc": bad}, {"diagnostics": {"rejectedTimestamps": [{"timeUtc": bad}]}}):
+            with self.subTest(coverage=coverage), self.assertRaisesRegex(StudioError, "UTC"):
+                period_frame({**section, "coverage": coverage})
 
     def test_invalid_period_rows_are_rejected_whole(self):
-        valid = {
-            "periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": None,
-            "reason": "missing-current-close", "previousCloseTimeUtc": None,
-            "previousCloseEquity": None, "closeTimeUtc": None, "closeEquity": None,
-            "isPartial": False, "warnings": [],
-        }
+        valid = NA_ROW
         for rows in (
             None, [valid, "bad"], [{**valid, "return": "not numeric"}],
             [{**valid, "return": None, "reason": ""}], [{**valid, "periodEnd": None}],
@@ -240,12 +280,23 @@ class PeriodFrameTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaisesRegex(StudioError, "(?i)period"):
                 period_frame({"availability": "partial", "unit": "fraction", "periods": rows})
 
-    def test_legacy_values_are_retained_when_periods_absent(self):
-        frame = period_frame({"availability": "available", "unit": "percent", "values": [
-            {"periodStart": "2024-01-01", "return": Decimal("3.5")},
-        ]})
-        self.assertEqual(frame["Return"].tolist(), [Decimal("3.5")])
-        self.assertEqual(frame["Period"].tolist(), ["2024-01"])
+    def test_legacy_values_with_absent_or_empty_periods(self):
+        for fields in ({}, {"periods": []}):
+            with self.subTest(fields=fields):
+                section = {"availability": "available", "unit": "percent", **fields,
+                           "values": [{"periodStart": "2024-01-01", "return": Decimal("3.5")}]}
+                frame = period_frame(section)
+                self.assertEqual(frame["Return"].tolist(), [Decimal("3.5")])
+                self.assertEqual(frame["Period"].tolist(), ["2024-01"])
+                section["values"][0]["return"] = None
+                with self.assertRaisesRegex(StudioError, "legacy"):
+                    period_frame(section)
+
+    def test_extreme_fraction_cannot_display_as_infinite_percent(self):
+        for value in (Decimal("1e307"), Decimal("-1e999999")):
+            with self.subTest(value=value), self.assertRaisesRegex(StudioError, "Period data-quality"):
+                period_frame({"availability": "available", "unit": "fraction",
+                              "values": [{"periodStart": "2024-01-01", "return": value}]})
 
 
 class ViewTests(unittest.TestCase):
@@ -390,8 +441,13 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
             "timeZoneId": "America/New_York", "enablementTimeZoneId": "America/New_York",
             "tzdbVersion": "2025b", "provenance": "ScoreCard",
             "coverage": {"configuredStartLocal": "2024-01-15", "configuredEndLocal": "2024-02-29",
-                         "observedStartUtc": "2024-01-15T14:30:00Z", "observedEndUtc": "2024-02-29T21:00:00Z",
+                         "observedStartTimeUtc": "2024-01-15T14:30:00Z", "observedEndTimeUtc": "2024-02-29T21:00:00Z",
                          "startingEquity": Decimal("100"), "startingEquityTimeUtc": "2024-01-15T14:30:00Z",
+                         "diagnostics": {"eligiblePointCount": 10, "warmupSliceCount": 0,
+                                         "rejectedTimestamps": [{"timeUtc": "2024-01-16T14:30:00Z", "reason": "duplicate"}],
+                                         "futureCount": 7},
+                         "ratioOptions": {"monthlyMinimumAcceptableReturn": Decimal("0.01"),
+                                          "monthlyRiskFreeReturns": {str(i): Decimal("0.00321") for i in range(1000)}},
                          "warnings": ["gap"]},
             "periods": [
                 {"periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": Decimal("0.125"),
@@ -408,14 +464,55 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         self.assertIn("2025b", text)
         self.assertIn("ScoreCard", text)
         self.assertIn("2024-01-15", text)
-        self.assertIn("observedStartUtc: 2024-01-15T14:30:00Z", text)
+        self.assertIn("observedStartTimeUtc: 2024-01-15T14:30:00Z", text)
+        self.assertIn("observedEndTimeUtc: 2024-02-29T21:00:00Z", text)
         self.assertIn("startingEquity: 100", text)
         self.assertIn("coverage warning", text)
-        self.assertEqual(app.dataframe[-1].value["Return"].iloc[0], Decimal("0.125"))
-        import app as app_module
-        self.assertIn("12.50%", app_module._display_return_frame(
-            app_module.period_frame(data.result["monthlyReturns"]), "fraction"
-        ).to_html())
+        for label in ("unit: fraction", "eligiblePointCount: 10", "warmupSliceCount: 0", "futureCount: 7",
+                      "rejectedTimestamps", "2024-01-16T14:30:00Z", "duplicate",
+                      "monthlyMinimumAcceptableReturn: 0.01", "monthlyRiskFreeReturns: 1000 entries"):
+            self.assertIn(label, text)
+        for raw in ("Decimal", "{", "0.00321"):
+            self.assertNotIn(raw, text)
+        self.assertEqual(len(app.dataframe), 1)
+        self.assertIn("Symbol", app.dataframe[0].value.columns)
+        table = app.get("iframe")[0].proto.srcdoc
+        self.assertIn("12.50%", table)
+        self.assertIn("N/A", table)
+        self.assertIn("missing-current-close", table)
+        self.assertNotIn("None", table)
+
+    def test_unavailable_table_and_legacy_annual_percent_escape_untrusted_cells(self):
+        data = populated_data()
+        attack = '</script><img onerror="alert(1)" src=x>'
+        data.result["monthlyReturns"] = {
+            "availability": "unavailable", "unit": "fraction", "reason": "no-numeric-period-returns",
+            "periods": [dict(NA_ROW, reason=attack, warnings=[attack])], "values": [],
+        }
+        data.result["annualReturns"] = {
+            "availability": "available", "unit": "percent", "periods": [],
+            "values": [{"periodStart": "2024-01-01", "return": Decimal("3.5")}],
+        }
+        app = self.run_app(data)
+        self.assertTrue(any("Monthly returns unavailable: no-numeric-period-returns" in i.value for i in app.info))
+        self.assertFalse(any("No monthly return rows" in i.value for i in app.info))
+        monthly, annual = (element.proto.srcdoc for element in app.get("iframe"))
+        self.assertIn("2024-01", monthly)
+        self.assertIn("N/A", monthly)
+        self.assertNotIn("<img", monthly)
+        self.assertEqual(monthly.count("&lt;/script&gt;&lt;img onerror=&quot;alert"), 2)
+        self.assertIn(">2024</td>", annual)
+        self.assertIn("3.50%", annual)
+        self.assertNotIn("350.00%", annual)
+        self.assertTrue(any("unit: percent" in item.value for item in app.caption))
+
+    def test_malformed_unavailable_row_reports_quality_error(self):
+        data = populated_data()
+        data.result["monthlyReturns"] = {"availability": "unavailable", "unit": "fraction",
+                                         "reason": "no-numeric-period-returns", "periods": [None]}
+        app = self.run_app(data)
+        self.assertTrue(any("Period data-quality error" in item.value for item in app.error))
+        self.assertFalse(app.get("iframe"))
 
     def test_malformed_period_section_shows_quality_error_without_dropping_rows(self):
         data = populated_data()
@@ -553,14 +650,20 @@ class Client:
         return fake.list_runs()
     def get_result(self, run_id):
         return fake.get_result(run_id)
-app.StudioClient = Client
-st.caption("probe=" + unrelated_probe())
-app.render_dashboard(app.LiveData("http://127.0.0.1:5080"), "http://127.0.0.1:5080")
+from unittest.mock import patch
+with patch.object(app, "StudioClient", Client):
+    st.caption("probe=" + unrelated_probe())
+    app.render_dashboard(app.LiveData("http://127.0.0.1:5080"), "http://127.0.0.1:5080")
 """)
         self.assertEqual(data.run_calls, ["runs"])
         self.assertEqual(data.result_calls, ["run-1"])
         data.cache_token = "after"
         data.result["scoreCard"]["netProfit"] = Decimal("99")
+        dashboard.run()
+        self.assertFalse(dashboard.exception)
+        self.assertEqual(data.run_calls, ["runs"])
+        self.assertEqual(data.result_calls, ["run-1"])
+        self.assertTrue(any("$12.35 USD" in item.value for item in dashboard.metric))
         dashboard.button[0].click().run()
         self.assertFalse(dashboard.exception)
         self.assertEqual(data.run_calls, ["runs", "runs"])
