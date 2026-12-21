@@ -70,6 +70,13 @@ public class ResultsImportTests
 
             Assert.AreEqual("unavailable", document.MonthlyReturns.Availability);
             Assert.AreEqual("unavailable", document.AnnualReturns.Availability);
+            foreach (var section in new[] { document.MonthlyReturns, document.AnnualReturns })
+            {
+                Assert.AreEqual("percent", section.Unit);
+                Assert.IsEmpty(section.Values);
+                StringAssert.Contains("not recorded", section.Reason);
+                Assert.IsEmpty(section.Periods);
+            }
             Assert.AreEqual("unavailable", document.Optimizer.Availability);
             Assert.AreEqual(ResultImporter.ProvisionalOptimizer, document.Optimizer.ContractStatus);
             Assert.AreEqual("unavailable", document.PriceChart.Availability);
@@ -81,6 +88,191 @@ public class ResultsImportTests
         {
             Directory.Delete(scratch.Parent, recursive: true);
         }
+    }
+
+    [Test]
+    public void OldReturnJsonKeepsBothPositionalShapesAndDefaults()
+    {
+        var old = JsonSerializer.Deserialize<Contract.ReturnSeriesSection>(
+            """{"availability":"available","unit":"percent","values":[{"periodStart":"2024-01-01","return":10}]}""",
+            JsonSerializerOptions.Web);
+        var json = JsonSerializer.SerializeToNode(old, JsonSerializerOptions.Web);
+        var (status, unit, points) = json.Deserialize<Contract.ReturnSeriesSection>(JsonSerializerOptions.Web);
+        var (date, value) = points.Single();
+        Assert.AreEqual(("available", "percent", new DateOnly(2024, 1, 1), 10m), (status, unit, date, value));
+        foreach (var key in new[] { "reason", "timeZoneId", "enablementTimeZoneId", "tzdbVersion", "provenance", "coverage" })
+            Assert.IsTrue(json.AsObject().ContainsKey(key) && json[key] == null, key);
+        Assert.IsEmpty(json["periods"].AsArray());
+    }
+
+    internal static string PeriodJson(string id, bool gap = true)
+    {
+        var root = JsonNode.Parse("""
+            {"SchemaVersion":1,"Provenance":"ScoreCard","TimeZoneId":"UTC","EnablementTimeZoneId":"UTC","TzdbVersion":"2025a",
+             "ConfiguredStartLocal":"2024-01-01T00:00:00","ConfiguredEndLocal":"2024-01-31T23:59:59.9999999",
+             "StartingEquity":100,"StartingEquityTimeUtc":"2024-01-01T00:00:00+00:00",
+             "ObservedStartTimeUtc":"2024-01-30T20:00:00Z","ObservedEndTimeUtc":"2024-01-30T20:00:00Z",
+             "RatioOptions":{"MonthlyMinimumAcceptableReturn":0.01,"MonthlyRiskFreeReturns":{"2024-01-01T00:00:00":0.002}},
+             "Diagnostics":{"EligiblePointCount":1,"WarmupSliceCount":2,"MissingBarSliceCount":0,"FillForwardOnlySliceCount":0,
+                            "NonIncreasingTimestampCount":0,"RejectedTimestamps":[]},
+             "Monthly":{"Availability":"available","Reason":null,"Unit":"fraction","Rows":[
+                {"PeriodStart":"2024-01-01","PeriodEnd":"2024-01-31","Return":0.1,"Reason":null,
+                 "PreviousCloseTimeUtc":"2024-01-01T00:00:00Z","PreviousCloseEquity":100,
+                 "CloseTimeUtc":"2024-01-30T20:00:00Z","CloseEquity":110,"IsPartial":false,"Warnings":[]}]}}
+            """);
+        root["StudioRunId"] = id;
+        root["AlgorithmId"] = BacktestTestSupport.Strategy;
+        var year = root["Annual"] = root["Monthly"].DeepClone();
+        year["Availability"] = "partial";
+        year["Rows"][0]["PeriodEnd"] = "2024-12-31";
+        year["Rows"][0]["IsPartial"] = true;
+        if (gap)
+        {
+            root["ConfiguredEndLocal"] = "2024-02-29T23:59:59.9999999";
+            root["Monthly"]["Availability"] = "partial";
+            year["Rows"][0]["Warnings"] = new JsonArray("missing-monthly-boundary", "reconciliation-exception");
+            root["Monthly"]["Rows"].AsArray().Add(JsonNode.Parse("""
+                {"PeriodStart":"2024-02-01","PeriodEnd":"2024-02-29","Return":null,"Reason":"missing-current-close",
+                 "PreviousCloseTimeUtc":"2024-01-30T20:00:00Z","PreviousCloseEquity":110,"CloseTimeUtc":null,
+                 "CloseEquity":null,"IsPartial":false,"Warnings":["reconciliation-exception"]}
+                """));
+        }
+        return root.ToJsonString();
+    }
+
+    private sealed class PeriodRun : IDisposable
+    {
+        private readonly ScratchRoots _scratch = ResultsTestSupport.NewScratch(ResultsTestSupport.Populated);
+        public string Folder => Path.Combine(_scratch.Results, ResultsTestSupport.Populated);
+        public string FileName => Path.Combine(Folder, "storage", "wl-scorecard", "period-returns.json");
+        public string Manifest => Path.Combine(Folder, "manifest.json");
+        public ResultImporter Importer { get; }
+        public PeriodRun(string option = null, string limit = null)
+        {
+            var type = BacktestTestSupport.Strategy;
+            File.WriteAllText(Manifest, JsonSerializer.Serialize(new { strategy = type, builtType = type }));
+            var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+            if (option != null) config["Studio:Results:" + option] = limit;
+            Importer = new ResultImporter(_scratch.Paths, new RootedPathResolver(_scratch.Paths), config);
+        }
+        public Contract.StudioResultDocument Import() => Importer.Import(ResultsTestSupport.Populated);
+        public void Dispose() => Directory.Delete(_scratch.Parent, true);
+    }
+
+    [Test]
+    public void PeriodArrivalAndEditsInvalidateEvenWithIdenticalStats()
+    {
+        using var run = new PeriodRun();
+        var json = PeriodJson(ResultsTestSupport.Populated);
+        File.WriteAllText(Path.Combine(run.Folder, "storage", "period-returns.json"), json);
+        Assert.IsEmpty(run.Import().MonthlyReturns.Values);
+        File.WriteAllText(run.FileName, json);
+        var first = run.Import();
+        Assert.AreEqual("partial", first.MonthlyReturns.Availability);
+        Assert.AreEqual(2, first.MonthlyReturns.Coverage.Diagnostics.WarmupSliceCount);
+        Assert.AreEqual(0.002m, first.AnnualReturns.Coverage.RatioOptions.MonthlyRiskFreeReturns.Values.Single());
+        Assert.AreEqual("missing-monthly-boundary", first.AnnualReturns.Coverage.Warnings[0]);
+        Assert.AreSame(first, run.Import());
+        var stamp = File.GetLastWriteTimeUtc(run.FileName);
+        File.WriteAllText(run.FileName, json.Replace("0.1", "0.2").Replace("110", "120"));
+        File.SetLastWriteTimeUtc(run.FileName, stamp);
+        Assert.AreEqual(0.2m, run.Import().MonthlyReturns.Values.Single().Return);
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated, false).Replace("\"Rows\"", "\"rows\""));
+        Assert.AreEqual("available", run.Import().MonthlyReturns.Availability);
+        stamp = File.GetLastWriteTimeUtc(run.Manifest);
+        File.WriteAllText(run.Manifest, File.ReadAllText(run.Manifest).Replace("Regression", "RegressioX"));
+        File.SetLastWriteTimeUtc(run.Manifest, stamp);
+        Assert.AreEqual(ResultImporter.NotAttributable, run.Import().MonthlyReturns.Reason);
+    }
+
+    [TestCase("StudioRunId", null), TestCase("StudioRunId", "other")]
+    [TestCase("AlgorithmId", null), TestCase("AlgorithmId", "other")]
+    [TestCase("strategy", "other"), TestCase("builtType", "other"), TestCase("manifest", null)]
+    public void ForeignPeriodsAreNeverAttributed(string field, string value)
+    {
+        using var run = new PeriodRun();
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated));
+        var file = field is "StudioRunId" or "AlgorithmId" ? run.FileName : run.Manifest;
+        var node = JsonNode.Parse(File.ReadAllText(file)).AsObject();
+        if (value == null) node.Remove(field); else node[field] = value;
+        if (field == "manifest") File.Delete(file); else File.WriteAllText(file, node.ToJsonString());
+        var doc = run.Import();
+        foreach (var series in new[] { doc.MonthlyReturns, doc.AnnualReturns })
+        {
+            Assert.IsEmpty(series.Values);
+            Assert.AreEqual(ResultImporter.NotAttributable, series.Reason);
+            Assert.IsEmpty(series.Periods);
+        }
+    }
+
+    [TestCase("\"StudioRunId\":", "\"studioRunId\":\"other\",\"StudioRunId\":")]
+    [TestCase("\"SchemaVersion\":1", "\"schemaVersion\":1,\"SchemaVersion\":1")]
+    [TestCase("\"Return\":0.1", "\"return\":0.1,\"Return\":0.1")]
+    [TestCase("\"WarmupSliceCount\":2", "\"warmupSliceCount\":2,\"WarmupSliceCount\":2")]
+    [TestCase("\"SchemaVersion\":1", "\"SchemaVersion\":2"), TestCase("fraction", "percent")]
+    [TestCase("\"ScoreCard\"", "\"Studio-derived\""), TestCase("missing-current-close", "")]
+    [TestCase("\"IsPartial\":false,", ""), TestCase("20:00:00Z", "20:00:00"), TestCase("}", "")]
+    public void MalformedPeriodsAreIsolated(string original, string replacement)
+    {
+        using var run = new PeriodRun();
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated).Replace(original, replacement));
+        var doc = run.Import();
+        Assert.AreEqual("available", doc.ScoreCard.Availability);
+        Assert.AreEqual("unavailable", doc.MonthlyReturns.Availability);
+        StringAssert.Contains("period-returns.json", doc.AnnualReturns.Reason);
+    }
+
+    [TestCase("MaxArtifactBytes", "800", "800 byte limit"), TestCase("MaxRows", "2", "2 row limit")]
+    public void PeriodArtifactLimitsCoverBothSeries(string option, string limit, string expected)
+    {
+        using var run = new PeriodRun(option, limit);
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated));
+        var series = run.Import().MonthlyReturns;
+        Assert.IsEmpty(series.Values);
+        StringAssert.Contains(expected, series.Reason);
+    }
+
+    [Test]
+    public void NoNumericPeriodsKeepRowsAndRecoverAfterTransientReadFailure()
+    {
+        using var run = new PeriodRun();
+        var json = JsonNode.Parse(PeriodJson(ResultsTestSupport.Populated, false));
+        json["StartingEquity"] = 0;
+        foreach (var group in new[] { json["Monthly"], json["Annual"] })
+        {
+            group["Availability"] = "unavailable";
+            group["Reason"] = "no-numeric-period-returns";
+            var row = group["Rows"][0];
+            row["PreviousCloseEquity"] = 0;
+            row["Return"] = null;
+            row["Reason"] = "non-positive-previous-equity";
+        }
+        File.WriteAllText(run.FileName, json.ToJsonString());
+        ResultsTestSupport.SetImporterSeam(run.Importer, "ReadStreamTransform", (Func<Stream, Stream>)(s =>
+            ((FileStream)s).Name == run.FileName ? throw new IOException() : s));
+        Assert.AreEqual(ResultImporter.ScoreCardReadFailedReason, run.Import().MonthlyReturns.Reason);
+        ResultsTestSupport.SetImporterSeam(run.Importer, "ReadStreamTransform", null);
+        var series = run.Import().MonthlyReturns;
+        Assert.AreEqual(("unavailable", "fraction", 0), (series.Availability, series.Unit, series.Values.Count));
+        Assert.AreEqual("non-positive-previous-equity", series.Periods.Single().Reason);
+    }
+
+    [Test]
+    public void UnreadablePeriodsBypassCacheAndAliasedStorageIsNeverOpened()
+    {
+        using var run = new PeriodRun();
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated));
+        Assert.AreEqual("partial", run.Import().MonthlyReturns.Availability);
+        File.SetUnixFileMode(run.FileName, UnixFileMode.None);
+        Assert.AreEqual(ResultImporter.ScoreCardReadFailedReason, run.Import().MonthlyReturns.Reason);
+        File.SetUnixFileMode(run.FileName, UnixFileMode.UserRead);
+        Assert.AreEqual("partial", run.Import().MonthlyReturns.Availability);
+        var storage = Path.Combine(run.Folder, "storage");
+        Directory.Move(storage, storage + "-other");
+        Directory.CreateSymbolicLink(storage, storage + "-other");
+        ResultsTestSupport.SetImporterSeam(run.Importer, "ReadStreamTransform", (Func<Stream, Stream>)(s =>
+            ((FileStream)s).Name.Contains("/storage/") ? throw new InvalidOperationException() : s));
+        Assert.AreEqual(ResultImporter.NotAttributable, run.Import().AnnualReturns.Reason);
     }
 
     [Test]
