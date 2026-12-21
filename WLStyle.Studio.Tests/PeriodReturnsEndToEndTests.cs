@@ -35,6 +35,9 @@ public sealed class PeriodReturnsEndToEndTests
     private JsonNode _artifact;
     private Contract.ReturnSeriesSection _preimportMonthly;
     private bool _preimportSawSection;
+    private bool _initialImportWasUnavailable;
+    private bool _lateImportSawSection;
+    private string _scratchParent;
 
     private static string TestData => Path.Combine(ResultsTestSupport.TestsDirectory, "TestData");
     private static string AnalyticsDir => Path.Combine(BacktestTestSupport.RepoRoot, "WLStyle.Studio.Analytics");
@@ -48,18 +51,34 @@ public sealed class PeriodReturnsEndToEndTests
 
     private static string Chromium()
     {
-        var chromium = Environment.GetEnvironmentVariable("CHROME_BIN") ?? "/snap/bin/chromium";
-        if (!OperatingSystem.IsLinux()) Assert.Inconclusive("PRD-007 requires Linux.");
-        if (!File.Exists(chromium)) Assert.Inconclusive("chromium not found: set CHROME_BIN");
-        if (!File.Exists(RealDotnet())) Assert.Inconclusive("real dotnet not found");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("PRD-007 requires Linux.");
+        var candidates = new List<string>();
+        var configured = Environment.GetEnvironmentVariable("CHROME_BIN");
+        if (!string.IsNullOrWhiteSpace(configured)) candidates.Add(configured);
+        var cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "ms-playwright");
+        if (Directory.Exists(cache))
+            candidates.AddRange(Directory.GetDirectories(cache, "chromium-*")
+                .OrderByDescending(path => path, StringComparer.Ordinal)
+                .SelectMany(path => Directory.GetDirectories(path, "chrome-linux*"))
+                .Select(path => Path.Combine(path, "chrome")));
+        candidates.AddRange(new[] { "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/snap/bin/chromium" });
+        var chromium = candidates.FirstOrDefault(File.Exists)
+            ?? throw new FileNotFoundException("Chromium required: set CHROME_BIN or install Chromium.");
+        if (!File.Exists(RealDotnet())) throw new FileNotFoundException("real dotnet not found", RealDotnet());
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PATH"))
+            || !Environment.GetEnvironmentVariable("PATH")!.Split(Path.PathSeparator).Any(dir => File.Exists(Path.Combine(dir, "node"))))
+            throw new FileNotFoundException("Node.js required on PATH for browser verification.");
         foreach (var name in new[] { "QuantConnect.Lean.Launcher.dll", "QuantConnect.Algorithm.WLStyle.dll",
                  "QuantConnect.Algorithm.CSharp.dll" })
             if (!File.Exists(Path.Combine(BacktestTestSupport.RepoRoot, "Launcher", "bin", "Release", name)))
-                Assert.Inconclusive("Release not built: missing " + name);
+                throw new FileNotFoundException("Release not built: missing " + name);
         if (!File.Exists(Path.Combine(BacktestTestSupport.RepoRoot, "Data", "equity", "usa", "minute", "spy", "20131007_trade.zip")))
-            Assert.Inconclusive("SPY sample data not present");
+            throw new FileNotFoundException("SPY sample data not present.");
         return chromium;
     }
+
+    private static string ScratchParentPath =>
+        Path.Combine(Environment.GetEnvironmentVariable("TMPDIR") ?? Path.GetTempPath(), "prd007-e2e");
 
     private static int FreePort()
     {
@@ -67,6 +86,7 @@ public sealed class PeriodReturnsEndToEndTests
         l.Start();
         var port = ((IPEndPoint)l.LocalEndpoint).Port;
         l.Stop();
+        Assert.IsFalse(port is 5080 or 8501, "ephemeral port must not equal a live service port");
         return port;
     }
 
@@ -75,6 +95,8 @@ public sealed class PeriodReturnsEndToEndTests
     {
         Chromium();
         var checkout = BacktestTestSupport.RepoRoot;
+        _scratchParent = ScratchParentPath;
+        Directory.CreateDirectory(_scratchParent);
         _roots = BacktestTestSupport.NewScratch("prd007-e2e") with { Lean = checkout, Data = Path.Combine(checkout, "Data") };
         var dotnet = RealDotnet();
         var host = await BacktestHostFixture.StartAsync(_roots, new Dictionary<string, string>(StringComparer.Ordinal)
@@ -87,7 +109,7 @@ public sealed class PeriodReturnsEndToEndTests
             ["Studio:Backtests:DotnetPath"] = dotnet,
             ["Studio:Backtests:TimeoutSeconds"] = "300",
             ["Studio:Editor:DotnetPath"] = dotnet,
-            ["Studio:Editor:BuildRoot"] = Path.Combine(WorkspaceRunApiTests.ScratchParent(_roots), "build"),
+            ["Studio:Editor:BuildRoot"] = Path.Combine(_scratchParent, "build"),
             ["Studio:Editor:TimeoutSeconds"] = "300"
         });
         try
@@ -96,10 +118,20 @@ public sealed class PeriodReturnsEndToEndTests
             var importer = host.Services.GetRequiredService<ResultImporter>();
             runner.Gate = phase =>
             {
+                var artifact = Path.Combine(_roots.Results, _runId ?? "", "storage", "wl-scorecard", "period-returns.json");
+                if (phase == "preimport" && _runId != null && File.Exists(artifact))
+                {
+                    var bytes = File.ReadAllBytes(artifact);
+                    File.Delete(artifact);
+                    _initialImportWasUnavailable = importer.Import(_runId).MonthlyReturns.Availability == "unavailable";
+                    File.WriteAllBytes(Path.Combine(_scratchParent, "period-returns.json"), bytes);
+                }
                 if (phase == "precommit" && _runId != null && !importer.IsPublishedResult(_runId))
                 {
+                    File.Copy(Path.Combine(_scratchParent, "period-returns.json"), artifact, overwrite: true);
                     _preimportMonthly = importer.Import(_runId).MonthlyReturns;
                     _preimportSawSection = _preimportMonthly.Periods.Count > 0;
+                    _lateImportSawSection = _preimportSawSection;
                 }
                 return Task.CompletedTask;
             };
@@ -126,6 +158,13 @@ public sealed class PeriodReturnsEndToEndTests
         }
     }
 
+    [OneTimeTearDown]
+    public void RemoveScratchParent()
+    {
+        if (_scratchParent != null && Directory.Exists(_scratchParent))
+            Directory.Delete(_scratchParent, recursive: true);
+    }
+
     [Test]
     public void RealArtifactCarriesIdentityTimezoneAndFullRows()
     {
@@ -147,29 +186,33 @@ public sealed class PeriodReturnsEndToEndTests
     [Test]
     public void PreimportSeesRealPeriodsBeforeCompletedAndApiMatchesArtifact()
     {
-        Assert.IsTrue(_preimportSawSection, "precommit gate imported real Periods before Completed");
+        Assert.IsTrue(_initialImportWasUnavailable, "initial import before artifact arrival is unavailable");
+        Assert.IsTrue(_lateImportSawSection, "precommit re-import sees late real Periods before Completed");
         Assert.AreEqual("fraction", _preimportMonthly.Unit);
         Assert.AreEqual("ScoreCard", _preimportMonthly.Provenance);
         Assert.AreEqual(100000m, _preimportMonthly.Coverage!.StartingEquity);
         using var document = JsonDocument.Parse(_apiJson);
-        var monthly = document.RootElement.GetProperty("monthlyReturns");
-        Assert.AreEqual("fraction", monthly.GetProperty("unit").GetString());
-        Assert.AreEqual("ScoreCard", monthly.GetProperty("provenance").GetString());
-        var apiPeriods = monthly.GetProperty("periods");
-        var artifactRows = _artifact["Monthly"]!["Rows"]!.AsArray();
-        Assert.AreEqual(artifactRows.Count, apiPeriods.GetArrayLength(), "API periods match artifact");
-        for (var i = 0; i < artifactRows.Count; i++)
+        foreach (var (artifactName, apiName) in new[] { ("Monthly", "monthlyReturns"), ("Annual", "annualReturns") })
         {
-            Assert.AreEqual(artifactRows[i]!["PeriodStart"]!.GetValue<string>(),
-                apiPeriods[i].GetProperty("periodStart").GetString(), $"row {i} periodStart");
-            var artifactReturn = artifactRows[i]!["Return"];
-            if (artifactReturn == null)
-                Assert.AreEqual(JsonValueKind.Null, apiPeriods[i].GetProperty("return").ValueKind, $"row {i}");
-            else
-                Assert.AreEqual(artifactReturn.GetValue<decimal>(),
-                    apiPeriods[i].GetProperty("return").GetDecimal(), $"row {i} return");
-            Assert.AreEqual(artifactRows[i]!["Reason"]?.GetValue<string>(),
-                apiPeriods[i].GetProperty("reason").GetString(), $"row {i} reason");
+            var series = document.RootElement.GetProperty(apiName);
+            Assert.AreEqual("fraction", series.GetProperty("unit").GetString(), apiName);
+            Assert.AreEqual("ScoreCard", series.GetProperty("provenance").GetString(), apiName);
+            var apiPeriods = series.GetProperty("periods");
+            var artifactRows = _artifact[artifactName]!["Rows"]!.AsArray();
+            Assert.AreEqual(artifactRows.Count, apiPeriods.GetArrayLength(), apiName);
+            for (var i = 0; i < artifactRows.Count; i++)
+            {
+                Assert.AreEqual(artifactRows[i]!["PeriodStart"]!.GetValue<string>(),
+                    apiPeriods[i].GetProperty("periodStart").GetString(), $"{apiName} row {i} periodStart");
+                var artifactReturn = artifactRows[i]!["Return"];
+                if (artifactReturn == null)
+                    Assert.AreEqual(JsonValueKind.Null, apiPeriods[i].GetProperty("return").ValueKind, $"{apiName} row {i}");
+                else
+                    Assert.AreEqual(artifactReturn.GetValue<decimal>(),
+                        apiPeriods[i].GetProperty("return").GetDecimal(), $"{apiName} row {i} return");
+                Assert.AreEqual(artifactRows[i]!["Reason"]?.GetValue<string>(),
+                    apiPeriods[i].GetProperty("reason").GetString(), $"{apiName} row {i} reason");
+            }
         }
     }
 
@@ -177,8 +220,9 @@ public sealed class PeriodReturnsEndToEndTests
     public async Task WorkspaceAndStreamlitRenderIdenticalRowsAtBothWidths()
     {
         var chromium = Chromium();
-        if (!await J2Round2TestHost.ChromiumAvailable(chromium)) Assert.Inconclusive("Chromium cannot run here.");
-        var expected = ExpectedRows(JsonDocument.Parse(_apiJson).RootElement);
+        using var api = JsonDocument.Parse(_apiJson);
+        var expected = ExpectedRows(api.RootElement);
+        var monthlyCount = api.RootElement.GetProperty("monthlyReturns").GetProperty("periods").GetArrayLength();
         foreach (var (ui, rows) in new[]
                  {
                      ("Workspace", await ExtractWorkspaceRows(chromium)),
@@ -191,16 +235,32 @@ public sealed class PeriodReturnsEndToEndTests
             {
                 var (period, returnText, reason) = rows[w * expected.Count + i];
                 var (ep, er, eReason) = expected[i];
-                // Streamlit truncates the period label (YYYY-MM monthly, YYYY annual); Workspace
-                // shows the full date. Accept either the exact match or a prefix truncation.
-                Assert.IsTrue(period == ep || ep.StartsWith(period, StringComparison.Ordinal),
-                    $"{ui} w{w} row {i} period: expected {ep}, got {period}");
-                Assert.AreEqual(eReason, reason, $"{ui} w{w} row {i} reason");
-                if (er == null) Assert.AreEqual("N/A", returnText, $"{ui} w{w} row {i} N/A");
-                else Assert.AreEqual((double)er.Value, (double)(decimal.Parse(returnText.TrimEnd('%')) / 100m),
-                    0.0001, $"{ui} w{w} row {i} return");
+                AssertDisplayedRow(ui, w, i, period, returnText, reason, (ep, er, eReason), monthlyCount);
             }
         }
+    }
+
+    [Test]
+    public async Task FailedEngineRunPublishesNoCompletedLinkOrPeriodDocument()
+    {
+        await using var host = await BacktestHostFixture.StartAsync(BacktestTestSupport.NewScratch("prd007-failed"),
+            new Dictionary<string, string>
+            {
+                ["Studio:Backtests:LauncherAssembly"] = "fixtures/hang-launcher.py",
+                ["Studio:Backtests:TimeoutSeconds"] = "2"
+            });
+        var response = await host.PostAsync("/api/backtests", BacktestTestSupport.Settings());
+        Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode);
+        using var started = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var id = started.RootElement.GetProperty("id").GetString()!;
+        var manifest = await BacktestTestSupport.WaitForTerminal(host, id);
+        Assert.AreEqual(RunStatus.Failed, manifest.Status);
+        Assert.IsEmpty(manifest.ResultId, "failed run has no Completed result link");
+        using var runs = JsonDocument.Parse(await host.Client.GetStringAsync("/api/runs"));
+        Assert.AreEqual("failed", runs.RootElement.EnumerateArray()
+            .Single(run => run.GetProperty("id").GetString() == id).GetProperty("status").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await host.Client.GetAsync("/api/results/" + id)).StatusCode,
+            "failed run publishes no result document or period presentation");
     }
 
     [Test]
@@ -268,14 +328,15 @@ public sealed class PeriodReturnsEndToEndTests
             var run = Path.Combine(scratch.Results, ResultsTestSupport.Populated);
             File.WriteAllText(Path.Combine(run, "manifest.json"), JsonSerializer.Serialize(
                 new { strategy = BacktestTestSupport.Strategy, builtType = BacktestTestSupport.Strategy }));
-            File.WriteAllText(Path.Combine(run, "storage", "wl-scorecard", "period-returns.json"),
-                ResultsImportTests.PeriodJson(ResultsTestSupport.Populated));
+            var realArtifact = JsonNode.Parse(_artifact.ToJsonString())!;
+            realArtifact["StudioRunId"] = ResultsTestSupport.Populated;
+            File.WriteAllText(Path.Combine(run, "storage", "wl-scorecard", "period-returns.json"), realArtifact.ToJsonString());
             var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string>
-                { ["Studio:Results:MaxArtifactBytes"] = "800" }).Build();
+                { ["Studio:Results:MaxArtifactBytes"] = "1" }).Build();
             var capped = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths), config)
                 .Import(ResultsTestSupport.Populated);
             Assert.AreEqual("unavailable", capped.MonthlyReturns.Availability);
-            StringAssert.Contains("800 byte limit", capped.MonthlyReturns.Reason);
+            StringAssert.Contains("1 byte limit", capped.MonthlyReturns.Reason);
         }
         finally { Directory.Delete(scratch.Parent, recursive: true); }
 
@@ -285,9 +346,10 @@ public sealed class PeriodReturnsEndToEndTests
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         Assert.AreNotEqual(8501, port); Assert.AreNotEqual(5080, port);
+        using var acceptTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var server = Task.Run(async () =>
         {
-            using var client = await listener.AcceptTcpClientAsync();
+            using var client = await listener.AcceptTcpClientAsync(acceptTimeout.Token);
             var stream = client.GetStream();
             var buffer = new byte[4096];
             await stream.ReadAsync(buffer);
@@ -309,13 +371,54 @@ public sealed class PeriodReturnsEndToEndTests
                 """, $"http://127.0.0.1:{port}", _runId }
         };
         using var process = Process.Start(psi)!;
-        await process.WaitForExitAsync();
-        await server;
-        listener.Stop();
-        Assert.AreEqual(0, process.ExitCode, "Streamlit rejects over-cap aggregate explicitly");
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            await server;
+            Assert.AreEqual(0, process.ExitCode, "Streamlit rejects over-cap aggregate explicitly");
+        }
+        finally
+        {
+            acceptTimeout.Cancel();
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            try { await server; } catch (OperationCanceledException) { }
+        }
     }
 
     // ---- helpers ----
+
+    private static void AssertDisplayedRow(string ui, int width, int rowIndex, string period, string returnText,
+        string reason, (string Period, decimal? Return, string Reason) expected, int monthlyCount)
+    {
+        var label = ui == "Workspace" ? expected.Period
+            : rowIndex >= monthlyCount ? expected.Period[..4] : expected.Period[..7];
+        Assert.AreEqual(label, period, $"{ui} w{width} row {rowIndex} period");
+        Assert.AreEqual(expected.Reason, reason, $"{ui} w{width} row {rowIndex} reason");
+        if (expected.Return == null) Assert.AreEqual("N/A", returnText, $"{ui} w{width} row {rowIndex} N/A");
+        else
+        {
+            var places = ui == "Workspace" ? 4 : 2;
+            var expectedPercent = decimal.Round(expected.Return.Value * 100m, places, MidpointRounding.AwayFromZero);
+            Assert.AreEqual(expectedPercent, decimal.Parse(returnText.TrimEnd('%'), CultureInfo.InvariantCulture),
+                $"{ui} w{width} row {rowIndex} display-rounded return");
+        }
+    }
+
+    [TestCase("period")]
+    [TestCase("return")]
+    [TestCase("reason")]
+    public void UiComparisonRejectsDivergedRows(string mutation)
+    {
+        var expected = ("2013-10-01", (decimal?)0.01234m, "ok");
+        var shown = mutation switch
+        {
+            "period" => ("2013", "1.23%", "ok"),
+            "return" => ("2013-10", "1.24%", "ok"),
+            _ => ("2013-10", "1.23%", "wrong-reason")
+        };
+        Assert.Throws<AssertionException>(() => AssertDisplayedRow(
+            "Streamlit", 1600, 0, shown.Item1, shown.Item2, shown.Item3, expected, 1));
+    }
 
     private static List<(string Period, decimal? Return, string Reason)> ExpectedRows(JsonElement root)
     {
@@ -354,7 +457,7 @@ public sealed class PeriodReturnsEndToEndTests
             ["Studio:AllowedOrigins:0"] = $"http://127.0.0.1:{port}"
         });
         await app.StartAsync();
-        var profile = Path.Combine(WorkspaceRunApiTests.ScratchParent(_roots), "chrome-" + Guid.NewGuid().ToString("N"));
+        var profile = Path.Combine(_scratchParent, "chrome-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(profile);
         var browser = StartChromium(chromium, profile);
         try
@@ -376,7 +479,7 @@ public sealed class PeriodReturnsEndToEndTests
 
     private async Task<List<(string Period, string Return, string Reason)>> ExtractStreamlitRows(string chromium)
     {
-        var temp = Path.Combine(WorkspaceRunApiTests.ScratchParent(_roots), "st-" + Guid.NewGuid().ToString("N"));
+        var temp = Path.Combine(_scratchParent, "st-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         var python = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".venvs", "wlstyle-analytics", "bin", "python");
@@ -421,8 +524,9 @@ public sealed class PeriodReturnsEndToEndTests
             psi.Environment["TMPDIR"] = temp;
             psi.Environment.Remove("PYTHONPATH");
             streamlit = Process.Start(psi)!;
+            var errorTask = streamlit.StandardError.ReadToEndAsync();
 
-            // Read stdout lines until the URL appears.
+            // Drain all stdout while capturing the ephemeral URL.
             var appPort = 0;
             var deadline = DateTime.UtcNow.AddSeconds(60);
             var outputTask = Task.Run(async () =>
@@ -431,13 +535,13 @@ public sealed class PeriodReturnsEndToEndTests
                 while ((line = await streamlit.StandardOutput.ReadLineAsync()) != null)
                 {
                     var m = System.Text.RegularExpressions.Regex.Match(line, @"127\.0\.0\.1:(\d+)");
-                    if (m.Success) { appPort = int.Parse(m.Groups[1].Value); break; }
+                    if (m.Success) appPort = int.Parse(m.Groups[1].Value);
                 }
             });
             while (DateTime.UtcNow < deadline && appPort == 0 && !streamlit.HasExited)
                 await Task.Delay(200);
             if (streamlit.HasExited && appPort == 0)
-                Assert.Fail("Streamlit exited early:\n" + await streamlit.StandardError.ReadToEndAsync());
+                Assert.Fail("Streamlit exited early:\n" + await errorTask);
             Assert.AreNotEqual(0, appPort, "Streamlit published no port");
             Assert.AreNotEqual(8501, appPort); Assert.AreNotEqual(5080, appPort);
 
@@ -467,7 +571,7 @@ public sealed class PeriodReturnsEndToEndTests
     {
         var start = new ProcessStartInfo
         {
-            FileName = chromium, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
+            FileName = chromium, RedirectStandardOutput = false, RedirectStandardError = false, UseShellExecute = false
         };
         foreach (var arg in new[] { headless, "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                  "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
@@ -490,9 +594,12 @@ public sealed class PeriodReturnsEndToEndTests
         driver.ArgumentList.Add(mode);
         if (strategyLabel != null) driver.ArgumentList.Add(strategyLabel);
         using var node = Process.Start(driver)!;
-        var output = await node.StandardOutput.ReadToEndAsync();
-        var error = await node.StandardError.ReadToEndAsync();
-        await node.WaitForExitAsync();
+        var outputTask = node.StandardOutput.ReadToEndAsync();
+        var errorTask = node.StandardError.ReadToEndAsync();
+        try { await node.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(180)); }
+        finally { if (!node.HasExited) node.Kill(entireProcessTree: true); }
+        var output = await outputTask;
+        var error = await errorTask;
         Assert.AreEqual(0, node.ExitCode, $"extract failed: {error}\n{output}");
         return ParseRows(output);
     }

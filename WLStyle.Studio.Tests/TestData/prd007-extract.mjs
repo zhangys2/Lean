@@ -31,6 +31,14 @@ const waitFor = async (expr, label, seconds = 90) => {
   }
   throw new Error(`timeout: ${label}`);
 };
+const pressKey = async (key, code, virtualKey, text) => {
+  const down = { type: text ? 'keyDown' : 'rawKeyDown', key, code,
+    windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey };
+  if (text) { down.text = text; down.unmodifiedText = text; }
+  await send('Input.dispatchKeyEvent', down);
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code,
+    windowsVirtualKeyCode: virtualKey, nativeVirtualKeyCode: virtualKey });
+};
 await send('Page.enable'); await send('Runtime.enable');
 if (mode === 'workspace') {
   for (const width of [1600, 400]) {
@@ -65,6 +73,31 @@ if (mode === 'workspace') {
         }
       return out;
     })()`);
+    const state = await evaluate(`(() => {
+      const tables = [...document.querySelectorAll('#subpanel-returns table')];
+      return { selected: document.querySelector('#run-select').value,
+        doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        body: document.body.scrollWidth - document.body.clientWidth,
+        tables: tables.map(table => {
+          const wrap = table.closest('.table-scroll'), header = table.querySelector('th:nth-child(3)');
+          header.focus();
+          header.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          const ascending = [...table.tBodies[0].rows].map(row => row.cells[2].innerText.trim());
+          const asc = header.getAttribute('aria-sort');
+          header.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+          return { asc, desc: header.getAttribute('aria-sort'), ascending,
+            descending: [...table.tBodies[0].rows].map(row => row.cells[2].innerText.trim()),
+            wrapClient: wrap.clientWidth, wrapScroll: wrap.scrollWidth, overflow: getComputedStyle(wrap).overflowX };
+        }) };
+    })()`);
+    if (state.selected !== runId || state.doc !== 0 || state.body !== 0 || state.tables.length !== 2)
+      throw new Error(`Workspace identity/layout: ${JSON.stringify(state)}`);
+    for (const table of state.tables) {
+      if (table.asc !== 'ascending' || table.desc !== 'descending' || !['auto', 'scroll'].includes(table.overflow))
+        throw new Error(`Workspace sort/containment: ${JSON.stringify(table)}`);
+      if (table.descending.includes('N/A') && table.descending.at(-1) !== 'N/A')
+        throw new Error(`Workspace N/A ordering: ${JSON.stringify(table.descending)}`);
+    }
     for (const row of rows) console.log(`ROW:${row}`);
   }
 } else {
@@ -91,6 +124,48 @@ if (mode === 'workspace') {
       }
       return out;
     })()`);
+    const state = { tables: [], doc: await evaluate('document.documentElement.scrollWidth - document.documentElement.clientWidth'),
+      body: await evaluate('document.body.scrollWidth - document.body.clientWidth') };
+    for (const label of ['Monthly returns', 'Annual returns']) {
+      const before = await evaluate(`(() => {
+        const frame = [...document.querySelectorAll('iframe')].find(f => {
+          try { return f.contentDocument?.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]'); } catch { return false; }
+        });
+        const doc = frame.contentDocument, table = doc.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]');
+        const header = table.querySelector('th:nth-child(2) button'), wrap = doc.querySelector('.table-scroll');
+        header.focus();
+        return { docOverflow: doc.documentElement.scrollWidth - doc.documentElement.clientWidth,
+          bodyOverflow: doc.body.scrollWidth - doc.documentElement.clientWidth,
+          wrapClient: wrap.clientWidth, wrapScroll: wrap.scrollWidth, overflow: getComputedStyle(wrap).overflowX,
+          identity: document.body.innerText };
+      })()`);
+      await pressKey('Enter', 'Enter', 13, '\r');
+      const ascending = await evaluate(`(() => {
+        const frame = [...document.querySelectorAll('iframe')].find(f => f.contentDocument?.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]'));
+        const table = frame.contentDocument.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]');
+        return { sort: table.querySelector('th:nth-child(2)').getAttribute('aria-sort'),
+          values: [...table.tBodies[0].rows].map(row => row.cells[1].innerText.trim()) };
+      })()`);
+      await pressKey(' ', 'Space', 32, ' ');
+      const descending = await evaluate(`(() => {
+        const frame = [...document.querySelectorAll('iframe')].find(f => f.contentDocument?.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]'));
+        const table = frame.contentDocument.querySelector('table[aria-label="' + ${JSON.stringify(label)} + '"]');
+        return { sort: table.querySelector('th:nth-child(2)').getAttribute('aria-sort'),
+          values: [...table.tBodies[0].rows].map(row => row.cells[1].innerText.trim()) };
+      })()`);
+      state.tables.push({ ...before, asc: ascending.sort, desc: descending.sort,
+        ascending: ascending.values, descending: descending.values });
+    }
+    if (state.doc !== 0 || state.body !== 0 || state.tables.length !== 2)
+      throw new Error(`Streamlit layout: ${JSON.stringify(state)}`);
+    for (const table of state.tables) {
+      if (table.asc !== 'ascending' || table.desc !== 'descending' || table.docOverflow !== 0 || table.bodyOverflow !== 0
+        || table.overflow !== 'auto')
+        throw new Error(`Streamlit sort/containment: ${JSON.stringify(table)}`);
+      if (table.descending.includes('N/A') && table.descending.at(-1) !== 'N/A')
+        throw new Error(`Streamlit N/A ordering: ${JSON.stringify(table.descending)}`);
+      if (!table.identity.includes(runId)) throw new Error(`Streamlit selected-run identity missing ${runId}`);
+    }
     for (const row of rows) console.log(`ROW:${row}`);
   }
 }
