@@ -127,9 +127,10 @@ export function table(rows, columns, {
     if (sortIndex < 0) return rows;
     const column = columns[sortIndex];
     const value = column.sortValue || ((row) => row[column.key]);
+    const key = n => typeof n === 'number' && !Number.isFinite(n) ? null : n;
     return [...rows].sort((a, b) => {
-      const left = value(a);
-      const right = value(b);
+      const left = key(value(a));
+      const right = key(value(b));
       if (left == null && right == null) return 0;
       if (left == null) return nullsLast ? 1 : -1;
       if (right == null) return nullsLast ? -1 : 1;

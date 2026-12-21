@@ -37,7 +37,23 @@ const jan = { ...point, periodEnd: '2024-01-31', isPartial: true, warnings: ['sh
 const gap = { ...jan, periodStart: '2024-02-01', periodEnd: '2024-02-29', isPartial: false, warnings: [],
   previousCloseTimeUtc: jan.closeTimeUtc, previousCloseEquity: 90,
   closeTimeUtc: null, closeEquity: null, return: null, reason: 'missing-current-close' };
-const strict = { availability: 'partial', unit: 'fraction', periods: [jan, gap], values: [point] };
+const coverage = { warnings: [], diagnostics: { rejectedTimestamps: [] }, ratioOptions: {} };
+const strict = { availability: 'partial', unit: 'fraction', periods: [jan, gap], values: [point], coverage };
+
+function blocked(series, message) {
+  const card = monthly({ ...strict, ...series });
+  assert.ok(card.textContent.includes(`Data quality: ${message}`), JSON.stringify(series));
+  assert.equal(card.querySelectorAll('table').length, 0);
+}
+
+test('invalid metadata or duplicate keys block the table even with numeric Values', () => {
+  for (const bad of [{ warnings: 'gap' }, { warnings: 3 }, { diagnostics: 3 }, { ratioOptions: [] },
+    { diagnostics: { rejectedTimestamps: 3 } }, { diagnostics: { rejectedTimestamps: 'bad' } }]) {
+    blocked({ coverage: { ...coverage, ...bad } }, 'malformed coverage metadata.');
+  }
+  for (const coverage of [null, undefined, []]) blocked({ coverage }, 'missing coverage metadata.');
+  blocked({ periods: [jan, gap, { ...jan }] }, 'duplicate period start');
+});
 
 test('legacy Values without Periods or with empty Periods stay in percentage points', () => {
   for (const series of [legacy, { ...legacy, periods: [] }]) {
@@ -79,7 +95,7 @@ test('unavailable retains N/A rows, supplied reason and full coverage including 
 });
 
 test('missing ratio data is not a zero return, and a zero starting balance stays visible', () => {
-  const card = monthly({ ...strict, coverage: { startingEquity: 0,
+  const card = monthly({ ...strict, coverage: { ...coverage, startingEquity: 0,
     ratioOptions: { monthlyMinimumAcceptableReturn: null, monthlyRiskFreeReturns: { '2024-01-01': null } } } });
   assert.match(card.textContent, /Starting equity0/);
   assert.ok(card.textContent.includes('Monthly MARN/A'));
@@ -105,7 +121,10 @@ function key(header, key) {
 }
 
 test('returns sort raw fractions, keeping gaps after negative, zero and positive in either direction', () => {
-  const card = monthly({ ...strict, periods: [jan, gap, { ...jan, return: 0 }, { ...jan, return: -0.1 }] });
+  const march = { ...jan, periodStart: '2024-03-01', periodEnd: '2024-03-31', return: 0,
+    closeTimeUtc: '2024-03-31T21:00:00.1234567+00:00' };
+  const april = { ...jan, periodStart: '2024-04-01', periodEnd: '2024-04-30', return: -0.1, closeTimeUtc: '2024-04-30T21:00:00Z' };
+  const card = monthly({ ...strict, periods: [jan, gap, march, april] });
   const [start, , ret] = card.querySelectorAll('th');
   key(ret, 'Enter');
   assert.equal(ret.attributes.get('aria-sort'), 'ascending');
@@ -116,6 +135,11 @@ test('returns sort raw fractions, keeping gaps after negative, zero and positive
   start.listeners.click();
   assert.equal(start.attributes.get('aria-sort'), 'ascending');
   assert.ok(!ret.attributes.has('aria-sort'));
+  const close = card.querySelectorAll('th')[7];
+  key(close, 'Enter');
+  assert.deepEqual(rows(card).map(row => row[7]), [jan.closeTimeUtc, march.closeTimeUtc, april.closeTimeUtc, 'N/A']);
+  key(close, ' ');
+  assert.deepEqual(rows(card).map(row => row[7]), [april.closeTimeUtc, march.closeTimeUtc, jan.closeTimeUtc, 'N/A']);
 });
 
 const columns = [{ label: 'Value', key: 'value', sortValue: r => r.value }];
@@ -129,6 +153,14 @@ test('default table stays unlabelled, initially unsorted, clickable and null-las
   assert.deepEqual(rows(root).flat(), ['-3', '2', '—']);
   key(header, ' ');
   assert.deepEqual(rows(root).flat(), ['2', '-3', '—']);
+});
+
+test('non-finite sort keys stay with nulls after finite numbers in both directions', () => {
+  const root = table([2, NaN, Infinity, -Infinity, null, -3].map(value => ({ value })), columns, { nullsLast: true });
+  for (const [action, first, second] of [['Enter', '-3', '2'], [' ', '2', '-3']]) {
+    key(root.querySelectorAll('th')[0], action);
+    assert.deepEqual(rows(root).flat(), [first, second, 'NaN', 'Infinity', '-Infinity', '—']);
+  }
 });
 
 test('label and nullsLast are independent options; false puts nulls first', () => {

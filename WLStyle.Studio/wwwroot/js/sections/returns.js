@@ -3,6 +3,7 @@ import { cell, edgeNumber, field, metric } from '../format.js';
 
 const percent = fraction => Number.isFinite(fraction) ? `${edgeNumber(fraction * 100)}%` : 'N/A';
 const nonblank = value => typeof value === 'string' && value.trim().length > 0;
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // Date parsing alone normalizes invalid days and 24:00 into the next day.
 function validDate(value, timestamp = false) {
@@ -36,7 +37,15 @@ function validRow(row, full) {
       : Number.isFinite(value) && reason === null);
 }
 
-function metadata(series, runId) {
+function validCoverage(coverage) {
+  const diagnostics = field(coverage, 'diagnostics');
+  const options = field(coverage, 'ratioOptions');
+  return record(coverage) && Array.isArray(field(coverage, 'warnings'))
+    && (diagnostics === undefined || (record(diagnostics) && Array.isArray(field(diagnostics, 'rejectedTimestamps'))))
+    && (options === undefined || record(options));
+}
+
+function metadata(series, runId, coverage) {
   const list = document.createElement('dl');
   function add(label, value) {
     list.append(cell('dt', label), cell('dd', value ?? 'N/A'));
@@ -50,7 +59,6 @@ function metadata(series, runId) {
     const value = field(series, key);
     if (value) add(label, value);
   }
-  const coverage = field(series, 'coverage');
   if (!coverage) return list;
   add('Configured start (local)', field(coverage, 'configuredStartLocal'));
   add('Configured end (local)', field(coverage, 'configuredEndLocal'));
@@ -81,7 +89,7 @@ function column(label, key, format = value => value ?? 'N/A', numeric = false) {
 }
 
 function renderSeries(card, series, label, runId) {
-  card.append(metadata(series, runId));
+  const coverage = field(series, 'coverage');
   const periods = field(series, 'periods');
   const full = Array.isArray(periods) && periods.length > 0;
   const rows = full ? periods : field(series, 'values');
@@ -89,14 +97,23 @@ function renderSeries(card, series, label, runId) {
   const status = field(series, 'availability');
   const invalid = message => card.append(cell('p', `Data quality: ${message}`, 'error'));
   if (periods !== undefined && !Array.isArray(periods)) return invalid('invalid periods collection.');
+  if (full && !record(coverage)) return invalid('missing coverage metadata.');
+  if (coverage != null && !validCoverage(coverage)) return invalid('malformed coverage metadata.');
+  card.append(metadata(series, runId, coverage));
   if (!full && status !== 'available' && status !== 'partial') {
     if (!field(series, 'reason')) card.append(cell('p', 'No return series recorded.', 'unavailable'));
     return;
   }
   if (!Array.isArray(rows) || !rows.length) return invalid('missing return rows.');
   if (full && field(series, 'unit') !== 'fraction') return invalid('expected fractional returns.');
-  const bad = rows.findIndex(row => !validRow(row, full));
-  if (bad !== -1) return invalid(`malformed row ${bad + 1}. Check period boundaries, return and N/A reason.`);
+  const starts = full ? new Set() : null;
+  for (let i = 0; i < rows.length; i++) {
+    if (!validRow(rows[i], full)) return invalid(`malformed row ${i + 1}. Check period boundaries, return and N/A reason.`);
+    if (!full) continue;
+    const start = field(rows[i], 'periodStart');
+    if (starts.has(start)) return invalid(`duplicate period start ${start}.`);
+    starts.add(start);
+  }
 
   const start = column('Period start', 'periodStart');
   const change = column('Return', 'return', value => value === null ? 'N/A'
