@@ -2090,6 +2090,92 @@ if (scenario === 'page-flow') {
     && document.getElementById('bottom-profit').textContent.includes('24.5')`);
   if (await text('#strategy-name') !== 'Moved.cs') fail('wrong strategy after completion');
   assertNoConsoleErrors();
+} else if (scenario === 'period-runs') {
+  await openWorkspace();
+  await openFromTree('PageStrategy.cs');
+  await fillRequiredRunFields();
+  await click('#strategy-run');
+  await waitRunCompleted();
+  await click('#strategy-run');
+  await waitFor('both staged runs', `document.querySelector('#run-select').options.length === 3
+    && document.querySelector('#bottom-profit').textContent.includes('24.5')`, 300);
+  assertNoConsoleErrors();
+} else if (scenario === 'period-returns') {
+  const [old, selected] = args;
+  await click('#tab-results');
+  await click('#subtab-returns');
+  await send('Fetch.enable', { patterns: [{ urlPattern: `*/api/results/${old}`, requestStage: 'Response' }] });
+  fetchHandler = request => heldRequests.set('old', request);
+  await selectOption('#run-select', old);
+  await waitHeld('old');
+  const held = heldRequests.get('old');
+  const response = await send('Fetch.getResponseBody', { requestId: held.requestId });
+  const stale = JSON.parse(response.base64Encoded ? Buffer.from(response.body, 'base64').toString() : response.body);
+  if (stale.monthlyReturns.tzdbVersion !== '2025a' || stale.monthlyReturns.periods[0].return !== 0.25) fail('wrong held document');
+  await selectOption('#run-select', selected);
+  await waitFor('selected result loaded', `document.querySelector('#bottom-profit').textContent.includes('24.5')`);
+  const panel = '#subpanel-returns';
+  const before = await text(panel);
+  if (!before.includes(selected) || !before.includes('2025b') || !before.includes('10%')) fail(`selected result: ${before}`);
+  await evaluate(`window.stalePaint = false;
+    new MutationObserver(records => {
+      if (records.some(r => [...r.addedNodes].some(n => /2025a|25%/.test(n.textContent)))) window.stalePaint = true;
+    }).observe(document.querySelector('${panel}'), { subtree: true, childList: true })`);
+  await releaseResponse(held);
+  await send('Fetch.disable');
+  if (await evaluate(`window.stalePaint || document.querySelector('#run-select').value !== ${JSON.stringify(selected)}`)
+    || await text(panel) !== before) fail('held period result repainted the selected run');
+
+  for (const width of [1600, 400]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    if (width === 400) await waitFor('closed phone drawer',
+      `getComputedStyle(document.querySelector('.workspace-tree')).visibility === 'hidden'`);
+    const report = await evaluate(`(() => {
+      const panel = document.querySelector('${panel}');
+      const tables = [...panel.querySelectorAll('table')].map(t => {
+        const wrap = t.closest('.table-scroll');
+        const rect = wrap.getBoundingClientRect();
+        const visible = cell => {
+          cell.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const r = cell.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === cell;
+        };
+        return { label: t.getAttribute('aria-label'), left: rect.left, right: rect.right,
+          width: wrap.clientWidth, content: wrap.scrollWidth, scroll: getComputedStyle(wrap).overflowX,
+          cells: [...t.querySelectorAll('td')].filter(visible).map(td => td.innerText),
+          metadata: t.closest('section').querySelector('dl')?.innerText };
+      });
+      const overflow = [document.documentElement, document.body, panel, panel.closest('.workspace-panels')]
+        .map(el => el.scrollWidth - el.clientWidth);
+      return { viewport: innerWidth, overflow, tables };
+    })()`);
+    step(JSON.stringify(report));
+    if (report.viewport !== width || report.overflow.some(n => n > 0) || report.tables.length !== 2) fail('period layout');
+    const [monthly, annual] = report.tables;
+    for (const t of report.tables) {
+      if (t.left < 0 || t.right > width || t.width <= 0 || !['auto', 'scroll'].includes(t.scroll)
+        || (width === 400 && t.content <= t.width)) fail(`uncontained ${t.label}`);
+      for (const value of [selected, 'ScoreCard', 'UTC', '2025b', 'partial', '2024-04-30T20:00:00', '0.2%']) {
+        if (!t.metadata?.includes(value)) fail(`missing ${value} from ${t.label}`);
+      }
+    }
+    if (monthly.label !== 'Monthly returns' || annual.label !== 'Annual returns'
+      || monthly.cells.length !== 40 || annual.cells.length !== 10
+      || !['10%', '-10%', 'N/A', 'missing-current-close', 'missing-previous-close', '2024-02-29'].every(v => monthly.cells.includes(v))
+      || !['Partial', '-10%', 'missing-monthly-boundary, reconciliation-exception'].every(v => annual.cells.includes(v))) fail('missing visible period cells');
+    const selector = `${panel} table[aria-label="Monthly returns"]`;
+    await evaluate(`document.querySelector('${selector} th:nth-child(3)').focus()`);
+    for (const [key, code, direction, first, second] of [['Enter', 'Enter', 'ascending', '-10%', '10%'], [' ', 'Space', 'descending', '10%', '-10%']]) {
+      for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, code });
+      const sorted = await evaluate(`(() => {
+        const table = document.querySelector('${selector}');
+        return [table.querySelector('th:nth-child(3)').getAttribute('aria-sort'),
+          ...[...table.tBodies[0].rows].map(row => row.cells[2].innerText)];
+      })()`);
+      if (sorted.join() !== [direction, first, second, 'N/A', 'N/A'].join()) fail(`keyboard sort: ${sorted}`);
+    }
+  }
+  assertNoConsoleErrors();
 } else if (scenario === 'result-identity') {
   await openWorkspace();
   await openFromTree('PageStrategy.cs');

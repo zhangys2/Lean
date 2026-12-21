@@ -66,10 +66,13 @@ export function section(title) {
  * repaint can find it again without rebuilding the table. Rows stay keyboard reachable, so the table
  * is usable without a pointer.
  */
-export function table(rows, columns, { pageSize = 25, sortable = true, rowSelect = null } = {}) {
+export function table(rows, columns, {
+  pageSize = 25, sortable = true, rowSelect = null, label = '', nullsLast = true
+} = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'table-scroll';
   const el = document.createElement('table');
+  if (label) el.setAttribute('aria-label', label);
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
   const controls = document.createElement('div');
@@ -87,7 +90,12 @@ export function table(rows, columns, { pageSize = 25, sortable = true, rowSelect
       th.tabIndex = 0;
       const toggle = () => {
         if (sortIndex === index) ascending = !ascending;
-        else { sortIndex = index; ascending = true; }
+        else {
+          if (sortIndex >= 0) headRow.children[sortIndex].removeAttribute('aria-sort');
+          sortIndex = index;
+          ascending = true;
+        }
+        th.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
         page = 0;
         render();
       };
@@ -122,8 +130,9 @@ export function table(rows, columns, { pageSize = 25, sortable = true, rowSelect
     return [...rows].sort((a, b) => {
       const left = value(a);
       const right = value(b);
-      if (left === null || left === undefined) return 1;
-      if (right === null || right === undefined) return -1;
+      if (left == null && right == null) return 0;
+      if (left == null) return nullsLast ? 1 : -1;
+      if (right == null) return nullsLast ? -1 : 1;
       const compared = typeof left === 'number' && typeof right === 'number'
         ? left - right
         : String(left).localeCompare(String(right));
