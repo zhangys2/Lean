@@ -18,6 +18,7 @@ from analytics import (
     format_metric,
     metric_rows,
     normalize_base_url,
+    period_frame,
     trades_frame,
     trades_page,
 )
@@ -76,11 +77,64 @@ def _page_caption(page: Page, loaded: int, noun: str, shown: int | None = None) 
     return text
 
 
+def _clear_analytics_caches() -> None:
+    _load_runs.clear()
+    _load_result.clear()
+
+
+def _display_return_frame(frame, unit: str):
+    if unit != "fraction":
+        return frame
+    return frame.style.format(
+        {"Return": lambda value: "N/A" if value is None else f"{float(value * 100):,.2f}%"},
+        na_rep="N/A",
+    )
+
+
+def _render_period_section(name: str, section, noun: str) -> None:
+    st.header(name)
+    if section is None:
+        st.info(f"{name} unavailable: not recorded.")
+        return
+    if not isinstance(section, dict):
+        st.error(f"{name} data-quality error: section is malformed.")
+        return
+    coverage = _mapping(section.get("coverage"))
+    metadata = (
+        section.get("timeZoneId"), section.get("enablementTimeZoneId"), section.get("tzdbVersion"),
+        section.get("provenance"),
+    )
+    detail = [str(value) for value in metadata if value not in (None, "")]
+    detail.extend(
+        f"{key}: {value}" for key, value in coverage.items()
+        if key != "warnings" and value not in (None, "")
+    )
+    warnings = coverage.get("warnings")
+    if isinstance(warnings, list):
+        detail.extend(str(value) for value in warnings)
+    if section.get("reason"):
+        detail.append(str(section["reason"]))
+    if detail:
+        st.caption(_text(" · ".join(detail)))
+    if section.get("availability") == "unavailable":
+        st.info(_text(f"{name} unavailable: {section.get('reason') or 'not recorded'}"))
+        return
+    try:
+        frame = period_frame(section)
+    except StudioError as error:
+        st.error(_text(error))
+        return
+    if frame.empty:
+        st.info(f"No {noun} rows are available for this run.")
+        return
+    st.dataframe(_display_return_frame(frame, section["unit"]), hide_index=True, width="stretch")
+
+
 def _render_dashboard(data, base_url: str) -> None:
     st.title("WLStyle Analytics")
     st.caption(_text(f"Read-only analytics · Studio: {base_url} · no strategy or run mutations"))
     if st.button("Refresh", key="analytics-refresh"):
-        st.cache_data.clear()
+        _clear_analytics_caches()
         st.rerun()
 
     try:
@@ -175,6 +229,16 @@ def _render_dashboard(data, base_url: str) -> None:
         st.info(_text(error))
     except (StudioError, ValueError) as error:
         st.error(_text(f"Unable to load closed trades: {error}"))
+
+
+    _render_period_section(
+        "Monthly returns", result.get("monthlyReturns", {"availability": "unavailable", "unit": "percent"}),
+        "monthly return",
+    )
+    _render_period_section(
+        "Annual returns", result.get("annualReturns", {"availability": "unavailable", "unit": "percent"}),
+        "annual return",
+    )
 
 
 def render_dashboard(data, base_url: str) -> None:

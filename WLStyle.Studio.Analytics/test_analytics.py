@@ -26,6 +26,7 @@ from analytics import (
     format_metric,
     metric_rows,
     normalize_base_url,
+    period_frame,
     trades_frame,
     trades_page,
     valid_run_id,
@@ -111,6 +112,12 @@ class ClientTests(unittest.TestCase):
         with patch.object(client, "_get_json", side_effect=ResponseTooLarge("too large")):
             with self.assertRaisesRegex(StudioError, "Workspace"):
                 client.list_runs()
+
+    def test_oversized_result_error_mentions_period_rows(self):
+        client = StudioClient("http://127.0.0.1:5080")
+        with patch.object(client, "_get_json", side_effect=ResponseTooLarge("too large")):
+            with self.assertRaisesRegex(StudioError, "period rows"):
+                client.get_result("run-1")
 
     def test_non_standard_json_numbers_are_rejected(self):
         client = StudioClient(
@@ -201,6 +208,44 @@ class ArtifactTests(unittest.TestCase):
         result["scoreCard"] = {"availability": "unavailable", "reason": "artifact missing"}
         with self.assertRaisesRegex(ArtifactUnavailable, "artifact missing"):
             trades_page(result)
+
+
+class PeriodFrameTests(unittest.TestCase):
+    def test_period_rows_preserve_reasons_and_sort_na_last(self):
+        blank = {"previousCloseTimeUtc": None, "previousCloseEquity": None, "closeTimeUtc": None, "closeEquity": None}
+        frame = period_frame({
+            "availability": "partial", "unit": "fraction",
+            "periods": [
+                {**blank, "periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": None, "reason": "missing-current-close", "isPartial": False, "warnings": []},
+                {**blank, "periodStart": "2024-02-01", "periodEnd": "2024-02-29", "return": Decimal("0.125"), "reason": None, "isPartial": False, "warnings": []},
+            ],
+        })
+        self.assertEqual(frame["Return"].tolist(), [Decimal("0.125"), None])
+        self.assertIsNone(frame["Reason"].iloc[0])
+        self.assertEqual(frame["Reason"].iloc[1], "missing-current-close")
+        self.assertEqual(frame["Period"].tolist(), ["2024-02", "2024-01"])
+
+    def test_invalid_period_rows_are_rejected_whole(self):
+        valid = {
+            "periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": None,
+            "reason": "missing-current-close", "previousCloseTimeUtc": None,
+            "previousCloseEquity": None, "closeTimeUtc": None, "closeEquity": None,
+            "isPartial": False, "warnings": [],
+        }
+        for rows in (
+            None, [valid, "bad"], [{**valid, "return": "not numeric"}],
+            [{**valid, "return": None, "reason": ""}], [{**valid, "periodEnd": None}],
+            [{**valid, "closeTimeUtc": 42}], [{**valid, "closeEquity": "NaN"}],
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(StudioError, "(?i)period"):
+                period_frame({"availability": "partial", "unit": "fraction", "periods": rows})
+
+    def test_legacy_values_are_retained_when_periods_absent(self):
+        frame = period_frame({"availability": "available", "unit": "percent", "values": [
+            {"periodStart": "2024-01-01", "return": Decimal("3.5")},
+        ]})
+        self.assertEqual(frame["Return"].tolist(), [Decimal("3.5")])
+        self.assertEqual(frame["Period"].tolist(), ["2024-01"])
 
 
 class ViewTests(unittest.TestCase):
@@ -338,6 +383,65 @@ from app import render_dashboard
 render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
 """)
 
+    def test_returns_dashboard_renders_metadata_and_fraction_as_percent(self):
+        data = populated_data()
+        data.result["monthlyReturns"] = {
+            "availability": "partial", "reason": "coverage warning", "unit": "fraction",
+            "timeZoneId": "America/New_York", "enablementTimeZoneId": "America/New_York",
+            "tzdbVersion": "2025b", "provenance": "ScoreCard",
+            "coverage": {"configuredStartLocal": "2024-01-15", "configuredEndLocal": "2024-02-29",
+                         "observedStartUtc": "2024-01-15T14:30:00Z", "observedEndUtc": "2024-02-29T21:00:00Z",
+                         "startingEquity": Decimal("100"), "startingEquityTimeUtc": "2024-01-15T14:30:00Z",
+                         "warnings": ["gap"]},
+            "periods": [
+                {"periodStart": "2024-01-01", "periodEnd": "2024-01-31", "return": Decimal("0.125"),
+                 "reason": None, "previousCloseTimeUtc": "2024-01-15T14:30:00Z", "previousCloseEquity": Decimal("100"),
+                 "closeTimeUtc": "2024-01-31T21:00:00Z", "closeEquity": Decimal("112.5"), "isPartial": True, "warnings": []},
+                {"periodStart": "2024-02-01", "periodEnd": "2024-02-29", "return": None,
+                 "reason": "missing-current-close", "previousCloseTimeUtc": None, "previousCloseEquity": None,
+                 "closeTimeUtc": None, "closeEquity": None, "isPartial": True, "warnings": ["gap"]},
+            ],
+        }
+        app = self.run_app(data)
+        text = "\\n".join(item.value.replace("\\\\", "").replace("\\_", "_") for item in app.caption)
+        self.assertIn("America/New_York", text)
+        self.assertIn("2025b", text)
+        self.assertIn("ScoreCard", text)
+        self.assertIn("2024-01-15", text)
+        self.assertIn("observedStartUtc: 2024-01-15T14:30:00Z", text)
+        self.assertIn("startingEquity: 100", text)
+        self.assertIn("coverage warning", text)
+        self.assertEqual(app.dataframe[-1].value["Return"].iloc[0], Decimal("0.125"))
+        import app as app_module
+        self.assertIn("12.50%", app_module._display_return_frame(
+            app_module.period_frame(data.result["monthlyReturns"]), "fraction"
+        ).to_html())
+
+    def test_malformed_period_section_shows_quality_error_without_dropping_rows(self):
+        data = populated_data()
+        data.result["monthlyReturns"] = {
+            "availability": "partial", "unit": "fraction", "periods": [
+                {"periodStart": "2024-01-01", "return": None, "reason": "missing-current-close",
+                 "previousCloseTimeUtc": None, "previousCloseEquity": None,
+                 "closeTimeUtc": None, "closeEquity": None, "isPartial": False, "warnings": []},
+            ],
+        }
+        app = self.run_app(data)
+        self.assertTrue(any("data-quality" in item.value.lower() for item in app.error))
+
+    def test_empty_and_unavailable_returns_are_explicit(self):
+        data = populated_data()
+        data.result["monthlyReturns"] = {"availability": "available", "unit": "fraction", "periods": []}
+        data.result["annualReturns"] = {
+            "availability": "unavailable", "reason": "period metadata not recorded", "unit": "percent",
+            "timeZoneId": "America/New_York", "provenance": "ScoreCard", "values": [],
+        }
+        app = self.run_app(data)
+        self.assertTrue(any("No monthly return rows" in item.value for item in app.info))
+        self.assertTrue(any("period metadata not recorded" in item.value for item in app.info))
+        self.assertTrue(any("America/New_York" in item.value.replace("\\_", "_") for item in app.caption))
+
+
     def test_populated_dashboard(self):
         data = populated_data()
         app = self.run_app(data)
@@ -403,6 +507,9 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         self.assertEqual(data.result_calls[-1], "run-0")
         self.assertTrue(any("Other" in item.value for item in app.subheader))
         self.assertTrue(any("$99.00 USD" in metric.value for metric in app.metric))
+        other_result["run"]["id"] = "mismatched-run"
+        app.selectbox[0].set_value("run-0").run()
+        self.assertTrue(any("identity" in item.value for item in app.error))
 
     def test_empty_embedded_artifacts_have_explicit_states(self):
         data = populated_data()
@@ -422,33 +529,44 @@ render_dashboard(sys.modules["{module.__name__}"].data, "http://127.0.0.1:5080")
         self.assertFalse(app.exception)
         self.assertEqual(len(app.dataframe[0].value), 1)
 
-    def test_refresh_clears_real_cached_loaders(self):
+    def test_refresh_clears_only_analytics_loaders(self):
+        import app
         data = populated_data()
+        data.cache_token = "before"
         module = self.module_for(data)
-        app = self.run_script(f"""
+        app._load_runs.clear()
+        app._load_result.clear()
+        app.st.cache_data.clear()
+        self.addCleanup(app.st.cache_data.clear)
+        dashboard = self.run_script(f"""
 import sys
 import streamlit as st
-from app import render_dashboard
+import app
 fake = sys.modules["{module.__name__}"].data
 @st.cache_data(ttl=60)
-def load_runs():
-    return fake.list_runs()
-@st.cache_data(ttl=60)
-def load_result(run_id):
-    return fake.get_result(run_id)
-class Data:
+def unrelated_probe():
+    return fake.cache_token
+class Client:
+    def __init__(self, _base_url):
+        pass
     def list_runs(self):
-        return load_runs()
+        return fake.list_runs()
     def get_result(self, run_id):
-        return load_result(run_id)
-render_dashboard(Data(), "http://127.0.0.1:5080")
+        return fake.get_result(run_id)
+app.StudioClient = Client
+st.caption("probe=" + unrelated_probe())
+app.render_dashboard(app.LiveData("http://127.0.0.1:5080"), "http://127.0.0.1:5080")
 """)
-        self.assertEqual(len(data.run_calls), 1)
-        app.selectbox[0].set_value("run-1").run()
-        self.assertEqual(len(data.run_calls), 1)
-        app.button[0].click().run()
-        self.assertFalse(app.exception)
-        self.assertEqual(len(data.run_calls), 2)
+        self.assertEqual(data.run_calls, ["runs"])
+        self.assertEqual(data.result_calls, ["run-1"])
+        data.cache_token = "after"
+        data.result["scoreCard"]["netProfit"] = Decimal("99")
+        dashboard.button[0].click().run()
+        self.assertFalse(dashboard.exception)
+        self.assertEqual(data.run_calls, ["runs", "runs"])
+        self.assertEqual(data.result_calls, ["run-1", "run-1"])
+        self.assertTrue(any("probe=before" in item.value for item in dashboard.caption))
+        self.assertTrue(any("$99.00 USD" in item.value for item in dashboard.metric))
 
     def test_main_uses_environment_and_live_data_wiring(self):
         data = populated_data()
@@ -464,9 +582,9 @@ def load_runs(base_url):
 def load_result(base_url, run_id):
     fake.base_urls.append(("result", base_url))
     return fake.get_result(run_id)
-app._load_runs = load_runs
-app._load_result = load_result
-app.main()
+from unittest.mock import patch
+with patch.object(app, "_load_runs", side_effect=load_runs), patch.object(app, "_load_result", side_effect=load_result):
+    app.main()
 """
         with patch.dict(os.environ, {"WLSTYLE_STUDIO_URL": "http://[::1]:5080"}):
             app = self.run_script(script)

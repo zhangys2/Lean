@@ -167,7 +167,7 @@ class StudioClient:
             payload = self._get_json(f"/api/results/{quote(run_id, safe='')}", MAX_RESULT_BYTES)
         except ResponseTooLarge as error:
             raise StudioError(
-                f"Result {run_id} exceeds 64 MiB including embedded curve/trades; open Workspace for paged artifacts."
+                f"Result {run_id} exceeds 64 MiB including embedded curve, trades, and period rows; open Workspace for paged artifacts."
             ) from error
         if not isinstance(payload, dict):
             raise StudioError("Studio API returned an invalid result document.")
@@ -321,6 +321,98 @@ def curve_frame(rows: list[dict[str, Any]]):
         raise ValueError("Invalid curve payload") from error
     frame.index.name = "Time (UTC)"
     return frame.sort_index()
+
+
+def period_frame(section: dict[str, Any]):
+    import pandas as pd
+
+    try:
+        if not isinstance(section, dict):
+            raise ValueError("section is not an object")
+        availability = section.get("availability")
+        unit = section.get("unit")
+        if availability not in {"available", "partial", "unavailable"} or unit not in {"fraction", "percent"}:
+            raise ValueError("invalid availability or unit")
+        if availability == "unavailable":
+            rows = []
+        elif "periods" in section:
+            rows = section["periods"]
+            required = (
+                "periodStart", "periodEnd", "return", "reason", "previousCloseTimeUtc",
+                "previousCloseEquity", "closeTimeUtc", "closeEquity", "isPartial", "warnings",
+            )
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError("rows are not objects")
+            if any(any(key not in row for key in required) for row in rows):
+                raise ValueError("required row fields are missing")
+            if any(
+                (row["return"] is None and (not isinstance(row["reason"], str) or not row["reason"]))
+                or (row["return"] is not None and row["reason"] is not None)
+                for row in rows
+            ):
+                raise ValueError("return/reason pair is invalid")
+        else:
+            rows = section.get("values")
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or "periodStart" not in row or "return" not in row for row in rows
+            ):
+                raise ValueError("legacy values are missing required fields")
+
+        records = []
+        for row in rows:
+            period = datetime.strptime(row["periodStart"], "%Y-%m-%d").date()
+            end = datetime.strptime(row.get("periodEnd", row["periodStart"]), "%Y-%m-%d").date()
+            if period.isoformat() != row["periodStart"] or end.isoformat() != row.get("periodEnd", row["periodStart"]):
+                raise ValueError("period dates must use ISO format")
+            if end < period:
+                raise ValueError("period bounds are reversed")
+            value = row["return"]
+            if value is not None:
+                if isinstance(value, bool):
+                    raise ValueError("return is not numeric")
+                value = value if isinstance(value, Decimal) else Decimal(str(value))
+                if not value.is_finite():
+                    raise ValueError("return is not finite")
+            elif "periods" not in section:
+                raise ValueError("legacy return is null")
+            if "periods" in section:
+                if not isinstance(row["isPartial"], bool) or not isinstance(row["warnings"], list):
+                    raise ValueError("partial/warnings fields are invalid")
+                if any(not isinstance(warning, str) or not warning for warning in row["warnings"]):
+                    raise ValueError("warnings are invalid")
+                if row["reason"] is not None and not isinstance(row["reason"], str):
+                    raise ValueError("reason is invalid")
+                for field in ("previousCloseTimeUtc", "closeTimeUtc"):
+                    timestamp = row[field]
+                    if timestamp is not None:
+                        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            raise ValueError(f"{field} must include a timezone")
+                for field in ("previousCloseEquity", "closeEquity"):
+                    equity = row[field]
+                    if equity is not None:
+                        if isinstance(equity, bool) or not (equity if isinstance(equity, Decimal) else Decimal(str(equity))).is_finite():
+                            raise ValueError(f"{field} is not numeric")
+                warning_text = ", ".join(row["warnings"])
+            else:
+                warning_text = ""
+            records.append({
+                "Period": period.strftime("%Y-%m"), "Return": value, "Reason": row.get("reason"),
+                "Period end": end, "Partial": row.get("isPartial", False), "Warnings": warning_text,
+                "Close (UTC)": row.get("closeTimeUtc"), "Close equity": row.get("closeEquity"),
+                "Previous close (UTC)": row.get("previousCloseTimeUtc"),
+                "Previous equity": row.get("previousCloseEquity"),
+            })
+        records.sort(key=lambda record: (record["Return"] is None, record["Period"]))
+        frame = pd.DataFrame(records, columns=[
+            "Period", "Return", "Reason", "Period end", "Partial", "Warnings", "Close (UTC)",
+            "Close equity", "Previous close (UTC)", "Previous equity",
+        ])
+        if records:
+            frame["Reason"] = pd.Series([record["Reason"] for record in records], dtype="object")
+        return frame
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError) as error:
+        raise StudioError(f"Period data-quality error: {error}") from error
 
 
 def _bars_held(value: Any) -> int:
