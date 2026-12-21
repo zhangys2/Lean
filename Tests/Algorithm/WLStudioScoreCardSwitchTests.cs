@@ -316,6 +316,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public override void Initialize()
             {
+                SetAlgorithmId(GetType().Name);
                 SetCash(100m);
                 SetTimeZone("America/Los_Angeles");
                 // The real PostInitialize refuses an end date before the start date, and a bare

@@ -564,6 +564,7 @@ namespace QuantConnect.Tests.Algorithm
 
             public void InitializeAlgorithm(bool enableTransactions = false)
             {
+                SetAlgorithmId(nameof(SourceProbe));
                 SetStartDate(2024, 1, 1);
                 SetEndDate(2024, 12, 31);
                 SubscriptionManager.SetDataManager(new DataManagerStub(this));
