@@ -307,9 +307,10 @@ public class ResultsApiTests
                 $"traversal id '{id}' returned {response.StatusCode}");
         }
         var malformed = await host.Client.GetAsync("/api/results/" + ResultsTestSupport.Malformed);
-        Assert.AreEqual(HttpStatusCode.NotFound, malformed.StatusCode);
+        Assert.AreEqual(HttpStatusCode.BadRequest, malformed.StatusCode);
         using var body = JsonDocument.Parse(await malformed.Content.ReadAsStringAsync());
-        Assert.AreEqual("unavailable", body.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("Unable to import result.", body.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("import failed", body.RootElement.GetProperty("reason").GetString());
     }
 
     [Test]

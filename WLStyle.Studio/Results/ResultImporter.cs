@@ -546,6 +546,7 @@ public sealed class ResultImporter
     private JsonDocument LoadJson(string id, string path, long byteLimit, string label, string root = null)
     {
         var limitMessage = $"{label} exceeds the {byteLimit} byte limit for result '{id}'.";
+        var maxDepth = _options.MaxJsonDepth == 0 ? ResultImportOptions.DefaultMaxJsonDepth : _options.MaxJsonDepth;
         try
         {
             using var stream = ResultFileAccess.OpenRead(path, root ?? _resultsRoot);
@@ -560,7 +561,7 @@ public sealed class ResultImporter
                 // The wrapper, not the pre-check, is the enforcement point: the parser can never
                 // consume more than the budget even if the file grows after the length check.
                 using var bounded = new BoundedReadStream(source, byteLimit, limitMessage);
-                return JsonDocument.Parse(bounded, new JsonDocumentOptions { MaxDepth = _options.MaxJsonDepth });
+                return JsonDocument.Parse(bounded, new JsonDocumentOptions { MaxDepth = maxDepth });
             }
             finally
             {
@@ -570,12 +571,12 @@ public sealed class ResultImporter
                 }
             }
         }
-        catch (JsonException exception) when (exception.Message.Contains("depth", StringComparison.OrdinalIgnoreCase)
-                                               || exception.Message.Contains("exceed", StringComparison.OrdinalIgnoreCase)
-                                               || exception.Message.Contains("maximum", StringComparison.OrdinalIgnoreCase))
+        // JsonException has no depth error code. Only the .NET 10 overflow diagnostic names the configured limit.
+        catch (JsonException exception) when (exception.Message.StartsWith(
+            $"The maximum configured depth of {maxDepth} has been exceeded.", StringComparison.Ordinal))
         {
             throw new ResultLimitException(
-                $"{label} exceeds the JSON depth limit of {_options.MaxJsonDepth} for result '{id}'.", exception);
+                $"{label} exceeds the JSON depth limit of {maxDepth} for result '{id}'.", exception);
         }
         catch (JsonException exception)
         {
@@ -875,6 +876,7 @@ public sealed class ResultImporter
     private static readonly JsonSerializerOptions IdentityJson = new() { PropertyNameCaseInsensitive = true, AllowDuplicateProperties = false };
     private static readonly JsonSerializerOptions PeriodJson = new(JsonSerializerDefaults.Strict)
     {
+        AllowDuplicateProperties = false,
         PropertyNameCaseInsensitive = true, Converters = { new UtcBoundaryConverter() }
     };
 
@@ -925,8 +927,16 @@ public sealed class ResultImporter
             if (Count("Monthly", "Rows") + Count("Annual", "Rows") + Count("Diagnostics", "RejectedTimestamps") > _options.MaxRows)
                 throw new ResultLimitException($"{PeriodFile} exceeds the {_options.MaxRows} row limit.");
             var data = root.Deserialize<PeriodArtifact>(PeriodJson) ?? throw new JsonException();
-            using var source = LoadJson(id, manifest, MaxManifestBytes, "manifest.json", runDirectory);
-            var owner = source.RootElement.Deserialize<ManifestIdentity>(IdentityJson);
+            ManifestIdentity owner;
+            try
+            {
+                using var source = LoadJson(id, manifest, MaxManifestBytes, "manifest.json", runDirectory);
+                owner = source.RootElement.Deserialize<ManifestIdentity>(IdentityJson);
+            }
+            catch (Exception error) when (error is JsonException or (ResultImportException and not ResultLimitException))
+            {
+                return Unavailable("malformed artifact: manifest.json");
+            }
             if (data.StudioRunId != id || string.IsNullOrWhiteSpace(data.AlgorithmId) || owner == null
                 || owner.Id != null && owner.Id != id || (owner.Strategy ?? owner.BuiltType) != data.AlgorithmId
                 || owner.BuiltType != null && owner.BuiltType != data.AlgorithmId)

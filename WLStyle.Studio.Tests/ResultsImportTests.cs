@@ -222,6 +222,37 @@ public class ResultsImportTests
         StringAssert.Contains("period-returns.json", doc.AnnualReturns.Reason);
     }
 
+    [TestCase("period-returns.json", false)]
+    [TestCase("manifest.json", false)]
+    [TestCase("manifest.json", true)]
+    public void MalformedPeriodInputNamesOnlyTheBrokenFile(string file, bool duplicate)
+    {
+        using var run = new PeriodRun();
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated));
+        var path = file == "manifest.json" ? run.Manifest : run.FileName;
+        var truncated = File.ReadAllText(path)[..^1];
+        File.WriteAllText(path, duplicate ? truncated + ",\"Strategy\":\"other\"}" : truncated);
+
+        var series = run.Import().MonthlyReturns;
+        Assert.AreEqual("unavailable", series.Availability);
+        Assert.AreEqual($"malformed artifact: {file}", series.Reason);
+    }
+
+    [TestCase("period-returns.json", '[', ']')]
+    [TestCase("manifest.json", '{', '}')]
+    public void PeriodInputOverDepthLimitNamesTheDeepFile(string file, char open, char close)
+    {
+        using var run = new PeriodRun();
+        File.WriteAllText(run.FileName, PeriodJson(ResultsTestSupport.Populated));
+        var prefix = open == '[' ? "[" : "{\"a\":";
+        File.WriteAllText(file == "manifest.json" ? run.Manifest : run.FileName,
+            string.Concat(Enumerable.Repeat(prefix, 65)) + "0" + new string(close, 65));
+
+        var series = run.Import().MonthlyReturns;
+        Assert.AreEqual("unavailable", series.Availability);
+        StringAssert.Contains($"{file} exceeds the JSON depth limit of 64", series.Reason);
+    }
+
     [TestCase("MaxArtifactBytes", "800", "800 byte limit"), TestCase("MaxRows", "2", "2 row limit")]
     public void PeriodArtifactLimitsCoverBothSeries(string option, string limit, string expected)
     {
@@ -383,7 +414,8 @@ public class ResultsImportTests
         try
         {
             var importer = new ResultImporter(scratch.Paths, new RootedPathResolver(scratch.Paths));
-            Assert.Throws<ResultLimitException>(() => importer.Import(ResultsTestSupport.Malformed));
+            var error = Assert.Throws<ResultImportException>(() => importer.Import(ResultsTestSupport.Malformed));
+            StringAssert.Contains("Malformed JSON", error.Message);
             Assert.AreEqual(before, ResultsTestSupport.HashTree(source));
         }
         finally
